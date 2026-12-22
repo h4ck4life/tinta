@@ -1,0 +1,232 @@
+//! In-memory demo workspace used for headless snapshots and `TINTA_DEMO=1` previews.
+
+use std::path::PathBuf;
+
+use rune::TextEdit;
+use rune_kit::diff::{DiffState, FileDiff};
+
+use crate::app::{build_tree, App, ChangedEntry, DocKind, Tab, ViewMode};
+
+const README: &str = r#"# Tinta
+
+A lean, keyboard-first text editor: **file tree**, **git working-tree diffs**, and a
+**Markdown preview with native Mermaid diagrams**. Built with Rust and [Rune](https://github.com/anomalyco/rune).
+
+> Small enough to read in one sitting. Fast enough to open with a keystroke.
+
+## Why Tinta?
+
+- **Keyboard first** — `⌘P` jumps to a file, `⌘⇧P` runs a command, `⌘⇧G` shows changes.
+- **Native** — one GPU-rendered window, no webview, no telemetry.
+- **Markdown + Mermaid** — diagram fences render natively; `.mmd` files get a Pele-style studio.
+- **Working-tree diffs** — unified or split, with syntax colour and word-level highlights.
+
+## Flow
+
+```mermaid
+flowchart LR
+  A[Open folder] --> B{Choose a file}
+  B -->|⌘P| C[Edit source]
+  B -->|tree| D[Preview Markdown]
+  C --> E[Save with ⌘S]
+  D --> F[Mermaid diagram]
+  E --> G[Working-tree diff]
+  F --> G
+```
+
+## Sequence
+
+```mermaid
+sequenceDiagram
+  participant You
+  participant Editor as Tinta
+  participant Git
+  You->>Editor: ⌘⇧G
+  Editor->>Git: git status --porcelain -z
+  Git-->>Editor: changed paths
+  Editor->>Git: git show HEAD:path
+  Editor-->>You: unified or split diff
+```
+
+## Shortcuts
+
+| Action | Shortcut |
+| --- | --- |
+| Jump to file | `⌘P` |
+| Command palette | `⌘⇧P` |
+| Save | `⌘S` |
+| Close tab | `⌘W` |
+| Toggle sidebar | `⌘B` |
+| Working-tree changes | `⌘⇧G` |
+
+## Example
+
+```rust
+fn main() {
+    let style = MarkdownStyle::from_kit(kit);
+    let preview = Markdown::new(&source).style(style).selectable(true).build(&kit);
+    println!("rendered {} bytes", source.len());
+}
+```
+
+- [x] File tree with fuzzy filter
+- [x] Tabs, undo/redo, multi-caret editing
+- [x] Git working-tree diff (unified + split)
+- [x] Markdown preview with Mermaid
+- [ ] Plugins (maybe never)
+"#;
+
+const ARCH_MMD: &str = r#"flowchart TD
+  subgraph Input
+    A[Keyboard] --> P[Command palette]
+    T[File tree] --> O[Open tab]
+    P --> O
+  end
+  subgraph Model
+    O --> B[TextEdit buffer]
+    B --> S[Saved snapshot]
+    B --> M[Markdown / Mermaid]
+  end
+  subgraph Output
+    B --> D[Diff vs HEAD]
+    M --> R[Rendered preview]
+    S --> G[git status]
+    G --> D
+  end
+  D --> W[Working-tree view]
+  R --> W
+"#;
+
+const GUIDE_MD: &str = r#"# Diagram studio
+
+Open any `.mmd` or `.mermaid` file (or a Markdown tab's Mermaid fences in **Preview**).
+The studio keeps the source on the left and the rendered diagram on the right, live as you type.
+
+## Styles
+
+Switch between **Default**, **Paper**, **Ocean**, **Forest** and **Sunset** from the header
+chips, then export the current diagram as a standalone `.svg` next to the source file.
+
+## State machine
+
+```mermaid
+stateDiagram-v2
+  [*] --> Editing
+  Editing --> Preview: open .mmd
+  Preview --> Editing: edit source
+  Editing --> Saved: ⌘S
+  Saved --> Editing
+  Saved --> [*]
+```
+"#;
+
+const MAIN_RS: &str = r#"use std::path::PathBuf;
+
+/// Entry point for the Tinta editor.
+fn main() {
+    let root = std::env::args_os().nth(1).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    let app = tinta::App::load(root);
+    app.run();
+}
+"#;
+
+const OLD_MAIN_RS: &str = r#"use std::path::PathBuf;
+
+fn main() {
+    let root = PathBuf::from(".");
+    let app = tinta::App::load(root);
+    app.run();
+}
+"#;
+
+const NEW_NOTE: &str = "# Changelog\n\n- Added the diagram studio with five colour presets.\n- Working-tree diffs now refresh when files change on disk.\n";
+
+pub fn demo_app() -> App {
+    let root = PathBuf::from("/demo/tinta");
+    let files: Vec<String> = [
+        "README.md",
+        "Cargo.toml",
+        "docs/architecture.mmd",
+        "docs/guide.md",
+        "src/main.rs",
+        "src/app.rs",
+        "src/ui.rs",
+        "src/theme.rs",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let tree = build_tree(&files);
+    let mut app = App::skeleton(root, files, tree);
+    app.project_name = "workspace".to_string();
+    app.branch = "main".to_string();
+    app.demo = true;
+
+    let mut readme = TextEdit::new(README);
+    readme.focused = false;
+    app.tabs.push(Tab {
+        rel: "README.md".to_string(),
+        edit: readme,
+        saved: README.to_string(),
+        kind: DocKind::Markdown,
+        view: ViewMode::Split,
+        diagram_style: 0,
+        mtime: None,
+    });
+    app.tabs.push(Tab {
+        rel: "docs/architecture.mmd".to_string(),
+        edit: TextEdit::new(ARCH_MMD),
+        saved: ARCH_MMD.to_string(),
+        kind: DocKind::Mermaid,
+        view: ViewMode::Split,
+        diagram_style: 0,
+        mtime: None,
+    });
+    app.tabs.push(Tab {
+        rel: "docs/guide.md".to_string(),
+        edit: TextEdit::new(GUIDE_MD),
+        saved: GUIDE_MD.to_string(),
+        kind: DocKind::Markdown,
+        view: ViewMode::Preview,
+        diagram_style: 0,
+        mtime: None,
+    });
+    let mut main_edit = TextEdit::new(MAIN_RS);
+    main_edit.set_caret(MAIN_RS.len());
+    app.tabs.push(Tab {
+        rel: "src/main.rs".to_string(),
+        edit: main_edit,
+        saved: MAIN_RS.to_string(),
+        kind: DocKind::Code,
+        view: ViewMode::Source,
+        diagram_style: 0,
+        mtime: None,
+    });
+    app.active = 0;
+
+    let main_diff = FileDiff::between(
+        Some("src/main.rs".to_string()),
+        Some("src/main.rs".to_string()),
+        OLD_MAIN_RS,
+        MAIN_RS,
+    );
+    let note_diff = FileDiff::between(None, Some("docs/changelog.md".to_string()), "", NEW_NOTE);
+    app.changed = vec![
+        ChangedEntry {
+            rel: "src/main.rs".to_string(),
+            status: 'M',
+            added: main_diff.additions(),
+            deleted: main_diff.deletions(),
+            binary: false,
+        },
+        ChangedEntry {
+            rel: "docs/changelog.md".to_string(),
+            status: 'A',
+            added: note_diff.additions(),
+            deleted: note_diff.deletions(),
+            binary: false,
+        },
+    ];
+    app.diff = DiffState::new(vec![main_diff, note_diff]);
+    app
+}
