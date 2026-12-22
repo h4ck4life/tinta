@@ -12,7 +12,9 @@ permissions:
 jobs:
   macos-universal:
     name: macOS universal (arm64 + x86_64)
-    runs-on: macos-latest
+    # Intel runner label: standard macOS arm64 runners are not available to every plan, and both
+    # slices are cross-compiled anyway before `lipo` merges them.
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

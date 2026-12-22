@@ -89,7 +89,7 @@ not code-signed or notarised. The assets were rendered from `icon.svg` with
 
 | Asset | Runner / target |
 | --- | --- |
-| `tinta-macos-universal.zip` — `Tinta.app` | `macos-latest`: `aarch64-apple-darwin` + `x86_64-apple-darwin`, combined with `lipo` |
+| `tinta-macos-universal.zip` — `Tinta.app` | `macos-15-intel`: `aarch64-apple-darwin` + `x86_64-apple-darwin`, combined with `lipo` |
 | `tinta-windows-x64.zip` — `tinta.exe` + README/LICENSE | `windows-latest`: `x86_64-pc-windows-msvc` |
 | `tinta-windows-arm64.zip` — `tinta.exe` + README/LICENSE | `windows-11-arm`: `aarch64-pc-windows-msvc` |
 
