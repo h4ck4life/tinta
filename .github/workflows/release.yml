@@ -1,0 +1,122 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  macos-universal:
+    name: macOS universal (arm64 + x86_64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Build arm64
+        run: cargo build --release --locked --target aarch64-apple-darwin
+      - name: Build x86_64
+        run: cargo build --release --locked --target x86_64-apple-darwin
+      - name: Make universal app bundle
+        run: |
+          set -eu
+          mkdir -p dist target/universal
+          lipo -create \
+            -output target/universal/tinta \
+            target/aarch64-apple-darwin/release/tinta \
+            target/x86_64-apple-darwin/release/tinta
+          chmod +x target/universal/tinta
+          lipo -info target/universal/tinta
+          TINTA_BUNDLE_BIN="$PWD/target/universal/tinta" scripts/bundle-macos.sh "$PWD/dist/bundle"
+          ditto -c -k --keepParent dist/bundle/Tinta.app dist/tinta-macos-universal.zip
+          ls -lh dist/tinta-macos-universal.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tinta-macos-universal
+          path: dist/tinta-macos-universal.zip
+          if-no-files-found: error
+
+  windows-x64:
+    name: Windows x64 (Intel/AMD)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+      - name: Package zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/pkg | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/tinta.exe dist/pkg/tinta.exe
+          Copy-Item README.md, LICENSE dist/pkg/
+          Compress-Archive -Path dist/pkg/* -DestinationPath dist/tinta-windows-x64.zip -Force
+          Get-Item dist/tinta-windows-x64.zip | Format-List Name, Length
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tinta-windows-x64
+          path: dist/tinta-windows-x64.zip
+          if-no-files-found: error
+
+  windows-arm64:
+    name: Windows ARM64
+    runs-on: windows-11-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked --target aarch64-pc-windows-msvc
+      - name: Package zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/pkg | Out-Null
+          Copy-Item target/aarch64-pc-windows-msvc/release/tinta.exe dist/pkg/tinta.exe
+          Copy-Item README.md, LICENSE dist/pkg/
+          Compress-Archive -Path dist/pkg/* -DestinationPath dist/tinta-windows-arm64.zip -Force
+          Get-Item dist/tinta-windows-arm64.zip | Format-List Name, Length
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tinta-windows-arm64
+          path: dist/tinta-windows-arm64.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub release
+    needs: [macos-universal, windows-x64, windows-arm64]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/')
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: List assets
+        run: ls -lh dist
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip
+          generate_release_notes: true
+          body: |
+            ## tinta ${{ github.ref_name }}
+
+            Native Rust/Rune text editor with file tree, git working tree, Markdown/Mermaid diagrams and a diagram studio.
+
+            | Asset | Platform |
+            | --- | --- |
+            | `tinta-macos-universal.zip` | macOS 12+ (Apple Silicon + Intel, universal `Tinta.app`) |
+            | `tinta-windows-x64.zip` | Windows 10/11 x64 (Intel/AMD) — `tinta.exe` |
+            | `tinta-windows-arm64.zip` | Windows 11 ARM64 (Snapdragon/Surface) — `tinta.exe` |
+
+            ### Notes
+            - Requires `git` on `PATH` for Source Control features.
+            - macOS builds are unsigned: right-click → Open, or `xattr -dr com.apple.quarantine Tinta.app` if Gatekeeper blocks it.
+            - Windows builds are unsigned; if SmartScreen warns, choose "More info" → "Run anyway".
+            - Run with a folder or file: `tinta .` / `tinta path/to/dir`.

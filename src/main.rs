@@ -25,6 +25,7 @@ use std::path::PathBuf;
 use rune::{AppSpec, KeyEvent, TextEdit, Tx};
 
 use crate::app::{App, Palette, PaletteKind};
+use rune::PointerButton;
 
 fn init() -> App {
     if std::env::var_os("TINTA_DEMO").is_some() {
@@ -55,6 +56,11 @@ fn build_app(demo: bool) -> rune::App<App> {
             ("diagram-paper", scene_diagram_paper),
             ("diff", scene_diff),
             ("diff-split", scene_diff_split),
+            ("diff-one", scene_diff_one),
+            ("find", scene_find),
+            ("search", scene_search),
+            ("newfile", scene_newfile),
+            ("delete", scene_delete),
             ("palette", scene_palette),
             ("commands", scene_commands),
             ("branches", scene_branches),
@@ -177,6 +183,54 @@ fn scene_diff(s: &mut App) {
 fn scene_diff_split(s: &mut App) {
     scene_diff(s);
     s.set_diff_mode(rune_kit::diff::DiffMode::Split);
+}
+
+fn scene_diff_one(s: &mut App) {
+    scene_diff(s);
+    s.open_change("src/main.rs", true);
+}
+
+fn scene_find(s: &mut App) {
+    s.show_changes = false;
+    s.active = 0;
+    if let Some(t) = s.tabs.get_mut(0) {
+        t.view = app::ViewMode::Source;
+    }
+    let text = s.tabs[0].edit.text.clone();
+    let query = TextEdit::new("Mermaid");
+    let matches = app::find_matches(&text, &query.text);
+    if let Some(&(a, b)) = matches.first() {
+        s.tabs[0].edit.set_selection(a, b);
+    }
+    s.find = Some(app::FindState { query, matches, index: 0 });
+}
+
+fn scene_search(s: &mut App) {
+    s.show_changes = false;
+    s.sidebar_open = true;
+    s.sidebar_tab = app::SidebarTab::Search;
+    s.search_query = TextEdit::new("mermaid");
+    s.run_search();
+}
+
+fn scene_newfile(s: &mut App) {
+    s.show_changes = false;
+    s.sidebar_open = true;
+    s.sidebar_tab = app::SidebarTab::Files;
+    s.active = 0;
+    s.prompt = Some(app::Prompt {
+        kind: app::PromptKind::NewFile,
+        input: TextEdit::new("docs/notes.md"),
+        error: None,
+    });
+}
+
+fn scene_delete(s: &mut App) {
+    s.prompt = Some(app::Prompt {
+        kind: app::PromptKind::Delete { path: "docs/guide.md".to_string() },
+        input: TextEdit::new(""),
+        error: None,
+    });
 }
 
 fn scene_palette(s: &mut App) {
@@ -531,6 +585,195 @@ mod tests {
         assert_eq!(rt.state.unstaged.len(), 0);
         assert_eq!(run(&["log", "-1", "--pretty=%s"]).trim(), "docs: ui-driven commit");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_bar_shortcut_searches_and_steps_through_matches() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.activate_tab(0);
+            if let Some(t) = s.tabs.get_mut(0) {
+                t.view = app::ViewMode::Source;
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent { key: Key::Command('f'), mods: Mods::CMD });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.find.is_some(), "⌘F opens the find bar");
+        assert!(rt.find("find-bar").is_some());
+        rt.update(|s, _| {
+            if let Some(f) = &mut s.find {
+                f.query.replace_text("Mermaid");
+            }
+        });
+        rt.update(|s, tx| s.update_find(tx));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let matches = rt.state.find.as_ref().unwrap().matches.clone();
+        assert!(matches.len() >= 2, "README has several Mermaid mentions: {}", matches.len());
+        let active = rt.state.active;
+        assert_eq!(rt.state.tabs[active].edit.range(), matches[0], "first match is selected");
+        // Enter moves to the next match (the find input keeps focus).
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.find.as_ref().unwrap().index, 1);
+        assert_eq!(rt.state.tabs[active].edit.range(), matches[1], "selection follows the match");
+        // Shift+Enter goes back.
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods::SHIFT });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.find.as_ref().unwrap().index, 0);
+        // Escape closes the find bar.
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.find.is_none(), "Esc closes the find bar");
+    }
+
+    #[test]
+    fn middle_click_on_a_tab_closes_it_and_primary_click_activates() {
+        let mut rt = runtime();
+        let initial: Vec<String> = rt.state.tabs.iter().map(|t| t.rel.clone()).collect();
+        assert!(initial.len() >= 4);
+        let rect = |rt: &rune::Runtime<App>, key: &str| {
+            rt.elements()
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("missing {key}"))
+        };
+        // Primary click on tab 2 activates it.
+        let r2 = rect(&rt, "tab-2");
+        let (c2x, c2y) = (r2[0] + r2[2] * 0.5, r2[1] + r2[3] * 0.5);
+        rt.pointer_down(c2x, c2y);
+        rt.pointer_up(c2x, c2y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.active, 2);
+        // Middle click on tab 1 closes it without changing tabs.
+        let r1 = rect(&rt, "tab-1");
+        let (c1x, c1y) = (r1[0] + r1[2] * 0.5, r1[1] + r1[3] * 0.5);
+        rt.button_down(c1x, c1y, PointerButton::Middle);
+        rt.pointer_move(c1x + 1.0, c1y);
+        rt.frame(1.0 / 60.0);
+        rt.button_up(c1x + 1.0, c1y, PointerButton::Middle);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.tabs.len(), initial.len() - 1, "middle-click closes the tab");
+        assert_eq!(rt.state.tabs[1].rel, initial[2], "the remaining tabs preserve order after tab 1 closed");
+    }
+
+    #[test]
+    fn new_file_prompt_via_shortcut_creates_and_opens_the_file() {
+        let dir = std::env::temp_dir().join(format!("tinta-promptui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("README.md"), "# Temp\n").unwrap();
+        let app = App::load(dir.clone(), None);
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        // The Cmd+N binding itself is asserted in the headless Runtime with AppSpec (the binding
+        // lives in AppSpec::on_key); here we exercise the prompt UI rendered by that shortcut.
+        rt.update(|s, tx| s.open_new_file_prompt(None, tx));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.prompt.is_some(), "new-file prompt is open");
+        assert!(rt.find("prompt-card").is_some());
+        rt.update(|s, _| {
+            if let Some(p) = &mut s.prompt {
+                p.input.replace_text("notes/todo.md");
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.prompt.is_none(), "Enter submits the prompt");
+        assert!(dir.join("notes/todo.md").is_file());
+        assert!(rt.state.tabs.iter().any(|t| t.rel == "notes/todo.md"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clicking_an_scm_row_opens_only_that_file_diff() {
+        let dir = std::env::temp_dir().join(format!("tinta-scmrow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().expect("git runs");
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "t@example.com"]);
+        run(&["config", "user.name", "T"]);
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "init"]);
+        std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "fresh\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.dark_override = Some(true);
+        app.sidebar_open = true;
+        app.sidebar_tab = app::SidebarTab::Changes;
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.diff.files().len(), 2);
+        let (x, y) = rt.find("scm-row-unstaged-b.txt").expect("unstaged row rendered");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.change_filter, Some((false, "b.txt".to_string())));
+        assert_eq!(rt.state.diff.files().len(), 1);
+        assert_eq!(rt.state.diff.files()[0].path(), "b.txt");
+        assert!(rt.find("changes-diff").is_some(), "diff view rendered for the selected file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn right_click_on_tree_row_opens_the_file_actions_menu() {
+        let dir = std::env::temp_dir().join(format!("tinta-ctxmenu-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("README.md"), "# Menu\n").unwrap();
+        std::fs::write(dir.join("note.txt"), "note\n").unwrap();
+        let app = App::load(dir.clone(), None);
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let row = rt
+            .elements()
+            .iter()
+            .find(|e| e.key.as_deref().is_some_and(|k| k.contains("note.txt")))
+            .map(|e| e.rect)
+            .unwrap_or_else(|| {
+                let keys: Vec<_> = rt.elements().iter().filter_map(|e| e.key.clone()).collect();
+                panic!("no tree row key for note.txt; keys: {keys:?}");
+            });
+        let (x, y) = (row[0] + row[2] * 0.5, row[1] + row[3] * 0.5);
+        rt.button_down(x, y, PointerButton::Secondary);
+        rt.frame(1.0 / 60.0);
+        rt.button_up(x, y, PointerButton::Secondary);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.tree_menu.as_ref().map(|(id, _)| id.as_str()), Some("note.txt"));
+        let texts: Vec<_> = rt
+            .elements()
+            .iter()
+            .filter_map(|e| e.text.clone())
+            .collect();
+        assert!(texts.iter().any(|t| t.contains("New File")), "context menu items rendered: {texts:?}");
+        assert!(texts.iter().any(|t| t.contains("Rename")), "rename item rendered");
+        assert!(texts.iter().any(|t| t.contains("Delete")), "delete item rendered");
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.tree_menu.is_none(), "Esc closes the context menu");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

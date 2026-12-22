@@ -2,19 +2,28 @@
 
 A lean, keyboard-first text editor built in Rust on [Rune](https://github.com/anomalyco/rune).
 
-- **File browser** — gitignore-aware file tree with a fuzzy filter and `⌘P` jump-to-file.
-- **Text editor** — tabs, multi-language syntax highlighting, line numbers, undo/redo, multi-caret
-  editing, auto-indent, bracket matching, horizontal + vertical scrolling with scroll bars.
+- **File browser** — gitignore-aware file tree with a fuzzy filter, `⌘P` jump-to-file, `New file` /
+  `New folder`, and a right-click menu for New File, New Folder, Rename and Delete (with a
+  confirmation dialog and safety checks for `..` / `.git`).
+- **Text search** — `⌘F` opens an in-file find bar (smart-case, match count, `↵` / `⇧↵` next/prev,
+  scrolls the editor to the hit). The **Search** sidebar tab searches the whole workspace and lists
+  grouped hits with line numbers; clicking a hit opens the file at that match.
+- **Text editor** — tabs (middle-click a tab to close it), multi-language syntax highlighting, line
+  numbers, undo/redo, multi-caret editing, auto-indent, bracket matching, horizontal + vertical
+  scrolling with scroll bars.
 - **Adjustable font size** — 10–24 pt via `A−` / `A+` in the status bar, `⌘+` / `⌘−` / `⌘0`, or the
   command palette. Scales the editor, Markdown preview and diagram labels together.
 - **macOS-ready chrome** — the top bar keeps clear of the traffic lights (`cx.titlebar_inset()`)
-  and doubles as a window-drag band; a hand-drawn vector app icon ships as SVG/PNG/ICNS/ICO and is
-  applied to the Dock/taskbar at runtime; `scripts/bundle-macos.sh` builds `Tinta.app`.
+  and doubles as a window-drag band; a simple flat vector app icon ships as SVG/PNG/ICNS/ICO and is
+  applied to the Dock/taskbar at runtime; `scripts/bundle-macos.sh` builds `Tinta.app`; tagged
+  pushes publish macOS universal and Windows x64/ARM64 builds from GitHub Actions.
 - **Git integration** — a VS Code/Zed-style **Source Control** view in the sidebar: staged and
   unstaged change lists that stay in sync, per-file stage (`+`) / unstage (`−`), Stage all /
-  Unstage all, a commit box with a Commit button (`⌘⏎`), unified/split working-tree diff against
-  `HEAD`, and a **branch picker** (status bar `⎇ branch` pill, Source Control branch button, or
-  `Git: Checkout branch…`) that lists local branches and runs `git checkout`.
+  Unstage all, a commit box with a Commit button (`⌘⏎`). Clicking a changed file shows **that
+  file's own diff** — staged rows show index vs `HEAD`, unstaged rows show worktree vs index —
+  with an **All changes** button to return to the combined working-tree diff. A **branch picker**
+  (status bar `⎇ branch` pill, Source Control branch button, or `Git: Checkout branch…`) lists
+  local branches and runs `git checkout`.
 - **Markdown viewer** — rendered CommonMark + GFM (tables, task lists, highlighted code) with
   native **Mermaid** diagrams in fences.
 - **Diagram studio (Pele-style)** — `.mmd` / `.mermaid` tabs open in a live split view: edit
@@ -61,10 +70,30 @@ scripts/bundle-macos.sh                  # -> target/bundle/Tinta.app
 open target/bundle/Tinta.app --args .    # launch on a folder
 ```
 
-The script builds the release binary, copies it into `Tinta.app/Contents/MacOS/tinta`, adds
+The script builds the release binary (or uses `TINTA_BUNDLE_BIN` when a prebuilt/lipo'd binary is
+supplied), copies it into `Tinta.app/Contents/MacOS/tinta`, adds
 `Contents/Resources/icon.icns` and writes `Contents/Info.plist` (`dev.tinta.editor`). The bundle is
 not code-signed or notarised. The assets were rendered from `icon.svg` with
 `rsvg-convert`, `sips`, `iconutil` and Pillow.
+
+### GitHub Releases (CI)
+
+`.github/workflows/release.yml` builds release archives on a tag push (`v*`):
+
+| Asset | Runner / target |
+| --- | --- |
+| `tinta-macos-universal.zip` — `Tinta.app` | `macos-latest`: `aarch64-apple-darwin` + `x86_64-apple-darwin`, combined with `lipo` |
+| `tinta-windows-x64.zip` — `tinta.exe` + README/LICENSE | `windows-latest`: `x86_64-pc-windows-msvc` |
+| `tinta-windows-arm64.zip` — `tinta.exe` + README/LICENSE | `windows-11-arm`: `aarch64-pc-windows-msvc` |
+
+```sh
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+The workflow runs the three build jobs in parallel and then publishes a GitHub Release with the
+zips attached. Binaries are unsigned; macOS users may need right-click → Open (or
+`xattr -dr com.apple.quarantine Tinta.app`), Windows users may need SmartScreen → More info →
+Run anyway.
 
 ### Environment variables
 
@@ -96,8 +125,13 @@ Scenes: `source`, `preview`, `guide`, `diagram`, `diagram-paper`, `diff`, `diff-
 | --- | --- |
 | `⌘P` / `Ctrl+P` | Jump to file (fuzzy; `↑↓` move, `↵` open, `Esc` close) |
 | `⌘⇧P` / `Ctrl+Shift+P` | Command palette |
+| `⌘F` | Find in file (smart-case; `↵` next, `⇧↵` previous, `Esc` close) |
+| `⌘N` | New file… |
+| `⌘⇧N` | New folder… |
+| `F2` | Rename the selected tree item (or active file) |
+| `⌘⌫` | Delete the selected tree item (or active file), with confirmation |
 | `⌘S` | Save current tab |
-| `⌘W` | Close current tab |
+| `⌘W` | Close current tab (or **middle-click** any tab) |
 | `⌘B` | Toggle sidebar |
 | `⌘⇧G` | Show / hide working-tree diff (opens the Source Control sidebar) |
 | `⌘R` | Refresh files, git state, reload clean tabs from disk |
@@ -110,10 +144,30 @@ Scenes: `source`, `preview`, `guide`, `diagram`, `diagram-paper`, `diff`, `diff-
 | `j` / `k` / `]` / `[` | Move between hunks / files while the diff view is shown |
 
 Mouse and UI gestures: click a file in the tree (or double-click / `↵` on the selection) to open
-it; switch sidebar views with the **Files | Changes** tabs; click a changed file row in Source
-Control to open the diff; click `+` / `−` on a row to stage/unstage it; click the `⎇ branch` pill
-in the status bar (or the branch button in Source Control) to pick a branch; use the
-**Source | Split | Preview** (or **Diagram**) segmented control in a Markdown/Mermaid tab header.
+it; right-click any tree row for **New File / New Folder / Rename / Delete** (New File and New
+Folder created from a folder row are prefilled with that folder); use the footer's `New file` /
+`New folder` buttons; switch sidebar views with the **Files | Search | Changes** tabs; click a
+changed file row in Source Control to see only its diff (staged vs unstaged); click `+` / `−` on a
+row to stage/unstage it; click the `⎇ branch` pill in the status bar (or the branch button in
+Source Control) to pick a branch; use the **Source | Split | Preview** (or **Diagram**) segmented
+control in a Markdown/Mermaid tab header. Middle-click a tab to close it.
+
+### Find, search and file operations
+
+- **Find in file (`⌘F`)**: a bar under the tab header with the query, `n of total` count, `↑`,
+  `↓` and close. Matches are smart-case (lowercase query ignores case; any uppercase letter makes
+  it exact) and non-overlapping. Selecting a match puts it in the editor selection and scrolls the
+  editor to it through the editor's `CodeLayoutHandle`.
+- **Workspace search (Search sidebar tab)**: scans text files (≤ 512 KB each, first 3000 files,
+  at most 200 hits) and shows grouped results — file name + folder header, then `line · text`
+  rows. Clicking a hit opens the file and selects the exact match bytes.
+- **New file / New folder / Rename / Delete**: keyboard shortcuts, command palette entries and
+  tree context menu all open a small modal prompt (or a Delete confirmation). Paths are validated
+  (relative only, no `..`, no `.git`, no trailing `/` for files, must not already exist). New file
+  creates missing parent folders and opens the file; rename moves open tabs with the file/folder;
+  delete removes files or folders recursively and closes affected tabs. Deleting tracked files
+  shows up in Source Control as a normal `D` change (so git can restore them); untracked deletions
+  are permanent, which the dialog warns about.
 
 A 1-second poll keeps the editor in sync with disk and git: clean tabs reload when their file
 changes outside the editor, dirty tabs are never overwritten, and the Source Control lists refresh
@@ -212,13 +266,23 @@ Design choices:
 
 All commands were run from this directory on macOS (aarch64, Rust 1.100.1, Rune rev `c91e65b`).
 
-- `cargo test` — **21 passed, 0 failed**:
+- `cargo test` — **31 passed, 0 failed**:
   - fuzzy ranking and token ordering; extension/language detection; `git status -z` parsing incl.
-    renames/untracked; SVG output name derivation; font size clamping;
+    renames/untracked; SVG output name derivation; font size clamping; smart-case in-file
+    `find_matches` (non-overlapping, Unicode case fallback); path validation (`..`, absolute,
+    `.git`, trailing `/`);
   - real temp git repos: working-tree change sets for modified, deleted, added and staged files;
     stage / unstage / stage-all / unstage-all / commit flow keeping staged/unstaged lists in sync;
     branch list, branch detection and checkout switching files on disk; branch checkout through
-    the shared palette row runner;
+    the shared palette row runner; per-file diff selection (staged diff = index vs HEAD, unstaged
+    diff = worktree vs index, All changes restores the combined diff, filter clears when the
+    selected change disappears);
+  - file operations through the prompt state machine: new file (creating missing folders and
+    opening it), new folder, invalid/existing path errors, rename file + tab follow, rename folder
+    + nested tabs follow, delete file + tab closes, recursive delete folder + nested tabs close,
+    and the key bindings ⌘N / ⌘⇧N / F2 / ⌘⌫;
+  - workspace search: multi-file hits with line numbers and previews, binary/size skipping,
+    smart-case uppercase query, opening a hit selects its exact bytes, empty query clears results;
   - poll reloads clean tabs edited outside the editor, picks up new changes (untracked `U`,
     modified `M`), and leaves dirty tabs untouched;
   - headless `Runtime` tests: all scenes render; `⌘P` opens the palette and `Esc` closes it;
@@ -228,14 +292,20 @@ All commands were run from this directory on macOS (aarch64, Rust 1.100.1, Rune 
     `+` in Source Control stages the file and clicking **Commit** creates the commit; clicking the
     status-bar branch pill, filtering and pressing `Enter` checks out the branch; the top bar's
     brand shifts with `set_titlebar_inset(96.0)` so macOS traffic lights never overlap it and the
-    tabs still fit before the right-hand controls;
+    tabs still fit before the right-hand controls; `⌘F` opens the find bar, sets the editor
+    selection to the first match and `Enter` / `Shift+Enter` step forward/back, `Esc` closes;
+    middle-clicking a tab closes it while primary click activates; submitting the new-file prompt
+    creates and opens the file; clicking an unstaged Source Control row filters the diff to that
+    file; right-clicking a tree row opens the New File / New Folder / Rename / Delete menu and
+    `Esc` closes it;
   - all five diagram presets render valid SVG; invalid Mermaid reports an error; exporting a
     `.mmd` tab writes `<name>.svg` beside it with the node labels.
 - Headless snapshots inspected at 1180×760: `source`, `preview`, `guide`, `diagram`,
-  `diagram-paper`, `diff`, `diff-split`, `palette`, `commands`, `branches`, `scm`, `python`,
-  `typescript`, `bigfont`, `bigpreview`, `light`, `light-diff` — including the Source Control
-  panel, branch picker, Python and TypeScript highlighting, 18 pt editor text, 17 pt Markdown
-  preview, and light-theme diffs.
+  `diagram-paper`, `diff`, `diff-split`, `diff-one`, `find`, `search`, `newfile`, `delete`,
+  `palette`, `commands`, `branches`, `scm`, `python`, `typescript`, `bigfont`, `bigpreview`,
+  `light`, `light-diff` — including the single-file diff header with All changes, the find bar
+  (`1 of 4`), workspace search results grouped by file, the new-file prompt, the delete
+  confirmation, Source Control, branch picker, syntax highlighting, font scaling and light theme.
 - Real repository fixture (`/tmp/tinta-fixture`: one deleted, one modified, one untracked file)
   loaded with `TINTA_ROOT` → Source Control listed `D notes.txt`, `M src/lib.rs`, `U docs/new.md`
   with counts, and the diff and split README previews rendered correctly. A plain non-git folder
@@ -246,7 +316,7 @@ All commands were run from this directory on macOS (aarch64, Rust 1.100.1, Rune 
   `icon.icns` reported as valid `Mac OS X icon`, `icon.ico` holds 7 sizes. `scripts/bundle-macos.sh`
   produced `target/bundle/Tinta.app`; `plutil -lint Info.plist` → OK; the bundled executable
   launched, stayed alive (RSS ≈ 115 MB) and exited cleanly. Release binary with the embedded icon:
-  **39,137,776 B** (~37 MiB).
+  **39,353,024 B** (~37.5 MiB).
 - Top-bar inset snapshot at 1180×760 inspected: the brand starts 67 pt in (the traffic-light
   clearance headless Rune reports by default) and all six demo tabs plus the action buttons fit.
 
@@ -256,9 +326,13 @@ All commands were run from this directory on macOS (aarch64, Rust 1.100.1, Rune 
   no hunk- or line-level staging, no commit amend, no remote branch list, no history/log browser,
   no rebase/merge conflict UI. Renames are detected by status but their diff is shown as
   add/delete at the new path. Commits use a single-line `-m` message.
-- **Editor**: no in-file find/replace UI, no go-to-line, no auto-save, closing a dirty tab discards
-  unsaved edits without prompting (the tab header shows `unsaved`), no workspace-wide search,
-  no language servers/completion.
+- **Editor**: find is read-only (no replace UI), no go-to-line, no auto-save, closing a dirty tab
+  discards unsaved edits without prompting (the tab header shows `unsaved`), no regex/whole-word
+  find or search-as-you-type in the sidebar (search runs on each query change), no language
+  servers/completion.
+- **Files / search**: workspace search caps files at 3000, each at 512 KB, and stops at 200 hits;
+  delete is permanent (no Trash), so untracked files cannot be undone; tabs cannot be drag-reordered;
+  the tree has no inline rename field (rename uses a prompt); no drag-and-drop move of files.
 - **Markdown**: local images are not loaded; tables wider than the pane do not scroll sideways
   yet; no math fences.
 - **Diagram studio**: presets only (no per-element colour picking, animation, or PNG/PDF export);
@@ -266,10 +340,9 @@ All commands were run from this directory on macOS (aarch64, Rust 1.100.1, Rune 
 - **UI**: font size and light/dark override are not persisted across launches; window size/state
   is not restored; no multi-window or split editor groups; sidebar is not resizable; per-file
   rows in Source Control show the full relative path rather than basename + muted folder.
-- **Icon / packaging**: the macOS bundle is unsigned and not notarised (Gatekeeper warns if shared
-  as a download); the icon is a single design with no macOS 26 layered light/dark/tinted variants;
-  `rune bundle` metadata for Windows/Linux installers is not configured.
-- **Platforms**: only macOS was exercised; Linux/Windows compile paths are untested here.
+- **Platforms**: macOS arm64 is the only platform exercised interactively; Windows x64/ARM64 and
+  Intel macOS are built by CI but not run in this environment; the icon is a flat single design
+  with no macOS 26 layered light/dark/tinted variants.
 - **Weight**: the release binary is ~37 MiB because Rune's default feature set is in use; trimming
   Rune features per target is the next step if binary size matters more than build simplicity.
 

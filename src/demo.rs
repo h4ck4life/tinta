@@ -212,6 +212,7 @@ pub fn demo_app() -> App {
         view: ViewMode::Split,
         diagram_style: 0,
         mtime: None,
+        layout: rune_kit::CodeLayoutHandle::new(),
     });
     app.tabs.push(Tab {
         rel: "docs/architecture.mmd".to_string(),
@@ -221,6 +222,7 @@ pub fn demo_app() -> App {
         view: ViewMode::Split,
         diagram_style: 0,
         mtime: None,
+        layout: rune_kit::CodeLayoutHandle::new(),
     });
     app.tabs.push(Tab {
         rel: "docs/guide.md".to_string(),
@@ -230,6 +232,7 @@ pub fn demo_app() -> App {
         view: ViewMode::Preview,
         diagram_style: 0,
         mtime: None,
+        layout: rune_kit::CodeLayoutHandle::new(),
     });
     let mut main_edit = TextEdit::new(MAIN_RS);
     main_edit.set_caret(MAIN_RS.len());
@@ -241,6 +244,7 @@ pub fn demo_app() -> App {
         view: ViewMode::Source,
         diagram_style: 0,
         mtime: None,
+        layout: rune_kit::CodeLayoutHandle::new(),
     });
     app.tabs.push(Tab {
         rel: "scripts/demo.py".to_string(),
@@ -250,6 +254,7 @@ pub fn demo_app() -> App {
         view: ViewMode::Source,
         diagram_style: 0,
         mtime: None,
+        layout: rune_kit::CodeLayoutHandle::new(),
     });
     app.tabs.push(Tab {
         rel: "web/app.ts".to_string(),
@@ -259,6 +264,7 @@ pub fn demo_app() -> App {
         view: ViewMode::Source,
         diagram_style: 0,
         mtime: None,
+        layout: rune_kit::CodeLayoutHandle::new(),
     });
     app.active = 0;
 
@@ -288,6 +294,9 @@ pub fn demo_app() -> App {
         crate::app::BranchInfo { name: "feat/diagram-studio".to_string(), current: false },
     ];
     app.is_git = true;
-    app.diff = DiffState::new(vec![main_diff, note_diff]);
+    app.diff = DiffState::new(vec![main_diff.clone(), note_diff.clone()]);
+    app.diff_all = vec![main_diff.clone(), note_diff.clone()];
+    app.diff_staged = vec![main_diff];
+    app.diff_unstaged = vec![note_diff];
     app
 }

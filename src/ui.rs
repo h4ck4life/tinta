@@ -1,16 +1,16 @@
 //! All rendering for Tinta. `view` is a pure function of [`App`]; every button and key handler
 //! mutates the app in a queued callback.
 
-use rune::{Color, Cx, El, ScrollSpec, TextStyle, Tx, col, el, row, text};
+use rune::{Color, Cx, El, Key, KeyEvent, ScrollSpec, TextStyle, Tx, col, el, row, text};
 use rune_kit::diff::{DiffMode, DiffView};
 use rune_kit::{
     Button, ButtonVariant, CodeEditor, ControlSize, FileNode, Kit, Markdown, MarkdownStyle, ScrollBar,
-    SegmentedControl, TextInput, Tree, TreeItem,
+    SegmentedControl, TextInput, Tree, TreeItem, context_menu, MenuItem,
 };
 
 use crate::app::{
-    App, ChangedEntry, DocKind, PaletteKind, PaletteRow, SidebarTab, Tab, ViewMode, file_name, kind_for, language_for,
-    palette_key, palette_rows, view_from_index, view_index,
+    App, ChangedEntry, DocKind, FindState, PaletteKind, PaletteRow, PromptKind, SidebarTab, Tab, ViewMode,
+    file_name, kind_for, language_for, palette_key, palette_rows, view_from_index, view_index,
 };
 use crate::theme::{DIAGRAM_PRESETS, diagram_style};
 
@@ -20,9 +20,14 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let (_, win_h) = cx.window_size();
     // Width macOS draws its traffic lights over the content (0 elsewhere / in full screen).
     let titlebar_inset = cx.titlebar_inset();
+    let mut layers = Vec::new();
     let mut body_row = row().key("body").w_full().grow(1.0).min_h(0.0).min_w(0.0);
     if s.sidebar_open {
-        body_row = body_row.child(sidebar(s, k));
+        let mut side = sidebar(s, k);
+        if s.sidebar_tab == SidebarTab::Files {
+            side = tree_context_menu(s, side, k, &mut layers);
+        }
+        body_row = body_row.child(side);
     }
     body_row = body_row.child(main_pane(s, k, dark, win_h));
     let body = col()
@@ -33,11 +38,55 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         .child(top_bar(s, k, dark, titlebar_inset))
         .child(body_row)
         .child(status_bar(s, k));
-    let mut layers = Vec::new();
     if s.palette.is_some() {
         layers.push(palette_overlay(s, k));
     }
+    if s.prompt.is_some() {
+        layers.push(prompt_overlay(s, k));
+    }
     rune_kit::root(body, layers)
+}
+
+/// Right-click menu for the file tree: new file/folder (inside a folder when right-clicked on one),
+/// rename and delete.
+fn tree_context_menu(s: &App, sidebar: El, k: &Kit, layers: &mut Vec<El>) -> El {
+    let target = s.tree_menu.as_ref().map(|(id, _)| id.clone()).unwrap_or_default();
+    let is_dir = target.is_empty() || s.tree.get(&target).map(|n| n.dir).unwrap_or(false);
+    let new_file_dir = is_dir.then(|| target.clone());
+    let new_folder_dir = is_dir.then(|| target.clone());
+    let rename_target = target.clone();
+    let delete_target = target.clone();
+    context_menu("tree-menu", sidebar, s.tree_menu.as_ref().map(|(_, p)| *p))
+        .item(
+            MenuItem::new("New File…")
+                .on_select_tx(move |s: &mut App, tx: &mut Tx| {
+                    s.tree_menu = None;
+                    s.open_new_file_prompt(new_file_dir.as_deref(), tx);
+                }),
+        )
+        .item(
+            MenuItem::new("New Folder…")
+                .on_select_tx(move |s: &mut App, tx: &mut Tx| {
+                    s.tree_menu = None;
+                    s.open_new_folder_prompt(new_folder_dir.as_deref(), tx);
+                }),
+        )
+        .item(
+            MenuItem::new("Rename…")
+                .on_select_tx(move |s: &mut App, tx: &mut Tx| {
+                    s.tree_menu = None;
+                    s.open_rename_prompt(rename_target.clone(), tx);
+                }),
+        )
+        .item(
+            MenuItem::new("Delete…")
+                .on_select_tx(move |s: &mut App, tx: &mut Tx| {
+                    s.tree_menu = None;
+                    s.open_delete_prompt(delete_target.clone(), tx);
+                }),
+        )
+        .on_close(|s: &mut App| s.tree_menu = None)
+        .build(k, layers)
 }
 
 fn brand(s: &App, k: &Kit) -> El {
@@ -115,10 +164,10 @@ fn tab_chip(s: &App, i: usize, tab: &Tab, k: &Kit) -> El {
         .radius(6.0)
         .fill(if active { k.c.layer_03 } else { Color::TRANSPARENT })
         .hover_fill(k.c.hover)
-        .on_press(move |s: &mut App| {
-            s.active = i;
-            s.show_changes = false;
-        })
+        // Middle-click closes the tab, like a browser or VS Code / Zed (the row keeps its primary
+        // click for activation; `on_middle_press` must not be pre-claimed by `pointer_buttons`).
+        .on_middle_press(move |s: &mut App| s.close_tab(i))
+        .on_press(move |s: &mut App| s.activate_tab(i))
         .child(
             text(file_name(&tab.rel))
                 .font(if active { k.ty.ui_medium } else { k.ty.ui })
@@ -155,6 +204,7 @@ fn sidebar(s: &App, k: &Kit) -> El {
         .child(sidebar_switcher(s, k))
         .child(match s.sidebar_tab {
             SidebarTab::Files => files_panel(s, k),
+            SidebarTab::Search => search_panel(s, k),
             SidebarTab::Changes => scm_panel(s, k),
         })
 }
@@ -207,6 +257,14 @@ fn sidebar_switcher(s: &App, k: &Kit) -> El {
             |s: &mut App| s.set_sidebar_tab(SidebarTab::Files),
         ))
         .child(side_tab(
+            "Search",
+            "side-tab-search",
+            s.sidebar_tab == SidebarTab::Search,
+            None,
+            k,
+            |s: &mut App| s.set_sidebar_tab(SidebarTab::Search),
+        ))
+        .child(side_tab(
             "Changes",
             "side-tab-changes",
             s.sidebar_tab == SidebarTab::Changes,
@@ -245,6 +303,10 @@ fn files_panel(s: &App, k: &Kit) -> El {
         s.open_file(id);
         tx.focus_when_shown("editor", false);
     })
+    .on_menu(|s: &mut App, id, p, _tx| {
+        s.tree.select(id);
+        s.tree_menu = Some((id.to_owned(), p));
+    })
     .scroll_bar(true)
     .build(s, k)
     .grow(1.0)
@@ -255,13 +317,139 @@ fn files_panel(s: &App, k: &Kit) -> El {
     panel = panel.child(
         row()
             .w_full()
-            .gap(6.0)
+            .gap(4.0)
             .items_center()
-            .child(text(format!("{} files", s.files.len())).font(k.ty.small).color(k.c.text_faint))
+            .child(
+                Button::new("New file")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .help("New file (⌘N)")
+                    .on_press(|s: &mut App, tx: &mut Tx| s.open_new_file_prompt(None, tx))
+                    .build(k),
+            )
+            .child(
+                Button::new("New folder")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .help("New folder (⌘⇧N)")
+                    .on_press(|s: &mut App, tx: &mut Tx| s.open_new_folder_prompt(None, tx))
+                    .build(k),
+            )
             .child(row().grow(1.0))
-            .child(text("⌘P jump").font(k.ty.small).color(k.c.text_faint)),
+            .child(text("⌘P").font(k.ty.small).color(k.c.text_faint)),
     );
     panel
+}
+
+fn dir_of(rel: &str) -> &str {
+    rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("")
+}
+
+fn search_panel(s: &App, k: &Kit) -> El {
+    let input = TextInput::new(&s.search_query)
+        .placeholder("Search in files…")
+        .label("Search in files")
+        .width(None)
+        .on_edit(|s: &mut App| &mut s.search_query)
+        .on_change(|s: &mut App, _tx: &mut Tx| s.run_search())
+        .build(k);
+    let summary = if !s.search_ran {
+        "Type to search every workspace file".to_string()
+    } else if s.search_hits.is_empty() {
+        "No matches".to_string()
+    } else {
+        format!(
+            "{} match{} in {} file{}{}",
+            s.search_hits.len(),
+            if s.search_hits.len() == 1 { "" } else { "es" },
+            s.search_files,
+            if s.search_files == 1 { "" } else { "s" },
+            if s.search_truncated { " (first 200)" } else { "" }
+        )
+    };
+    let mut results = col().key("search-results").w_full().gap(2.0);
+    if !s.search_ran {
+        results = results.child(
+            col()
+                .w_full()
+                .padding(8.0)
+                .gap(4.0)
+                .child(text("Search the workspace").font(k.ty.ui_medium).color(k.c.text_base))
+                .child(
+                    text("Find text across files. Smart-case: lowercase matches any case, an uppercase letter makes it exact.")
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap(),
+                ),
+        );
+    } else if s.search_hits.is_empty() {
+        results = results.child(
+            col()
+                .w_full()
+                .padding(8.0)
+                .child(text("No matches").font(k.ty.ui).color(k.c.text_muted)),
+        );
+    } else {
+        let mut last_file = String::new();
+        for (i, hit) in s.search_hits.iter().enumerate() {
+            if hit.rel != last_file {
+                let dir = dir_of(&hit.rel);
+                let mut hdr = row().w_full().h(26.0).px(4.0).gap(6.0).items_center().child(
+                    text(file_name(&hit.rel))
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base)
+                        .max_lines(1),
+                );
+                if !dir.is_empty() {
+                    hdr = hdr.child(text(dir).font(k.ty.small).color(k.c.text_faint).max_lines(1));
+                }
+                results = results.child(hdr);
+                last_file = hit.rel.clone();
+            }
+            results = results.child(
+                row()
+                    .key(format!("search-hit-{i}"))
+                    .w_full()
+                    .min_h(24.0)
+                    .px(6.0)
+                    .py(2.0)
+                    .gap(8.0)
+                    .items_center()
+                    .radius(4.0)
+                    .hover_fill(k.c.hover)
+                    .on_press(move |s: &mut App| s.open_search_hit(i))
+                    .child(
+                        text(hit.line.to_string())
+                            .font(k.ty.mono)
+                            .color(k.c.text_faint)
+                            .w(28.0),
+                    )
+                    .child(
+                        text(hit.preview.clone())
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .max_lines(1),
+                    ),
+            );
+        }
+    }
+    let list = col()
+        .key("search-list")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(results)
+        .scroll_bar(k);
+    col()
+        .key("search-panel")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(6.0)
+        .child(el().key("search-input").w_full().child(input))
+        .child(text(summary).font(k.ty.small).color(k.c.text_faint))
+        .child(list)
 }
 
 fn scm_panel(s: &App, k: &Kit) -> El {
@@ -353,24 +541,20 @@ fn scm_panel(s: &App, k: &Kit) -> El {
             .child(scm_section_header("STAGED CHANGES", s.staged.len(), Some(("Unstage all", "unstage-all")), k, |s: &mut App| {
                 s.unstage_all()
             }))
-            .child(col().gap(2.0).children(
-                s.staged
-                    .iter()
-                    .enumerate()
-                    .map(|(i, e)| scm_row(e, true, i, k)),
-            ));
+            .child(col().gap(2.0).children(s.staged.iter().enumerate().map(|(i, e)| {
+                let selected = matches!(&s.change_filter, Some((true, rel)) if rel == &e.rel);
+                scm_row(e, true, i, k, selected)
+            })));
     }
     if !s.unstaged.is_empty() {
         list = list
             .child(scm_section_header("CHANGES", s.unstaged.len(), Some(("Stage all", "stage-all")), k, |s: &mut App| {
                 s.stage_all()
             }))
-            .child(col().gap(2.0).children(
-                s.unstaged
-                    .iter()
-                    .enumerate()
-                    .map(|(i, e)| scm_row(e, false, i, k)),
-            ));
+            .child(col().gap(2.0).children(s.unstaged.iter().enumerate().map(|(i, e)| {
+                let selected = matches!(&s.change_filter, Some((false, rel)) if rel == &e.rel);
+                scm_row(e, false, i, k, selected)
+            })));
     }
     let lists = col()
         .key("scm-list")
@@ -431,7 +615,7 @@ fn status_paint(status: char, k: &Kit) -> (&'static str, Color) {
     }
 }
 
-fn scm_row(entry: &ChangedEntry, staged: bool, index: usize, k: &Kit) -> El {
+fn scm_row(entry: &ChangedEntry, staged: bool, index: usize, k: &Kit, selected: bool) -> El {
     let (letter, color) = status_paint(entry.status, k);
     let rel_click = entry.rel.clone();
     let rel_action = entry.rel.clone();
@@ -446,15 +630,16 @@ fn scm_row(entry: &ChangedEntry, staged: bool, index: usize, k: &Kit) -> El {
         format!("+{} −{}", entry.added, entry.deleted)
     };
     row()
-        .key(format!("scm-row-{}", entry.rel))
+        .key(format!("scm-row-{}-{}", if staged { "staged" } else { "unstaged" }, entry.rel))
         .w_full()
         .h(28.0)
         .px(6.0)
         .gap(7.0)
         .items_center()
         .radius(5.0)
+        .fill(if selected { k.c.layer_03 } else { Color::TRANSPARENT })
         .hover_fill(k.c.hover)
-        .on_press(move |s: &mut App| s.open_change(&rel_click))
+        .on_press(move |s: &mut App| s.open_change(&rel_click, staged))
         .child(text(letter).font(k.ty.mono).color(color).w(12.0))
         .child(text(entry.rel.clone()).font(k.ty.ui).color(k.c.text_base).max_lines(1).grow(1.0))
         .child(text(counts).font(k.ty.small).color(k.c.text_faint).max_lines(1))
@@ -488,7 +673,68 @@ fn main_pane(s: &App, k: &Kit, dark: bool, win_h: f32) -> El {
     let Some(tab) = s.tabs.get(s.active) else {
         return pane.child(welcome(s, k));
     };
-    pane.child(tab_header(tab, k)).child(tab_body(s, tab, k, dark, win_h))
+    let mut pane = pane.child(tab_header(tab, k));
+    if let Some(find) = &s.find {
+        pane = pane.child(find_bar(find, k));
+    }
+    pane.child(tab_body(s, tab, k, dark, win_h))
+}
+
+fn keyed_button(
+    key: &str,
+    label: &str,
+    k: &Kit,
+    on_press: impl Fn(&mut App, &mut Tx) + 'static,
+) -> El {
+    row().key(key).child(
+        Button::new(label)
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press(on_press)
+            .build(k),
+    )
+}
+
+fn find_bar(find: &FindState, k: &Kit) -> El {
+    let input = TextInput::new(&find.query)
+        .placeholder("Find in file…")
+        .label("Find in file")
+        .width(Some(260.0))
+        .on_edit(|s: &mut App| -> &mut rune::TextEdit { &mut s.find.as_mut().expect("find open").query })
+        .on_change(|s: &mut App, tx: &mut Tx| s.update_find(tx))
+        .on_key_preview(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| match &ev.key {
+            Key::Escape => {
+                s.close_find(tx);
+                true
+            }
+            Key::Enter => {
+                s.find_step(!ev.mods.shift, tx);
+                true
+            }
+            _ => false,
+        })
+        .build(k);
+    let count = if find.query.text.is_empty() {
+        String::new()
+    } else if find.matches.is_empty() {
+        "No matches".to_string()
+    } else {
+        format!("{} of {}", find.index + 1, find.matches.len())
+    };
+    row()
+        .key("find-bar")
+        .w_full()
+        .h(38.0)
+        .px(14.0)
+        .gap(8.0)
+        .items_center()
+        .fill(k.c.layer_01)
+        .child(el().key("find-input").child(input))
+        .child(text(count).font(k.ty.small).color(k.c.text_muted))
+        .child(row().grow(1.0))
+        .child(keyed_button("find-prev", "↑", k, |s, tx| s.find_step(false, tx)))
+        .child(keyed_button("find-next", "↓", k, |s, tx| s.find_step(true, tx)))
+        .child(keyed_button("find-close", "×", k, |s, tx| s.close_find(tx)))
 }
 
 fn welcome(s: &App, k: &Kit) -> El {
@@ -656,6 +902,7 @@ fn editor_pane(tab: &Tab, k: &Kit, height: f32, font_size: f32) -> El {
         .style(editor_style(k, font_size))
         .height(height)
         .scroll_bar(true)
+        .layout_handle(&tab.layout)
         .tab_width(4)
         .use_tabs(false)
         .indent(Default::default())
@@ -798,12 +1045,19 @@ fn changes_header(s: &App, k: &Kit) -> El {
     let dels: usize = s.diff.files().iter().map(|f| f.deletions()).sum();
     let count = s.diff.files().len();
     let split = s.diff_mode == DiffMode::Split;
-    let summary = match count {
-        0 => "clean".to_string(),
-        1 => format!("1 file  +{adds} −{dels}"),
-        n => format!("{n} files  +{adds} −{dels}"),
+    let summary = if let Some((staged, rel)) = &s.change_filter {
+        format!(
+            "{} · {rel} · +{adds} −{dels}",
+            if *staged { "staged vs HEAD" } else { "working vs index" }
+        )
+    } else {
+        match count {
+            0 => "vs HEAD · clean".to_string(),
+            1 => format!("vs HEAD · 1 file +{adds} −{dels}"),
+            n => format!("vs HEAD · {n} files +{adds} −{dels}"),
+        }
     };
-    row()
+    let mut bar = row()
         .key("changes-header")
         .w_full()
         .h(40.0)
@@ -812,8 +1066,18 @@ fn changes_header(s: &App, k: &Kit) -> El {
         .items_center()
         .fill(k.c.bg_base)
         .child(text("Working tree").font(k.ty.ui_medium).color(k.c.text_base))
-        .child(text(format!("vs HEAD · {summary}")).font(k.ty.small).color(k.c.text_muted))
-        .child(row().grow(1.0))
+        .child(text(summary).font(k.ty.small).color(k.c.text_muted).max_lines(1));
+    if s.change_filter.is_some() {
+        bar = bar.child(
+            Button::new("All changes")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .help("Show every changed file (Esc)")
+                .on_press(|s: &mut App| s.show_changes_view())
+                .build(k),
+        );
+    }
+    bar.child(row().grow(1.0))
         .child(
             Button::new("Refresh")
                 .variant(ButtonVariant::Ghost)
@@ -834,6 +1098,27 @@ fn changes_header(s: &App, k: &Kit) -> El {
 
 fn changes_body(s: &App, k: &Kit) -> El {
     if s.diff.files().is_empty() {
+        if let Some((_, rel)) = &s.change_filter {
+            return col()
+                .key("changes-empty")
+                .w_full()
+                .grow(1.0)
+                .center()
+                .gap(8.0)
+                .child(text(format!("No text diff for {rel}")).font(k.ty.ui_medium).color(k.c.text_base))
+                .child(
+                    text("The file is binary, or its change is not text.")
+                        .font(k.ty.ui)
+                        .color(k.c.text_muted),
+                )
+                .child(
+                    Button::new("Show all changes")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut App| s.show_changes_view())
+                        .build(k),
+                );
+        }
         return col()
             .key("changes-empty")
             .w_full()
@@ -1057,6 +1342,112 @@ fn palette_overlay(s: &App, k: &Kit) -> El {
         .pt(88.0)
         .fill(k.c.scrim)
         .on_press(|s: &mut App, tx: &mut Tx| s.close_palette(tx))
+        .child(card)
+}
+
+fn prompt_overlay(s: &App, k: &Kit) -> El {
+    let Some(p) = &s.prompt else { return el(); };
+    let danger = matches!(p.kind, PromptKind::Delete { .. });
+    let (title, hint, confirm_label) = match &p.kind {
+        PromptKind::NewFile => (
+            "New file",
+            "Path relative to the workspace. Missing folders are created.",
+            "Create",
+        ),
+        PromptKind::NewFolder => ("New folder", "Folder path relative to the workspace.", "Create"),
+        PromptKind::Rename { .. } => (
+            "Rename",
+            "New path relative to the workspace. Open tabs follow the rename.",
+            "Rename",
+        ),
+        PromptKind::Delete { .. } => ("Delete", "", "Delete"),
+    };
+    let confirm_key = if danger { "prompt-confirm" } else { "prompt-submit" };
+    let cancel = row().key("prompt-cancel").child(
+        Button::new("Cancel")
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press(|s: &mut App, tx: &mut Tx| s.cancel_prompt(tx))
+            .build(k),
+    );
+    let confirm = row().key(confirm_key).child(
+        Button::new(confirm_label)
+            .variant(if danger { ButtonVariant::Danger } else { ButtonVariant::Submit })
+            .control_size(ControlSize::Small)
+            .on_press(|s: &mut App, tx: &mut Tx| s.submit_prompt(tx))
+            .build(k),
+    );
+
+    let mut card = if let PromptKind::Delete { path } = &p.kind {
+        col()
+            .key("prompt-card")
+            .focusable(true)
+            .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| s.prompt_key(ev, tx))
+            .w(520.0)
+            .padding(16.0)
+            .gap(10.0)
+            .radius(12.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_strong)
+            .on_press(|_: &mut App| {})
+            .child(text("Delete file or folder?").font(k.ty.ui_medium).color(k.c.text_base))
+            .child(
+                text(format!(
+                    "Delete \"{path}\"? This cannot be undone. Folders are deleted recursively."
+                ))
+                .font(k.ty.ui)
+                .color(k.c.text_muted)
+                .wrap(),
+            )
+    } else {
+        let placeholder = match &p.kind {
+            PromptKind::NewFile => "path/to/file.ext",
+            PromptKind::NewFolder => "path/to/folder",
+            _ => "new/path",
+        };
+        let input = TextInput::new(&p.input)
+            .placeholder(placeholder)
+            .label(title)
+            .width(None)
+            .on_edit(|s: &mut App| -> &mut rune::TextEdit { &mut s.prompt.as_mut().expect("prompt open").input })
+            .on_key_preview(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| s.prompt_key(ev, tx))
+            .build(k);
+        col()
+            .key("prompt-card")
+            .w(560.0)
+            .padding(16.0)
+            .gap(10.0)
+            .radius(12.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_strong)
+            .on_press(|_: &mut App| {})
+            .child(text(title).font(k.ty.ui_medium).color(k.c.text_base))
+            .child(text(hint).font(k.ty.small).color(k.c.text_muted))
+            .child(el().key("prompt-input").w_full().child(input))
+    };
+    if let Some(err) = &p.error {
+        card = card.child(text(err.clone()).font(k.ty.small).color(k.c.danger.fg));
+    }
+    card = card.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .child(text("↵ confirm · esc cancel").font(k.ty.small).color(k.c.text_faint))
+            .child(row().grow(1.0))
+            .child(cancel)
+            .child(confirm),
+    );
+
+    col()
+        .key("prompt-scrim")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .items_center()
+        .pt(110.0)
+        .fill(k.c.scrim)
+        .on_press(|s: &mut App, tx: &mut Tx| s.cancel_prompt(tx))
         .child(card)
 }
 

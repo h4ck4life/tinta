@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Instant, SystemTime};
 
-use rune::{Key, KeyEvent, TextEdit, Tx};
+use rune::{Key, KeyEvent, Mods, PointerPress, TextEdit, Tx};
 use rune_kit::diff::{DiffMode, DiffState, FileDiff};
-use rune_kit::{FileNode, FileTree, TreeModel};
+use rune_kit::{CodeLayoutHandle, FileNode, FileTree, SourceAnchor, TreeModel};
 
 pub type FileModel = TreeModel<FileNode<()>>;
 
@@ -40,6 +40,8 @@ pub struct Tab {
     /// Index into [`crate::theme::DIAGRAM_PRESETS`].
     pub diagram_style: usize,
     pub mtime: Option<SystemTime>,
+    /// Layout snapshot handle shared with the CodeEditor, used to scroll the editor to a find hit.
+    pub layout: CodeLayoutHandle,
 }
 
 impl Tab {
@@ -67,7 +69,37 @@ pub struct BranchInfo {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SidebarTab {
     Files,
+    Search,
     Changes,
+}
+
+#[derive(Clone, Debug)]
+pub enum PromptKind {
+    NewFile,
+    NewFolder,
+    Rename { path: String },
+    Delete { path: String },
+}
+
+pub struct Prompt {
+    pub kind: PromptKind,
+    pub input: TextEdit,
+    pub error: Option<String>,
+}
+
+pub struct FindState {
+    pub query: TextEdit,
+    pub matches: Vec<(usize, usize)>,
+    pub index: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct SearchHit {
+    pub rel: String,
+    pub line: usize,
+    pub start: usize,
+    pub end: usize,
+    pub preview: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,6 +135,12 @@ const FONT_BASE: f32 = 13.0;
 
 pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "open-file", label: "Open file…", shortcut: "⌘P" },
+    CommandSpec { id: "find", label: "Find in file", shortcut: "⌘F" },
+    CommandSpec { id: "search", label: "Search in files", shortcut: "" },
+    CommandSpec { id: "new-file", label: "File: New file…", shortcut: "⌘N" },
+    CommandSpec { id: "new-folder", label: "File: New folder…", shortcut: "⌘⇧N" },
+    CommandSpec { id: "rename", label: "File: Rename…", shortcut: "F2" },
+    CommandSpec { id: "delete", label: "File: Delete…", shortcut: "⌘⌫" },
     CommandSpec { id: "save", label: "Save file", shortcut: "⌘S" },
     CommandSpec { id: "close-tab", label: "Close tab", shortcut: "⌘W" },
     CommandSpec { id: "toggle-sidebar", label: "Toggle sidebar", shortcut: "⌘B" },
@@ -136,10 +174,23 @@ pub struct App {
     pub show_changes: bool,
     pub diff: DiffState,
     pub diff_mode: DiffMode,
+    pub diff_all: Vec<FileDiff>,
+    pub diff_staged: Vec<FileDiff>,
+    pub diff_unstaged: Vec<FileDiff>,
+    /// When set, the diff pane shows only this staged/unstaged file's diff.
+    pub change_filter: Option<(bool, String)>,
     pub staged: Vec<ChangedEntry>,
     pub unstaged: Vec<ChangedEntry>,
     pub commit_msg: TextEdit,
     pub font_size: f32,
+    pub find: Option<FindState>,
+    pub search_query: TextEdit,
+    pub search_hits: Vec<SearchHit>,
+    pub search_files: usize,
+    pub search_truncated: bool,
+    pub search_ran: bool,
+    pub prompt: Option<Prompt>,
+    pub tree_menu: Option<(String, PointerPress)>,
     pub palette: Option<Palette>,
     pub dark_override: Option<bool>,
     pub status: Option<(String, Instant)>,
@@ -170,10 +221,22 @@ impl App {
             show_changes: false,
             diff: DiffState::new(Vec::new()),
             diff_mode: DiffMode::Unified,
+            diff_all: Vec::new(),
+            diff_staged: Vec::new(),
+            diff_unstaged: Vec::new(),
+            change_filter: None,
             staged: Vec::new(),
             unstaged: Vec::new(),
             commit_msg: TextEdit::new(""),
             font_size: FONT_DEFAULT,
+            find: None,
+            search_query: TextEdit::new(""),
+            search_hits: Vec::new(),
+            search_files: 0,
+            search_truncated: false,
+            search_ran: false,
+            prompt: None,
+            tree_menu: None,
             palette: None,
             dark_override: None,
             status: None,
@@ -279,10 +342,18 @@ impl App {
 
     // ---- tabs ----
 
-    pub fn open_file(&mut self, rel: &str) {
-        if let Some(i) = self.tabs.iter().position(|t| t.rel == rel) {
+    /// Switches to a tab (used by the tab strip and shortcuts) and clears any in-file find state.
+    pub fn activate_tab(&mut self, i: usize) {
+        if i < self.tabs.len() {
             self.active = i;
             self.show_changes = false;
+            self.find = None;
+        }
+    }
+
+    pub fn open_file(&mut self, rel: &str) {
+        if let Some(i) = self.tabs.iter().position(|t| t.rel == rel) {
+            self.activate_tab(i);
             return;
         }
         let abs = self.root.join(rel);
@@ -314,9 +385,11 @@ impl App {
             view,
             diagram_style: 0,
             mtime,
+            layout: CodeLayoutHandle::new(),
         });
         self.active = self.tabs.len() - 1;
         self.show_changes = false;
+        self.find = None;
         self.status = None;
         self.tree.select(rel);
     }
@@ -324,6 +397,9 @@ impl App {
     pub fn close_tab(&mut self, idx: usize) {
         if idx >= self.tabs.len() {
             return;
+        }
+        if idx == self.active || self.tabs.len() == 1 {
+            self.find = None;
         }
         self.tabs.remove(idx);
         if self.tabs.is_empty() {
@@ -390,26 +466,60 @@ impl App {
             self.sidebar_open = true;
             self.sidebar_tab = SidebarTab::Changes;
             self.palette = None;
+            self.change_filter = None;
             if !self.demo {
                 self.refresh_changes_if_stale();
+                self.apply_change_filter();
+            } else {
+                self.apply_change_filter();
             }
         }
     }
 
+    /// Shows the working-tree diff for every changed file.
     pub fn show_changes_view(&mut self) {
         self.show_changes = true;
         self.sidebar_open = true;
         self.sidebar_tab = SidebarTab::Changes;
         self.palette = None;
+        self.change_filter = None;
         if !self.demo {
             self.rebuild_changes();
+        } else {
+            self.apply_change_filter();
         }
     }
 
-    /// Opens the working-tree diff (from a Source Control row click).
-    pub fn open_change(&mut self, _rel: &str) {
+    /// Opens the diff for one Source Control row: staged rows show index vs HEAD, unstaged rows
+    /// show worktree vs index.
+    pub fn open_change(&mut self, rel: &str, staged: bool) {
         self.show_changes = true;
+        self.sidebar_open = true;
+        self.sidebar_tab = SidebarTab::Changes;
         self.palette = None;
+        self.change_filter = Some((staged, rel.to_string()));
+        self.apply_change_filter();
+    }
+
+    fn apply_change_filter(&mut self) {
+        let filtered = match &self.change_filter {
+            Some((staged, rel)) => {
+                let src = if *staged { &self.diff_staged } else { &self.diff_unstaged };
+                let matched: Vec<FileDiff> = src.iter().filter(|d| d.path() == rel).cloned().collect();
+                (!matched.is_empty()).then_some(matched)
+            }
+            None => None,
+        };
+        let files = match filtered {
+            Some(files) => files,
+            None => {
+                // No filter, or the selected change disappeared: show the whole working tree.
+                self.change_filter = None;
+                self.diff_all.clone()
+            }
+        };
+        self.diff = DiffState::new(files);
+        self.diff.set_mode(self.diff_mode);
     }
 
     pub fn set_sidebar_tab(&mut self, tab: SidebarTab) {
@@ -486,6 +596,369 @@ impl App {
         }
     }
 
+    // ---- in-file find ----
+
+    pub fn open_find(&mut self, tx: &mut Tx) {
+        if self.show_changes {
+            return;
+        }
+        let Some(tab) = self.tabs.get_mut(self.active) else { return };
+        if tab.view == ViewMode::Preview {
+            tab.view = ViewMode::Split;
+        }
+        if self.find.is_some() {
+            tx.focus_when_shown("find-input", true);
+            return;
+        }
+        let mut query = TextEdit::new("");
+        query.focused = true;
+        self.find = Some(FindState { query, matches: Vec::new(), index: 0 });
+        self.prompt = None;
+        self.palette = None;
+        tx.focus_when_shown("find-input", true);
+    }
+
+    pub fn close_find(&mut self, tx: &mut Tx) {
+        self.find = None;
+        if !self.show_changes && self.tabs.get(self.active).is_some() {
+            tx.focus_when_shown("editor", false);
+        } else {
+            tx.blur();
+        }
+    }
+
+    /// Recomputes matches for the active tab's text and selects the first one.
+    pub fn update_find(&mut self, tx: &mut Tx) {
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let text = tab.edit.text.clone();
+        let Some(f) = self.find.as_mut() else { return };
+        f.matches = find_matches(&text, &f.query.text);
+        f.index = 0;
+        self.jump_to_find_match(tx);
+    }
+
+    pub fn find_step(&mut self, forward: bool, tx: &mut Tx) {
+        let Some(f) = self.find.as_mut() else { return };
+        if f.matches.is_empty() {
+            return;
+        }
+        let len = f.matches.len();
+        f.index = if forward { (f.index + 1) % len } else { (f.index + len - 1) % len };
+        self.jump_to_find_match(tx);
+    }
+
+    fn jump_to_find_match(&mut self, tx: &mut Tx) {
+        let Some(f) = self.find.as_ref() else { return };
+        let Some(&(start, end)) = f.matches.get(f.index) else { return };
+        let Some(tab) = self.tabs.get_mut(self.active) else { return };
+        let len = tab.edit.text.len();
+        let (start, end) = (start.min(len), end.min(len));
+        tab.edit.set_selection(start, end);
+        let line = tab.edit.text[..start].bytes().filter(|b| *b == b'\n').count();
+        let anchor = SourceAnchor::at_line(line.saturating_sub(2));
+        let _ = tab.layout.scroll_to_anchor(tx, "editor/scroll", anchor);
+    }
+
+    // ---- workspace text search ----
+
+    pub fn focus_search(&mut self, tx: &mut Tx) {
+        self.sidebar_open = true;
+        self.sidebar_tab = SidebarTab::Search;
+        self.search_query.focused = true;
+        self.prompt = None;
+        self.palette = None;
+        tx.focus_when_shown("search-input", true);
+    }
+
+    /// Scans workspace text files for the query (smart-case, capped at 200 hits).
+    pub fn run_search(&mut self) {
+        self.search_hits.clear();
+        self.search_files = 0;
+        self.search_truncated = false;
+        let query = self.search_query.text.trim().to_string();
+        self.search_ran = !query.is_empty();
+        if query.is_empty() {
+            return;
+        }
+        const MAX_HITS: usize = 200;
+        const MAX_FILE_BYTES: u64 = 512 * 1024;
+        const MAX_FILES: usize = 3000;
+        let mut file_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        'files: for rel in self.files.iter().take(MAX_FILES) {
+            let abs = self.root.join(rel);
+            let Ok(meta) = std::fs::metadata(&abs) else { continue };
+            if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&abs) else { continue };
+            let Ok(text) = String::from_utf8(bytes) else { continue };
+            if find_matches(&text, &query).is_empty() {
+                continue;
+            }
+            for (start, end) in find_matches(&text, &query) {
+                if self.search_hits.len() >= MAX_HITS {
+                    self.search_truncated = true;
+                    break 'files;
+                }
+                let line = text[..start].bytes().filter(|b| *b == b'\n').count() + 1;
+                let line_start = text[..start].rfind('\n').map(|p| p + 1).unwrap_or(0);
+                let line_end = text[start..].find('\n').map(|p| start + p).unwrap_or(text.len());
+                let preview: String = text[line_start..line_end].trim().chars().take(140).collect();
+                file_set.insert(rel.clone());
+                self.search_hits.push(SearchHit { rel: rel.clone(), line, start, end, preview });
+            }
+        }
+        self.search_files = file_set.len();
+    }
+
+    pub fn open_search_hit(&mut self, index: usize) {
+        let Some(hit) = self.search_hits.get(index).cloned() else { return };
+        self.open_file(&hit.rel);
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            let len = tab.edit.text.len();
+            tab.edit.set_selection(hit.start.min(len), hit.end.min(len));
+        }
+        self.set_status(format!("{}:{}", hit.rel, hit.line));
+    }
+
+    // ---- prompt (new file / folder, rename, delete) ----
+
+    fn open_prompt(&mut self, prompt: Prompt, tx: &mut Tx) {
+        self.palette = None;
+        self.tree_menu = None;
+        self.prompt = Some(prompt);
+        tx.focus_when_shown("prompt-input", true);
+    }
+
+    pub fn open_new_file_prompt(&mut self, dir_hint: Option<&str>, tx: &mut Tx) {
+        let base = dir_hint
+            .map(|d| format!("{}/", d.trim_end_matches('/')))
+            .filter(|d| d != "/")
+            .unwrap_or_default();
+        let mut input = TextEdit::new(base.clone());
+        input.focused = true;
+        input.set_selection(base.len(), base.len());
+        self.open_prompt(Prompt { kind: PromptKind::NewFile, input, error: None }, tx);
+    }
+
+    pub fn open_new_folder_prompt(&mut self, dir_hint: Option<&str>, tx: &mut Tx) {
+        let base = dir_hint
+            .map(|d| format!("{}/", d.trim_end_matches('/')))
+            .filter(|d| d != "/")
+            .unwrap_or_default();
+        let mut input = TextEdit::new(base.clone());
+        input.focused = true;
+        input.set_selection(base.len(), base.len());
+        self.open_prompt(Prompt { kind: PromptKind::NewFolder, input, error: None }, tx);
+    }
+
+    pub fn open_rename_prompt(&mut self, path: String, tx: &mut Tx) {
+        let mut input = TextEdit::new(path.clone());
+        input.focused = true;
+        input.set_selection(0, path.len());
+        self.open_prompt(Prompt { kind: PromptKind::Rename { path }, input, error: None }, tx);
+    }
+
+    pub fn open_delete_prompt(&mut self, path: String, tx: &mut Tx) {
+        self.palette = None;
+        self.tree_menu = None;
+        self.prompt = Some(Prompt {
+            kind: PromptKind::Delete { path },
+            input: TextEdit::new(""),
+            error: None,
+        });
+        tx.focus_when_shown("prompt-card", false);
+    }
+
+    pub fn cancel_prompt(&mut self, tx: &mut Tx) {
+        self.prompt = None;
+        if !self.show_changes && self.tabs.get(self.active).is_some() {
+            tx.focus_when_shown("editor", false);
+        } else {
+            tx.blur();
+        }
+    }
+
+    pub fn prompt_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        match &ev.key {
+            Key::Escape => {
+                self.cancel_prompt(tx);
+                true
+            }
+            Key::Enter => {
+                self.submit_prompt(tx);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn prompt_error(&mut self, msg: impl Into<String>) {
+        if let Some(p) = &mut self.prompt {
+            p.error = Some(msg.into());
+        }
+    }
+
+    pub fn submit_prompt(&mut self, tx: &mut Tx) {
+        let Some(prompt) = self.prompt.as_ref() else { return };
+        let kind = prompt.kind.clone();
+        let input_text = prompt.input.text.clone();
+        match kind {
+            PromptKind::NewFile => {
+                let rel = match normalize_rel(&input_text, false) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.prompt_error(e);
+                        return;
+                    }
+                };
+                let abs = self.root.join(&rel);
+                if abs.exists() {
+                    self.prompt_error(format!("{rel} already exists"));
+                    return;
+                }
+                if let Some(parent) = abs.parent() {
+                    if let Err(e) = std::fs::create_dir_all(parent) {
+                        self.prompt_error(format!("Could not create folder: {e}"));
+                        return;
+                    }
+                }
+                if let Err(e) = std::fs::write(&abs, "") {
+                    self.prompt_error(format!("Could not create file: {e}"));
+                    return;
+                }
+                self.prompt = None;
+                self.sidebar_tab = SidebarTab::Files;
+                self.refresh_files();
+                self.open_file(&rel);
+                tx.focus_when_shown("editor", false);
+                self.set_status(format!("Created {rel}"));
+            }
+            PromptKind::NewFolder => {
+                let rel = match normalize_rel(&input_text, true) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.prompt_error(e);
+                        return;
+                    }
+                };
+                let abs = self.root.join(&rel);
+                if abs.exists() {
+                    self.prompt_error(format!("{rel} already exists"));
+                    return;
+                }
+                if let Err(e) = std::fs::create_dir_all(&abs) {
+                    self.prompt_error(format!("Could not create folder: {e}"));
+                    return;
+                }
+                self.prompt = None;
+                self.sidebar_tab = SidebarTab::Files;
+                self.refresh_files();
+                self.set_status(format!("Created folder {rel}"));
+            }
+            PromptKind::Rename { path } => {
+                let is_dir = self
+                    .tree
+                    .get(&path)
+                    .map(|n| n.dir)
+                    .unwrap_or_else(|| self.root.join(&path).is_dir());
+                let new_rel = match normalize_rel(&input_text, is_dir) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.prompt_error(e);
+                        return;
+                    }
+                };
+                if new_rel == path {
+                    self.prompt = None;
+                    return;
+                }
+                let old_abs = self.root.join(&path);
+                let new_abs = self.root.join(&new_rel);
+                if !old_abs.exists() {
+                    self.refresh_files();
+                    self.prompt_error(format!("{path} no longer exists"));
+                    return;
+                }
+                if new_abs.exists() {
+                    self.prompt_error(format!("{new_rel} already exists"));
+                    return;
+                }
+                if let Some(parent) = new_abs.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Err(e) = std::fs::rename(&old_abs, &new_abs) {
+                    self.prompt_error(format!("Rename failed: {e}"));
+                    return;
+                }
+                let prefix = format!("{path}/");
+                for tab in &mut self.tabs {
+                    if tab.rel == path {
+                        tab.rel = new_rel.clone();
+                    } else if let Some(rest) = tab.rel.strip_prefix(&prefix) {
+                        tab.rel = format!("{new_rel}/{rest}");
+                    }
+                }
+                self.prompt = None;
+                self.find = None;
+                self.refresh_files();
+                if !self.demo {
+                    self.rebuild_changes();
+                }
+                self.set_status(format!("Renamed {path} → {new_rel}"));
+            }
+            PromptKind::Delete { path } => {
+                let abs = self.root.join(&path);
+                let is_dir = abs.is_dir();
+                let res = if is_dir { std::fs::remove_dir_all(&abs) } else { std::fs::remove_file(&abs) };
+                if let Err(e) = res {
+                    self.prompt_error(format!("Delete failed: {e}"));
+                    return;
+                }
+                self.prompt = None;
+                let prefix = format!("{path}/");
+                let mut i = 0;
+                while i < self.tabs.len() {
+                    let rel = self.tabs[i].rel.clone();
+                    if rel == path || rel.starts_with(&prefix) {
+                        if i == self.active {
+                            self.find = None;
+                        }
+                        self.tabs.remove(i);
+                        if self.active > i {
+                            self.active -= 1;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                if self.tabs.is_empty() {
+                    self.active = 0;
+                } else if self.active >= self.tabs.len() {
+                    self.active = self.tabs.len() - 1;
+                }
+                self.refresh_files();
+                if !self.demo {
+                    self.rebuild_changes();
+                }
+                let what = if is_dir { format!("folder {path}") } else { path.clone() };
+                self.set_status(format!("Deleted {what}"));
+            }
+        }
+    }
+
+    /// The tree-selected path when Files is showing, else the active tab's path.
+    pub fn target_path(&self) -> Option<String> {
+        if self.sidebar_tab == SidebarTab::Files {
+            if let Some(id) = self.tree.cursor() {
+                if self.tree.get(id).is_some() {
+                    return Some(id.to_string());
+                }
+            }
+        }
+        self.tabs.get(self.active).map(|t| t.rel.clone())
+    }
+
     // ---- git: working tree, staging, commits and branches ----
 
     fn git_sig_update(&mut self) -> bool {
@@ -525,8 +998,10 @@ impl App {
         let set = working_tree_changes(&self.root);
         self.staged = set.staged;
         self.unstaged = set.unstaged;
-        self.diff = DiffState::new(set.diffs);
-        self.diff.set_mode(self.diff_mode);
+        self.diff_all = set.all_diffs;
+        self.diff_staged = set.staged_diffs;
+        self.diff_unstaged = set.unstaged_diffs;
+        self.apply_change_filter();
     }
 
     fn after_git_change(&mut self, msg: String, _ok: bool) {
@@ -996,7 +1471,12 @@ fn build_entry(rel: &str, status: char, old: &FileText, new: &FileText) -> (Chan
 pub struct ChangeSet {
     pub staged: Vec<ChangedEntry>,
     pub unstaged: Vec<ChangedEntry>,
-    pub diffs: Vec<FileDiff>,
+    /// One diff per changed path: worktree vs HEAD.
+    pub all_diffs: Vec<FileDiff>,
+    /// Staged diffs: index vs HEAD.
+    pub staged_diffs: Vec<FileDiff>,
+    /// Unstaged diffs: worktree vs index.
+    pub unstaged_diffs: Vec<FileDiff>,
 }
 
 pub fn working_tree_changes(root: &Path) -> ChangeSet {
@@ -1025,7 +1505,7 @@ pub fn working_tree_changes(root: &Path) -> ChangeSet {
         }
         let (_, diff) = build_entry(rel, 'M', head, work);
         if let Some(d) = diff {
-            set.diffs.push(d);
+            set.all_diffs.push(d);
         }
     }
 
@@ -1040,23 +1520,111 @@ pub fn working_tree_changes(root: &Path) -> ChangeSet {
                 'C' => 'C',
                 _ => 'M',
             };
-            let (entry, _) = build_entry(&e.rel, status, head, index);
+            let (entry, diff) = build_entry(&e.rel, status, head, index);
+            if let Some(d) = diff {
+                set.staged_diffs.push(d);
+            }
             set.staged.push(entry);
         }
         // Unstaged side: Y column (or untracked), index -> worktree.
         if e.x == '?' && e.y == '?' {
-            let (entry, _) = build_entry(&e.rel, 'U', &FileText::Missing, work);
+            let (entry, diff) = build_entry(&e.rel, 'U', &FileText::Missing, work);
+            if let Some(d) = diff {
+                set.unstaged_diffs.push(d);
+            }
             set.unstaged.push(entry);
         } else if e.y != ' ' && e.y != '!' {
             let status = match e.y {
                 'D' => 'D',
                 _ => 'M',
             };
-            let (entry, _) = build_entry(&e.rel, status, index, work);
+            let (entry, diff) = build_entry(&e.rel, status, index, work);
+            if let Some(d) = diff {
+                set.unstaged_diffs.push(d);
+            }
             set.unstaged.push(entry);
         }
     }
     set
+}
+
+// ---- text search ----
+
+fn char_eq_fold(hay: char, needle: char, case_sensitive: bool) -> bool {
+    if case_sensitive || hay == needle {
+        hay == needle
+    } else if hay.is_ascii() && needle.is_ascii() {
+        hay.eq_ignore_ascii_case(&needle)
+    } else {
+        hay.to_lowercase().eq(needle.to_lowercase())
+    }
+}
+
+/// Non-overlapping smart-case matches: case-insensitive unless the query contains an uppercase
+/// letter. Returns UTF-8 byte ranges into `text`.
+pub fn find_matches(text: &str, query: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    if query.is_empty() {
+        return out;
+    }
+    let case_sensitive = query.chars().any(|c| c.is_uppercase());
+    let q_chars: Vec<char> = query.chars().collect();
+    let t_chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut i = 0usize;
+    while i + q_chars.len() <= t_chars.len() {
+        let mut matched = true;
+        for (k, &qc) in q_chars.iter().enumerate() {
+            if !char_eq_fold(t_chars[i + k].1, qc, case_sensitive) {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            let start = t_chars[i].0;
+            let end = t_chars.get(i + q_chars.len()).map(|&(b, _)| b).unwrap_or(text.len());
+            out.push((start, end));
+            i += q_chars.len();
+            if out.len() >= 20_000 {
+                break;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Validates a workspace-relative path for creating/renaming files and folders.
+/// Rejects absolute paths, `..`, `.git`, and trailing `/` on file names.
+pub fn normalize_rel(input: &str, allow_dir: bool) -> Result<String, String> {
+    let trimmed = input.trim().replace('\\', "/");
+    if trimmed.is_empty() {
+        return Err("Enter a name".into());
+    }
+    if trimmed.starts_with('/') || trimmed.as_bytes().get(1) == Some(&b':') {
+        return Err("Use a path relative to the workspace".into());
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for part in trimmed.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => return Err("Path cannot contain ..".into()),
+            ".git" => return Err("Cannot modify .git".into()),
+            p => {
+                if p.contains('\0') {
+                    return Err("Invalid character in path".into());
+                }
+                parts.push(p);
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err("Enter a name".into());
+    }
+    if !allow_dir && trimmed.ends_with('/') {
+        return Err("Enter a file name, not a folder".into());
+    }
+    Ok(parts.join("/"))
 }
 
 // ---- fuzzy matching ----
@@ -1216,6 +1784,18 @@ pub fn run_palette_row(s: &mut App, row: PaletteRow, tx: &mut Tx) {
         }
         PaletteRow::Command { id, .. } => match id {
             "open-file" => s.open_palette(PaletteKind::Files, tx),
+            "find" => s.open_find(tx),
+            "search" => s.focus_search(tx),
+            "new-file" => s.open_new_file_prompt(None, tx),
+            "new-folder" => s.open_new_folder_prompt(None, tx),
+            "rename" => match s.target_path() {
+                Some(path) => s.open_rename_prompt(path, tx),
+                None => s.set_status("Select a file or folder to rename"),
+            },
+            "delete" => match s.target_path() {
+                Some(path) => s.open_delete_prompt(path, tx),
+                None => s.set_status("Select a file or folder to delete"),
+            },
             "save" => {
                 s.save_active();
                 tx.focus_when_shown("editor", false);
@@ -1256,6 +1836,13 @@ fn set_active_view(s: &mut App, view: ViewMode) {
 // ---- global key handling ----
 
 pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if let Some(prompt) = &s.prompt {
+        // Delete is a confirmation dialog with no text field: Enter confirms, Esc cancels.
+        if matches!(prompt.kind, PromptKind::Delete { .. }) && matches!(ev.key, Key::Enter | Key::Escape) {
+            return s.prompt_key(ev, tx);
+        }
+        return false;
+    }
     if s.palette.is_some() {
         if ev.is_command('p') {
             if ev.mods.shift {
@@ -1274,6 +1861,32 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.is_command('p') {
         let kind = if ev.mods.shift { PaletteKind::Commands } else { PaletteKind::Files };
         s.open_palette(kind, tx);
+        return true;
+    }
+    if ev.is_command('f') {
+        s.open_find(tx);
+        return true;
+    }
+    if ev.is_command('n') {
+        if ev.mods.shift {
+            s.open_new_folder_prompt(None, tx);
+        } else {
+            s.open_new_file_prompt(None, tx);
+        }
+        return true;
+    }
+    if matches!(ev.key, Key::Function(2)) && !ev.mods.cmd && !ev.mods.alt {
+        match s.target_path() {
+            Some(path) => s.open_rename_prompt(path, tx),
+            None => s.set_status("Select a file or folder to rename"),
+        }
+        return true;
+    }
+    if ev.mods.cmd && matches!(ev.key, Key::Backspace) {
+        match s.target_path() {
+            Some(path) => s.open_delete_prompt(path, tx),
+            None => s.set_status("Select a file or folder to delete"),
+        }
         return true;
     }
     if ev.is_command('s') {
@@ -1320,13 +1933,16 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             _ => {}
         }
     }
+    if matches!(ev.key, Key::Escape) && s.find.is_some() {
+        s.close_find(tx);
+        return true;
+    }
     if let Key::Command(c) = &ev.key {
         if let Some(d) = c.to_digit(10) {
             if d >= 1 && !ev.mods.shift {
                 let idx = (d as usize) - 1;
                 if idx < s.tabs.len() {
-                    s.active = idx;
-                    s.show_changes = false;
+                    s.activate_tab(idx);
                     return true;
                 }
             }
@@ -1501,7 +2117,9 @@ mod tests {
         assert_eq!(find(&set.unstaged, "gone.txt").status, 'D');
         assert_eq!(find(&set.unstaged, "new.md").status, 'U');
         assert_eq!(find(&set.unstaged, "new.md").added, 3);
-        assert_eq!(set.diffs.len(), 3);
+        assert_eq!(set.all_diffs.len(), 3);
+        assert!(set.staged_diffs.is_empty());
+        assert_eq!(set.unstaged_diffs.len(), 3);
 
         let files_list = list_files(&dir);
         assert!(files_list.contains(&"keep.rs".to_string()));
@@ -1518,14 +2136,18 @@ mod tests {
         assert_eq!(find(&set.staged, "gone.txt").status, 'D');
         assert_eq!(find(&set.staged, "new.md").status, 'A');
         assert_eq!(find(&set.staged, "new.md").added, 3);
-        assert_eq!(set.diffs.len(), 3);
+        assert_eq!(set.all_diffs.len(), 3);
+        assert_eq!(set.staged_diffs.len(), 3);
+        assert!(set.unstaged_diffs.is_empty());
 
         // Committing clears both columns and the diff.
         run(&["commit", "-q", "-m", "second"]);
         let set = working_tree_changes(&dir);
         assert!(set.staged.is_empty());
         assert!(set.unstaged.is_empty());
-        assert!(set.diffs.is_empty());
+        assert!(set.all_diffs.is_empty());
+        assert!(set.staged_diffs.is_empty());
+        assert!(set.unstaged_diffs.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1679,6 +2301,225 @@ mod tests {
         std::fs::write(dir.join("README.md"), "# Three\n").unwrap();
         poll(&mut app, 2.0, &mut tx);
         assert_eq!(app.tabs[0].edit.text, "local unsaved edit");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_matches_is_smart_case_and_non_overlapping() {
+        let text = "Hello hello HELLO\nworld hello";
+        assert_eq!(find_matches(text, "hello").len(), 4, "lowercase query ignores case");
+        let exact = find_matches(text, "Hello");
+        assert_eq!(exact.len(), 1, "uppercase query is case-sensitive");
+        assert_eq!(exact[0], (0, 5));
+        assert_eq!(find_matches("aaaa", "aa"), vec![(0, 2), (2, 4)]);
+        assert!(find_matches("abc", "zz").is_empty());
+        assert!(find_matches("abc", "").is_empty());
+        assert_eq!(find_matches("café CAFÉ", "café").len(), 2, "unicode case folding");
+        let src = "let a = 1;\nlet b = 2;";
+        let hit = find_matches(src, "b = 2")[0];
+        assert_eq!(&src[hit.0..hit.1], "b = 2");
+    }
+
+    #[test]
+    fn normalize_rel_rejects_unsafe_paths() {
+        assert_eq!(normalize_rel("docs/new.md", false).unwrap(), "docs/new.md");
+        assert_eq!(normalize_rel("./a//b/c.txt", false).unwrap(), "a/b/c.txt");
+        assert_eq!(normalize_rel("assets/img/", true).unwrap(), "assets/img");
+        assert!(normalize_rel("notes.md/", false).is_err());
+        assert!(normalize_rel("/etc/passwd", false).is_err());
+        assert!(normalize_rel("C:\\temp\\x", false).is_err());
+        assert!(normalize_rel("../escape", false).is_err());
+        assert!(normalize_rel("a/../b", false).is_err());
+        assert!(normalize_rel(".git/config", false).is_err());
+        assert!(normalize_rel("sub/.git", true).is_err());
+        assert!(normalize_rel("   ", false).is_err());
+    }
+
+    #[test]
+    fn create_rename_and_delete_files_and_folders() {
+        let dir = temp_repo("fileops");
+        std::fs::write(dir.join("README.md"), "# Ops\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("README.md".to_string()));
+        let mut tx = Tx::default();
+
+        // Keyboard bindings: ⌘N new file, ⌘⇧N new folder, F2 rename, ⌘⌫ delete.
+        assert!(on_key(&mut app, &KeyEvent { key: Key::Command('n'), mods: Mods::CMD }, &mut tx));
+        assert!(matches!(app.prompt.as_ref().map(|p| &p.kind), Some(PromptKind::NewFile)));
+        app.cancel_prompt(&mut tx);
+        assert!(on_key(
+            &mut app,
+            &KeyEvent { key: Key::Command('n'), mods: Mods { shift: true, ..Mods::CMD } },
+            &mut tx
+        ));
+        assert!(matches!(app.prompt.as_ref().map(|p| &p.kind), Some(PromptKind::NewFolder)));
+        app.cancel_prompt(&mut tx);
+        assert!(on_key(&mut app, &KeyEvent { key: Key::Function(2), mods: Mods::default() }, &mut tx));
+        assert!(matches!(app.prompt.as_ref().map(|p| &p.kind), Some(PromptKind::Rename { .. })));
+        app.cancel_prompt(&mut tx);
+        assert!(on_key(&mut app, &KeyEvent { key: Key::Backspace, mods: Mods::CMD }, &mut tx));
+        assert!(matches!(app.prompt.as_ref().map(|p| &p.kind), Some(PromptKind::Delete { .. })));
+        app.cancel_prompt(&mut tx);
+
+        // New file (with a missing parent folder) opens in a tab.
+        app.open_new_file_prompt(None, &mut tx);
+        assert!(matches!(app.prompt.as_ref().map(|p| &p.kind), Some(PromptKind::NewFile)));
+        app.prompt.as_mut().unwrap().input.replace_text("docs/note.md");
+        app.submit_prompt(&mut tx);
+        assert!(dir.join("docs/note.md").is_file());
+        assert!(app.prompt.is_none());
+        assert_eq!(app.tabs.last().unwrap().rel, "docs/note.md");
+        assert_eq!(app.tabs.last().unwrap().edit.text, "");
+        assert!(app.files.contains(&"docs/note.md".to_string()));
+
+        // Invalid or existing paths keep the prompt open with an error.
+        app.open_new_file_prompt(None, &mut tx);
+        app.prompt.as_mut().unwrap().input.replace_text("../evil.txt");
+        app.submit_prompt(&mut tx);
+        assert!(app.prompt.as_ref().is_some_and(|p| p.error.is_some()));
+        assert!(!dir.parent().unwrap().join("evil.txt").exists());
+        app.prompt.as_mut().unwrap().input.replace_text("README.md");
+        app.submit_prompt(&mut tx);
+        assert!(app.prompt.as_ref().is_some_and(|p| p.error.as_deref().unwrap_or("").contains("exists")));
+        app.cancel_prompt(&mut tx);
+        assert!(app.prompt.is_none());
+
+        // New folder.
+        app.open_new_folder_prompt(None, &mut tx);
+        app.prompt.as_mut().unwrap().input.replace_text("assets/img");
+        app.submit_prompt(&mut tx);
+        assert!(dir.join("assets/img").is_dir());
+        assert!(app.prompt.is_none());
+
+        // Save content, then rename the file: disk + open tab follow.
+        app.tabs.last_mut().unwrap().edit.replace_text("hello ops\n".to_string());
+        assert!(app.save_active());
+        app.open_rename_prompt("docs/note.md".to_string(), &mut tx);
+        assert_eq!(app.prompt.as_ref().unwrap().input.text, "docs/note.md");
+        app.prompt.as_mut().unwrap().input.replace_text("docs/renamed.md");
+        app.submit_prompt(&mut tx);
+        assert!(!dir.join("docs/note.md").exists());
+        assert_eq!(std::fs::read_to_string(dir.join("docs/renamed.md")).unwrap(), "hello ops\n");
+        assert!(app.tabs.iter().any(|t| t.rel == "docs/renamed.md"));
+        assert!(!app.tabs.iter().any(|t| t.rel == "docs/note.md"));
+
+        // Rename a folder: nested files and their tabs move too.
+        std::fs::create_dir_all(dir.join("src/sub")).unwrap();
+        std::fs::write(dir.join("src/sub/a.txt"), "nested\n").unwrap();
+        app.refresh_files();
+        app.open_file("src/sub/a.txt");
+        app.open_rename_prompt("src".to_string(), &mut tx);
+        app.prompt.as_mut().unwrap().input.replace_text("lib");
+        app.submit_prompt(&mut tx);
+        assert!(!dir.join("src").exists());
+        assert_eq!(std::fs::read_to_string(dir.join("lib/sub/a.txt")).unwrap(), "nested\n");
+        assert!(app.tabs.iter().any(|t| t.rel == "lib/sub/a.txt"));
+
+        // Delete a file: removed from disk, its tab closes.
+        app.open_delete_prompt("docs/renamed.md".to_string(), &mut tx);
+        assert!(matches!(app.prompt.as_ref().map(|p| &p.kind), Some(PromptKind::Delete { .. })));
+        app.submit_prompt(&mut tx);
+        assert!(!dir.join("docs/renamed.md").exists());
+        assert!(!app.tabs.iter().any(|t| t.rel == "docs/renamed.md"));
+
+        // Delete a folder recursively: nested tab closes as well.
+        app.open_delete_prompt("lib".to_string(), &mut tx);
+        app.submit_prompt(&mut tx);
+        assert!(!dir.join("lib").exists());
+        assert!(!app.tabs.iter().any(|t| t.rel == "lib/sub/a.txt"));
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.tabs[0].rel, "README.md");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_search_finds_hits_and_opens_them_at_the_match() {
+        let dir = temp_repo("search");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/main.rs"), "hello world\nfn main() {}\nhello again\n").unwrap();
+        std::fs::write(dir.join("notes.md"), "Hello there\n").unwrap();
+        std::fs::write(dir.join("blob.bin"), [0xffu8, 0xfe, 0x00, 0x68]).unwrap();
+        let mut app = App::load(dir.clone(), None);
+        app.search_query = TextEdit::new("hello");
+        app.run_search();
+        assert!(app.search_ran);
+        assert_eq!(app.search_files, 2);
+        assert_eq!(app.search_hits.len(), 3);
+        let main_hits: Vec<_> = app.search_hits.iter().filter(|h| h.rel == "src/main.rs").collect();
+        assert_eq!(main_hits.len(), 2);
+        assert_eq!((main_hits[0].line, main_hits[1].line), (1, 3));
+        assert_eq!(main_hits[0].preview, "hello world");
+        let idx = app.search_hits.iter().position(|h| h.rel == "src/main.rs" && h.line == 3).unwrap();
+        let hit = app.search_hits[idx].clone();
+        app.open_search_hit(idx);
+        assert_eq!(app.tabs[app.active].rel, "src/main.rs");
+        assert_eq!(app.tabs[app.active].edit.range(), (hit.start, hit.end));
+        assert_eq!(&app.tabs[app.active].edit.text[hit.start..hit.end], "hello");
+
+        app.search_query = TextEdit::new("Hello");
+        app.run_search();
+        assert_eq!(app.search_hits.len(), 1, "smart-case: uppercase query is exact");
+        assert_eq!(app.search_hits[0].rel, "notes.md");
+
+        app.search_query = TextEdit::new("");
+        app.run_search();
+        assert!(!app.search_ran);
+        assert!(app.search_hits.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clicking_a_change_selects_its_own_staged_or_unstaged_diff() {
+        let dir = temp_repo("difffilter");
+        let run = |args: &[&str]| {
+            let out = Command::new("git").arg("-C").arg(&dir).args(args).output().expect("git runs");
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "t@example.com"]);
+        run(&["config", "user.name", "T"]);
+        std::fs::write(dir.join("README.md"), "one\ntwo\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "init"]);
+
+        std::fs::write(dir.join("README.md"), "one\ntwo staged\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("README.md".to_string()));
+        app.stage_file("README.md");
+        // Stage a change, then edit the file again so staged and unstaged diffs differ.
+        std::fs::write(dir.join("README.md"), "one\ntwo staged\ntwo working\n").unwrap();
+        std::fs::write(dir.join("new.txt"), "fresh\n").unwrap();
+        app.rebuild_changes();
+        assert_eq!(app.staged.len(), 1);
+        assert_eq!(app.unstaged.len(), 2);
+        assert_eq!(app.diff.files().len(), 2, "full view has every changed file");
+
+        app.open_change("README.md", true);
+        assert_eq!(app.diff.files().len(), 1);
+        assert_eq!(app.diff.files()[0].path(), "README.md");
+        assert_eq!(app.diff.files()[0].additions(), 1, "staged diff is index vs HEAD only");
+        assert_eq!(app.diff.files()[0].deletions(), 1);
+
+        app.open_change("README.md", false);
+        assert_eq!(app.diff.files().len(), 1);
+        assert_eq!(app.diff.files()[0].additions(), 1, "unstaged diff is worktree vs index only");
+        assert_eq!(app.diff.files()[0].deletions(), 0);
+
+        app.open_change("new.txt", false);
+        assert_eq!(app.diff.files().len(), 1);
+        assert_eq!(app.diff.files()[0].path(), "new.txt");
+
+        app.show_changes_view();
+        assert!(app.change_filter.is_none());
+        assert_eq!(app.diff.files().len(), 2);
+        assert_eq!(app.show_changes, true);
+
+        // Unstaging removes the staged filter target: the view falls back to all changes.
+        app.open_change("README.md", true);
+        app.unstage_file("README.md");
+        assert!(app.change_filter.is_none(), "filter clears when the selected change is gone");
+        assert_eq!(app.diff.files().len(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

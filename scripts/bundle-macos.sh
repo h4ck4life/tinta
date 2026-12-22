@@ -7,11 +7,17 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="${1:-$ROOT/target/bundle}"
 APP="$OUT/Tinta.app"
 
-cargo build --release --manifest-path "$ROOT/Cargo.toml"
+if [ -n "${TINTA_BUNDLE_BIN:-}" ]; then
+  BIN="$TINTA_BUNDLE_BIN"
+else
+  cargo build --release --manifest-path "$ROOT/Cargo.toml"
+  BIN="$ROOT/target/release/tinta"
+fi
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$ROOT/target/release/tinta" "$APP/Contents/MacOS/tinta"
+cp "$BIN" "$APP/Contents/MacOS/tinta"
+chmod +x "$APP/Contents/MacOS/tinta"
 cp "$ROOT/assets/icon.icns" "$APP/Contents/Resources/icon.icns"
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
