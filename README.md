@@ -267,6 +267,17 @@ Design choices:
 - **Scrolling**: the editor uses `CodeEditor::height(...)` (window height minus chrome) and its
   own scroll bars, so both axes scroll as the window resizes; Markdown preview, diagram studio and
   the Source Control list use Rune viewports with kit scroll bars.
+- **Rune retained-paint workaround**: Rune's default `retained-paint` feature (cross-frame
+  `PaintKeep` reuse) has open crash regressions upstream
+  ([anomalyco/rune#11722](https://github.com/anomalyco/rune/issues/11722) — index out of bounds in
+  `prepare_deferred_recs`, regression since `ebcbdc9dd`; see also
+  [#6275](https://github.com/anomalyco/rune/issues/6275) and
+  [#10716](https://github.com/anomalyco/rune/issues/10716)). In release builds that path could
+  panic in `rune-runtime-paint` `prev_paint_slices_in` with a wrapped hit-range start
+  (`4294965699`, i.e. `-597`) after scroll/hit-region transitions. Tinta therefore opts out of
+  Rune's default features and re-enables all of them except `retained-paint`, so frames paint
+  directly (slightly more GPU/CPU work per frame, no retained-copy crash). The `RUNE_PAINT_KEEP=0`
+  environment variable is Rune's own runtime kill-switch for the same code path.
 - **Theme**: follows the system appearance with an in-app light/dark override; fonts and tokens
   come from `rune-theme-opencode`.
 
