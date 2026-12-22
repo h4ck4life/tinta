@@ -7,6 +7,9 @@ A lean, keyboard-first text editor built in Rust on [Rune](https://github.com/an
   editing, auto-indent, bracket matching, horizontal + vertical scrolling with scroll bars.
 - **Adjustable font size** — 10–24 pt via `A−` / `A+` in the status bar, `⌘+` / `⌘−` / `⌘0`, or the
   command palette. Scales the editor, Markdown preview and diagram labels together.
+- **macOS-ready chrome** — the top bar keeps clear of the traffic lights (`cx.titlebar_inset()`)
+  and doubles as a window-drag band; a hand-drawn vector app icon ships as SVG/PNG/ICNS/ICO and is
+  applied to the Dock/taskbar at runtime; `scripts/bundle-macos.sh` builds `Tinta.app`.
 - **Git integration** — a VS Code/Zed-style **Source Control** view in the sidebar: staged and
   unstaged change lists that stay in sync, per-file stage (`+`) / unstage (`−`), Stage all /
   Unstage all, a commit box with a Commit button (`⌘⏎`), unified/split working-tree diff against
@@ -38,6 +41,30 @@ cargo run --release -- path/to/file # open a folder with one tab focused
 ```
 
 A release binary lands at `target/release/tinta`; copy or symlink it anywhere.
+
+### App icon and macOS bundle
+
+The icon lives in `assets/`:
+
+| File | Use |
+| --- | --- |
+| `assets/icon.svg` | Vector master (ink-blue squircle, lowercase `t`, blue caret). |
+| `assets/icon-1024.png` | 1024 px master render. |
+| `assets/icon.png` | 512 px PNG embedded in the binary and set via `rune::set_app_icon(...)` (Dock icon on macOS, taskbar/window icon on Windows/Linux). |
+| `assets/icon.icns` | macOS bundle icon (16–1024 px). |
+| `assets/icon.ico` | Windows icon (16–256 px). |
+
+To build a double-clickable macOS app with the icon:
+
+```sh
+scripts/bundle-macos.sh                  # -> target/bundle/Tinta.app
+open target/bundle/Tinta.app --args .    # launch on a folder
+```
+
+The script builds the release binary, copies it into `Tinta.app/Contents/MacOS/tinta`, adds
+`Contents/Resources/icon.icns` and writes `Contents/Info.plist` (`dev.tinta.editor`). The bundle is
+not code-signed or notarised. The assets were rendered from `icon.svg` with
+`rsvg-convert`, `sips`, `iconutil` and Pillow.
 
 ### Environment variables
 
@@ -185,7 +212,7 @@ Design choices:
 
 All commands were run from this directory on macOS (aarch64, Rust 1.100.1, Rune rev `c91e65b`).
 
-- `cargo test` — **20 passed, 0 failed**:
+- `cargo test` — **21 passed, 0 failed**:
   - fuzzy ranking and token ordering; extension/language detection; `git status -z` parsing incl.
     renames/untracked; SVG output name derivation; font size clamping;
   - real temp git repos: working-tree change sets for modified, deleted, added and staged files;
@@ -199,7 +226,9 @@ All commands were run from this directory on macOS (aarch64, Rust 1.100.1, Rune 
     `⌘Z` undoes it, `⌘S` writes the file; wheel scrolling moves both the editor and the Markdown
     preview (`scroll_offset_f64` > 0); `⌘=` / `⌘-` / `⌘0` change and reset the font size; clicking
     `+` in Source Control stages the file and clicking **Commit** creates the commit; clicking the
-    status-bar branch pill, filtering and pressing `Enter` checks out the branch;
+    status-bar branch pill, filtering and pressing `Enter` checks out the branch; the top bar's
+    brand shifts with `set_titlebar_inset(96.0)` so macOS traffic lights never overlap it and the
+    tabs still fit before the right-hand controls;
   - all five diagram presets render valid SVG; invalid Mermaid reports an error; exporting a
     `.mmd` tab writes `<name>.svg` beside it with the node labels.
 - Headless snapshots inspected at 1180×760: `source`, `preview`, `guide`, `diagram`,
@@ -213,6 +242,13 @@ All commands were run from this directory on macOS (aarch64, Rust 1.100.1, Rune 
   showed the empty Source Control state and hid the branch/changes pills.
 - Windowed launch of the release binary (`tinta <dir>`) stayed running past the first frame and
   exited cleanly on `SIGTERM`.
+- Icon and bundle: `icon-1024.png` (1024×1024 RGBA) and `icon.png` (512×512) inspected visually,
+  `icon.icns` reported as valid `Mac OS X icon`, `icon.ico` holds 7 sizes. `scripts/bundle-macos.sh`
+  produced `target/bundle/Tinta.app`; `plutil -lint Info.plist` → OK; the bundled executable
+  launched, stayed alive (RSS ≈ 115 MB) and exited cleanly. Release binary with the embedded icon:
+  **39,137,776 B** (~37 MiB).
+- Top-bar inset snapshot at 1180×760 inspected: the brand starts 67 pt in (the traffic-light
+  clearance headless Rune reports by default) and all six demo tabs plus the action buttons fit.
 
 ## Gaps and known limits
 
@@ -230,6 +266,9 @@ All commands were run from this directory on macOS (aarch64, Rust 1.100.1, Rune 
 - **UI**: font size and light/dark override are not persisted across launches; window size/state
   is not restored; no multi-window or split editor groups; sidebar is not resizable; per-file
   rows in Source Control show the full relative path rather than basename + muted folder.
+- **Icon / packaging**: the macOS bundle is unsigned and not notarised (Gatekeeper warns if shared
+  as a download); the icon is a single design with no macOS 26 layered light/dark/tinted variants;
+  `rune bundle` metadata for Windows/Linux installers is not configured.
 - **Platforms**: only macOS was exercised; Linux/Windows compile paths are untested here.
 - **Weight**: the release binary is ~37 MiB because Rune's default feature set is in use; trimming
   Rune features per target is the next step if binary size matters more than build simplicity.

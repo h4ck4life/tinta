@@ -18,6 +18,8 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let dark = s.dark_override.unwrap_or_else(|| cx.system_dark());
     let k = rune_theme_opencode::kit(dark);
     let (_, win_h) = cx.window_size();
+    // Width macOS draws its traffic lights over the content (0 elsewhere / in full screen).
+    let titlebar_inset = cx.titlebar_inset();
     let mut body_row = row().key("body").w_full().grow(1.0).min_h(0.0).min_w(0.0);
     if s.sidebar_open {
         body_row = body_row.child(sidebar(s, k));
@@ -28,7 +30,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         .w_full()
         .h_full()
         .fill(k.c.bg_base)
-        .child(top_bar(s, k, dark))
+        .child(top_bar(s, k, dark, titlebar_inset))
         .child(body_row)
         .child(status_bar(s, k));
     let mut layers = Vec::new();
@@ -55,7 +57,7 @@ fn brand(s: &App, k: &Kit) -> El {
         .child(text(format!("/ {}", s.project_name)).font(k.ty.small).color(k.c.text_faint).max_lines(1))
 }
 
-fn top_bar(s: &App, k: &Kit, dark: bool) -> El {
+fn top_bar(s: &App, k: &Kit, dark: bool, titlebar_inset: f32) -> El {
     let mut tabs = row().key("tabs").gap(3.0).items_center().min_w(0.0).grow(1.0).h_full();
     for (i, tab) in s.tabs.iter().enumerate() {
         tabs = tabs.child(tab_chip(s, i, tab, k));
@@ -64,7 +66,11 @@ fn top_bar(s: &App, k: &Kit, dark: bool) -> El {
         .key("top")
         .w_full()
         .h(44.0)
-        .px(12.0)
+        // Keep the brand and tabs clear of the macOS traffic lights drawn over the content; the
+        // rest of the bar stays a window-drag band (inner buttons and tabs keep their presses).
+        .pl(12.0 + titlebar_inset.max(0.0))
+        .pr(12.0)
+        .window_drag_thresholded()
         .gap(10.0)
         .items_center()
         .fill(k.c.layer_01)

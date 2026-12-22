@@ -264,6 +264,9 @@ fn poll(s: &mut App, dt: f64, tx: &mut Tx) -> bool {
 }
 
 fn main() {
+    // Dock / taskbar / window icon: on macOS Rune applies this to NSApplication once the app
+    // launches; on Windows and Linux it applies to windows opened after this call.
+    let _ = rune::set_app_icon(include_bytes!("../assets/icon.png").to_vec());
     build_app(false).run();
 }
 
@@ -391,6 +394,37 @@ mod tests {
         rt.key(cmd('0'));
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.font_size, 13.0);
+    }
+
+    #[test]
+    fn top_bar_clears_traffic_lights_when_titlebar_inset_is_reported() {
+        let mut rt = runtime();
+        let key_left = |rt: &rune::Runtime<App>, key: &str| {
+            rt.elements()
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .map(|e| e.rect[0])
+                .unwrap_or_else(|| panic!("missing key {key}"))
+        };
+        let before = key_left(&rt, "brand");
+        let default_leading = before - 12.0;
+        assert!(default_leading >= 0.0, "brand sits after the traffic-light inset, got {before}");
+        rt.set_titlebar_inset(96.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let after = key_left(&rt, "brand");
+        assert!(
+            (after - 96.0 - 12.0).abs() < 2.0,
+            "brand follows the inset to 96 + 12 pt: {before} -> {after}"
+        );
+        // With the inset applied, the tabs still fit before the action buttons on a 1180 pt window.
+        let last_tab_right = rt
+            .elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some("tab-5"))
+            .map(|e| e.rect[0] + e.rect[2])
+            .expect("last tab rendered");
+        assert!(last_tab_right < 1040.0, "tabs must not run under the right-hand controls: {last_tab_right}");
     }
 
     #[test]
