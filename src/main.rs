@@ -25,7 +25,6 @@ use std::path::PathBuf;
 use rune::{AppSpec, KeyEvent, TextEdit, Tx};
 
 use crate::app::{App, Palette, PaletteKind};
-use rune::PointerButton;
 
 fn init() -> App {
     if std::env::var_os("TINTA_DEMO").is_some() {
@@ -327,7 +326,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rune::{Env, Key, Mods};
+    use rune::{Env, Key, Mods, PointerButton};
 
     fn runtime() -> rune::Runtime<App> {
         let mut rt = build_app(true).headless_runtime((1180.0, 760.0), Env::new(true, 1.0));

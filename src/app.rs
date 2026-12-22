@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Instant, SystemTime};
 
-use rune::{Key, KeyEvent, Mods, PointerPress, TextEdit, Tx};
+use rune::{Key, KeyEvent, PointerPress, TextEdit, Tx};
 use rune_kit::diff::{DiffMode, DiffState, FileDiff};
 use rune_kit::{CodeLayoutHandle, FileNode, FileTree, SourceAnchor, TreeModel};
 
@@ -2004,6 +2004,7 @@ pub fn poll(s: &mut App, dt: f64, _tx: &mut Tx) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rune::Mods;
 
     #[test]
     fn fuzzy_ranks_basename_prefix_first() {
