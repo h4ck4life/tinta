@@ -335,6 +335,10 @@ All commands were run from this directory on macOS (aarch64, Rust 1.100.1, Rune 
   showed the empty Source Control state and hid the branch/changes pills.
 - Windowed launch of the release binary (`tinta <dir>`) stayed running past the first frame and
   exited cleanly on `SIGTERM`.
+- Rune stability: with `retained-paint` disabled in `Cargo.toml`, `cargo check`, all **35 tests**
+  and the headless scene renders pass through the direct-paint path (no `PaintKeep` reuse).
+  Upstream references: [rune#11722](https://github.com/anomalyco/rune/issues/11722) (same
+  regression family, open), `RUNE_PAINT_KEEP=0` is Rune's runtime switch for the behavior.
 - Icon and bundle: `icon-1024.png` (1024×1024 RGBA) and `icon.png` (512×512) inspected visually,
   `icon.icns` reported as valid `Mac OS X icon`, `icon.ico` holds 7 sizes. `scripts/bundle-macos.sh`
   produced `target/bundle/Tinta.app`; `plutil -lint Info.plist` → OK; the bundled executable
