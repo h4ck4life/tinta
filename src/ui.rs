@@ -1,7 +1,7 @@
 //! All rendering for Tinta. `view` is a pure function of [`App`]; every button and key handler
 //! mutates the app in a queued callback.
 
-use rune::{Color, Cx, El, Key, KeyEvent, ScrollSpec, TextStyle, Tx, col, el, row, text};
+use rune::{Color, Cursor, Cx, Drag, El, Key, KeyEvent, Phase, ScrollSpec, TextStyle, Tx, col, el, row, text};
 use rune_kit::diff::{DiffMode, DiffView};
 use rune_kit::{
     Button, ButtonVariant, CodeEditor, ControlSize, FileNode, Kit, Markdown, MarkdownStyle, ScrollBar,
@@ -15,6 +15,8 @@ use crate::app::{
 use crate::theme::{DIAGRAM_PRESETS, diagram_style};
 
 pub fn view(s: &App, cx: &mut Cx<App>) -> El {
+    // Tinta is deliberately snappy: no UI springs, transitions, caret blink or wheel easing.
+    cx.reduced_motion(true);
     let dark = s.dark_override.unwrap_or_else(|| cx.system_dark());
     let k = rune_theme_opencode::kit(dark);
     let (_, win_h) = cx.window_size();
@@ -27,7 +29,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         if s.sidebar_tab == SidebarTab::Files {
             side = tree_context_menu(s, side, k, &mut layers);
         }
-        body_row = body_row.child(side);
+        body_row = body_row.child(side).child(sidebar_grip(k));
     }
     body_row = body_row.child(main_pane(s, k, dark, win_h));
     let body = col()
@@ -45,6 +47,25 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         layers.push(prompt_overlay(s, k));
     }
     rune_kit::root(body, layers)
+}
+
+/// A 6 pt drag strip between the sidebar and the main pane: drag to resize, double-click to reset.
+fn sidebar_grip(k: &Kit) -> El {
+    row()
+        .key("sidebar-grip")
+        .w(6.0)
+        .h_full()
+        .items_center()
+        .justify_center()
+        .cursor(Cursor::ResizeEw)
+        .hover_fill(k.c.layer_03)
+        .on_drag(|s: &mut App, d: &mut Drag, _tx: &mut Tx| match d.phase {
+            Phase::Down => s.sidebar_drag_begin(),
+            Phase::Move => s.sidebar_drag_to(d.dx),
+            Phase::Up => {}
+        })
+        .on_double_press(|s: &mut App| s.reset_sidebar_width())
+        .child(el().w(1.0).h_full().fill(k.c.border_weak))
 }
 
 /// Right-click menu for the file tree: new file/folder (inside a folder when right-clicked on one),
@@ -102,8 +123,7 @@ fn brand(s: &App, k: &Kit) -> El {
                 .fill(k.c.bg_accent)
                 .child(text("t").font(TextStyle::new(13.0, 700.0)).color(k.c.text_inverse)),
         )
-        .child(text("tinta").font(k.ty.ui_medium).color(k.c.text_base))
-        .child(text(format!("/ {}", s.project_name)).font(k.ty.small).color(k.c.text_faint).max_lines(1))
+        .child(text(s.project_name.clone()).font(k.ty.ui_medium).color(k.c.text_base).max_lines(1))
 }
 
 fn top_bar(s: &App, k: &Kit, dark: bool, titlebar_inset: f32) -> El {
@@ -126,22 +146,6 @@ fn top_bar(s: &App, k: &Kit, dark: bool, titlebar_inset: f32) -> El {
         .child(brand(s, k))
         .child(el().w(1.0).h(18.0).fill(k.c.border_weak))
         .child(tabs)
-        .child(
-            Button::new("Files")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .shortcut("⌘P")
-                .on_press(|s: &mut App, tx: &mut Tx| s.open_palette(PaletteKind::Files, tx))
-                .build(k),
-        )
-        .child(
-            Button::new("Commands")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .shortcut("⌘⇧P")
-                .on_press(|s: &mut App, tx: &mut Tx| s.open_palette(PaletteKind::Commands, tx))
-                .build(k),
-        )
         .child(
             Button::new(if dark { "Light" } else { "Dark" })
                 .variant(ButtonVariant::Ghost)
@@ -193,7 +197,7 @@ fn tab_chip(s: &App, i: usize, tab: &Tab, k: &Kit) -> El {
 fn sidebar(s: &App, k: &Kit) -> El {
     col()
         .key("sidebar")
-        .w(264.0)
+        .w(s.sidebar_w)
         .h_full()
         .min_h(0.0)
         .px(10.0)
@@ -213,8 +217,8 @@ fn side_tab(label: &str, key: &str, active: bool, badge: Option<usize>, k: &Kit,
     let mut r = row()
         .key(key)
         .h(28.0)
-        .px(10.0)
-        .gap(6.0)
+        .px(8.0)
+        .gap(5.0)
         .items_center()
         .radius(6.0)
         .fill(if active { k.c.layer_03 } else { Color::TRANSPARENT })
@@ -249,7 +253,7 @@ fn sidebar_switcher(s: &App, k: &Kit) -> El {
         .gap(2.0)
         .items_center()
         .child(side_tab(
-            "Files",
+            "Explorer",
             "side-tab-files",
             s.sidebar_tab == SidebarTab::Files,
             None,
@@ -274,12 +278,14 @@ fn sidebar_switcher(s: &App, k: &Kit) -> El {
         ))
         .child(row().grow(1.0))
         .child(
-            Button::new("↻")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .help("Reload files and git status")
+            row()
+                .key("refresh-all")
+                .size(24.0, 24.0)
+                .radius(6.0)
+                .center()
+                .hover_fill(k.c.layer_03)
                 .on_press(|s: &mut App| s.refresh_all())
-                .build(k),
+                .child(text("↻").font(TextStyle::new(13.0, 500.0)).color(k.c.text_muted)),
         )
 }
 
@@ -336,7 +342,7 @@ fn files_panel(s: &App, k: &Kit) -> El {
                     .build(k),
             )
             .child(row().grow(1.0))
-            .child(text("⌘P").font(k.ty.small).color(k.c.text_faint)),
+            .child(text(format!("{} files", s.files.len())).font(k.ty.small).color(k.c.text_faint)),
     );
     panel
 }
@@ -417,7 +423,7 @@ fn search_panel(s: &App, k: &Kit) -> El {
                     .items_center()
                     .radius(4.0)
                     .hover_fill(k.c.hover)
-                    .on_press(move |s: &mut App| s.open_search_hit(i))
+                    .on_press(move |s: &mut App, tx: &mut Tx| s.open_search_hit(i, tx))
                     .child(
                         text(hit.line.to_string())
                             .font(k.ty.mono)
@@ -468,26 +474,7 @@ fn scm_panel(s: &App, k: &Kit) -> El {
                     .wrap(),
             );
     }
-    // Branch switcher row.
-    let branch_label = if s.branch.is_empty() {
-        "detached HEAD".to_string()
-    } else {
-        format!("⎇ {}", s.branch)
-    };
-    let branch_btn = Button::new(branch_label)
-        .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Small)
-        .help("Switch branch")
-        .on_press(|s: &mut App, tx: &mut Tx| s.open_branches_palette(tx))
-        .build(k);
-    let branch_row = row()
-        .w_full()
-        .gap(6.0)
-        .items_center()
-        .child(row().key("branch-button").child(branch_btn))
-        .child(row().grow(1.0));
-
-    // Commit box.
+    // Commit box (same pattern as VS Code's Source Control view).
     let commit_input = TextInput::new(&s.commit_msg)
         .placeholder("Commit message")
         .label("Commit message")
@@ -502,6 +489,7 @@ fn scm_panel(s: &App, k: &Kit) -> El {
         .variant(if can_commit { ButtonVariant::Submit } else { ButtonVariant::Outline })
         .control_size(ControlSize::Small)
         .disabled(!can_commit)
+        .shortcut("⌘⏎")
         .help("Commit staged changes (⌘⏎)")
         .on_press(|s: &mut App| {
             s.commit_staged();
@@ -511,18 +499,7 @@ fn scm_panel(s: &App, k: &Kit) -> El {
         .w_full()
         .gap(6.0)
         .child(el().key("commit-input").w_full().child(commit_input))
-        .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .items_center()
-                .child(row().key("commit-button").child(commit_btn))
-                .child(
-                    text(if s.staged.is_empty() { "Stage files to commit" } else { "⌘⏎ commits" })
-                        .font(k.ty.small)
-                        .color(k.c.text_faint),
-                ),
-        );
+        .child(row().w_full().gap(6.0).items_center().child(row().key("commit-button").child(commit_btn)));
 
     // Change lists.
     let mut list = col().key("scm-list-content").w_full().gap(2.0);
@@ -571,7 +548,6 @@ fn scm_panel(s: &App, k: &Kit) -> El {
         .grow(1.0)
         .min_h(0.0)
         .gap(8.0)
-        .child(branch_row)
         .child(commit_block)
         .child(el().w_full().h(1.0).fill(k.c.border_weak))
         .child(lists)
@@ -785,13 +761,6 @@ fn tab_header(tab: &Tab, k: &Kit) -> El {
             .color(k.c.text_base)
             .max_lines(1),
     );
-    let kind = match tab.kind {
-        DocKind::Markdown => "Markdown",
-        DocKind::Mermaid => "Mermaid",
-        DocKind::Code => language_for(&tab.rel).unwrap_or("Code"),
-        DocKind::Text => "Text",
-    };
-    left = left.child(text(kind).font(k.ty.small).color(k.c.text_faint));
     if dirty {
         left = left.child(
             row()
@@ -800,8 +769,6 @@ fn tab_header(tab: &Tab, k: &Kit) -> El {
                 .child(el().size(6.0, 6.0).radius(3.0).fill(k.c.text_accent))
                 .child(text("unsaved").font(k.ty.small).color(k.c.text_accent)),
         );
-    } else {
-        left = left.child(text("saved").font(k.ty.small).color(k.c.text_faint));
     }
     let mut bar = row()
         .key("tab-header")
@@ -811,17 +778,7 @@ fn tab_header(tab: &Tab, k: &Kit) -> El {
         .gap(10.0)
         .items_center()
         .fill(k.c.bg_base)
-        .child(left)
-        .child(
-            Button::new("Save")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .shortcut("⌘S")
-                .on_press(|s: &mut App| {
-                    s.save_active();
-                })
-                .build(k),
-        );
+        .child(left);
     if matches!(tab.kind, DocKind::Markdown | DocKind::Mermaid) {
         let labels: &[&str] = if tab.kind == DocKind::Mermaid {
             &["Source", "Split", "Diagram"]
@@ -831,8 +788,7 @@ fn tab_header(tab: &Tab, k: &Kit) -> El {
         bar = bar.child(
             SegmentedControl::new(labels, Some(view_index(tab.view)))
                 .width(Some(232.0))
-                .on_pick(|s: &mut App, i, tx: &mut Tx| {
-                    tx.motion(rune::tok::motion::SNAPPY);
+                .on_pick(|s: &mut App, i, _tx: &mut Tx| {
                     if let Some(t) = s.tabs.get_mut(s.active) {
                         t.view = view_from_index(i);
                     }
@@ -902,6 +858,7 @@ fn editor_pane(tab: &Tab, k: &Kit, height: f32, font_size: f32) -> El {
         .style(editor_style(k, font_size))
         .height(height)
         .scroll_bar(true)
+        .caret_blink(false)
         .layout_handle(&tab.layout)
         .tab_width(4)
         .use_tabs(false)
@@ -1079,17 +1036,9 @@ fn changes_header(s: &App, k: &Kit) -> El {
     }
     bar.child(row().grow(1.0))
         .child(
-            Button::new("Refresh")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press(|s: &mut App| s.rebuild_changes())
-                .build(k),
-        )
-        .child(
             SegmentedControl::new(&["Unified", "Split"], Some(split as usize))
                 .width(Some(164.0))
-                .on_pick(|s: &mut App, i, tx: &mut Tx| {
-                    tx.motion(rune::tok::motion::SNAPPY);
+                .on_pick(|s: &mut App, i, _tx: &mut Tx| {
                     s.set_diff_mode(if i == 1 { DiffMode::Split } else { DiffMode::Unified });
                 })
                 .build(k),
@@ -1185,10 +1134,6 @@ fn status_bar(s: &App, k: &Kit) -> El {
     }
     if let Some((msg, _)) = &s.status {
         left = left.child(text(msg.clone()).font(k.ty.small).color(k.c.text_base).max_lines(1));
-    } else if !s.show_changes {
-        if let Some(tab) = s.tabs.get(s.active) {
-            left = left.child(text(tab.rel.clone()).font(k.ty.small).color(k.c.text_faint).max_lines(1));
-        }
     }
 
     let mut right = row().gap(8.0).items_center();

@@ -4,7 +4,8 @@ A lean, keyboard-first text editor built in Rust on [Rune](https://github.com/an
 
 - **File browser** — gitignore-aware file tree with a fuzzy filter, `⌘P` jump-to-file, `New file` /
   `New folder`, and a right-click menu for New File, New Folder, Rename and Delete (with a
-  confirmation dialog and safety checks for `..` / `.git`).
+  confirmation dialog and safety checks for `..` / `.git`). The **Explorer | Search | Changes**
+  sidebar is resizable by dragging its right-hand edge (double-click the edge to reset, 190–560 pt).
 - **Text search** — `⌘F` opens an in-file find bar (smart-case, match count, `↵` / `⇧↵` next/prev,
   scrolls the editor to the hit). The **Search** sidebar tab searches the whole workspace and lists
   grouped hits with line numbers; clicking a hit opens the file at that match.
@@ -13,6 +14,12 @@ A lean, keyboard-first text editor built in Rust on [Rune](https://github.com/an
   scrolling with scroll bars.
 - **Adjustable font size** — 10–24 pt via `A−` / `A+` in the status bar, `⌘+` / `⌘−` / `⌘0`, or the
   command palette. Scales the editor, Markdown preview and diagram labels together.
+- **Snappy by design** — all animations are off: Rune runs with reduced motion
+  (`cx.reduced_motion(true)`), wheel easing and trackpad coasting are disabled
+  (`wheel_glide(false)`, `trackpad_momentum(false)`), the editor caret does not blink, and no
+  hover/press/selection springs are requested. Menus follow VS Code/Zed conventions: the top bar
+  is just brand, file tabs and the theme toggle; Explorer/Search/Changes live in the sidebar;
+  branch and change count live in the status bar; saving is `⌘S` (no duplicated header buttons).
 - **macOS-ready chrome** — the top bar keeps clear of the traffic lights (`cx.titlebar_inset()`)
   and doubles as a window-drag band; a simple flat vector app icon ships as SVG/PNG/ICNS/ICO and is
   applied to the Dock/taskbar at runtime; `scripts/bundle-macos.sh` builds `Tinta.app`; tagged
@@ -57,7 +64,7 @@ The icon lives in `assets/`:
 
 | File | Use |
 | --- | --- |
-| `assets/icon.svg` | Vector master (ink-blue squircle, lowercase `t`, blue caret). |
+| `assets/icon.svg` | Simple flat vector master (ink-blue squircle, lowercase `t`, blue caret). |
 | `assets/icon-1024.png` | 1024 px master render. |
 | `assets/icon.png` | 512 px PNG embedded in the binary and set via `rune::set_app_icon(...)` (Dock icon on macOS, taskbar/window icon on Windows/Linux). |
 | `assets/icon.icns` | macOS bundle icon (16–1024 px). |
@@ -146,11 +153,12 @@ Scenes: `source`, `preview`, `guide`, `diagram`, `diagram-paper`, `diff`, `diff-
 Mouse and UI gestures: click a file in the tree (or double-click / `↵` on the selection) to open
 it; right-click any tree row for **New File / New Folder / Rename / Delete** (New File and New
 Folder created from a folder row are prefilled with that folder); use the footer's `New file` /
-`New folder` buttons; switch sidebar views with the **Files | Search | Changes** tabs; click a
-changed file row in Source Control to see only its diff (staged vs unstaged); click `+` / `−` on a
-row to stage/unstage it; click the `⎇ branch` pill in the status bar (or the branch button in
-Source Control) to pick a branch; use the **Source | Split | Preview** (or **Diagram**) segmented
-control in a Markdown/Mermaid tab header. Middle-click a tab to close it.
+`New folder` buttons; switch sidebar views with the **Explorer | Search | Changes** tabs; drag the
+edge between the sidebar and the editor to resize it (double-click resets); click a changed file
+row in Source Control to see only its diff (staged vs unstaged); click `+` / `−` on a row to
+stage/unstage it; click the `⎇ branch` pill in the status bar to pick a branch; use the
+**Source | Split | Preview** (or **Diagram**) segmented control in a Markdown/Mermaid tab header.
+Middle-click a tab to close it.
 
 ### Find, search and file operations
 
@@ -266,7 +274,7 @@ Design choices:
 
 All commands were run from this directory on macOS (aarch64, Rust 1.100.1, Rune rev `c91e65b`).
 
-- `cargo test` — **31 passed, 0 failed**:
+- `cargo test` — **35 passed, 0 failed**:
   - fuzzy ranking and token ordering; extension/language detection; `git status -z` parsing incl.
     renames/untracked; SVG output name derivation; font size clamping; smart-case in-file
     `find_matches` (non-overlapping, Unicode case fallback); path validation (`..`, absolute,
@@ -297,7 +305,11 @@ All commands were run from this directory on macOS (aarch64, Rust 1.100.1, Rune 
     middle-clicking a tab closes it while primary click activates; submitting the new-file prompt
     creates and opens the file; clicking an unstaged Source Control row filters the diff to that
     file; right-clicking a tree row opens the New File / New Folder / Rename / Delete menu and
-    `Esc` closes it;
+    `Esc` closes it; dragging the `sidebar-grip` by 80 pt widens the sidebar to ~344 pt and the
+    sidebar element follows, with clamps at 190/560 pt; motion is disabled
+    (`rt.reduced_motion()` is true and `wheel_glide` is off); `⌘F` scrolling moves the editor to a
+    match near line 220 (`CodeLayoutHandle::read_anchor` reports top line ≥ 200), and opening a
+    workspace search hit both selects the match and scrolls a freshly opened editor to it;
   - all five diagram presets render valid SVG; invalid Mermaid reports an error; exporting a
     `.mmd` tab writes `<name>.svg` beside it with the node labels.
 - Headless snapshots inspected at 1180×760: `source`, `preview`, `guide`, `diagram`,
@@ -316,7 +328,7 @@ All commands were run from this directory on macOS (aarch64, Rust 1.100.1, Rune 
   `icon.icns` reported as valid `Mac OS X icon`, `icon.ico` holds 7 sizes. `scripts/bundle-macos.sh`
   produced `target/bundle/Tinta.app`; `plutil -lint Info.plist` → OK; the bundled executable
   launched, stayed alive (RSS ≈ 115 MB) and exited cleanly. Release binary with the embedded icon:
-  **39,353,024 B** (~37.5 MiB).
+  ~39 MB on macOS arm64 (stripped release build).
 - Top-bar inset snapshot at 1180×760 inspected: the brand starts 67 pt in (the traffic-light
   clearance headless Rune reports by default) and all six demo tabs plus the action buttons fit.
 
@@ -337,9 +349,10 @@ All commands were run from this directory on macOS (aarch64, Rust 1.100.1, Rune 
   yet; no math fences.
 - **Diagram studio**: presets only (no per-element colour picking, animation, or PNG/PDF export);
   export SVG is available for `.mmd` tabs, Markdown-embedded diagrams are view-only.
-- **UI**: font size and light/dark override are not persisted across launches; window size/state
-  is not restored; no multi-window or split editor groups; sidebar is not resizable; per-file
-  rows in Source Control show the full relative path rather than basename + muted folder.
+- **UI**: font size, sidebar width and light/dark override are not persisted across launches;
+  window size/state is not restored; no multi-window or split editor groups; per-file rows in
+  Source Control show the full relative path rather than basename + muted folder; the sidebar
+  width clamp (190–560 pt) does not adapt to very small windows; caret blink is off by design.
 - **Platforms**: macOS arm64 is the only platform exercised interactively; Windows x64/ARM64 and
   Intel macOS are built by CI but not run in this environment; the icon is a flat single design
   with no macOS 26 layered light/dark/tinted variants.

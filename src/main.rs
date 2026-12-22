@@ -78,7 +78,11 @@ fn build_app(demo: bool) -> rune::App<App> {
         on_key: Some(on_key),
         ..AppSpec::new("tinta", (1180.0, 760.0), if demo { init_demo } else { init }, ui::view)
     };
-    rune::App::new(spec).modifier_keys()
+    rune::App::new(spec)
+        .modifier_keys()
+        // No wheel easing / trackpad coasting: scrolling lands exactly where the gesture ends.
+        .wheel_glide(false)
+        .trackpad_momentum(false)
 }
 
 fn resolve_root() -> (PathBuf, Option<String>) {
@@ -629,6 +633,135 @@ mod tests {
         rt.frame(1.0 / 60.0);
         rt.frame(1.0 / 60.0);
         assert!(rt.state.find.is_none(), "Esc closes the find bar");
+    }
+
+    #[test]
+    fn sidebar_grip_drag_resizes_and_clamps() {
+        let mut rt = runtime();
+        let sidebar_width = |rt: &rune::Runtime<App>| {
+            rt.elements()
+                .iter()
+                .find(|e| e.key.as_deref() == Some("sidebar"))
+                .map(|e| e.rect[2])
+                .expect("sidebar rendered")
+        };
+        assert!((sidebar_width(&rt) - crate::app::SIDEBAR_DEFAULT).abs() < 1.0);
+        let grip = rt
+            .elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some("sidebar-grip"))
+            .map(|e| e.rect)
+            .expect("sidebar grip rendered");
+        let (gx, gy) = (grip[0] + grip[2] * 0.5, grip[1] + 40.0);
+        rt.pointer_down(gx, gy);
+        rt.pointer_move(gx + 80.0, gy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(gx + 80.0, gy);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!((rt.state.sidebar_w - 344.0).abs() < 1.5, "drag right widens sidebar: {}", rt.state.sidebar_w);
+        assert!((sidebar_width(&rt) - rt.state.sidebar_w).abs() < 1.0, "sidebar element follows the width");
+        rt.update(|s, _| {
+            s.sidebar_drag_begin();
+            s.sidebar_drag_to(-10_000.0);
+        });
+        assert_eq!(rt.state.sidebar_w, crate::app::SIDEBAR_MIN);
+        rt.update(|s, _| s.sidebar_drag_to(10_000.0));
+        assert_eq!(rt.state.sidebar_w, crate::app::SIDEBAR_MAX);
+        rt.update(|s, _| s.reset_sidebar_width());
+        assert_eq!(rt.state.sidebar_w, crate::app::SIDEBAR_DEFAULT);
+    }
+
+    #[test]
+    fn opening_a_workspace_search_hit_scrolls_to_its_line() {
+        let dir = std::env::temp_dir().join(format!("tinta-searchscroll-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("first.txt"), "nothing here\n").unwrap();
+        let mut deep = String::new();
+        for i in 0..240 {
+            if i == 220 {
+                deep.push_str("needle target\n");
+            } else {
+                deep.push_str(&format!("line {i:03}\n"));
+            }
+        }
+        std::fs::write(dir.join("deep.txt"), deep).unwrap();
+        let mut app = App::load(dir.clone(), Some("first.txt".to_string()));
+        app.dark_override = Some(true);
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, _| {
+            s.sidebar_tab = app::SidebarTab::Search;
+            s.search_query = TextEdit::new("needle");
+            s.run_search();
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.search_hits.len(), 1);
+        assert!(rt.find("search-hit-0").is_some());
+        rt.update(|s, tx| s.open_search_hit(0, tx));
+        for _ in 0..24 {
+            rt.frame(1.0 / 60.0);
+        }
+        let active = rt.state.active;
+        assert_eq!(rt.state.tabs[active].rel, "deep.txt");
+        let sel = rt.state.tabs[active].edit.range();
+        assert_eq!(&rt.state.tabs[active].edit.text[sel.0..sel.1], "needle");
+        let top_line = rt.state.tabs[active].layout.read_anchor().map(|a| a.line);
+        assert!(
+            top_line.is_some_and(|l| l >= 190),
+            "opening a search hit scrolls the freshly opened editor to the matched line; top line: {top_line:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn motion_is_disabled_for_a_snappy_interface() {
+        let rt = runtime();
+        assert!(rt.reduced_motion(), "view requests reduced motion (no springs/transitions)");
+        assert!(!rt.wheel_glide(), "wheel easing disabled");
+    }
+
+    #[test]
+    fn find_scrolls_the_editor_to_a_match_far_below() {
+        let dir = std::env::temp_dir().join(format!("tinta-findscroll-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut body = String::new();
+        for i in 0..240 {
+            body.push_str(&format!("line {i:03} of the scroll test\n"));
+        }
+        std::fs::write(dir.join("long.txt"), &body).unwrap();
+        let mut app = App::load(dir.clone(), Some("long.txt".to_string()));
+        app.dark_override = Some(true);
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, tx| s.open_find(tx));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, _| {
+            if let Some(f) = &mut s.find {
+                f.query.replace_text("line 219");
+            }
+        });
+        rt.update(|s, tx| s.update_find(tx));
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+        }
+        let top_line = rt.state.tabs[0].layout.read_anchor().map(|a| a.line);
+        assert!(
+            top_line.is_some_and(|l| l >= 200),
+            "editor scrolls down to the match near line 220; top visible line: {top_line:?}, offset: {:?}",
+            rt.scroll_offset_f64("scroll")
+        );
+        let sel = rt.state.tabs[0].edit.range();
+        assert_eq!(&rt.state.tabs[0].edit.text[sel.0..sel.1], "line 219");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

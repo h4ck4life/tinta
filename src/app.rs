@@ -132,6 +132,9 @@ pub const FONT_MIN: f32 = 10.0;
 pub const FONT_MAX: f32 = 24.0;
 pub const FONT_DEFAULT: f32 = 13.0;
 const FONT_BASE: f32 = 13.0;
+pub const SIDEBAR_DEFAULT: f32 = 264.0;
+pub const SIDEBAR_MIN: f32 = 190.0;
+pub const SIDEBAR_MAX: f32 = 560.0;
 
 pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "open-file", label: "Open file…", shortcut: "⌘P" },
@@ -168,6 +171,8 @@ pub struct App {
     pub tree: FileModel,
     pub filter: TextEdit,
     pub sidebar_open: bool,
+    pub sidebar_w: f32,
+    pub sidebar_drag_from: f32,
     pub sidebar_tab: SidebarTab,
     pub tabs: Vec<Tab>,
     pub active: usize,
@@ -215,6 +220,8 @@ impl App {
             tree,
             filter: TextEdit::new(""),
             sidebar_open: true,
+            sidebar_w: SIDEBAR_DEFAULT,
+            sidebar_drag_from: SIDEBAR_DEFAULT,
             sidebar_tab: SidebarTab::Files,
             tabs: Vec::new(),
             active: 0,
@@ -529,6 +536,22 @@ impl App {
         }
     }
 
+    // ---- resizable sidebar ----
+
+    pub fn sidebar_drag_begin(&mut self) {
+        self.sidebar_drag_from = self.sidebar_w;
+    }
+
+    pub fn sidebar_drag_to(&mut self, dx: f32) {
+        if dx.is_finite() {
+            self.sidebar_w = (self.sidebar_drag_from + dx).clamp(SIDEBAR_MIN, SIDEBAR_MAX);
+        }
+    }
+
+    pub fn reset_sidebar_width(&mut self) {
+        self.sidebar_w = SIDEBAR_DEFAULT;
+    }
+
     // ---- font size ----
 
     pub fn set_font_size(&mut self, size: f32) {
@@ -656,7 +679,9 @@ impl App {
         tab.edit.set_selection(start, end);
         let line = tab.edit.text[..start].bytes().filter(|b| *b == b'\n').count();
         let anchor = SourceAnchor::at_line(line.saturating_sub(2));
-        let _ = tab.layout.scroll_to_anchor(tx, "editor/scroll", anchor);
+        // The viewport's element key is `scroll` (a direct key match survives the scroll-bar
+        // wrapper, which inserts a `scroll-scroll-area` ancestor between it and `editor`).
+        let _ = tab.layout.scroll_to_anchor(tx, "scroll", anchor);
     }
 
     // ---- workspace text search ----
@@ -711,13 +736,23 @@ impl App {
         self.search_files = file_set.len();
     }
 
-    pub fn open_search_hit(&mut self, index: usize) {
+    pub fn open_search_hit(&mut self, index: usize, tx: &mut Tx) {
         let Some(hit) = self.search_hits.get(index).cloned() else { return };
         self.open_file(&hit.rel);
+        let line = hit.line.saturating_sub(1);
         if let Some(tab) = self.tabs.get_mut(self.active) {
             let len = tab.edit.text.len();
             tab.edit.set_selection(hit.start.min(len), hit.end.min(len));
+            // If the editor is already laid out, land exactly on the matched line.
+            let anchor = SourceAnchor::at_line(line.saturating_sub(2));
+            let _ = tab.layout.scroll_to_anchor(tx, "scroll", anchor);
         }
+        // A freshly opened tab has no layout snapshot yet: queue an approximate jump (line height
+        // matches the editor style in ui.rs) so the first rendered frame is already at the hit.
+        let line_height = (self.font_size * 1.55).round().max(1.0);
+        let y = (line as f32 * line_height).max(0.0);
+        tx.scroll_to_instant("scroll", 0.0, y);
+        tx.focus_when_shown("editor", false);
         self.set_status(format!("{}:{}", hit.rel, hit.line));
     }
 
@@ -2453,7 +2488,8 @@ mod tests {
         assert_eq!(main_hits[0].preview, "hello world");
         let idx = app.search_hits.iter().position(|h| h.rel == "src/main.rs" && h.line == 3).unwrap();
         let hit = app.search_hits[idx].clone();
-        app.open_search_hit(idx);
+        let mut tx = Tx::default();
+        app.open_search_hit(idx, &mut tx);
         assert_eq!(app.tabs[app.active].rel, "src/main.rs");
         assert_eq!(app.tabs[app.active].edit.range(), (hit.start, hit.end));
         assert_eq!(&app.tabs[app.active].edit.text[hit.start..hit.end], "hello");
