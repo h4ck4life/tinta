@@ -30,7 +30,14 @@ fn init() -> App {
     if std::env::var_os("TINTA_DEMO").is_some() {
         return demo::demo_app();
     }
-    let (root, open_rel) = resolve_root();
+    let (root, mut open_rel) = resolve_root();
+    if open_rel.is_none() {
+        if let Ok(open) = std::env::var("TINTA_OPEN") {
+            if !open.is_empty() {
+                open_rel = Some(open);
+            }
+        }
+    }
     App::load(root, open_rel)
 }
 
@@ -50,6 +57,12 @@ fn build_app(demo: bool) -> rune::App<App> {
             ("diff-split", scene_diff_split),
             ("palette", scene_palette),
             ("commands", scene_commands),
+            ("branches", scene_branches),
+            ("scm", scene_scm),
+            ("python", scene_python),
+            ("typescript", scene_typescript),
+            ("bigfont", scene_bigfont),
+            ("bigpreview", scene_bigpreview),
             ("light", scene_light),
             ("light-diff", scene_light_diff),
         ],
@@ -182,6 +195,56 @@ fn scene_commands(s: &mut App) {
     s.palette = Some(Palette { kind: PaletteKind::Commands, query: q, sel: 0 });
 }
 
+fn scene_branches(s: &mut App) {
+    s.show_changes = false;
+    s.sidebar_tab = app::SidebarTab::Changes;
+    s.active = 0;
+    if let Some(t) = s.tabs.get_mut(0) {
+        t.view = app::ViewMode::Split;
+    }
+    let mut q = TextEdit::new("");
+    q.focused = false;
+    s.palette = Some(Palette { kind: PaletteKind::Branches, query: q, sel: 0 });
+}
+
+fn scene_scm(s: &mut App) {
+    s.show_changes = false;
+    s.sidebar_open = true;
+    s.sidebar_tab = app::SidebarTab::Changes;
+    s.active = 0;
+    if let Some(t) = s.tabs.get_mut(0) {
+        t.view = app::ViewMode::Split;
+    }
+}
+
+fn open_demo_tab(s: &mut App, rel: &str) {
+    s.show_changes = false;
+    if let Some(i) = s.tabs.iter().position(|t| t.rel == rel) {
+        s.active = i;
+        if let Some(t) = s.tabs.get_mut(i) {
+            t.view = app::ViewMode::Source;
+        }
+    }
+}
+
+fn scene_python(s: &mut App) {
+    open_demo_tab(s, "scripts/demo.py");
+}
+
+fn scene_typescript(s: &mut App) {
+    open_demo_tab(s, "web/app.ts");
+}
+
+fn scene_bigfont(s: &mut App) {
+    scene_source(s);
+    s.font_size = 18.0;
+}
+
+fn scene_bigpreview(s: &mut App) {
+    scene_preview(s);
+    s.font_size = 17.0;
+}
+
 fn scene_light(s: &mut App) {
     s.dark_override = Some(false);
     scene_preview(s);
@@ -265,6 +328,176 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(rt.state.palette.is_none());
         assert!(!rt.state.sidebar_open, "the command ran");
+    }
+
+    #[test]
+    fn editor_and_markdown_preview_scroll_with_the_wheel() {
+        // Editor: a 160-line file so the CodeEditor's own scroll viewport overflows.
+        let dir = std::env::temp_dir().join(format!("tinta-scroll-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut body = String::new();
+        for i in 0..160 {
+            body.push_str(&format!("line {i:03} of the scroll test\n"));
+        }
+        std::fs::write(dir.join("long.txt"), &body).unwrap();
+        let app = App::load(dir.clone(), Some("long.txt".to_string()));
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let (ex, ey) = rt.find("editor").expect("editor element");
+        rt.wheel(ex, ey, -240.0);
+        for _ in 0..40 {
+            rt.frame(1.0 / 60.0);
+        }
+        let editor_offset = rt.scroll_offset_f64("scroll");
+        assert!(
+            editor_offset.is_some_and(|(_, y)| y > 0.0),
+            "wheel scrolls the editor: {editor_offset:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Markdown preview: the demo README is taller than the viewport.
+        let mut rt = runtime();
+        rt.update(|s, _| scene_preview(s));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let (mx, my) = rt.find("md-scroll").expect("markdown scroll viewport");
+        rt.wheel(mx, my, -240.0);
+        for _ in 0..40 {
+            rt.frame(1.0 / 60.0);
+        }
+        let md_offset = rt.scroll_offset_f64("md-scroll");
+        assert!(
+            md_offset.is_some_and(|(_, y)| y > 0.0),
+            "wheel scrolls the Markdown preview: {md_offset:?}"
+        );
+    }
+
+    #[test]
+    fn font_shortcuts_change_and_reset_the_editor_font_size() {
+        let mut rt = runtime();
+        let cmd = |c: char| KeyEvent { key: Key::Command(c), mods: Mods::CMD };
+        rt.key(cmd('='));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.font_size, 14.0);
+        rt.key(cmd('='));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.font_size, 15.0);
+        rt.key(cmd('-'));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.font_size, 14.0);
+        rt.key(cmd('0'));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.font_size, 13.0);
+    }
+
+    #[test]
+    fn branch_palette_opens_from_status_bar_and_checks_out_with_enter() {
+        let dir = std::env::temp_dir().join(format!("tinta-branchui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().expect("git runs");
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "t@example.com"]);
+        run(&["config", "user.name", "T"]);
+        std::fs::write(dir.join("README.md"), "# Main\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "main"]);
+        run(&["checkout", "-q", "-b", "feature"]);
+        std::fs::write(dir.join("feature.txt"), "on feature\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "feature"]);
+        run(&["checkout", "-q", "main"]);
+
+        let mut app = App::load(dir.clone(), Some("README.md".to_string()));
+        app.dark_override = Some(true);
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.branch, "main");
+        let (bx, by) = rt.find("status-branch").expect("branch pill in status bar");
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.palette.as_ref().map(|p| p.kind), Some(PaletteKind::Branches));
+        rt.update(|s, _| {
+            if let Some(p) = &mut s.palette {
+                p.query.replace_text("feature");
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.palette.is_none(), "Enter picks the branch and closes the palette");
+        assert_eq!(rt.state.branch, "feature", "git checkout ran from the palette");
+        assert!(dir.join("feature.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scm_ui_stage_and_commit_clicks_work_end_to_end() {
+        let dir = std::env::temp_dir().join(format!("tinta-scmui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| -> String {
+            let out = std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().expect("git runs");
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "t@example.com"]);
+        run(&["config", "user.name", "T"]);
+        std::fs::write(dir.join("README.md"), "# One\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "init"]);
+        std::fs::write(dir.join("README.md"), "# One\n\nUI-driven edit.\n").unwrap();
+
+        let mut app = App::load(dir.clone(), Some("README.md".to_string()));
+        app.dark_override = Some(true);
+        app.sidebar_open = true;
+        app.sidebar_tab = app::SidebarTab::Changes;
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.staged.len(), 0);
+        assert_eq!(rt.state.unstaged.len(), 1);
+
+        // Click the "+" stage button on the first unstaged row.
+        let (sx, sy) = rt.find("stage-0").expect("stage button rendered");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.staged.len(), 1, "clicking + stages the file");
+        assert_eq!(rt.state.unstaged.len(), 0);
+
+        // Type a commit message, then click Commit.
+        rt.update(|s, _| {
+            s.commit_msg = rune::TextEdit::new("docs: ui-driven commit");
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let (cx, cy) = rt.find("commit-button").expect("commit button rendered");
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.staged.len(), 0, "commit clears staged changes");
+        assert_eq!(rt.state.unstaged.len(), 0);
+        assert_eq!(run(&["log", "-1", "--pretty=%s"]).trim(), "docs: ui-driven commit");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

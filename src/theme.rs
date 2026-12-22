@@ -9,10 +9,11 @@ pub const DIAGRAM_PRESETS: &[&str] = &["Default", "Paper", "Ocean", "Forest", "S
 
 /// The Mermaid diagram style for a preset. Colours are independent of the app theme except for
 /// `Default`, so a Paper diagram stays light on a dark UI and vice versa.
-pub fn diagram_style(k: &Kit, preset: usize) -> DiagramStyle {
+pub fn diagram_style(k: &Kit, preset: usize, font_size: f32) -> DiagramStyle {
     let md = rune_kit::MarkdownStyle::from_kit(k);
     let mut s = mermaid::diagram_style(&md).min_scale(0.4);
-    s.font = TextStyle::new(13.0, 500.0).lh(18.0);
+    let font_size = if font_size.is_finite() { font_size.clamp(8.0, 32.0) } else { 13.0 };
+    s.font = TextStyle::new(font_size, 500.0).lh((font_size * 1.38).round());
     s.max_width = 2400.0;
     match preset {
         1 => {
@@ -74,7 +75,7 @@ pub fn diagram_style(k: &Kit, preset: usize) -> DiagramStyle {
 
 /// Renders `src` to a standalone SVG document string with the chosen preset.
 pub fn render_svg(k: &Kit, preset: usize, src: &str) -> Result<String, String> {
-    let style = diagram_style(k, preset);
+    let style = diagram_style(k, preset, 13.0);
     mermaid::try_render_svg_bare(src, &style).map_err(|e| e.to_string())
 }
 

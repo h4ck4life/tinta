@@ -4,24 +4,25 @@
 use rune::{Color, Cx, El, ScrollSpec, TextStyle, Tx, col, el, row, text};
 use rune_kit::diff::{DiffMode, DiffView};
 use rune_kit::{
-    Button, ButtonVariant, CodeEditor, ControlSize, FileNode, Kit, Markdown, MarkdownStyle, SegmentedControl,
-    TextInput, Tree, TreeItem,
+    Button, ButtonVariant, CodeEditor, ControlSize, FileNode, Kit, Markdown, MarkdownStyle, ScrollBar,
+    SegmentedControl, TextInput, Tree, TreeItem,
 };
 
 use crate::app::{
-    App, DocKind, PaletteKind, PaletteRow, Tab, ViewMode, file_name, kind_for, language_for, palette_key,
-    palette_rows, view_from_index, view_index,
+    App, ChangedEntry, DocKind, PaletteKind, PaletteRow, SidebarTab, Tab, ViewMode, file_name, kind_for, language_for,
+    palette_key, palette_rows, view_from_index, view_index,
 };
 use crate::theme::{DIAGRAM_PRESETS, diagram_style};
 
 pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let dark = s.dark_override.unwrap_or_else(|| cx.system_dark());
     let k = rune_theme_opencode::kit(dark);
+    let (_, win_h) = cx.window_size();
     let mut body_row = row().key("body").w_full().grow(1.0).min_h(0.0).min_w(0.0);
     if s.sidebar_open {
         body_row = body_row.child(sidebar(s, k));
     }
-    body_row = body_row.child(main_pane(s, k, dark));
+    body_row = body_row.child(main_pane(s, k, dark, win_h));
     let body = col()
         .key("app")
         .w_full()
@@ -59,7 +60,6 @@ fn top_bar(s: &App, k: &Kit, dark: bool) -> El {
     for (i, tab) in s.tabs.iter().enumerate() {
         tabs = tabs.child(tab_chip(s, i, tab, k));
     }
-    tabs = tabs.child(changes_chip(s, k));
     row()
         .key("top")
         .w_full()
@@ -135,35 +135,91 @@ fn tab_chip(s: &App, i: usize, tab: &Tab, k: &Kit) -> El {
     r
 }
 
-fn changes_chip(s: &App, k: &Kit) -> El {
-    let active = s.show_changes;
-    let n = s.changed.len();
+fn sidebar(s: &App, k: &Kit) -> El {
+    col()
+        .key("sidebar")
+        .w(264.0)
+        .h_full()
+        .min_h(0.0)
+        .px(10.0)
+        .pt(10.0)
+        .pb(8.0)
+        .gap(8.0)
+        .fill(k.c.layer_01)
+        .child(sidebar_switcher(s, k))
+        .child(match s.sidebar_tab {
+            SidebarTab::Files => files_panel(s, k),
+            SidebarTab::Changes => scm_panel(s, k),
+        })
+}
+
+fn side_tab(label: &str, key: &str, active: bool, badge: Option<usize>, k: &Kit, on_press: impl Fn(&mut App) + 'static) -> El {
     let mut r = row()
-        .key("tab-changes")
+        .key(key)
         .h(28.0)
-        .px(9.0)
+        .px(10.0)
         .gap(6.0)
         .items_center()
         .radius(6.0)
         .fill(if active { k.c.layer_03 } else { Color::TRANSPARENT })
         .hover_fill(k.c.hover)
-        .on_press(|s: &mut App| s.show_changes_view())
-        .child(text("Changes").font(k.ty.ui).color(if active { k.c.text_base } else { k.c.text_muted }));
-    if n > 0 {
-        r = r.child(
-            row()
-                .h(16.0)
-                .px(5.0)
-                .radius(8.0)
-                .center()
-                .fill(k.c.warning.bg)
-                .child(text(n.to_string()).font(TextStyle::new(10.0, 600.0)).color(k.c.warning.fg)),
+        .on_press(on_press)
+        .child(
+            text(label)
+                .font(if active { k.ty.ui_medium } else { k.ty.ui })
+                .color(if active { k.c.text_base } else { k.c.text_muted }),
         );
+    if let Some(n) = badge {
+        if n > 0 {
+            r = r.child(
+                row()
+                    .h(16.0)
+                    .px(5.0)
+                    .radius(8.0)
+                    .center()
+                    .fill(k.c.warning.bg)
+                    .child(text(n.to_string()).font(TextStyle::new(10.0, 600.0)).color(k.c.warning.fg)),
+            );
+        }
     }
     r
 }
 
-fn sidebar(s: &App, k: &Kit) -> El {
+fn sidebar_switcher(s: &App, k: &Kit) -> El {
+    let n = s.change_count();
+    row()
+        .key("sidebar-switcher")
+        .w_full()
+        .gap(2.0)
+        .items_center()
+        .child(side_tab(
+            "Files",
+            "side-tab-files",
+            s.sidebar_tab == SidebarTab::Files,
+            None,
+            k,
+            |s: &mut App| s.set_sidebar_tab(SidebarTab::Files),
+        ))
+        .child(side_tab(
+            "Changes",
+            "side-tab-changes",
+            s.sidebar_tab == SidebarTab::Changes,
+            Some(n),
+            k,
+            |s: &mut App| s.set_sidebar_tab(SidebarTab::Changes),
+        ))
+        .child(row().grow(1.0))
+        .child(
+            Button::new("↻")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .help("Reload files and git status")
+                .on_press(|s: &mut App| s.refresh_all())
+                .build(k),
+        )
+}
+
+fn files_panel(s: &App, k: &Kit) -> El {
     let filter = TextInput::new(&s.filter)
         .placeholder("Filter files…")
         .label("Filter files")
@@ -189,98 +245,236 @@ fn sidebar(s: &App, k: &Kit) -> El {
     .min_h(0.0)
     .min_w(0.0);
 
-    let mut col_side = col()
-        .key("sidebar")
-        .w(256.0)
-        .h_full()
-        .min_h(0.0)
-        .px(10.0)
-        .pt(10.0)
-        .pb(8.0)
-        .gap(8.0)
-        .fill(k.c.layer_01)
+    let mut panel = col().key("files-panel").w_full().grow(1.0).min_h(0.0).gap(8.0).child(filter).child(tree);
+    panel = panel.child(
+        row()
+            .w_full()
+            .gap(6.0)
+            .items_center()
+            .child(text(format!("{} files", s.files.len())).font(k.ty.small).color(k.c.text_faint))
+            .child(row().grow(1.0))
+            .child(text("⌘P jump").font(k.ty.small).color(k.c.text_faint)),
+    );
+    panel
+}
+
+fn scm_panel(s: &App, k: &Kit) -> El {
+    if !s.is_git {
+        return col()
+            .key("scm-panel")
+            .w_full()
+            .grow(1.0)
+            .center()
+            .gap(6.0)
+            .child(text("Not a git repository").font(k.ty.ui_medium).color(k.c.text_base))
+            .child(
+                text("Open a folder inside a git repository to review and stage changes.")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap(),
+            );
+    }
+    // Branch switcher row.
+    let branch_label = if s.branch.is_empty() {
+        "detached HEAD".to_string()
+    } else {
+        format!("⎇ {}", s.branch)
+    };
+    let branch_btn = Button::new(branch_label)
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .help("Switch branch")
+        .on_press(|s: &mut App, tx: &mut Tx| s.open_branches_palette(tx))
+        .build(k);
+    let branch_row = row()
+        .w_full()
+        .gap(6.0)
+        .items_center()
+        .child(row().key("branch-button").child(branch_btn))
+        .child(row().grow(1.0));
+
+    // Commit box.
+    let commit_input = TextInput::new(&s.commit_msg)
+        .placeholder("Commit message")
+        .label("Commit message")
+        .width(None)
+        .on_edit(|s: &mut App| &mut s.commit_msg)
+        .on_submit(|s: &mut App, _tx: &mut Tx| {
+            s.commit_staged();
+        })
+        .build(k);
+    let can_commit = !s.commit_msg.text.trim().is_empty() && !s.staged.is_empty();
+    let commit_btn = Button::new("Commit")
+        .variant(if can_commit { ButtonVariant::Submit } else { ButtonVariant::Outline })
+        .control_size(ControlSize::Small)
+        .disabled(!can_commit)
+        .help("Commit staged changes (⌘⏎)")
+        .on_press(|s: &mut App| {
+            s.commit_staged();
+        })
+        .build(k);
+    let commit_block = col()
+        .w_full()
+        .gap(6.0)
+        .child(el().key("commit-input").w_full().child(commit_input))
         .child(
             row()
                 .w_full()
-                .items_center()
                 .gap(6.0)
-                .child(text("EXPLORER").font(TextStyle::new(10.5, 600.0)).color(k.c.text_faint))
-                .child(row().grow(1.0))
+                .items_center()
+                .child(row().key("commit-button").child(commit_btn))
                 .child(
-                    Button::new("↻")
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .help("Reload files and changes")
-                        .on_press(|s: &mut App| s.refresh_all())
-                        .build(k),
+                    text(if s.staged.is_empty() { "Stage files to commit" } else { "⌘⏎ commits" })
+                        .font(k.ty.small)
+                        .color(k.c.text_faint),
                 ),
+        );
+
+    // Change lists.
+    let mut list = col().key("scm-list-content").w_full().gap(2.0);
+    if s.staged.is_empty() && s.unstaged.is_empty() {
+        list = list.child(
+            col()
+                .w_full()
+                .padding(10.0)
+                .gap(4.0)
+                .child(text("Working tree clean").font(k.ty.ui_medium).color(k.c.text_base))
+                .child(text("No changes against HEAD.").font(k.ty.small).color(k.c.text_muted)),
+        );
+    }
+    if !s.staged.is_empty() {
+        list = list
+            .child(scm_section_header("STAGED CHANGES", s.staged.len(), Some(("Unstage all", "unstage-all")), k, |s: &mut App| {
+                s.unstage_all()
+            }))
+            .child(col().gap(2.0).children(
+                s.staged
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| scm_row(e, true, i, k)),
+            ));
+    }
+    if !s.unstaged.is_empty() {
+        list = list
+            .child(scm_section_header("CHANGES", s.unstaged.len(), Some(("Stage all", "stage-all")), k, |s: &mut App| {
+                s.stage_all()
+            }))
+            .child(col().gap(2.0).children(
+                s.unstaged
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| scm_row(e, false, i, k)),
+            ));
+    }
+    let lists = col()
+        .key("scm-list")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(list)
+        .scroll_bar(k);
+
+    col()
+        .key("scm-panel")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(8.0)
+        .child(branch_row)
+        .child(commit_block)
+        .child(el().w_full().h(1.0).fill(k.c.border_weak))
+        .child(lists)
+}
+
+fn scm_section_header(
+    title: &str,
+    count: usize,
+    action: Option<(&str, &str)>,
+    k: &Kit,
+    on_action: impl Fn(&mut App) + 'static,
+) -> El {
+    let mut row_el = row()
+        .w_full()
+        .h(28.0)
+        .px(6.0)
+        .gap(6.0)
+        .items_center()
+        .child(text(format!("{title}  {count}")).font(TextStyle::new(10.5, 650.0)).color(k.c.text_faint))
+        .child(row().grow(1.0));
+    if let Some((label, _key)) = action {
+        row_el = row_el.child(
+            Button::new(label)
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(on_action)
+                .build(k),
+        );
+    }
+    row_el
+}
+
+fn status_paint(status: char, k: &Kit) -> (&'static str, Color) {
+    match status {
+        'A' => ("A", k.c.success.fg),
+        'U' => ("U", k.c.success.fg),
+        'D' => ("D", k.c.danger.fg),
+        'R' => ("R", k.c.text_accent),
+        'C' => ("C", k.c.text_accent),
+        _ => ("M", k.c.warning.fg),
+    }
+}
+
+fn scm_row(entry: &ChangedEntry, staged: bool, index: usize, k: &Kit) -> El {
+    let (letter, color) = status_paint(entry.status, k);
+    let rel_click = entry.rel.clone();
+    let rel_action = entry.rel.clone();
+    let (action_label, action_key, shade) = if staged {
+        ("−", format!("unstage-{index}"), k.c.text_muted)
+    } else {
+        ("+", format!("stage-{index}"), k.c.text_muted)
+    };
+    let counts = if entry.binary {
+        "binary".to_string()
+    } else {
+        format!("+{} −{}", entry.added, entry.deleted)
+    };
+    row()
+        .key(format!("scm-row-{}", entry.rel))
+        .w_full()
+        .h(28.0)
+        .px(6.0)
+        .gap(7.0)
+        .items_center()
+        .radius(5.0)
+        .hover_fill(k.c.hover)
+        .on_press(move |s: &mut App| s.open_change(&rel_click))
+        .child(text(letter).font(k.ty.mono).color(color).w(12.0))
+        .child(text(entry.rel.clone()).font(k.ty.ui).color(k.c.text_base).max_lines(1).grow(1.0))
+        .child(text(counts).font(k.ty.small).color(k.c.text_faint).max_lines(1))
+        .child(
+            row()
+                .key(action_key)
+                .size(22.0, 22.0)
+                .radius(5.0)
+                .center()
+                .hover_fill(k.c.layer_03)
+                .on_press(move |s: &mut App| {
+                    if staged {
+                        s.unstage_file(&rel_action);
+                    } else {
+                        s.stage_file(&rel_action);
+                    }
+                })
+                .child(text(action_label).font(TextStyle::new(14.0, 600.0)).color(shade)),
         )
-        .child(filter)
-        .child(tree);
-    if !s.changed.is_empty() {
-        let mut list = col().key("side-changes").w_full().gap(1.0);
-        for (i, c) in s.changed.iter().take(4).enumerate() {
-            let (ch, color) = match c.status {
-                'A' => ("A", k.c.success.fg),
-                'D' => ("D", k.c.danger.fg),
-                'M' => ("M", k.c.warning.fg),
-                _ => ("•", k.c.text_faint),
-            };
-            let meta = if c.binary { "binary".to_string() } else { format!("+{} −{}", c.added, c.deleted) };
-            list = list.child(
-                row()
-                    .key(format!("side-change-{i}"))
-                    .w_full()
-                    .h(24.0)
-                    .px(6.0)
-                    .gap(8.0)
-                    .items_center()
-                    .radius(5.0)
-                    .hover_fill(k.c.hover)
-                    .on_press(|s: &mut App| s.show_changes_view())
-                    .child(text(ch).font(k.ty.mono).color(color))
-                    .child(text(file_name(&c.rel).to_string()).font(k.ty.ui).color(k.c.text_muted).max_lines(1))
-                    .child(row().grow(1.0))
-                    .child(text(meta).font(k.ty.small).color(k.c.text_faint).max_lines(1)),
-            );
-        }
-        col_side = col_side
-            .child(el().w_full().h(1.0).fill(k.c.border_weak))
-            .child(
-                row()
-                    .w_full()
-                    .items_center()
-                    .gap(6.0)
-                    .child(text("CHANGES").font(TextStyle::new(10.5, 600.0)).color(k.c.text_faint))
-                    .child(row().grow(1.0))
-                    .child(
-                        Button::new("Diff")
-                            .variant(ButtonVariant::Ghost)
-                            .control_size(ControlSize::Small)
-                            .on_press(|s: &mut App| s.show_changes_view())
-                            .build(k),
-                    ),
-            )
-            .child(list);
-    }
-    let mut foot = row().w_full().gap(6.0).items_center();
-    if !s.branch.is_empty() {
-        foot = foot.child(text(format!("⎇ {}", s.branch)).font(k.ty.small).color(k.c.text_faint).max_lines(1));
-    }
-    foot = foot.child(row().grow(1.0)).child(
-        text(format!("{} files", s.files.len()))
-            .font(k.ty.small)
-            .color(k.c.text_faint),
-    );
-    col_side = col_side.child(foot);
-    col_side
 }
 
 fn node_label(n: &FileNode<()>) -> &str {
     n.label()
 }
 
-fn main_pane(s: &App, k: &Kit, dark: bool) -> El {
+fn main_pane(s: &App, k: &Kit, dark: bool, win_h: f32) -> El {
     let pane = col().key("main").grow(1.0).min_w(0.0).min_h(0.0).h_full().fill(k.c.bg_base);
     if s.show_changes {
         return pane.child(changes_header(s, k)).child(changes_body(s, k));
@@ -288,7 +482,7 @@ fn main_pane(s: &App, k: &Kit, dark: bool) -> El {
     let Some(tab) = s.tabs.get(s.active) else {
         return pane.child(welcome(s, k));
     };
-    pane.child(tab_header(tab, k)).child(tab_body(s, tab, k, dark))
+    pane.child(tab_header(tab, k)).child(tab_body(s, tab, k, dark, win_h))
 }
 
 fn welcome(s: &App, k: &Kit) -> El {
@@ -397,23 +591,30 @@ fn tab_header(tab: &Tab, k: &Kit) -> El {
     bar
 }
 
-fn tab_body(s: &App, tab: &Tab, k: &Kit, dark: bool) -> El {
-    let needs_editor = tab.view != ViewMode::Preview || matches!(tab.kind, DocKind::Code | DocKind::Text);
+fn tab_body(s: &App, tab: &Tab, k: &Kit, dark: bool, win_h: f32) -> El {
+    // 44 px top bar + 40 px tab header + 24 px status bar.
+    let editor_h = (win_h - 108.0).max(120.0);
+    let scale = s.font_scale();
     match tab.kind {
         DocKind::Markdown => match tab.view {
-            ViewMode::Source => editor_pane(tab, k),
-            ViewMode::Split => split_panes(editor_pane(tab, k), markdown_preview(tab, k, true), k),
-            ViewMode::Preview => markdown_preview(tab, k, false),
+            ViewMode::Source => editor_pane(tab, k, editor_h, s.font_size),
+            ViewMode::Split => split_panes(
+                editor_pane(tab, k, editor_h, s.font_size),
+                markdown_preview(tab, k, true, scale),
+                k,
+            ),
+            ViewMode::Preview => markdown_preview(tab, k, false, scale),
         },
         DocKind::Mermaid => match tab.view {
-            ViewMode::Source => editor_pane(tab, k),
-            ViewMode::Split => split_panes(editor_pane(tab, k), diagram_pane(s, tab, k, dark), k),
+            ViewMode::Source => editor_pane(tab, k, editor_h, s.font_size),
+            ViewMode::Split => split_panes(
+                editor_pane(tab, k, editor_h, s.font_size),
+                diagram_pane(s, tab, k, dark),
+                k,
+            ),
             ViewMode::Preview => diagram_pane(s, tab, k, dark),
         },
-        DocKind::Code | DocKind::Text => {
-            let _ = needs_editor;
-            editor_pane(tab, k)
-        }
+        DocKind::Code | DocKind::Text => editor_pane(tab, k, editor_h, s.font_size),
     }
 }
 
@@ -429,53 +630,61 @@ fn split_panes(left: El, right: El, k: &Kit) -> El {
         .child(right)
 }
 
-fn editor_pane(tab: &Tab, k: &Kit) -> El {
+fn editor_style(k: &Kit, font_size: f32) -> rune::TextStyle {
+    let line_height = (font_size * 1.55).round();
+    rune::TextStyle { size: font_size, line_height, ..k.ty.mono }
+}
+
+fn editor_pane(tab: &Tab, k: &Kit, height: f32, font_size: f32) -> El {
     let lang = match tab.kind {
         DocKind::Markdown => Some("markdown".to_string()),
         DocKind::Mermaid => None,
         _ => language_for(&tab.rel).map(str::to_string),
     };
-    let build_editor = |lang: Option<String>| {
-        CodeEditor::new(&tab.edit)
-            .key("editor")
-            .label(format!("Editor: {}", tab.rel))
-            .language_opt(lang)
-            .tab_width(4)
-            .use_tabs(false)
-            .indent(Default::default())
-            .auto_indent(true)
-            .auto_close_pairs(true)
-            .handle_enter(true)
-            .line_home_end(true)
-            .reveal_caret_on_focus(true)
-            .highlight_active_line(true)
-            .highlight_matching_brackets(true)
-            .on_edit(|s: &mut App| -> &mut rune::TextEdit { &mut s.tabs[s.active].edit })
-            .build(k)
-    };
-    let editor = build_editor(lang);
+    // A concrete height lets CodeEditor own its vertical scroll viewport (with scroll bars); the
+    // height follows the window, so resizing the window keeps the editor scrollable.
+    let editor = CodeEditor::new(&tab.edit)
+        .key("editor")
+        .label(format!("Editor: {}", tab.rel))
+        .language_opt(lang)
+        .style(editor_style(k, font_size))
+        .height(height)
+        .scroll_bar(true)
+        .tab_width(4)
+        .use_tabs(false)
+        .indent(Default::default())
+        .auto_indent(true)
+        .auto_close_pairs(true)
+        .handle_enter(true)
+        .line_home_end(true)
+        .reveal_caret_on_focus(true)
+        .highlight_active_line(true)
+        .highlight_matching_brackets(true)
+        .on_edit(|s: &mut App| -> &mut rune::TextEdit { &mut s.tabs[s.active].edit })
+        .build(k);
     col()
         .key("editor-pane")
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
-        .h_full()
         .fill(k.c.bg_base)
-        .child(editor.h_full())
+        .child(editor)
 }
 
-fn markdown_preview(tab: &Tab, k: &Kit, split: bool) -> El {
+fn markdown_preview(tab: &Tab, k: &Kit, split: bool, scale: f32) -> El {
+    // `with_text_scale` scales body, headings, code blocks and diagrams together.
+    let md_kit = k.with_text_scale(scale);
     // Keep Mermaid fences inside the column: a narrower diagram budget in the split half lets
     // Rune re-lay wide flowcharts out vertically or scale them down instead of clipping them.
     let width = if split { 400.0 } else { 800.0 };
-    let style = MarkdownStyle::from_kit(k)
+    let style = MarkdownStyle::from_kit(&md_kit)
         .diagram_max_width(width)
         .diagram_min_scale(0.0);
     let md = Markdown::new(tab.edit.text.clone())
         .key("md-preview")
         .style(style)
         .selectable(true)
-        .build(k);
+        .build(&md_kit);
     col()
         .key("md-scroll")
         .grow(1.0)
@@ -485,13 +694,14 @@ fn markdown_preview(tab: &Tab, k: &Kit, split: bool) -> El {
         .fill(k.c.bg_base)
         .scroll(ScrollSpec { stick_bottom: false })
         .child(col().w_full().padding(22.0).child(md))
+        .scroll_bar(k)
 }
 
 fn diagram_pane(s: &App, tab: &Tab, k: &Kit, dark: bool) -> El {
     let _ = dark;
     let src = tab.edit.text.as_str();
     let preset = tab.diagram_style.min(DIAGRAM_PRESETS.len() - 1);
-    let style = diagram_style(k, preset);
+    let style = diagram_style(k, preset, s.font_size);
     let (hover, hover_color) = rune_kit::mermaid::diagram_hover(&MarkdownStyle::from_kit(k));
     let viewer = match rune_kit::mermaid::try_render_drawing(src, &style, hover, hover_color) {
         Ok(drawing) => col()
@@ -570,17 +780,19 @@ fn diagram_pane(s: &App, tab: &Tab, k: &Kit, dark: bool) -> El {
                 .min_h(0.0)
                 .items_center()
                 .scroll(ScrollSpec { stick_bottom: false })
-                .child(viewer),
+                .child(viewer)
+                .scroll_bar(k),
         );
     let _ = s;
     pane
 }
 
 fn changes_header(s: &App, k: &Kit) -> El {
-    let adds: usize = s.changed.iter().map(|c| c.added).sum();
-    let dels: usize = s.changed.iter().map(|c| c.deleted).sum();
+    let adds: usize = s.diff.files().iter().map(|f| f.additions()).sum();
+    let dels: usize = s.diff.files().iter().map(|f| f.deletions()).sum();
+    let count = s.diff.files().len();
     let split = s.diff_mode == DiffMode::Split;
-    let summary = match s.changed.len() {
+    let summary = match count {
         0 => "clean".to_string(),
         1 => format!("1 file  +{adds} −{dels}"),
         n => format!("{n} files  +{adds} −{dels}"),
@@ -594,7 +806,7 @@ fn changes_header(s: &App, k: &Kit) -> El {
         .items_center()
         .fill(k.c.bg_base)
         .child(text("Working tree").font(k.ty.ui_medium).color(k.c.text_base))
-        .child(text(summary).font(k.ty.small).color(k.c.text_muted))
+        .child(text(format!("vs HEAD · {summary}")).font(k.ty.small).color(k.c.text_muted))
         .child(row().grow(1.0))
         .child(
             Button::new("Refresh")
@@ -615,7 +827,7 @@ fn changes_header(s: &App, k: &Kit) -> El {
 }
 
 fn changes_body(s: &App, k: &Kit) -> El {
-    if s.changed.is_empty() {
+    if s.diff.files().is_empty() {
         return col()
             .key("changes-empty")
             .w_full()
@@ -641,43 +853,88 @@ fn changes_body(s: &App, k: &Kit) -> El {
         .child(diff)
 }
 
+fn status_pill(
+    key: &str,
+    label: String,
+    color: Color,
+    k: &Kit,
+    on_press: impl Fn(&mut App, &mut Tx) + 'static,
+) -> El {
+    row()
+        .key(key)
+        .h(18.0)
+        .px(6.0)
+        .radius(4.0)
+        .center()
+        .hover_fill(k.c.layer_03)
+        .on_press(on_press)
+        .child(text(label).font(k.ty.small).color(color).max_lines(1))
+}
+
 fn status_bar(s: &App, k: &Kit) -> El {
-    let mut left = row().gap(10.0).items_center().min_w(0.0).grow(1.0);
+    let mut left = row().gap(6.0).items_center().min_w(0.0).grow(1.0);
+    if s.is_git {
+        let branch_label = if s.branch.is_empty() { "detached".to_string() } else { format!("⎇ {}", s.branch) };
+        left = left.child(status_pill(
+            "status-branch",
+            branch_label,
+            k.c.text_muted,
+            k,
+            |s: &mut App, tx: &mut Tx| s.open_branches_palette(tx),
+        ));
+        let n = s.change_count();
+        let (label, color) = if n == 0 {
+            ("✓ clean".to_string(), k.c.text_faint)
+        } else {
+            (format!("{} change{}", n, if n == 1 { "" } else { "s" }), k.c.warning.fg)
+        };
+        left = left.child(status_pill("status-changes", label, color, k, |s: &mut App, _tx| {
+            s.show_changes_view();
+        }));
+    }
     if let Some((msg, _)) = &s.status {
         left = left.child(text(msg.clone()).font(k.ty.small).color(k.c.text_base).max_lines(1));
-    } else if s.show_changes {
-        left = left.child(
-            text(format!("git · {} change(s) against HEAD", s.changed.len()))
-                .font(k.ty.small)
-                .color(k.c.text_muted),
-        );
-    } else if let Some(tab) = s.tabs.get(s.active) {
-        let lines = tab.edit.text.lines().count().max(1);
-        let lang = match tab.kind {
-            DocKind::Markdown => "Markdown",
-            DocKind::Mermaid => "Mermaid",
-            DocKind::Code => language_for(&tab.rel).unwrap_or("Code"),
-            DocKind::Text => "Plain text",
-        };
-        left = left
-            .child(text(lang).font(k.ty.small).color(k.c.text_muted))
-            .child(text(format!("{lines} lines")).font(k.ty.small).color(k.c.text_faint))
-            .child(text("UTF-8").font(k.ty.small).color(k.c.text_faint))
-            .child(text(tab.rel.clone()).font(k.ty.small).color(k.c.text_faint).max_lines(1));
+    } else if !s.show_changes {
+        if let Some(tab) = s.tabs.get(s.active) {
+            left = left.child(text(tab.rel.clone()).font(k.ty.small).color(k.c.text_faint).max_lines(1));
+        }
+    }
+
+    let mut right = row().gap(8.0).items_center();
+    if !s.show_changes {
+        if let Some(tab) = s.tabs.get(s.active) {
+            let lines = tab.edit.text.lines().count().max(1);
+            let lang = match tab.kind {
+                DocKind::Markdown => "Markdown",
+                DocKind::Mermaid => "Mermaid",
+                DocKind::Code => language_for(&tab.rel).unwrap_or("Code"),
+                DocKind::Text => "Plain text",
+            };
+            right = right
+                .child(text(lang).font(k.ty.small).color(k.c.text_muted))
+                .child(text(format!("{lines} lines")).font(k.ty.small).color(k.c.text_faint))
+                .child(text("UTF-8").font(k.ty.small).color(k.c.text_faint));
+        }
+    }
+    let font_label = if (s.font_size.fract()).abs() < 0.01 {
+        format!("{} pt", s.font_size.round() as i32)
     } else {
-        left = left.child(text("Ready").font(k.ty.small).color(k.c.text_faint));
-    }
-    let mut right = row().gap(10.0).items_center();
-    if !s.branch.is_empty() {
-        right = right.child(text(format!("⎇ {}", s.branch)).font(k.ty.small).color(k.c.text_faint));
-    }
-    right = right.child(text("tinta").font(k.ty.small).color(k.c.text_faint));
+        format!("{:.1} pt", s.font_size)
+    };
+    right = right
+        .child(status_pill("font-dec", "A−".to_string(), k.c.text_muted, k, |s: &mut App, _tx| {
+            s.adjust_font(-1.0)
+        }))
+        .child(text(font_label).font(k.ty.small).color(k.c.text_faint))
+        .child(status_pill("font-inc", "A+".to_string(), k.c.text_muted, k, |s: &mut App, _tx| {
+            s.adjust_font(1.0)
+        }));
     row()
         .key("status")
         .w_full()
         .h(24.0)
-        .px(12.0)
-        .gap(12.0)
+        .px(10.0)
+        .gap(8.0)
         .items_center()
         .fill(k.c.layer_01)
         .child(left)
@@ -690,6 +947,7 @@ fn palette_overlay(s: &App, k: &Kit) -> El {
     let placeholder = match p.kind {
         PaletteKind::Files => "Jump to file…",
         PaletteKind::Commands => "Run a command…",
+        PaletteKind::Branches => "Checkout branch…",
     };
     let input = TextInput::new(&p.query)
         .placeholder(placeholder)
@@ -714,7 +972,11 @@ fn palette_overlay(s: &App, k: &Kit) -> El {
                 .h(36.0)
                 .px(10.0)
                 .items_center()
-                .child(text("No matches").font(k.ty.ui).color(k.c.text_muted)),
+                .child(
+                    text(if p.kind == PaletteKind::Branches { "No branches" } else { "No matches" })
+                        .font(k.ty.ui)
+                        .color(k.c.text_muted),
+                ),
         );
     }
     for (i, item) in rows.iter().enumerate().take(12) {
@@ -728,6 +990,10 @@ fn palette_overlay(s: &App, k: &Kit) -> El {
                 };
                 (label.to_string(), shortcut.to_string())
             }
+            PaletteRow::Branch { name, current } => (
+                if *current { format!("● {name}") } else { name.clone() },
+                if *current { "current".to_string() } else { String::new() },
+            ),
         };
         let click_item = item.clone();
         list = list.child(
@@ -794,6 +1060,7 @@ pub fn row_title(r: &PaletteRow) -> String {
     match r {
         PaletteRow::File { rel } => rel.clone(),
         PaletteRow::Command { label, .. } => label.to_string(),
+        PaletteRow::Branch { name, .. } => name.clone(),
     }
 }
 

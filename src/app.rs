@@ -51,17 +51,30 @@ impl Tab {
 #[derive(Clone, Debug)]
 pub struct ChangedEntry {
     pub rel: String,
-    /// `M` modified, `A` added/untracked, `D` deleted, `R` renamed, `?` other.
+    /// `M` modified, `A` added, `D` deleted, `R` renamed, `C` copied, `U` untracked.
     pub status: char,
     pub added: usize,
     pub deleted: usize,
     pub binary: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct BranchInfo {
+    pub name: String,
+    pub current: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SidebarTab {
+    Files,
+    Changes,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaletteKind {
     Files,
     Commands,
+    Branches,
 }
 
 pub struct Palette {
@@ -74,6 +87,7 @@ pub struct Palette {
 pub enum PaletteRow {
     File { rel: String },
     Command { id: &'static str, label: &'static str, shortcut: &'static str },
+    Branch { name: String, current: bool },
 }
 
 pub struct CommandSpec {
@@ -81,6 +95,11 @@ pub struct CommandSpec {
     pub label: &'static str,
     pub shortcut: &'static str,
 }
+
+pub const FONT_MIN: f32 = 10.0;
+pub const FONT_MAX: f32 = 24.0;
+pub const FONT_DEFAULT: f32 = 13.0;
+const FONT_BASE: f32 = 13.0;
 
 pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "open-file", label: "Open file…", shortcut: "⌘P" },
@@ -91,6 +110,13 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "view-source", label: "View: Source", shortcut: "" },
     CommandSpec { id: "view-split", label: "View: Split", shortcut: "" },
     CommandSpec { id: "view-preview", label: "View: Preview / diagram", shortcut: "" },
+    CommandSpec { id: "git-checkout", label: "Git: Checkout branch…", shortcut: "" },
+    CommandSpec { id: "git-stage-all", label: "Git: Stage all changes", shortcut: "" },
+    CommandSpec { id: "git-unstage-all", label: "Git: Unstage all changes", shortcut: "" },
+    CommandSpec { id: "git-commit", label: "Git: Commit staged changes", shortcut: "" },
+    CommandSpec { id: "font-inc", label: "Font size: Increase", shortcut: "⌘+" },
+    CommandSpec { id: "font-dec", label: "Font size: Decrease", shortcut: "⌘−" },
+    CommandSpec { id: "font-reset", label: "Font size: Reset", shortcut: "⌘0" },
     CommandSpec { id: "reload", label: "Reload workspace and open files", shortcut: "⌘R" },
     CommandSpec { id: "reload-file", label: "Reload current file from disk", shortcut: "" },
 ];
@@ -99,21 +125,27 @@ pub struct App {
     pub root: PathBuf,
     pub project_name: String,
     pub branch: String,
+    pub branches: Vec<BranchInfo>,
     pub files: Vec<String>,
     pub tree: FileModel,
     pub filter: TextEdit,
     pub sidebar_open: bool,
+    pub sidebar_tab: SidebarTab,
     pub tabs: Vec<Tab>,
     pub active: usize,
     pub show_changes: bool,
     pub diff: DiffState,
     pub diff_mode: DiffMode,
-    pub changed: Vec<ChangedEntry>,
+    pub staged: Vec<ChangedEntry>,
+    pub unstaged: Vec<ChangedEntry>,
+    pub commit_msg: TextEdit,
+    pub font_size: f32,
     pub palette: Option<Palette>,
     pub dark_override: Option<bool>,
     pub status: Option<(String, Instant)>,
     pub demo: bool,
     pub git_sig: String,
+    pub is_git: bool,
     poll_acc: f64,
 }
 
@@ -127,21 +159,27 @@ impl App {
                 .unwrap_or_else(|| root.display().to_string()),
             root,
             branch: String::new(),
+            branches: Vec::new(),
             files,
             tree,
             filter: TextEdit::new(""),
             sidebar_open: true,
+            sidebar_tab: SidebarTab::Files,
             tabs: Vec::new(),
             active: 0,
             show_changes: false,
             diff: DiffState::new(Vec::new()),
             diff_mode: DiffMode::Unified,
-            changed: Vec::new(),
+            staged: Vec::new(),
+            unstaged: Vec::new(),
+            commit_msg: TextEdit::new(""),
+            font_size: FONT_DEFAULT,
             palette: None,
             dark_override: None,
             status: None,
             demo: false,
             git_sig: String::new(),
+            is_git: false,
             poll_acc: 0.0,
         }
     }
@@ -152,9 +190,9 @@ impl App {
         let files = list_files(&root);
         let tree = build_tree(&files);
         let mut app = App::skeleton(root.clone(), files, tree);
-        app.branch = git(&root, &["rev-parse", "--abbrev-ref", "HEAD"])
-            .map(|s| s.trim().trim_end_matches('\n').to_string())
-            .unwrap_or_default();
+        app.is_git = git(&root, &["rev-parse", "--git-dir"]).is_some();
+        app.read_branch();
+        app.load_branches();
         app.rebuild_changes();
         if let Some(rel) = open_rel {
             app.open_file(&rel);
@@ -173,6 +211,21 @@ impl App {
         app
     }
 
+    fn read_branch(&mut self) {
+        self.is_git = git(&self.root, &["rev-parse", "--git-dir"]).is_some();
+        self.branch = if self.is_git {
+            git(&self.root, &["rev-parse", "--abbrev-ref", "HEAD"])
+                .map(|s| s.trim().trim_end_matches('\n').to_string())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+    }
+
+    pub fn change_count(&self) -> usize {
+        self.staged.len() + self.unstaged.len()
+    }
+
     // ---- workspace tree ----
 
     pub fn apply_tree_filter(&mut self) {
@@ -188,15 +241,11 @@ impl App {
         self.files = list_files(&self.root);
         self.tree = build_tree(&self.files);
         self.apply_tree_filter();
-        self.branch = git(&self.root, &["rev-parse", "--abbrev-ref", "HEAD"])
-            .map(|s| s.trim().trim_end_matches('\n').to_string())
-            .unwrap_or_default();
+        self.read_branch();
     }
 
-    /// Re-scans the tree, git changes, and reloads clean tabs whose files changed on disk.
-    pub fn refresh_all(&mut self) {
-        self.refresh_files();
-        self.rebuild_changes();
+    /// Re-reads clean tabs whose files changed on disk, returning how many were reloaded.
+    pub fn reload_clean_tabs(&mut self) -> usize {
         let mut reloaded = 0usize;
         for tab in &mut self.tabs {
             let abs = self.root.join(&tab.rel);
@@ -212,6 +261,14 @@ impl App {
                 }
             }
         }
+        reloaded
+    }
+
+    /// Re-scans the tree, git changes, and reloads clean tabs whose files changed on disk.
+    pub fn refresh_all(&mut self) {
+        self.refresh_files();
+        self.rebuild_changes();
+        let reloaded = self.reload_clean_tabs();
         let msg = if reloaded > 0 {
             format!("Refreshed workspace · reloaded {reloaded} file(s)")
         } else {
@@ -330,6 +387,8 @@ impl App {
     pub fn toggle_changes(&mut self) {
         self.show_changes = !self.show_changes;
         if self.show_changes {
+            self.sidebar_open = true;
+            self.sidebar_tab = SidebarTab::Changes;
             self.palette = None;
             if !self.demo {
                 self.refresh_changes_if_stale();
@@ -339,10 +398,53 @@ impl App {
 
     pub fn show_changes_view(&mut self) {
         self.show_changes = true;
+        self.sidebar_open = true;
+        self.sidebar_tab = SidebarTab::Changes;
         self.palette = None;
         if !self.demo {
             self.rebuild_changes();
         }
+    }
+
+    /// Opens the working-tree diff (from a Source Control row click).
+    pub fn open_change(&mut self, _rel: &str) {
+        self.show_changes = true;
+        self.palette = None;
+    }
+
+    pub fn set_sidebar_tab(&mut self, tab: SidebarTab) {
+        self.sidebar_tab = tab;
+        if tab == SidebarTab::Changes && self.is_git {
+            self.git_sig_update();
+        }
+    }
+
+    // ---- font size ----
+
+    pub fn set_font_size(&mut self, size: f32) {
+        if !size.is_finite() {
+            return;
+        }
+        self.font_size = size.clamp(FONT_MIN, FONT_MAX);
+        let shown = if (self.font_size.fract()).abs() < 0.01 {
+            format!("{}", self.font_size.round() as i32)
+        } else {
+            format!("{:.1}", self.font_size)
+        };
+        self.set_status(format!("Font size {shown} pt"));
+    }
+
+    pub fn adjust_font(&mut self, delta: f32) {
+        self.set_font_size(self.font_size + delta);
+    }
+
+    pub fn reset_font(&mut self) {
+        self.set_font_size(FONT_DEFAULT);
+    }
+
+    /// Scale factor against the 13 pt design base (used for Markdown and diagrams).
+    pub fn font_scale(&self) -> f32 {
+        self.font_size / FONT_BASE
     }
 
     /// Writes the active Mermaid tab to a standalone `.svg` next to its source using the
@@ -384,15 +486,27 @@ impl App {
         }
     }
 
-    // ---- git working-tree changes ----
+    // ---- git: working tree, staging, commits and branches ----
 
     fn git_sig_update(&mut self) -> bool {
+        if !self.is_git {
+            self.is_git = git(&self.root, &["rev-parse", "--git-dir"]).is_some();
+            if !self.is_git {
+                return false;
+            }
+            self.load_branches();
+        }
         let sig = status_sig(&self.root);
-        if sig == self.git_sig {
+        let branch_now = git(&self.root, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .map(|s| s.trim().trim_end_matches('\n').to_string())
+            .unwrap_or_default();
+        if sig == self.git_sig && branch_now == self.branch {
             return false;
         }
         self.git_sig = sig;
+        self.branch = branch_now;
         self.rebuild_changes_inner();
+        self.load_branches();
         true
     }
 
@@ -401,15 +515,164 @@ impl App {
     }
 
     pub fn rebuild_changes(&mut self) {
+        self.is_git = git(&self.root, &["rev-parse", "--git-dir"]).is_some();
         self.git_sig = status_sig(&self.root);
+        self.read_branch();
         self.rebuild_changes_inner();
     }
 
     fn rebuild_changes_inner(&mut self) {
-        let (entries, files) = working_tree_changes(&self.root);
-        self.changed = entries;
-        self.diff = DiffState::new(files);
+        let set = working_tree_changes(&self.root);
+        self.staged = set.staged;
+        self.unstaged = set.unstaged;
+        self.diff = DiffState::new(set.diffs);
         self.diff.set_mode(self.diff_mode);
+    }
+
+    fn after_git_change(&mut self, msg: String, _ok: bool) {
+        self.git_sig = status_sig(&self.root);
+        self.read_branch();
+        self.load_branches();
+        self.rebuild_changes_inner();
+        self.set_status(msg);
+    }
+
+    pub fn stage_file(&mut self, rel: &str) {
+        match git_run(&self.root, &["add", "--", rel]) {
+            Ok(_) => self.after_git_change(format!("Staged {rel}"), true),
+            Err(e) => self.set_status(format!("Could not stage {rel}: {e}")),
+        }
+    }
+
+    pub fn unstage_file(&mut self, rel: &str) {
+        let attempts: [&[&str]; 3] = [
+            &["restore", "--staged", "--", rel],
+            &["reset", "-q", "HEAD", "--", rel],
+            &["rm", "--cached", "-q", "--", rel],
+        ];
+        let mut last_err = String::new();
+        for args in attempts {
+            match git_run(&self.root, args) {
+                Ok(_) => {
+                    self.after_git_change(format!("Unstaged {rel}"), true);
+                    return;
+                }
+                Err(e) => last_err = e,
+            }
+        }
+        self.set_status(format!("Could not unstage {rel}: {last_err}"));
+    }
+
+    pub fn stage_all(&mut self) {
+        match git_run(&self.root, &["add", "-A"]) {
+            Ok(_) => self.after_git_change("Staged all changes".to_string(), true),
+            Err(e) => self.set_status(format!("Stage all failed: {e}")),
+        }
+    }
+
+    pub fn unstage_all(&mut self) {
+        let attempts: [&[&str]; 3] = [
+            &["restore", "--staged", "."],
+            &["reset", "-q"],
+            &["rm", "-r", "--cached", "-q", "--", "."],
+        ];
+        let mut last_err = String::new();
+        for args in attempts {
+            match git_run(&self.root, args) {
+                Ok(_) => {
+                    self.after_git_change("Unstaged all changes".to_string(), true);
+                    return;
+                }
+                Err(e) => last_err = e,
+            }
+        }
+        self.set_status(format!("Unstage all failed: {last_err}"));
+    }
+
+    pub fn commit_staged(&mut self) -> bool {
+        let msg = self.commit_msg.text.trim().to_string();
+        if msg.is_empty() {
+            self.set_status("Write a commit message first");
+            return false;
+        }
+        if self.staged.is_empty() {
+            self.set_status("Stage changes before committing");
+            return false;
+        }
+        match git_run(&self.root, &["commit", "-m", &msg]) {
+            Ok(_) => {
+                self.commit_msg = TextEdit::new("");
+                let shown: String = msg.chars().take(60).collect();
+                self.after_git_change(format!("Committed: {shown}"), true);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("Commit failed: {e}"));
+                false
+            }
+        }
+    }
+
+    pub fn load_branches(&mut self) {
+        if !self.is_git {
+            self.branches.clear();
+            return;
+        }
+        let out = git(
+            &self.root,
+            &["branch", "--sort=-committerdate", "--format=%(HEAD)\t%(refname:short)"],
+        )
+        .unwrap_or_default();
+        self.branches = out
+            .lines()
+            .filter_map(|line| {
+                let (head, name) = line.split_once('\t')?;
+                let name = name.trim();
+                if name.is_empty() {
+                    return None;
+                }
+                Some(BranchInfo { name: name.to_string(), current: head.trim() == "*" })
+            })
+            .collect();
+    }
+
+    pub fn open_branches_palette(&mut self, tx: &mut Tx) {
+        if !self.is_git {
+            self.set_status("This folder is not a git repository");
+            return;
+        }
+        self.load_branches();
+        self.open_palette(PaletteKind::Branches, tx);
+    }
+
+    pub fn checkout_branch(&mut self, name: &str) -> bool {
+        if name.is_empty() {
+            return false;
+        }
+        if name == self.branch {
+            self.load_branches();
+            self.set_status(format!("Already on branch {name}"));
+            return true;
+        }
+        match git_run(&self.root, &["checkout", name]) {
+            Ok(_) => {
+                self.load_branches();
+                self.refresh_files();
+                self.rebuild_changes();
+                let reloaded = self.reload_clean_tabs();
+                let msg = if reloaded > 0 {
+                    format!("Switched to branch {name} · reloaded {reloaded} file(s)")
+                } else {
+                    format!("Switched to branch {name}")
+                };
+                self.set_status(msg);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("Checkout failed: {e}"));
+                false
+            }
+        }
     }
 
     pub fn set_diff_mode(&mut self, mode: DiffMode) {
@@ -423,12 +686,7 @@ impl App {
         let mut query = TextEdit::new("");
         query.focused = true;
         self.palette = Some(Palette { kind, query, sel: 0 });
-        self.show_changes_keep();
         tx.focus_when_shown("palette-input", true);
-    }
-
-    fn show_changes_keep(&mut self) {
-        // Opening a palette over the diff keeps the diff underneath; nothing to change.
     }
 
     pub fn close_palette(&mut self, tx: &mut Tx) {
@@ -547,6 +805,27 @@ fn git_bytes(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
     Some(out.stdout)
 }
 
+/// Runs a git command and returns stdout, or a human-readable first line of stderr.
+fn git_run(root: &Path, args: &[&str]) -> Result<String, String> {
+    match Command::new("git").arg("-C").arg(root).args(args).output() {
+        Ok(out) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let line = err
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("git command failed");
+            let line = line
+                .strip_prefix("fatal: ")
+                .or_else(|| line.strip_prefix("error: "))
+                .unwrap_or(line);
+            Err(line.to_string())
+        }
+        Err(e) => Err(format!("could not run git: {e}")),
+    }
+}
+
 /// Lists workspace files, preferring `git ls-files` (so `.gitignore` is honoured) and falling
 /// back to a small directory walk outside a git repository.
 pub fn list_files(root: &Path) -> Vec<String> {
@@ -615,7 +894,15 @@ fn status_sig(root: &Path) -> String {
     git(root, &["status", "--porcelain=v1", "-z", "--untracked-files=all"]).unwrap_or_default()
 }
 
-fn parse_status(out: &str) -> Vec<(char, String)> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusEntry {
+    pub x: char,
+    pub y: char,
+    pub rel: String,
+    pub orig: Option<String>,
+}
+
+fn parse_status(out: &str) -> Vec<StatusEntry> {
     let mut entries = Vec::new();
     let mut it = out.split('\0');
     while let Some(entry) = it.next() {
@@ -626,70 +913,150 @@ fn parse_status(out: &str) -> Vec<(char, String)> {
         let x = b[0] as char;
         let y = b[1] as char;
         let rel = entry[3..].to_string();
+        let mut orig = None;
         if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
-            // With -z the original path follows as its own NUL-terminated field.
-            let _ = it.next();
+            // With -z the source path follows as its own NUL-terminated field.
+            orig = it.next().filter(|s| !s.is_empty()).map(str::to_string);
         }
-        let status = if x == '?' {
-            'A'
-        } else if x == 'A' {
-            'A'
-        } else if x == 'D' || y == 'D' {
-            'D'
-        } else if x == 'R' || y == 'R' {
-            'R'
-        } else if x == 'M' || y == 'M' || x == 'T' || y == 'T' {
-            'M'
-        } else {
-            '?'
-        };
         if !rel.is_empty() {
-            entries.push((status, rel));
+            entries.push(StatusEntry { x, y, rel, orig });
         }
     }
     entries
 }
 
-/// Returns the working-tree change list and the matching read-only diffs against `HEAD`.
-pub fn working_tree_changes(root: &Path) -> (Vec<ChangedEntry>, Vec<FileDiff>) {
-    let Some(status_out) = git(root, &["status", "--porcelain=v1", "-z", "--untracked-files=all"]) else {
-        return (Vec::new(), Vec::new());
-    };
-    let mut entries = Vec::new();
-    let mut files = Vec::new();
-    for (status, rel) in parse_status(&status_out) {
-        let abs = root.join(&rel);
-        let new_bytes = std::fs::read(&abs).ok();
-        let new_text = new_bytes.as_ref().and_then(|b| String::from_utf8(b.clone()).ok());
-        let binary = new_bytes.is_some() && new_text.is_none();
-        let old_bytes = git_bytes(root, &["show", &format!("HEAD:{rel}")]);
-        let old_text = old_bytes.as_ref().and_then(|b| String::from_utf8(b.clone()).ok());
-        let mut added = 0;
-        let mut deleted = 0;
-        if !binary {
-            if let Some(new_text) = &new_text {
-                // Untracked and added files have no HEAD copy.
-                let old = match status {
-                    'A' => None,
-                    _ => old_text.as_deref(),
-                };
-                let old_path = old.map(|_| rel.clone());
-                let diff = FileDiff::between(old_path, Some(rel.clone()), old.unwrap_or(""), new_text);
-                added = diff.additions();
-                deleted = diff.deletions();
-                files.push(diff);
-            } else if status == 'D' {
-                if let Some(old_text) = &old_text {
-                    let diff = FileDiff::between(Some(rel.clone()), None, old_text, "");
-                    added = diff.additions();
-                    deleted = diff.deletions();
-                    files.push(diff);
-                }
-            }
+#[derive(Clone, Debug)]
+enum FileText {
+    Missing,
+    Binary,
+    Text(String),
+}
+
+impl FileText {
+    fn from_bytes(bytes: Option<Vec<u8>>) -> FileText {
+        match bytes {
+            None => FileText::Missing,
+            Some(b) => match String::from_utf8(b) {
+                Ok(t) => FileText::Text(t),
+                Err(_) => FileText::Binary,
+            },
         }
-        entries.push(ChangedEntry { rel, status, added, deleted, binary });
     }
-    (entries, files)
+    fn text(&self) -> Option<&str> {
+        match self {
+            FileText::Text(t) => Some(t.as_str()),
+            _ => None,
+        }
+    }
+    fn exists(&self) -> bool {
+        !matches!(self, FileText::Missing)
+    }
+    fn binary(&self) -> bool {
+        matches!(self, FileText::Binary)
+    }
+}
+
+fn read_worktree(root: &Path, rel: &str) -> FileText {
+    FileText::from_bytes(std::fs::read(root.join(rel)).ok())
+}
+
+/// Builds one change entry (and optionally its diff) for a file whose old/new versions are known.
+fn build_entry(rel: &str, status: char, old: &FileText, new: &FileText) -> (ChangedEntry, Option<FileDiff>) {
+    let binary = old.binary() || new.binary();
+    if binary {
+        return (
+            ChangedEntry { rel: rel.to_string(), status, added: 0, deleted: 0, binary: true },
+            None,
+        );
+    }
+    if !old.exists() && !new.exists() {
+        return (
+            ChangedEntry { rel: rel.to_string(), status, added: 0, deleted: 0, binary: false },
+            None,
+        );
+    }
+    let old_path = old.exists().then(|| rel.to_string());
+    let new_path = new.exists().then(|| rel.to_string());
+    let old_text = old.text().unwrap_or("");
+    let new_text = new.text().unwrap_or("");
+    let diff = FileDiff::between(old_path, new_path, old_text, new_text);
+    let entry = ChangedEntry {
+        rel: rel.to_string(),
+        status,
+        added: diff.additions(),
+        deleted: diff.deletions(),
+        binary: false,
+    };
+    (entry, Some(diff))
+}
+
+/// The working tree split into staged (`HEAD` → index) and unstaged (index → worktree) entries,
+/// plus one combined diff per changed path against `HEAD` for the diff pane.
+#[derive(Default)]
+pub struct ChangeSet {
+    pub staged: Vec<ChangedEntry>,
+    pub unstaged: Vec<ChangedEntry>,
+    pub diffs: Vec<FileDiff>,
+}
+
+pub fn working_tree_changes(root: &Path) -> ChangeSet {
+    let mut set = ChangeSet::default();
+    let Some(status_out) = git(root, &["status", "--porcelain=v1", "-z", "--untracked-files=all"]) else {
+        return set;
+    };
+    let entries = parse_status(&status_out);
+
+    // One lookup per path, shared between the staged view, the unstaged view and the HEAD diff.
+    let mut cache: std::collections::BTreeMap<String, (FileText, FileText, FileText)> =
+        std::collections::BTreeMap::new();
+    for e in &entries {
+        cache.entry(e.rel.clone()).or_insert_with(|| {
+            let head = FileText::from_bytes(git_bytes(root, &["show", &format!("HEAD:{}", e.rel)]));
+            let index = FileText::from_bytes(git_bytes(root, &["show", &format!(":{}", e.rel)]));
+            let work = read_worktree(root, &e.rel);
+            (head, index, work)
+        });
+    }
+
+    // Combined working tree vs HEAD diff (BTreeMap keeps the file order stable).
+    for (rel, (head, _, work)) in &cache {
+        if !head.exists() && !work.exists() {
+            continue;
+        }
+        let (_, diff) = build_entry(rel, 'M', head, work);
+        if let Some(d) = diff {
+            set.diffs.push(d);
+        }
+    }
+
+    for e in &entries {
+        let Some((head, index, work)) = cache.get(&e.rel) else { continue };
+        // Staged side: X column, HEAD -> index.
+        if e.x != ' ' && e.x != '?' && e.x != '!' {
+            let status = match e.x {
+                'A' => 'A',
+                'D' => 'D',
+                'R' => 'R',
+                'C' => 'C',
+                _ => 'M',
+            };
+            let (entry, _) = build_entry(&e.rel, status, head, index);
+            set.staged.push(entry);
+        }
+        // Unstaged side: Y column (or untracked), index -> worktree.
+        if e.x == '?' && e.y == '?' {
+            let (entry, _) = build_entry(&e.rel, 'U', &FileText::Missing, work);
+            set.unstaged.push(entry);
+        } else if e.y != ' ' && e.y != '!' {
+            let status = match e.y {
+                'D' => 'D',
+                _ => 'M',
+            };
+            let (entry, _) = build_entry(&e.rel, status, index, work);
+            set.unstaged.push(entry);
+        }
+    }
+    set
 }
 
 // ---- fuzzy matching ----
@@ -778,6 +1145,19 @@ pub fn palette_rows(s: &App) -> Vec<PaletteRow> {
                 .map(|c| PaletteRow::Command { id: c.id, label: c.label, shortcut: c.shortcut })
                 .collect()
         }
+        PaletteKind::Branches => {
+            let qt = q.trim().to_lowercase();
+            s.branches
+                .iter()
+                .filter(|b| {
+                    qt.is_empty()
+                        || qt
+                            .split_whitespace()
+                            .all(|tok| b.name.to_lowercase().contains(tok))
+                })
+                .map(|b| PaletteRow::Branch { name: b.name.clone(), current: b.current })
+                .collect()
+        }
     }
 }
 
@@ -828,6 +1208,12 @@ pub fn run_palette_row(s: &mut App, row: PaletteRow, tx: &mut Tx) {
             s.open_file(&rel);
             tx.focus_when_shown("editor", false);
         }
+        PaletteRow::Branch { name, .. } => {
+            s.checkout_branch(&name);
+            if s.tabs.get(s.active).is_some() {
+                tx.focus_when_shown("editor", false);
+            }
+        }
         PaletteRow::Command { id, .. } => match id {
             "open-file" => s.open_palette(PaletteKind::Files, tx),
             "save" => {
@@ -845,6 +1231,15 @@ pub fn run_palette_row(s: &mut App, row: PaletteRow, tx: &mut Tx) {
             "view-source" => set_active_view(s, ViewMode::Source),
             "view-split" => set_active_view(s, ViewMode::Split),
             "view-preview" => set_active_view(s, ViewMode::Preview),
+            "git-checkout" => s.open_branches_palette(tx),
+            "git-stage-all" => s.stage_all(),
+            "git-unstage-all" => s.unstage_all(),
+            "git-commit" => {
+                s.commit_staged();
+            }
+            "font-inc" => s.adjust_font(1.0),
+            "font-dec" => s.adjust_font(-1.0),
+            "font-reset" => s.reset_font(),
             "reload" => s.refresh_all(),
             "reload-file" => s.reload_active(),
             _ => {}
@@ -902,6 +1297,28 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.is_command('r') {
         s.refresh_all();
         return true;
+    }
+    // Font size: ⌘+ / ⌘= grows, ⌘− shrinks, ⌘0 resets.
+    if ev.mods.cmd && !ev.mods.alt {
+        match &ev.key {
+            Key::Command('=') | Key::Command('+') => {
+                s.adjust_font(1.0);
+                return true;
+            }
+            Key::Command('-') | Key::Command('_') => {
+                s.adjust_font(-1.0);
+                return true;
+            }
+            Key::Command('0') if !ev.mods.shift => {
+                s.reset_font();
+                return true;
+            }
+            Key::Enter => {
+                s.commit_staged();
+                return true;
+            }
+            _ => {}
+        }
     }
     if let Key::Command(c) = &ev.key {
         if let Some(d) = c.to_digit(10) {
@@ -1014,16 +1431,30 @@ mod tests {
     fn status_z_parsing_handles_renames_and_untracked() {
         let s = " M src/app.rs\0?? docs/new.md\0R  src/new.rs\0src/old.rs\0A  added.txt\0 D gone.txt\0";
         let got = parse_status(s);
-        assert_eq!(
-            got,
-            vec![
-                ('M', "src/app.rs".to_string()),
-                ('A', "docs/new.md".to_string()),
-                ('R', "src/new.rs".to_string()),
-                ('A', "added.txt".to_string()),
-                ('D', "gone.txt".to_string()),
-            ]
-        );
+        let name = |e: &StatusEntry| e.rel.clone();
+        assert_eq!(got.iter().map(name).collect::<Vec<_>>(), vec!["src/app.rs", "docs/new.md", "src/new.rs", "added.txt", "gone.txt"]);
+        assert_eq!((got[0].x, got[0].y), (' ', 'M'));
+        assert_eq!((got[1].x, got[1].y), ('?', '?'));
+        assert_eq!(got[2].orig.as_deref(), Some("src/old.rs"));
+        assert_eq!(got[2].rel, "src/new.rs");
+        assert_eq!((got[3].x, got[3].y), ('A', ' '));
+        assert_eq!((got[4].x, got[4].y), (' ', 'D'));
+    }
+
+    #[test]
+    fn font_size_adjusts_clamps_and_resets() {
+        let mut app = App::skeleton(PathBuf::from("/tmp"), Vec::new(), build_tree(&[]));
+        assert_eq!(app.font_size, FONT_DEFAULT);
+        app.adjust_font(2.0);
+        assert_eq!(app.font_size, 15.0);
+        app.adjust_font(100.0);
+        assert_eq!(app.font_size, FONT_MAX);
+        app.adjust_font(-100.0);
+        assert_eq!(app.font_size, FONT_MIN);
+        app.reset_font();
+        assert_eq!(app.font_size, FONT_DEFAULT);
+        app.set_font_size(f32::NAN);
+        assert_eq!(app.font_size, FONT_DEFAULT);
     }
 
     fn temp_repo(tag: &str) -> PathBuf {
@@ -1058,27 +1489,155 @@ mod tests {
         std::fs::remove_file(dir.join("gone.txt")).unwrap();
         std::fs::write(dir.join("new.md"), "# New\n\nbody\n").unwrap();
 
-        let (entries, files) = working_tree_changes(&dir);
-        let find = |rel: &str| entries.iter().find(|e| e.rel == rel).unwrap_or_else(|| panic!("missing {rel}"));
-        assert_eq!(find("keep.rs").status, 'M');
-        assert_eq!(find("keep.rs").added, 1);
-        assert_eq!(find("keep.rs").deleted, 1);
-        assert_eq!(find("gone.txt").status, 'D');
-        assert_eq!(find("new.md").status, 'A');
-        assert_eq!(find("new.md").added, 3);
-        assert_eq!(files.len(), 3);
+        let set = working_tree_changes(&dir);
+        let find = |entries: &[ChangedEntry], rel: &str| {
+            entries.iter().find(|e| e.rel == rel).unwrap_or_else(|| panic!("missing {rel}")).clone()
+        };
+        // Before staging, everything sits in the unstaged column: index -> worktree.
+        assert!(set.staged.is_empty());
+        assert_eq!(find(&set.unstaged, "keep.rs").status, 'M');
+        assert_eq!(find(&set.unstaged, "keep.rs").added, 1);
+        assert_eq!(find(&set.unstaged, "keep.rs").deleted, 1);
+        assert_eq!(find(&set.unstaged, "gone.txt").status, 'D');
+        assert_eq!(find(&set.unstaged, "new.md").status, 'U');
+        assert_eq!(find(&set.unstaged, "new.md").added, 3);
+        assert_eq!(set.diffs.len(), 3);
 
         let files_list = list_files(&dir);
         assert!(files_list.contains(&"keep.rs".to_string()));
         assert!(files_list.contains(&"new.md".to_string()));
         assert!(!files_list.contains(&"gone.txt".to_string()));
 
-        // Saving a file updates the diff view: clean tree after commit.
+        // After staging, the same changes move up into the staged column (HEAD -> index).
         run(&["add", "-A"]);
+        let set = working_tree_changes(&dir);
+        assert!(set.unstaged.is_empty());
+        assert_eq!(find(&set.staged, "keep.rs").status, 'M');
+        assert_eq!(find(&set.staged, "keep.rs").added, 1);
+        assert_eq!(find(&set.staged, "keep.rs").deleted, 1);
+        assert_eq!(find(&set.staged, "gone.txt").status, 'D');
+        assert_eq!(find(&set.staged, "new.md").status, 'A');
+        assert_eq!(find(&set.staged, "new.md").added, 3);
+        assert_eq!(set.diffs.len(), 3);
+
+        // Committing clears both columns and the diff.
         run(&["commit", "-q", "-m", "second"]);
-        let (entries, files) = working_tree_changes(&dir);
-        assert!(entries.is_empty());
-        assert!(files.is_empty());
+        let set = working_tree_changes(&dir);
+        assert!(set.staged.is_empty());
+        assert!(set.unstaged.is_empty());
+        assert!(set.diffs.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage_unstage_and_commit_flow_keeps_status_in_sync() {
+        let dir = temp_repo("ops");
+        let run = |args: &[&str]| -> String {
+            let out = Command::new("git").arg("-C").arg(&dir).args(args).output().expect("git runs");
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "t@example.com"]);
+        run(&["config", "user.name", "T"]);
+        std::fs::write(dir.join("README.md"), "# One\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "init"]);
+
+        std::fs::write(dir.join("README.md"), "# One\n\nedited\n").unwrap();
+        std::fs::write(dir.join("new.txt"), "fresh\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("README.md".to_string()));
+        assert!(app.is_git);
+        assert_eq!(app.branch, "main");
+        assert_eq!(app.staged.len(), 0);
+        assert_eq!(app.unstaged.len(), 2);
+
+        app.stage_file("README.md");
+        assert_eq!(app.staged.len(), 1);
+        assert_eq!(app.staged[0].rel, "README.md");
+        assert_eq!(app.unstaged.len(), 1);
+        assert_eq!(app.unstaged[0].rel, "new.txt");
+
+        app.stage_all();
+        assert_eq!(app.staged.len(), 2);
+        assert_eq!(app.unstaged.len(), 0);
+
+        app.unstage_file("README.md");
+        assert_eq!(app.staged.len(), 1);
+        assert_eq!(app.unstaged.len(), 1);
+        assert_eq!(app.unstaged[0].rel, "README.md");
+        assert_eq!(app.unstaged[0].status, 'M');
+
+        app.unstage_all();
+        assert_eq!(app.staged.len(), 0);
+        assert_eq!(app.unstaged.len(), 2);
+
+        // Committing needs both staged files and a message.
+        app.commit_msg = TextEdit::new("no staged files");
+        assert!(!app.commit_staged());
+        app.stage_all();
+        app.commit_msg = TextEdit::new("   ");
+        assert!(!app.commit_staged());
+        app.commit_msg = TextEdit::new("feat: stage and commit");
+        assert!(app.commit_staged(), "commit succeeds");
+        assert_eq!(app.staged.len(), 0);
+        assert_eq!(app.unstaged.len(), 0);
+        assert_eq!(app.commit_msg.text, "");
+        assert_eq!(run(&["log", "-1", "--pretty=%s"]).trim(), "feat: stage and commit");
+        assert_eq!(app.change_count(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn branch_list_and_checkout_switches_branch() {
+        let dir = temp_repo("branch");
+        let run = |args: &[&str]| -> String {
+            let out = Command::new("git").arg("-C").arg(&dir).args(args).output().expect("git runs");
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "t@example.com"]);
+        run(&["config", "user.name", "T"]);
+        std::fs::write(dir.join("a.txt"), "main\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "main"]);
+        run(&["checkout", "-q", "-b", "feature"]);
+        std::fs::write(dir.join("b.txt"), "feature\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "feature"]);
+        run(&["checkout", "-q", "main"]);
+
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        assert_eq!(app.branch, "main");
+        let names: Vec<_> = app.branches.iter().map(|b| (b.name.clone(), b.current)).collect();
+        assert!(names.contains(&("main".to_string(), true)));
+        assert!(names.contains(&("feature".to_string(), false)));
+
+        assert!(app.checkout_branch("feature"));
+        assert_eq!(app.branch, "feature");
+        assert!(app.branches.iter().any(|b| b.name == "feature" && b.current));
+        assert!(dir.join("b.txt").exists(), "checked-out branch's files are on disk");
+        assert!(dir.join("a.txt").exists(), "inherited file stays across branches");
+
+        assert!(app.checkout_branch("main"));
+        assert_eq!(app.branch, "main");
+        assert!(dir.join("a.txt").exists());
+        assert!(!dir.join("b.txt").exists());
+
+        assert!(!app.checkout_branch("does-not-exist"));
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("Checkout failed")));
+
+        // The branches palette lists branches and runs checkout through the shared row runner.
+        let mut tx = Tx::default();
+        app.open_branches_palette(&mut tx);
+        let rows = palette_rows(&app);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|r| matches!(r, PaletteRow::Branch { name, .. } if name == "feature")));
+        run_palette_row(&mut app, PaletteRow::Branch { name: "feature".to_string(), current: false }, &mut tx);
+        assert_eq!(app.branch, "feature");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1100,7 +1659,7 @@ mod tests {
         let mut app = App::load(dir.clone(), Some("README.md".to_string()));
         assert_eq!(app.tabs.len(), 1);
         assert_eq!(app.tabs[0].saved, "# One\n");
-        assert!(app.changed.is_empty());
+        assert_eq!(app.change_count(), 0);
 
         std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::write(dir.join("README.md"), "# Two\n\nEdited outside the editor.\n").unwrap();
@@ -1110,8 +1669,9 @@ mod tests {
         assert!(changed);
         assert_eq!(app.tabs[0].saved, "# Two\n\nEdited outside the editor.\n");
         assert!(!app.tabs[0].dirty(), "a clean tab reloads from disk");
-        assert!(app.changed.iter().any(|c| c.rel == "README.md"));
-        assert!(app.changed.iter().any(|c| c.rel == "new.txt"));
+        assert!(app.staged.is_empty());
+        assert!(app.unstaged.iter().any(|c| c.rel == "README.md" && c.status == 'M'));
+        assert!(app.unstaged.iter().any(|c| c.rel == "new.txt" && c.status == 'U'));
 
         // A dirty tab is never overwritten by the poll.
         app.tabs[0].edit.replace_text("local unsaved edit".to_string());

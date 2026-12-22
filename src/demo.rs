@@ -139,6 +139,44 @@ fn main() {
 }
 "#;
 
+const DEMO_PY: &str = r#""""Small demo module shown with Python syntax highlighting."""
+from dataclasses import dataclass
+from typing import Iterable
+
+
+@dataclass
+class Task:
+    title: str
+    done: bool = False
+
+
+def pending(tasks: Iterable[Task]) -> list[Task]:
+    # Keep unfinished work, ordered by title.
+    return sorted((t for t in tasks if not t.done), key=lambda t: t.title.lower())
+
+
+if __name__ == "__main__":
+    items = [Task("Write docs"), Task("Ship editor", True)]
+    for n, task in enumerate(pending(items), start=1):
+        print(f"{n}. {task.title!r}")
+"#;
+
+const DEMO_TS: &str = r#"import { readFile } from "node:fs/promises";
+
+type Change = { path: string; staged: boolean };
+
+export async function changed(paths: string[]): Promise<Change[]> {
+  const ignore = await readFile(".gitignore", "utf8").catch(() => "");
+  return paths.map((path, index) => ({
+    path,
+    staged: index % 2 === 0 && !ignore.includes(path),
+  }));
+}
+
+const count = (xs: Change[]) => xs.reduce((n, c) => n + (c.staged ? 1 : 0), 0);
+console.log(`${count(await changed(["src/app.ts", "README.md"]))} staged`);
+"#;
+
 const NEW_NOTE: &str = "# Changelog\n\n- Added the diagram studio with five colour presets.\n- Working-tree diffs now refresh when files change on disk.\n";
 
 pub fn demo_app() -> App {
@@ -152,6 +190,8 @@ pub fn demo_app() -> App {
         "src/app.rs",
         "src/ui.rs",
         "src/theme.rs",
+        "scripts/demo.py",
+        "web/app.ts",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -202,6 +242,24 @@ pub fn demo_app() -> App {
         diagram_style: 0,
         mtime: None,
     });
+    app.tabs.push(Tab {
+        rel: "scripts/demo.py".to_string(),
+        edit: TextEdit::new(DEMO_PY),
+        saved: DEMO_PY.to_string(),
+        kind: DocKind::Code,
+        view: ViewMode::Source,
+        diagram_style: 0,
+        mtime: None,
+    });
+    app.tabs.push(Tab {
+        rel: "web/app.ts".to_string(),
+        edit: TextEdit::new(DEMO_TS),
+        saved: DEMO_TS.to_string(),
+        kind: DocKind::Code,
+        view: ViewMode::Source,
+        diagram_style: 0,
+        mtime: None,
+    });
     app.active = 0;
 
     let main_diff = FileDiff::between(
@@ -211,22 +269,25 @@ pub fn demo_app() -> App {
         MAIN_RS,
     );
     let note_diff = FileDiff::between(None, Some("docs/changelog.md".to_string()), "", NEW_NOTE);
-    app.changed = vec![
-        ChangedEntry {
-            rel: "src/main.rs".to_string(),
-            status: 'M',
-            added: main_diff.additions(),
-            deleted: main_diff.deletions(),
-            binary: false,
-        },
-        ChangedEntry {
-            rel: "docs/changelog.md".to_string(),
-            status: 'A',
-            added: note_diff.additions(),
-            deleted: note_diff.deletions(),
-            binary: false,
-        },
+    app.staged = vec![ChangedEntry {
+        rel: "src/main.rs".to_string(),
+        status: 'M',
+        added: main_diff.additions(),
+        deleted: main_diff.deletions(),
+        binary: false,
+    }];
+    app.unstaged = vec![ChangedEntry {
+        rel: "docs/changelog.md".to_string(),
+        status: 'U',
+        added: note_diff.additions(),
+        deleted: note_diff.deletions(),
+        binary: false,
+    }];
+    app.branches = vec![
+        crate::app::BranchInfo { name: "main".to_string(), current: true },
+        crate::app::BranchInfo { name: "feat/diagram-studio".to_string(), current: false },
     ];
+    app.is_git = true;
     app.diff = DiffState::new(vec![main_diff, note_diff]);
     app
 }
