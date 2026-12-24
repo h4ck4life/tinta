@@ -216,6 +216,10 @@ pub fn demo_app() -> App {
         mtime: None,
         disk_conflict: false,
         layout: rune_kit::CodeLayoutHandle::new(),
+        scroll_line: None,
+        pending_scroll: None,
+        preview_scroll_y: None,
+        pending_preview_restore: false,
     });
     app.tabs.push(Tab {
         rel: "docs/architecture.mmd".to_string(),
@@ -227,6 +231,10 @@ pub fn demo_app() -> App {
         mtime: None,
         disk_conflict: false,
         layout: rune_kit::CodeLayoutHandle::new(),
+        scroll_line: None,
+        pending_scroll: None,
+        preview_scroll_y: None,
+        pending_preview_restore: false,
     });
     app.tabs.push(Tab {
         rel: "docs/guide.md".to_string(),
@@ -238,6 +246,10 @@ pub fn demo_app() -> App {
         mtime: None,
         disk_conflict: false,
         layout: rune_kit::CodeLayoutHandle::new(),
+        scroll_line: None,
+        pending_scroll: None,
+        preview_scroll_y: None,
+        pending_preview_restore: false,
     });
     let mut main_edit = TextEdit::new(MAIN_RS);
     main_edit.set_caret(MAIN_RS.len());
@@ -251,6 +263,10 @@ pub fn demo_app() -> App {
         mtime: None,
         disk_conflict: false,
         layout: rune_kit::CodeLayoutHandle::new(),
+        scroll_line: None,
+        pending_scroll: None,
+        preview_scroll_y: None,
+        pending_preview_restore: false,
     });
     app.tabs.push(Tab {
         rel: "scripts/demo.py".to_string(),
@@ -262,6 +278,10 @@ pub fn demo_app() -> App {
         mtime: None,
         disk_conflict: false,
         layout: rune_kit::CodeLayoutHandle::new(),
+        scroll_line: None,
+        pending_scroll: None,
+        preview_scroll_y: None,
+        pending_preview_restore: false,
     });
     app.tabs.push(Tab {
         rel: "web/app.ts".to_string(),
@@ -273,6 +293,10 @@ pub fn demo_app() -> App {
         mtime: None,
         disk_conflict: false,
         layout: rune_kit::CodeLayoutHandle::new(),
+        scroll_line: None,
+        pending_scroll: None,
+        preview_scroll_y: None,
+        pending_preview_restore: false,
     });
     app.active = 0;
 

@@ -2894,8 +2894,8 @@ fn markdown_preview(s: &App, g: GroupId, tab: &Tab, k: &Kit, split: bool, scale:
         .style(style)
         .selectable(true)
         .scroll_wide(true)
-        .on_task(move |s: &mut App, _block, marker_offset, checked| {
-            s.toggle_markdown_task_in(g, marker_offset, checked);
+        .on_task_tx(move |s: &mut App, _block, marker_offset, checked, tx| {
+            s.toggle_markdown_task_in(g, marker_offset, checked, tx);
         });
     if split {
         // Every rendered top-level block gets a key naming its first source line, enabling

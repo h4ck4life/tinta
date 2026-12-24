@@ -237,7 +237,7 @@ fn spawn_editor_window(
     let handle = rune::open_window(rune::WindowSpec::from_app(key, app));
     if let Some(err) = handle.failure() {
         if let Some(path) = &persist_path {
-            settings::unregister_window(path, &record.id);
+            settings::remove_window_record(path, &record.id);
         }
         Err(err)
     } else {
@@ -272,7 +272,10 @@ fn restore_editor_window(
     let root = PathBuf::from(&record.root);
     let session_exists = persist_path
         .as_ref()
-        .map(|path| settings::session_path(path, &record.id, &record.root).is_file())
+        .map(|path| {
+            let file = settings::session_path(path, &record.id, &record.root);
+            file.is_file() && settings::Settings::load(&file).has_session_data()
+        })
         .unwrap_or(false);
     let target_rel = if session_exists {
         None
@@ -558,6 +561,10 @@ fn scene_snippets(s: &mut App) {
         mtime: None,
         disk_conflict: false,
         layout: rune_kit::CodeLayoutHandle::new(),
+        scroll_line: None,
+        pending_scroll: None,
+        preview_scroll_y: None,
+        pending_preview_restore: false,
     });
     s.active = s.tabs.len() - 1;
     s.show_changes = false;
@@ -588,6 +595,10 @@ fn scene_signature(s: &mut App) {
         mtime: None,
         disk_conflict: false,
         layout: rune_kit::CodeLayoutHandle::new(),
+        scroll_line: None,
+        pending_scroll: None,
+        preview_scroll_y: None,
+        pending_preview_restore: false,
     });
     s.active = s.tabs.len() - 1;
     s.show_changes = false;
@@ -784,6 +795,10 @@ fn scene_conflict(s: &mut App) {
             mtime: None,
             disk_conflict: false,
             layout: rune_kit::CodeLayoutHandle::new(),
+        scroll_line: None,
+        pending_scroll: None,
+        preview_scroll_y: None,
+        pending_preview_restore: false,
         });
         s.active = s.tabs.len() - 1;
         s.show_changes = false;
@@ -827,6 +842,10 @@ fn scene_rebase_conflict(s: &mut App) {
             mtime: None,
             disk_conflict: false,
             layout: rune_kit::CodeLayoutHandle::new(),
+        scroll_line: None,
+        pending_scroll: None,
+        preview_scroll_y: None,
+        pending_preview_restore: false,
         });
         s.active = s.tabs.len() - 1;
         s.show_changes = false;
@@ -850,6 +869,10 @@ fn scene_rebase_todo(s: &mut App) {
         mtime: None,
         disk_conflict: false,
         layout: rune_kit::CodeLayoutHandle::new(),
+        scroll_line: None,
+        pending_scroll: None,
+        preview_scroll_y: None,
+        pending_preview_restore: false,
     });
     s.active = s.tabs.len() - 1;
     s.show_changes = false;
@@ -5019,12 +5042,13 @@ mod tests {
         std::fs::write(dir.join("todo.md"), "- [ ] first\n- [x] second\n").unwrap();
         let mut app = App::load(dir.clone(), Some("todo.md".to_string()));
         let offset = app.tabs[0].edit.text.find('[').unwrap();
-        assert!(app.toggle_markdown_task(offset, true));
+        let mut tx = Tx::default();
+        assert!(app.toggle_markdown_task_with_tx(offset, true, &mut tx));
         assert_eq!(app.tabs[0].edit.text, "- [x] first\n- [x] second\n");
         assert!(app.tabs[0].dirty());
         app.tabs[0].edit.undo();
         assert_eq!(app.tabs[0].edit.text, "- [ ] first\n- [x] second\n");
-        assert!(!app.toggle_markdown_task(usize::MAX, true));
+        assert!(!app.toggle_markdown_task_with_tx(usize::MAX, true, &mut tx));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6335,6 +6359,143 @@ while True:
             std::fs::canonicalize(&valid).unwrap().to_string_lossy()
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+
+    fn pump_runtime(rt: &mut rune::Runtime<App>, frames: usize) {
+        for _ in 0..frames {
+            rt.update(|s, tx| {
+                app::poll(s, 1.0 / 60.0, tx);
+            });
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    #[test]
+    fn tab_switches_restore_editor_scroll_and_preview_only_scroll() {
+        let dir = std::env::temp_dir().join(format!("tinta-tab-scroll-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let text: String = (0..220).map(|i| format!("line {i:03}\n")).collect();
+        let md: String = (0..80)
+            .map(|i| format!("## Section {i}\n\nParagraph body {i} with enough words to wrap and form a scrollable preview.\n\n"))
+            .collect();
+        std::fs::write(dir.join("a.txt"), &text).unwrap();
+        std::fs::write(dir.join("b.txt"), &text).unwrap();
+        std::fs::write(dir.join("a.md"), &md).unwrap();
+        std::fs::write(dir.join("b.md"), &md).unwrap();
+
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.open_file("b.txt");
+        app.activate_tab(0);
+        app.dark_override = Some(true);
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        pump_runtime(&mut rt, 4);
+        let (ex, ey) = rt.find("editor").expect("editor");
+        rt.wheel(ex, ey, -420.0);
+        pump_runtime(&mut rt, 8);
+        let line_a = rt.state.tabs[0].layout.read_anchor().map(|a| a.line).unwrap_or(0);
+        assert!(line_a > 10, "a scrolled: {line_a}");
+
+        rt.update(|s, _| s.activate_tab(1));
+        pump_runtime(&mut rt, 6);
+        let line_b = rt.state.tabs[1].layout.read_anchor().map(|a| a.line).unwrap_or(0);
+        assert!(line_b < 5, "switching to b does not inherit a's scroll: {line_b}");
+        rt.wheel(ex, ey, -300.0);
+        pump_runtime(&mut rt, 8);
+        let line_b2 = rt.state.tabs[1].layout.read_anchor().map(|a| a.line).unwrap_or(0);
+        assert!(line_b2 > 5, "b scrolled: {line_b2}");
+        rt.update(|s, _| s.activate_tab(0));
+        pump_runtime(&mut rt, 8);
+        let line_a2 = rt.state.tabs[0].layout.read_anchor().map(|a| a.line).unwrap_or(0);
+        assert!(line_a2.abs_diff(line_a) <= 4, "a restored: {line_a} -> {line_a2}");
+
+        // Preview-only tabs keep independent preview offsets too.
+        rt.update(|s, _| {
+            s.open_file("a.md");
+            s.tabs[s.active].view = app::ViewMode::Preview;
+            s.open_file("b.md");
+            s.tabs[s.active].view = app::ViewMode::Preview;
+            s.activate_tab(s.tabs.iter().position(|t| t.rel == "a.md").unwrap());
+        });
+        pump_runtime(&mut rt, 6);
+        let (mx, my) = rt.find("md-scroll").expect("markdown preview");
+        rt.wheel(mx, my, -600.0);
+        pump_runtime(&mut rt, 8);
+        let y_a = rt.scroll_offset_f64("md-scroll").map(|(_, y)| y).unwrap_or(0.0);
+        assert!(y_a > 30.0, "preview a scrolled: {y_a}");
+        rt.update(|s, _| {
+            let i = s.tabs.iter().position(|t| t.rel == "b.md").unwrap();
+            s.activate_tab(i);
+        });
+        pump_runtime(&mut rt, 8);
+        let y_b = rt.scroll_offset_f64("md-scroll").map(|(_, y)| y).unwrap_or(-1.0);
+        assert!(y_b < 5.0, "preview b starts near top: {y_b}");
+        rt.update(|s, _| {
+            let i = s.tabs.iter().position(|t| t.rel == "a.md").unwrap();
+            s.activate_tab(i);
+        });
+        pump_runtime(&mut rt, 10);
+        let y_a2 = rt.scroll_offset_f64("md-scroll").map(|(_, y)| y).unwrap_or(0.0);
+        assert!((y_a2 - y_a).abs() < 12.0, "preview a offset restored: {y_a} -> {y_a2}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restored_session_restores_scroll_for_inactive_tabs_on_switch() {
+        let dir = std::env::temp_dir().join(format!("tinta-session-scroll-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let text: String = (0..220).map(|i| format!("line {i:03}\n")).collect();
+        std::fs::write(dir.join("a.txt"), &text).unwrap();
+        std::fs::write(dir.join("b.txt"), &text).unwrap();
+        let canon = std::fs::canonicalize(&dir).unwrap().to_string_lossy().into_owned();
+        let state = dir.join("config/state.conf");
+        let session = settings::session_path(&state, "main", &canon);
+        let session_settings = settings::Settings {
+            root: Some(canon),
+            open_files: vec!["a.txt".into(), "b.txt".into()],
+            active_file: Some("b.txt".into()),
+            session_saved: Some(true),
+            tab_layouts: vec![
+                settings::TabLayout {
+                    rel: "a.txt".into(),
+                    view: "source".into(),
+                    diagram_style: 0,
+                    caret: Some(0),
+                    scroll_line: Some(70),
+                    collapsed_folds: Vec::new(),
+                },
+                settings::TabLayout {
+                    rel: "b.txt".into(),
+                    view: "source".into(),
+                    diagram_style: 0,
+                    caret: Some(0),
+                    scroll_line: Some(40),
+                    collapsed_folds: Vec::new(),
+                },
+            ],
+            ..settings::Settings::default()
+        };
+        session_settings.save(&session).unwrap();
+        let mut app = App::load(dir.clone(), None);
+        app.enable_persistence(state.clone(), settings::Settings::default(), true);
+        app.dark_override = Some(true);
+        assert_eq!(app.tabs[app.active].rel, "b.txt");
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        pump_runtime(&mut rt, 8);
+        let b_line = rt.state.tabs.iter().find(|t| t.rel == "b.txt").unwrap().layout.read_anchor().map(|a| a.line).unwrap_or(0);
+        assert!((b_line as i64 - 40).abs() <= 5, "active restored tab at saved line: {b_line}");
+        rt.update(|s, _| {
+            let i = s.tabs.iter().position(|t| t.rel == "a.txt").unwrap();
+            s.activate_tab(i);
+        });
+        pump_runtime(&mut rt, 8);
+        let a_line = rt.state.tabs.iter().find(|t| t.rel == "a.txt").unwrap().layout.read_anchor().map(|a| a.line).unwrap_or(0);
+        assert!((a_line as i64 - 70).abs() <= 5, "inactive restored tab at saved line after switch: {a_line}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }

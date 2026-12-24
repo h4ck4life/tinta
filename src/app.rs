@@ -52,6 +52,31 @@ fn read_text_bounded(path: &Path) -> Result<String, TextReadError> {
     String::from_utf8(bytes).map_err(|_| TextReadError::NotUtf8)
 }
 
+/// Rejects workspace-relative paths that traverse or end at an existing symlink, so file and
+/// folder creation never follows a workspace link outside the root.
+fn ensure_no_symlink_path(root: &Path, rel: &str) -> Result<(), String> {
+    let parts: Vec<&str> = rel.split('/').collect();
+    let mut cur = root.to_path_buf();
+    for (i, part) in parts.iter().enumerate() {
+        cur.push(part);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "{rel} uses a symbolic link; choose a path inside the workspace"
+                    ));
+                }
+                if i + 1 < parts.len() && !meta.is_dir() {
+                    return Err(format!("Cannot create {rel}: {part} is not a directory"));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(format!("Could not check {rel}: {e}")),
+        }
+    }
+    Ok(())
+}
+
 fn text_read_message(rel: &str, err: &TextReadError) -> String {
     match err {
         TextReadError::TooLarge(mb) => {
@@ -264,6 +289,7 @@ pub struct EditorGroup {
 struct ScrollSyncState {
     preview_scroll_max: f32,
     preview_scroll_y: f32,
+    preview_max_known: bool,
     preview_blocks: Vec<(usize, f32, f32)>,
     preview_line_keys: Vec<(usize, String)>,
     preview_line_blocks: Vec<(usize, Vec<(f32, f32)>)>,
@@ -287,6 +313,14 @@ pub struct Tab {
     pub disk_conflict: bool,
     /// Layout snapshot handle shared with the CodeEditor, used to scroll the editor to a find hit.
     pub layout: CodeLayoutHandle,
+    /// Top source line last observed/restored for this tab (per-tab scroll position).
+    pub scroll_line: Option<usize>,
+    /// Line waiting to be applied once this tab becomes active and has a layout snapshot.
+    pub pending_scroll: Option<usize>,
+    /// Preview scroll offset last observed for this tab (used in preview-only mode).
+    pub preview_scroll_y: Option<f32>,
+    /// Whether a preview-only tab still needs its saved preview offset restored.
+    pub pending_preview_restore: bool,
 }
 
 impl Tab {
@@ -1319,8 +1353,8 @@ pub struct App {
     auto_save_paused: bool,
     /// Fold ranges per workspace-relative file, preserving collapsed state across edits.
     pub folds: std::collections::BTreeMap<String, Vec<FoldRange>>,
-    /// Session-restored scroll anchors waiting for the first layout snapshot per group.
-    pending_restore_scroll: [Option<(String, usize)>; 2],
+    /// Active tab rel last seen per group, used to detect tab switches for scroll restore.
+    active_scroll_rel: [Option<String>; 2],
     /// Independent Markdown scroll-sync state per editor group.
     sync: [ScrollSyncState; 2],
     /// Async math renderer for Markdown (`$…$`, ```math```).
@@ -1547,7 +1581,7 @@ impl App {
             auto_save_due: None,
             auto_save_paused: false,
             folds: std::collections::BTreeMap::new(),
-            pending_restore_scroll: [None, None],
+            active_scroll_rel: [None, None],
             sync: [ScrollSyncState::default(), ScrollSyncState::default()],
             math: rune_kit::math::Client::default(),
             image_store: Rc::new(ImageStore::new(noop_waker)),
@@ -1925,18 +1959,23 @@ impl App {
         }
         let root = self.root.to_string_lossy().into_owned();
         let session_path = crate::settings::session_path(&path, &self.window_id, &root);
+        let mut restored_session = false;
         if session_path.is_file() {
             let session = Settings::load(&session_path);
-            self.apply_settings(&session, restore_tabs);
-            if let Some(placement) = session
-                .window_placement
-                .as_deref()
-                .and_then(placement_from_string)
-            {
-                self.window_placement = Some(placement);
+            if session.has_session_data() {
+                self.apply_settings(&session, restore_tabs);
+                if let Some(placement) = session
+                    .window_placement
+                    .as_deref()
+                    .and_then(placement_from_string)
+                {
+                    self.window_placement = Some(placement);
+                }
+                restored_session = true;
             }
-        } else if restore_tabs && self.window_id == "main" {
-            // Migrate legacy single-workspace state stored directly in state.conf.
+        }
+        if !restored_session && restore_tabs && self.window_id == "main" {
+            // Migrate legacy single-workspace state (or recover from a corrupt session file).
             self.apply_settings(&saved, true);
         }
         self.synced_prefs = self.snapshot_prefs();
@@ -1960,7 +1999,11 @@ impl App {
                 .to_string(),
                 diagram_style: tab.diagram_style,
                 caret: Some(tab.edit.focus.min(tab.edit.text.len())),
-                scroll_line: tab.layout.read_anchor().map(|a| a.line),
+                scroll_line: if tab.pending_scroll.is_some() {
+                    tab.scroll_line.or(tab.pending_scroll)
+                } else {
+                    tab.layout.read_anchor().map(|a| a.line).or(tab.scroll_line)
+                },
                 collapsed_folds: self
                     .folds
                     .get(&tab.rel)
@@ -2121,6 +2164,10 @@ impl App {
                     mtime,
                     disk_conflict: false,
                     layout: CodeLayoutHandle::new(),
+                    scroll_line: layout.and_then(|l| l.scroll_line),
+                    pending_scroll: None,
+                    preview_scroll_y: None,
+                    pending_preview_restore: false,
                 })
             };
             let restored: Vec<Tab> = saved.open_files.iter().filter_map(load_tab).collect();
@@ -2195,46 +2242,83 @@ impl App {
                     }
                 }
             }
-            let mut pending: Vec<(usize, String, usize)> = Vec::new();
-            for g in [GroupId::Left, GroupId::Right] {
-                if let Some(tab) = self.active_tab_in(g) {
-                    if let Some(layout) = saved.tab_layouts.iter().find(|l| l.rel == tab.rel) {
-                        if let Some(line) = layout.scroll_line {
-                            pending.push((g.index(), layout.rel.clone(), line));
-                        }
-                    }
-                }
+        }
+    }
+
+    /// Detects active-tab changes and resets per-group scroll sync so the new tab's stored
+    /// scroll line is restored instead of inheriting the previous tab's viewport.
+    fn poll_active_tab_scroll(&mut self) {
+        for g in [GroupId::Left, GroupId::Right] {
+            let current = self.active_tab_in(g).map(|t| t.rel.clone());
+            if current == self.active_scroll_rel[g.index()] {
+                continue;
             }
-            for (idx, rel, line) in pending {
-                self.pending_restore_scroll[idx] = Some((rel, line));
+            let was_known = self.active_scroll_rel[g.index()].is_some();
+            self.active_scroll_rel[g.index()] = current;
+            self.reset_scroll_sync_in(g);
+            if let Some(tab) = self.active_tab_in_mut(g) {
+                // On first poll keep an already-scrolled initial tab as-is unless it carries a
+                // restored line; later switches use the stored line (or reset fresh tabs to 0).
+                if let Some(line) = tab.scroll_line {
+                    tab.pending_scroll = Some(line);
+                } else if was_known {
+                    tab.pending_scroll = Some(0);
+                }
+                tab.pending_preview_restore = tab.view == ViewMode::Preview
+                    && (was_known || tab.preview_scroll_y.is_some());
             }
         }
     }
 
-    /// Applies session-restored scroll anchors once the editor layout snapshot exists.
+    /// Applies each active tab's pending editor/preview scroll once its layout snapshot exists.
     fn poll_restore_scroll(&mut self, tx: &mut Tx) -> bool {
         let mut changed = false;
         for g in [GroupId::Left, GroupId::Right] {
-            let Some((rel, line)) = self.pending_restore_scroll[g.index()].clone() else {
-                continue;
-            };
-            let Some(tab) = self.active_tab_in(g) else {
-                self.pending_restore_scroll[g.index()] = None;
-                continue;
-            };
-            if tab.rel != rel {
-                self.pending_restore_scroll[g.index()] = None;
+            let Some(tab) = self.active_tab_in(g) else { continue };
+            if tab.view == ViewMode::Preview {
+                if tab.pending_preview_restore && self.sync[g.index()].preview_max_known {
+                    let max_scroll = self.sync[g.index()].preview_scroll_max.max(0.0);
+                    let y = tab.preview_scroll_y.unwrap_or(0.0).clamp(0.0, max_scroll);
+                    let key = g.md_scroll_key();
+                    tx.scroll_to_instant(key, 0.0, y);
+                    self.sync[g.index()].preview_scroll_y = y;
+                    if let Some(tab) = self.active_tab_in_mut(g) {
+                        tab.pending_preview_restore = false;
+                    }
+                    changed = true;
+                }
                 continue;
             }
+            let Some(line) = tab.pending_scroll else {
+                if let Some(anchor) = tab.layout.read_anchor() {
+                    if tab.scroll_line != Some(anchor.line) {
+                        if let Some(tab) = self.active_tab_in_mut(g) {
+                            tab.scroll_line = Some(anchor.line);
+                        }
+                    }
+                }
+                continue;
+            };
             if tab.layout.snapshot().is_none() {
                 continue;
             }
             let key = g.scroll_key();
             let applied = self
-                .active_tab_in(g)
+                .active_tab_in_mut(g)
                 .is_some_and(|tab| tab.layout.scroll_to_anchor(tx, key, SourceAnchor::at_line(line)).is_some());
             if applied {
-                self.pending_restore_scroll[g.index()] = None;
+                if let Some(tab) = self.active_tab_in_mut(g) {
+                    tab.pending_scroll = None;
+                    tab.scroll_line = Some(line);
+                }
+                changed = true;
+            } else {
+                let line_height = (self.font_size * 1.55).round().max(1.0);
+                tx.scroll_to_instant(key, 0.0, line as f32 * line_height);
+                if let Some(tab) = self.active_tab_in_mut(g) {
+                    tab.pending_scroll = None;
+                    tab.scroll_line = Some(line);
+                }
                 changed = true;
             }
         }
@@ -2482,6 +2566,9 @@ impl App {
             let abs = root.join(&tab.rel);
             let meta = std::fs::metadata(&abs).ok().and_then(|m| m.modified().ok());
             if meta == tab.mtime {
+                if meta.is_none() && !tab.disk_conflict {
+                    tab.disk_conflict = true;
+                }
                 continue;
             }
             if tab.dirty() {
@@ -2514,6 +2601,8 @@ impl App {
         if reloaded > 0 {
             self.recompute_all_folds();
             self.signature_cache = None;
+            self.sync_find_after_edit();
+            self.invalidate_workspace_symbols();
             for rel in &reloaded_rels {
                 self.lsp_sync_rel(rel);
             }
@@ -2525,6 +2614,10 @@ impl App {
     pub fn refresh_all(&mut self) {
         if self.git_busy.is_some() {
             self.set_status("Git operation in progress; refresh when it finishes");
+            return;
+        }
+        if self.tree.editing().is_some() {
+            self.set_status("Finish or cancel the rename before refreshing");
             return;
         }
         self.refresh_files();
@@ -2645,6 +2738,10 @@ impl App {
             mtime,
             disk_conflict: false,
             layout: CodeLayoutHandle::new(),
+            scroll_line: None,
+            pending_scroll: None,
+            preview_scroll_y: None,
+            pending_preview_restore: false,
         });
         self.active = self.tabs.len() - 1;
         self.show_changes = false;
@@ -2903,6 +3000,10 @@ impl App {
             mtime,
             disk_conflict: false,
             layout: CodeLayoutHandle::new(),
+            scroll_line: None,
+            pending_scroll: None,
+            preview_scroll_y: None,
+            pending_preview_restore: false,
         });
         self.active = self.tabs.len() - 1;
         self.show_changes = false;
@@ -4026,17 +4127,16 @@ impl App {
         let line_start = text[..pos].rfind('\n').map(|i| i + 1).unwrap_or(0);
         let col = text[line_start..pos].chars().count();
         let original_len = text.len();
+        let mut caret = byte_at_line_col(&converted, line, col);
+        caret = caret.min(converted.len());
+        while caret > 0 && !converted.is_char_boundary(caret) {
+            caret -= 1;
+        }
         tab.edit.undo_group(|edit| {
             edit.set_selection(0, original_len);
             edit.insert(&converted);
+            edit.set_caret(caret);
         });
-        let mut caret = byte_at_line_col(&tab.edit.text, line, col);
-        let len = tab.edit.text.len();
-        caret = caret.min(len);
-        while caret > 0 && !tab.edit.text.is_char_boundary(caret) {
-            caret -= 1;
-        }
-        tab.edit.set_caret(caret);
         self.after_editor_command(tx);
         self.set_status(if has_crlf {
             "Converted line endings to LF"
@@ -4376,6 +4476,12 @@ impl App {
             let st = &mut self.sync[g.index()];
             st.preview_scroll_y = pos.offset[1];
             st.preview_scroll_max = pos.max[1];
+            st.preview_max_known = true;
+        }
+        if !matches!(pos.source, ScrollSource::None) {
+            if let Some(tab) = self.active_tab_in_mut(g) {
+                tab.preview_scroll_y = Some(pos.offset[1]);
+            }
         }
         match pos.source {
             ScrollSource::None => {
@@ -4426,11 +4532,12 @@ impl App {
         }
         let Some(tab) = self.active_tab_in(g) else { return false };
         let Some(anchor) = tab.layout.read_anchor() else { return false };
-        if let Some(target) = self.sync[g.index()].sync_guard_line.take() {
-            if anchor.line.abs_diff(target) <= 2 {
-                self.sync[g.index()].last_sync_editor_line = Some(anchor.line);
-                return false;
-            }
+        if self.sync[g.index()].sync_guard_line.take().is_some() {
+            // A preview-driven scroll requested this editor update. Accept whatever anchor the
+            // editor clamped to (top/bottom edge, short document) instead of mirroring it back
+            // to the preview, which would snap the preview to the stale position.
+            self.sync[g.index()].last_sync_editor_line = Some(anchor.line);
+            return false;
         }
         if self.sync[g.index()].last_sync_editor_line == Some(anchor.line) {
             return false;
@@ -4466,6 +4573,25 @@ impl App {
         };
         for g in groups {
             if !self.is_markdown_split(g) {
+                // Preview-only tabs have no split sync, but still need the viewport measured
+                // once after a tab switch so their saved preview offset can be restored.
+                if self.active_tab_in(g).is_some_and(|t| {
+                    t.view == ViewMode::Preview && t.pending_preview_restore
+                }) && !self.sync[g.index()].preview_max_known
+                {
+                    let key = g.md_scroll_key();
+                    tx.read_scroll_offset(
+                        key,
+                        move |s: &mut App, pos: Option<ScrollPos>, _tx: &mut Tx| {
+                            if let Some(pos) = pos {
+                                let st = &mut s.sync[g.index()];
+                                st.preview_scroll_max = pos.max[1];
+                                st.preview_scroll_y = pos.offset[1];
+                                st.preview_max_known = true;
+                            }
+                        },
+                    );
+                }
                 continue;
             }
             self.update_preview_blocks(g, tx);
@@ -4479,6 +4605,7 @@ impl App {
                         let st = &mut s.sync[g.index()];
                         st.preview_scroll_max = pos.max[1];
                         st.preview_scroll_y = pos.offset[1];
+                        st.preview_max_known = true;
                         if st.preview_scroll_max > 0.0 {
                             s.mirror_editor_to_preview(g, tx);
                         }
@@ -5359,10 +5486,10 @@ impl App {
                 edit.set_selection(range.start, range.end);
                 edit.insert(new_text);
             }
+            let anchor = byte_at_line_col(&edit.text, anchor_line, anchor_col);
+            let focus = byte_at_line_col(&edit.text, focus_line, focus_col);
+            edit.set_selection(anchor, focus);
         });
-        let anchor = byte_at_line_col(&tab.edit.text, anchor_line, anchor_col);
-        let focus = byte_at_line_col(&tab.edit.text, focus_line, focus_col);
-        tab.edit.set_selection(anchor, focus);
         true
     }
 
@@ -6828,14 +6955,31 @@ impl App {
         self.export_active_diagram_svg(k)
     }
 
-    pub fn toggle_markdown_task_in(&mut self, g: GroupId, marker_offset: usize, checked: bool) -> bool {
+    pub fn toggle_markdown_task_in(
+        &mut self,
+        g: GroupId,
+        marker_offset: usize,
+        checked: bool,
+        tx: &mut Tx,
+    ) -> bool {
         if g != self.active_group {
             self.focus_group(g);
         }
-        self.toggle_markdown_task(marker_offset, checked)
+        self.toggle_markdown_task_with_tx(marker_offset, checked, tx)
     }
 
+    #[allow(dead_code)] // convenience wrapper used by tests/integrations without a Tx
     pub fn toggle_markdown_task(&mut self, marker_offset: usize, checked: bool) -> bool {
+        let mut tx = Tx::default();
+        self.toggle_markdown_task_with_tx(marker_offset, checked, &mut tx)
+    }
+
+    pub fn toggle_markdown_task_with_tx(
+        &mut self,
+        marker_offset: usize,
+        checked: bool,
+        tx: &mut Tx,
+    ) -> bool {
         let Some(tab) = self.tabs.get_mut(self.active) else { return false };
         let text = &tab.edit.text;
         let Some(next) = marker_offset.checked_add(1) else { return false };
@@ -6851,6 +6995,8 @@ impl App {
             edit.set_selection(marker_offset + 1, marker_offset + 2);
             edit.insert(replacement);
         });
+        self.after_editor_command(tx);
+        self.mark_settings_dirty();
         true
     }
 
@@ -6866,7 +7012,9 @@ impl App {
         let line_count = tab.edit.text.split('\n').count().max(1);
         let line0 = line.saturating_sub(1).min(line_count - 1);
         let range = tab.edit.line_range(line0);
-        let line_text = &tab.edit.text[range.clone()];
+        let full_line: &str = &tab.edit.text[range.clone()];
+        // Keep the caret before the CR of a CRLF ending instead of between CR and LF.
+        let line_text = full_line.strip_suffix('\r').unwrap_or(full_line);
         let col_chars = col.saturating_sub(1);
         let offset = line_text
             .char_indices()
@@ -7737,6 +7885,7 @@ impl App {
         let opts = self.search_opts();
         let mut line = hit.line.saturating_sub(1);
         let mut found = false;
+        let mut scrolled = false;
         let active_group = self.active_group;
         if let Some(tab) = self.tabs.get_mut(self.active) {
             let text = &tab.edit.text;
@@ -7752,7 +7901,7 @@ impl App {
                 // If the editor is already laid out, land exactly on the matched line.
                 let anchor = SourceAnchor::at_line(line0.saturating_sub(2));
                 let key = active_group.scroll_key();
-                let _ = tab.layout.scroll_to_anchor(tx, key, anchor);
+                scrolled = tab.layout.scroll_to_anchor(tx, key, anchor).is_some();
                 line = line0;
                 found = true;
             } else {
@@ -7762,15 +7911,17 @@ impl App {
                 tab.edit.set_caret(start);
                 let anchor = SourceAnchor::at_line(line.saturating_sub(2));
                 let key = active_group.scroll_key();
-                let _ = tab.layout.scroll_to_anchor(tx, key, anchor);
+                scrolled = tab.layout.scroll_to_anchor(tx, key, anchor).is_some();
             }
         }
         // A freshly opened tab has no layout snapshot yet: queue an approximate jump (line height
         // matches the editor style in ui.rs) so the first rendered frame is already at the hit.
-        let line_height = (self.font_size * 1.55).round().max(1.0);
-        let y = (line as f32 * line_height).max(0.0);
-        let key = active_group.scroll_key();
-        tx.scroll_to_instant(key, 0.0, y);
+        if !scrolled {
+            let line_height = (self.font_size * 1.55).round().max(1.0);
+            let y = (line as f32 * line_height).max(0.0);
+            let key = active_group.scroll_key();
+            tx.scroll_to_instant(key, 0.0, y);
+        }
         self.focus_editor(tx);
         if found {
             self.set_status(format!("{}:{}", hit.rel, line + 1));
@@ -8071,18 +8222,24 @@ impl App {
         if is_dir && new_rel.starts_with(&format!("{old_rel}/")) {
             return Err(format!("Cannot move {old_rel} inside itself"));
         }
-        let same_file = if new_abs.exists() {
-            match (std::fs::canonicalize(&old_abs), std::fs::canonicalize(&new_abs)) {
-                (Ok(a), Ok(b)) => a == b,
-                _ => false,
+        // Collision detection must look at the directory entry itself: `exists()` follows
+        // symlinks, so a dangling link or a link to the source would otherwise be replaced.
+        let new_meta = std::fs::symlink_metadata(&new_abs).ok();
+        let new_exists = new_meta.is_some();
+        let same_file = match &new_meta {
+            Some(meta) if !meta.file_type().is_symlink() => {
+                match (std::fs::canonicalize(&old_abs), std::fs::canonicalize(&new_abs)) {
+                    (Ok(a), Ok(b)) => a == b,
+                    _ => false,
+                }
             }
-        } else {
-            false
+            _ => false,
         };
-        if new_abs.exists() && !same_file {
+        if new_exists && !same_file {
             return Err(format!("{new_rel} already exists"));
         }
         let was_expanded = is_dir && self.tree.is_expanded(old_rel);
+        ensure_no_symlink_path(&self.root, &new_rel)?;
         if let Some(parent) = new_abs.parent() {
             if let Err(e) = std::fs::create_dir_all(parent) {
                 return Err(format!("Could not create folder for {new_rel}: {e}"));
@@ -8490,8 +8647,12 @@ impl App {
                     }
                 };
                 let abs = self.root.join(&rel);
-                if abs.exists() {
+                if std::fs::symlink_metadata(&abs).is_ok() {
                     self.prompt_error(format!("{rel} already exists"));
+                    return;
+                }
+                if let Err(e) = ensure_no_symlink_path(&self.root, &rel) {
+                    self.prompt_error(e);
                     return;
                 }
                 if let Some(parent) = abs.parent() {
@@ -8500,7 +8661,11 @@ impl App {
                         return;
                     }
                 }
-                if let Err(e) = std::fs::write(&abs, "") {
+                if let Err(e) = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&abs)
+                {
                     self.prompt_error(format!("Could not create file: {e}"));
                     return;
                 }
@@ -8520,8 +8685,12 @@ impl App {
                     }
                 };
                 let abs = self.root.join(&rel);
-                if abs.exists() {
+                if std::fs::symlink_metadata(&abs).is_ok() {
                     self.prompt_error(format!("{rel} already exists"));
+                    return;
+                }
+                if let Err(e) = ensure_no_symlink_path(&self.root, &rel) {
+                    self.prompt_error(e);
                     return;
                 }
                 if let Err(e) = std::fs::create_dir_all(&abs) {
@@ -14730,6 +14899,7 @@ fn compile_query(query: &str, opts: MatchOpts) -> Result<Option<regex::Regex>, S
         let re = RegexBuilder::new(query)
             .case_insensitive(!case_sensitive)
             .multi_line(true)
+            .crlf(true)
             .size_limit(8 * 1024 * 1024)
             .build()
             .map_err(|e| {
@@ -16704,6 +16874,9 @@ pub fn poll(s: &mut App, dt: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
     }
+    // Reset scroll state when the active tab in a group changed so each tab restores its own
+    // scroll position before sync runs.
+    s.poll_active_tab_scroll();
     // Per-frame work: keep Markdown split scroll positions in sync and the completion popup
     // consistent with caret moves/clicks that do not fire an editor change.
     if s.poll_scroll_sync(tx) {
@@ -16762,6 +16935,9 @@ pub fn poll(s: &mut App, dt: f64, tx: &mut Tx) -> bool {
         let abs = root.join(&tab.rel);
         let m = std::fs::metadata(&abs).ok().and_then(|m| m.modified().ok());
         if m == tab.mtime {
+            if m.is_none() && !tab.disk_conflict {
+                tab.disk_conflict = true;
+            }
             continue;
         }
         if tab.dirty() {
@@ -16774,6 +16950,7 @@ pub fn poll(s: &mut App, dt: f64, tx: &mut Tx) -> bool {
         match m {
             None => {
                 tab.mtime = None;
+                tab.disk_conflict = true;
                 deleted += 1;
             }
             Some(_) => match read_text_bounded(&abs) {
@@ -22465,6 +22642,220 @@ mod util {
         assert!(app.files.iter().any(|f| f == "upstream.txt"), "pull failure refreshes explorer snapshot");
         assert!(app.tabs[0].edit.text.contains("<<<<<<<"), "conflicted tab reloaded from disk: {:?}", app.tabs[0].edit.text);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+
+    #[test]
+    fn reload_clean_tabs_refreshes_find_matches() {
+        let dir = temp_repo("reload-find");
+        std::fs::write(dir.join("a.txt"), "alpha foo\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        let mut tx = Tx::default();
+        app.find = Some(FindState::new(TextEdit::new("changed"), None, false));
+        app.update_find(&mut tx);
+        assert_eq!(app.find.as_ref().unwrap().matches.len(), 0);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(dir.join("a.txt"), "changed once\n").unwrap();
+        assert_eq!(app.reload_clean_tabs(), 1);
+        assert_eq!(app.find.as_ref().unwrap().matches.len(), 1, "find recomputed after reload");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grouped_edits_preserve_caret_through_undo_and_redo() {
+        let dir = temp_repo("redo-caret");
+        std::fs::write(dir.join("a.txt"), "line1\nline2\nline3\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        let mut tx = Tx::default();
+        let careted = "line1\nli".len();
+        app.tabs[0].edit.set_caret(careted);
+        assert!(app.toggle_line_endings(&mut tx));
+        assert!(app.tabs[0].edit.text.contains("\r\n"));
+        assert_eq!(line_col_at(&app.tabs[0].edit.text, app.tabs[0].edit.focus), (1, 2));
+        app.tabs[0].edit.undo();
+        app.tabs[0].edit.redo();
+        assert_eq!(
+            line_col_at(&app.tabs[0].edit.text, app.tabs[0].edit.focus),
+            (1, 2),
+            "redo restores caret after line-ending conversion"
+        );
+
+        std::fs::write(dir.join("b.txt"), "abc\ndef\nghi\n").unwrap();
+        app.open_file("b.txt");
+        app.tabs[app.active].edit.set_caret("abc\nde".len());
+        let edits = vec![lsp::TextEdit {
+            range: lsp::Range {
+                start: lsp::Position { line: 0, character: 0 },
+                end: lsp::Position { line: 0, character: 3 },
+            },
+            new_text: "xyz".into(),
+        }];
+        assert!(app.apply_formatting_edits(GroupId::Left, app.active, &edits));
+        assert_eq!(app.tabs[app.active].edit.text, "xyz\ndef\nghi\n");
+        assert_eq!(line_col_at(&app.tabs[app.active].edit.text, app.tabs[app.active].edit.focus), (1, 2));
+        app.tabs[app.active].edit.undo();
+        app.tabs[app.active].edit.redo();
+        assert_eq!(
+            line_col_at(&app.tabs[app.active].edit.text, app.tabs[app.active].edit.focus),
+            (1, 2),
+            "redo restores caret after formatting"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn go_to_line_keeps_caret_before_crlf_and_regex_handles_crlf() {
+        let dir = temp_repo("crlf-goto");
+        std::fs::write(dir.join("a.txt"), "aa\r\nbb\r\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        let mut tx = Tx::default();
+        app.go_to_line(1, 99, &mut tx);
+        assert_eq!(app.tabs[0].edit.focus, 2, "caret sits before CR, not between CR and LF");
+        let foo = find_matches_with(
+            "foo\r\nbar\r\nfoo\r\n",
+            "foo$",
+            MatchOpts { match_case: false, whole_word: false, regex: true },
+        )
+        .unwrap();
+        assert_eq!(foo, vec![(0, 3), (10, 13)], "$ matches before CRLF");
+        let bar = find_matches_with(
+            "foo\r\nbar\r\n",
+            "^bar$",
+            MatchOpts { match_case: false, whole_word: false, regex: true },
+        )
+        .unwrap();
+        assert_eq!(bar, vec![(5, 8)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_session_file_falls_back_to_legacy_state() {
+        let dir = temp_repo("corrupt-session");
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "b\n").unwrap();
+        let canon = std::fs::canonicalize(&dir).unwrap();
+        let canon_str = canon.to_string_lossy().into_owned();
+        let state = dir.join("config/state.conf");
+        let mut saved = Settings::default();
+        saved.root = Some(canon_str.clone());
+        saved.open_files = vec!["a.txt".into(), "b.txt".into()];
+        saved.active_file = Some("a.txt".into());
+        saved.session_saved = Some(true);
+        let session = crate::settings::session_path(&state, "main", &canon_str);
+        std::fs::create_dir_all(session.parent().unwrap()).unwrap();
+        std::fs::write(&session, "garbage\n").unwrap();
+        let mut app = App::load(dir.clone(), None);
+        app.enable_persistence(state.clone(), saved, true);
+        let rels: Vec<&str> = app.tabs.iter().map(|t| t.rel.as_str()).collect();
+        assert!(rels.contains(&"a.txt") && rels.contains(&"b.txt"), "legacy state restored: {rels:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn markdown_task_toggle_runs_edit_bookkeeping() {
+        let dir = temp_repo("task-toggle");
+        std::fs::write(dir.join("notes.md"), "- [ ] task\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("notes.md".to_string()));
+        app.auto_save = true;
+        app.find = Some(FindState::new(TextEdit::new("- [x] task"), None, false));
+        let mut tx = Tx::default();
+        app.sync_find_after_edit();
+        assert_eq!(app.find.as_ref().unwrap().matches.len(), 0);
+        let offset = app.tabs[0].edit.text.find('[').unwrap();
+        assert!(app.toggle_markdown_task_with_tx(offset, true, &mut tx));
+        assert_eq!(app.tabs[0].edit.text, "- [x] task\n");
+        assert!(app.auto_save_due.is_some(), "task toggle arms auto-save timer");
+        assert_eq!(app.find.as_ref().unwrap().matches.len(), 1, "find matches refresh after task toggle");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn poll_deletion_flags_conflict_and_reload_clears_conflict_after_recreate() {
+        let dir = temp_repo("poll-delete");
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        let mut tx = Tx::default();
+        app.tabs[0].mtime = std::fs::metadata(dir.join("a.txt")).ok().and_then(|m| m.modified().ok());
+        std::fs::remove_file(dir.join("a.txt")).unwrap();
+        poll(&mut app, 2.0, &mut tx);
+        assert!(app.tabs[0].disk_conflict, "poll-detected deletion marks conflict");
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("deleted on disk")));
+        app.tabs[0].disk_conflict = false;
+        app.tabs[0].mtime = None;
+        assert_eq!(app.reload_clean_tabs(), 0);
+        assert!(app.tabs[0].disk_conflict, "missed deletion is still flagged");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+        assert_eq!(app.reload_clean_tabs(), 1);
+        assert!(!app.tabs[0].disk_conflict);
+        assert_eq!(app.tabs[0].edit.text, "two\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_path_rejects_symlink_destination_collisions() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_repo("rename-symlink");
+        std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
+        symlink("a.txt", dir.join("link.txt")).unwrap();
+        symlink("missing.txt", dir.join("dangling.txt")).unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        for dest in ["link.txt", "dangling.txt"] {
+            let err = app.move_path("a.txt", dest).unwrap_err();
+            assert!(err.contains("already exists"), "{dest}: {err}");
+            assert!(std::fs::symlink_metadata(dir.join(dest)).unwrap().file_type().is_symlink());
+            assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "hello\n");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_file_and_folder_do_not_follow_symlinks() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_repo("create-symlink");
+        let outside = temp_repo("create-symlink-outside");
+        let outside_file = outside.join("escaped.txt");
+        symlink(&outside_file, dir.join("link.txt")).unwrap();
+        let outside_dir = outside.join("linked-dir");
+        symlink(&outside_dir, dir.join("linkdir")).unwrap();
+        let mut app = App::load(dir.clone(), None);
+        let mut tx = Tx::default();
+
+        app.open_new_file_prompt(None, &mut tx);
+        app.prompt.as_mut().unwrap().input = TextEdit::new("link.txt");
+        app.submit_prompt(&mut tx);
+        assert!(app.prompt.as_ref().and_then(|p| p.error.as_ref()).is_some());
+        assert!(!outside_file.exists(), "dangling symlink destination not followed");
+
+        app.prompt.as_mut().unwrap().input = TextEdit::new("linkdir/new.txt");
+        app.submit_prompt(&mut tx);
+        assert!(app.prompt.as_ref().and_then(|p| p.error.as_ref()).is_some());
+        assert!(!outside_dir.join("new.txt").exists(), "parent symlink not followed for files");
+
+        app.prompt = None;
+        app.open_new_folder_prompt(None, &mut tx);
+        app.prompt.as_mut().unwrap().input = TextEdit::new("linkdir/newdir");
+        app.submit_prompt(&mut tx);
+        assert!(app.prompt.as_ref().and_then(|p| p.error.as_ref()).is_some());
+        assert!(!outside_dir.join("newdir").exists(), "parent symlink not followed for folders");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn refresh_during_tree_rename_keeps_draft() {
+        let dir = temp_repo("refresh-rename");
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        assert!(app.begin_tree_rename("a.txt"));
+        let editing = app.tree.editing().map(str::to_string);
+        assert!(editing.is_some());
+        app.refresh_all();
+        assert_eq!(app.tree.editing().map(str::to_string), editing, "draft stays active");
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("Finish or cancel the rename")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }

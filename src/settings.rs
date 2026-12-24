@@ -195,17 +195,21 @@ impl Settings {
     pub fn parse(text: &str) -> Settings {
         let mut s = Settings::default();
         for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
             let Some((key, raw)) = line.split_once('=') else { continue };
+            // String values keep leading/trailing spaces (file names may contain them);
+            // numeric/bool values ignore surrounding padding.
+            let raw_val = unescape(raw);
             let val = unescape(raw.trim());
             match key.trim() {
                 "font_size" => s.font_size = val.parse::<f32>().ok().filter(|v| v.is_finite()),
                 "sidebar_w" => s.sidebar_w = val.parse::<f32>().ok().filter(|v| v.is_finite()),
                 "sidebar_open" => s.sidebar_open = parse_bool(&val),
-                "sidebar_tab" => s.sidebar_tab = (!val.is_empty()).then_some(val),
+                "sidebar_tab" => s.sidebar_tab = (!raw_val.is_empty()).then_some(raw_val),
                 "split_ratio" => s.split_ratio = val.parse::<f32>().ok().filter(|v| v.is_finite()),
                 "dark_override" => s.dark_override = parse_bool(&val),
                 "scroll_sync" => s.scroll_sync = parse_bool(&val),
@@ -220,16 +224,16 @@ impl Settings {
                     s.search_max_hits = val.parse::<usize>().ok().filter(|v| *v > 0)
                 }
                 "auto_save" => s.auto_save = parse_bool(&val),
-                "pull_mode" => s.pull_mode = (!val.is_empty()).then_some(val),
-                "push_options" => s.push_options = (!val.is_empty()).then_some(val),
-                "root" => s.root = (!val.is_empty()).then_some(val),
-                "active_file" => s.active_file = (!val.is_empty()).then_some(val),
-                "right_active_file" => s.right_active_file = (!val.is_empty()).then_some(val),
-                "active_group" => s.active_group = (!val.is_empty()).then_some(val),
+                "pull_mode" => s.pull_mode = (!raw_val.is_empty()).then_some(raw_val),
+                "push_options" => s.push_options = (!raw_val.is_empty()).then_some(raw_val),
+                "root" => s.root = (!raw_val.is_empty()).then_some(raw_val),
+                "active_file" => s.active_file = (!raw_val.is_empty()).then_some(raw_val),
+                "right_active_file" => s.right_active_file = (!raw_val.is_empty()).then_some(raw_val),
+                "active_group" => s.active_group = (!raw_val.is_empty()).then_some(raw_val),
                 "session_saved" => s.session_saved = parse_bool(&val),
-                "window_placement" => s.window_placement = (!val.is_empty()).then_some(val),
+                "window_placement" => s.window_placement = (!raw_val.is_empty()).then_some(raw_val),
                 "tab_layout" => {
-                    let parts: Vec<&str> = raw.trim().split('\t').collect();
+                    let parts: Vec<&str> = raw.split('\t').collect();
                     if parts.len() >= 2 {
                         let rel = unescape(parts[0]);
                         let view = unescape(parts[1]);
@@ -266,13 +270,13 @@ impl Settings {
                     }
                 }
                 "open_file" => {
-                    if !val.is_empty() {
-                        s.open_files.push(val);
+                    if !raw_val.is_empty() {
+                        s.open_files.push(raw_val);
                     }
                 }
                 "right_open_file" => {
-                    if !val.is_empty() {
-                        s.right_open_files.push(val);
+                    if !raw_val.is_empty() {
+                        s.right_open_files.push(raw_val);
                     }
                 }
                 _ => {}
@@ -390,6 +394,20 @@ impl Settings {
         std::fs::read_to_string(path).map(|t| Settings::parse(&t)).unwrap_or_default()
     }
 
+    /// Whether this parsed file contains any session-level data (tabs, view state, placement).
+    /// A corrupt/empty file parses to defaults and returns false so callers can fall back.
+    pub fn has_session_data(&self) -> bool {
+        self.session_saved.is_some()
+            || self.root.is_some()
+            || !self.open_files.is_empty()
+            || !self.right_open_files.is_empty()
+            || !self.tab_layouts.is_empty()
+            || self.active_file.is_some()
+            || self.right_active_file.is_some()
+            || self.active_group.is_some()
+            || self.window_placement.is_some()
+    }
+
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         atomic_write(path, &self.render())
     }
@@ -437,8 +455,8 @@ impl WindowRegistry {
     pub fn parse(text: &str) -> WindowRegistry {
         let mut reg = WindowRegistry::default();
         for line in text.lines() {
-            let line = line.trim_end_matches(['\r', ' ']).trim_start();
-            if line.is_empty() || line.starts_with('#') {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            if line.trim().is_empty() || line.trim_start().starts_with('#') {
                 continue;
             }
             let Some((key, raw)) = line.split_once('=') else { continue };
@@ -621,8 +639,9 @@ pub fn register_open_window(
     Ok(record)
 }
 
-/// Removes a secondary window entry (and its orphaned session file) from the registry.
-pub fn unregister_window(state_path: &Path, window_id: &str) -> bool {
+/// Removes only the registry entry for a secondary window, leaving its session/journal files
+/// intact (used when a window handle fails to open so the saved tabs are not destroyed).
+pub fn remove_window_record(state_path: &Path, window_id: &str) -> bool {
     if window_id == "main" {
         return false;
     }
@@ -632,8 +651,28 @@ pub fn unregister_window(state_path: &Path, window_id: &str) -> bool {
     let Some(pos) = registry.windows.iter().position(|w| w.id == window_id) else {
         return false;
     };
+    registry.windows.remove(pos);
+    registry.save(&path).is_ok()
+}
+
+fn take_window_record(state_path: &Path, window_id: &str) -> Option<WindowRecord> {
+    if window_id == "main" {
+        return None;
+    }
+    let path = windows_path(state_path);
+    let _lock = acquire_file_lock(&path.with_extension("lock"));
+    let mut registry = WindowRegistry::load(&path);
+    let pos = registry.windows.iter().position(|w| w.id == window_id)?;
     let removed = registry.windows.remove(pos);
     let _ = registry.save(&path);
+    Some(removed)
+}
+
+/// Removes a secondary window entry (and its orphaned session file) from the registry.
+pub fn unregister_window(state_path: &Path, window_id: &str) -> bool {
+    let Some(removed) = take_window_record(state_path, window_id) else {
+        return false;
+    };
     let session = session_path(state_path, window_id, &removed.root);
     let _ = std::fs::remove_file(&session);
     let _ = std::fs::remove_file(replace_journal_path(state_path, window_id, &removed.root));
@@ -995,6 +1034,56 @@ mod tests {
         assert_eq!(ids.len(), 4, "all concurrent registrations kept with unique ids");
         let loaded = WindowRegistry::load(&windows_path(&state));
         assert_eq!(loaded.windows.len(), 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn settings_and_registry_preserve_path_whitespace() {
+        let settings = Settings {
+            root: Some("/tmp/ws ".into()),
+            open_files: vec!["note ".into(), " lead".into()],
+            active_file: Some("note ".into()),
+            window_placement: Some("1,2,3,4,1,0,0".into()),
+            push_options: Some("a b ".into()),
+            ..Settings::default()
+        };
+        let parsed = Settings::parse(&settings.render());
+        assert_eq!(parsed.root.as_deref(), Some("/tmp/ws "));
+        assert_eq!(parsed.open_files, vec!["note ".to_string(), " lead".to_string()]);
+        assert_eq!(parsed.active_file.as_deref(), Some("note "));
+        assert_eq!(parsed.push_options.as_deref(), Some("a b "));
+        assert!(!Settings::parse("garbage\n").has_session_data());
+
+        let mut reg = WindowRegistry::default();
+        reg.next_secondary = 2;
+        reg.windows.push(WindowRecord {
+            id: "secondary-1".into(),
+            root: "/tmp/ws ".into(),
+            open_rel: Some("note ".into()),
+        });
+        let parsed_reg = WindowRegistry::parse(&reg.render());
+        assert_eq!(parsed_reg.windows.len(), 1);
+        assert_eq!(parsed_reg.windows[0].root, "/tmp/ws ");
+        assert_eq!(parsed_reg.windows[0].open_rel.as_deref(), Some("note "));
+    }
+
+    #[test]
+    fn remove_window_record_preserves_saved_session_and_journal() {
+        let dir = std::env::temp_dir().join(format!("tinta-remove-record-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = dir.join("state.conf");
+        let rec = register_open_window(&state, "/tmp/ws", None).unwrap();
+        let session = session_path(&state, &rec.id, &rec.root);
+        std::fs::create_dir_all(session.parent().unwrap()).unwrap();
+        std::fs::write(&session, "session").unwrap();
+        let journal = replace_journal_path(&state, &rec.id, &rec.root);
+        std::fs::write(&journal, "journal").unwrap();
+        assert!(remove_window_record(&state, &rec.id));
+        assert!(session.is_file(), "session survives failed window open");
+        assert!(journal.is_file(), "journal survives failed window open");
+        assert!(WindowRegistry::load(&windows_path(&state)).windows.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
