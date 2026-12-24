@@ -4,6 +4,9 @@
 //! with escaped strings. Unknown keys are ignored so older/newer builds can share the file.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
+
+static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Persisted per-tab display state (view mode and diagram preset) keyed by relative path.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -183,10 +186,16 @@ impl Settings {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        // Write to a sibling then rename, so a crash cannot leave a truncated state file.
-        let tmp = path.with_extension("tmp");
+        // Write to a unique sibling then rename, so concurrent windows/processes cannot
+        // interleave temp files and a crash cannot leave a truncated state file.
+        let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
         std::fs::write(&tmp, self.render())?;
-        std::fs::rename(&tmp, path)
+        if let Err(err) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+        Ok(())
     }
 }
 
@@ -238,6 +247,23 @@ fn unescape(s: &str) -> String {
         }
     }
     out
+}
+
+/// Deterministic per-window/workspace session file beside the main state file. Each workspace
+/// and secondary window gets its own file so one window never overwrites another's tabs/layout.
+pub fn session_path(state_path: &Path, window_id: &str, root: &str) -> PathBuf {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let state_name = state_path.to_string_lossy();
+    let key = format!("{state_name}\0{window_id}\0{root}");
+    for &byte in key.as_bytes() {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let dir = state_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    dir.join("sessions").join(format!("window-{hash:016x}.conf"))
 }
 
 /// Per-user state path, overridable with `TINTA_CONFIG` (handy for tests and portable setups).
@@ -303,6 +329,19 @@ mod tests {
         assert_eq!(s.sidebar_w, None);
         assert_eq!(s.sidebar_open, Some(true));
         assert_eq!(s.open_files, vec!["a".to_string()]);
+    }
+
+    #[test]
+    fn workspace_session_paths_are_stable_and_distinct() {
+        let base = Path::new("/tmp/tinta-state/state.conf");
+        let a = session_path(base, "main", "/tmp/ws-a");
+        let b = session_path(base, "main", "/tmp/ws-b");
+        let c = session_path(base, "secondary-1", "/tmp/ws-a");
+        assert_eq!(a, session_path(base, "main", "/tmp/ws-a"));
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(a.parent().and_then(|p| p.file_name()), Some(std::ffi::OsStr::new("sessions")));
+        assert_eq!(a.parent().and_then(|p| p.parent()), base.parent());
     }
 
     #[test]

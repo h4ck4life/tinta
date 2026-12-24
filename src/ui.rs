@@ -3537,6 +3537,7 @@ fn shortcuts_overlay(_s: &App, k: &Kit) -> El {
                 ("Ctrl+Space", "Trigger completion popup"),
                 ("⌘I", "Show hover / type info"),
                 ("⌘.", "Quick fix at caret"),
+                ("⇧⌥⌘F", "Format document"),
                 ("F8 / ⇧F8", "Next / previous problem"),
                 ("⇧⌘M", "Show Problems"),
                 ("↵ / ⇧↵", "Next / previous match"),

@@ -770,6 +770,16 @@ pub struct RenameContext {
     pub byte: usize,
 }
 
+/// In-flight whole-document formatting request with a snapshot fingerprint so stale results
+/// are never applied after the buffer changed.
+#[derive(Clone, Debug)]
+struct FormatPending {
+    token: u64,
+    rel: String,
+    text_len: usize,
+    text_hash: u64,
+}
+
 /// In-app drag payload for moving or copying a file or folder in the Explorer tree. The
 /// workspace root keeps drags from one Tinta window from being accepted by another workspace's
 /// window.
@@ -834,6 +844,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "trigger-completion", label: "Editor: Trigger completion", shortcut: "Ctrl+Space" },
     CommandSpec { id: "show-hover", label: "Editor: Show hover", shortcut: "⌘I" },
     CommandSpec { id: "quick-fix", label: "Editor: Quick Fix…", shortcut: "⌘." },
+    CommandSpec { id: "format-document", label: "Editor: Format document", shortcut: "⇧⌥⌘F" },
     CommandSpec { id: "next-problem", label: "View: Go to next problem", shortcut: "F8" },
     CommandSpec { id: "previous-problem", label: "View: Go to previous problem", shortcut: "⇧F8" },
     CommandSpec { id: "show-problems", label: "View: Show Problems", shortcut: "⇧⌘M" },
@@ -978,6 +989,8 @@ pub struct App {
     lsp_rename_token: u64,
     lsp_rename_prepare_pending: Option<(u64, GroupId, String, usize)>,
     lsp_rename_pending: Option<(u64, String, String, String)>,
+    lsp_format_token: u64,
+    lsp_format_pending: Option<FormatPending>,
     pub commit_msg: TextEdit,
     /// When enabled, the next commit amends HEAD (`git commit --amend -m …`).
     pub commit_amend: bool,
@@ -1069,6 +1082,8 @@ pub struct App {
     tab_drag: Option<(usize, usize)>,
     /// Optional settings file; enabled by the real entry point (tests opt in explicitly).
     pub persist_path: Option<PathBuf>,
+    /// Persistent window identity: "main" or "secondary-N" (separate from Rune's transient key).
+    pub window_id: String,
     settings_dirty: bool,
     poll_acc: f64,
 }
@@ -1152,6 +1167,8 @@ impl App {
             lsp_rename_token: 0,
             lsp_rename_prepare_pending: None,
             lsp_rename_pending: None,
+            lsp_format_token: 0,
+            lsp_format_pending: None,
             commit_msg: TextEdit::new(""),
             commit_amend: false,
             font_size: FONT_DEFAULT,
@@ -1220,6 +1237,7 @@ impl App {
             closed_tabs: Vec::new(),
             tab_drag: None,
             persist_path: None,
+            window_id: "main".to_string(),
             settings_dirty: false,
             poll_acc: 0.0,
         }
@@ -1548,9 +1566,74 @@ impl App {
     /// Enables state persistence and applies saved preferences. Saved tabs are restored only when
     /// `restore_tabs` is true and the state belongs to the same workspace.
     pub fn enable_persistence(&mut self, path: PathBuf, saved: Settings, restore_tabs: bool) {
-        self.persist_path = Some(path);
-        self.apply_settings(&saved, restore_tabs);
+        self.enable_window_persistence(path, saved, restore_tabs, "main");
+    }
+
+    /// Enables persistence for a specific window identity. Main windows keep the legacy
+    /// workspace slot in `state.conf`; secondary windows only load/save their own session file
+    /// and inherit global preferences from the main state file.
+    pub fn enable_window_persistence(
+        &mut self,
+        path: PathBuf,
+        saved: Settings,
+        restore_tabs: bool,
+        window_id: &str,
+    ) {
+        self.window_id = window_id.to_string();
+        self.persist_path = Some(path.clone());
+        self.apply_settings(&saved, false);
+        if restore_tabs {
+            let root = self.root.to_string_lossy().into_owned();
+            let session_path = crate::settings::session_path(&path, &self.window_id, &root);
+            if session_path.is_file() {
+                let session = Settings::load(&session_path);
+                self.apply_settings(&session, true);
+            } else if self.window_id == "main" {
+                // Migrate legacy single-workspace state stored directly in state.conf.
+                self.apply_settings(&saved, true);
+            }
+        }
         self.settings_dirty = false;
+    }
+
+    /// Session-only part of the snapshot written to the per-workspace session file.
+    pub fn snapshot_session_settings(&self) -> Settings {
+        let left = self.group_tabs(GroupId::Left);
+        let right = self.group_tabs(GroupId::Right);
+        let left_active = self.active_tab_in(GroupId::Left);
+        let right_active = self.active_tab_in(GroupId::Right);
+        Settings {
+            push_options: Some(self.push_options.clone()),
+            open_files: left.iter().map(|t| t.rel.clone()).collect(),
+            active_file: left_active.map(|t| t.rel.clone()),
+            right_open_files: right.iter().map(|t| t.rel.clone()).collect(),
+            right_active_file: right_active.map(|t| t.rel.clone()),
+            active_group: Some(
+                if self.right.is_some() && self.active_group == GroupId::Right {
+                    "right"
+                } else {
+                    "left"
+                }
+                .to_string(),
+            ),
+            root: Some(self.root.to_string_lossy().into_owned()),
+            session_saved: Some(true),
+            tab_layouts: left
+                .iter()
+                .chain(right.iter())
+                .map(|tab| TabLayout {
+                    rel: tab.rel.clone(),
+                    view: match tab.view {
+                        ViewMode::Source => "source",
+                        ViewMode::Split => "split",
+                        ViewMode::Preview => "preview",
+                    }
+                    .to_string(),
+                    diagram_style: tab.diagram_style,
+                })
+                .collect(),
+            ..Settings::default()
+        }
     }
 
     pub fn apply_settings(&mut self, saved: &Settings, restore_tabs: bool) {
@@ -1774,8 +1857,17 @@ impl App {
         if !self.settings_dirty || self.demo {
             return;
         }
-        let state = self.snapshot_settings();
-        if state.save(&path).is_ok() {
+        let session = self.snapshot_session_settings();
+        let root = self.root.to_string_lossy().into_owned();
+        let session_path = crate::settings::session_path(&path, &self.window_id, &root);
+        let saved = if self.window_id == "main" {
+            let state = self.snapshot_settings();
+            session.save(&session_path).is_ok() && state.save(&path).is_ok()
+        } else {
+            // Secondary windows own only their session record; never clobber main prefs/slot.
+            session.save(&session_path).is_ok()
+        };
+        if saved {
             self.settings_dirty = false;
         }
     }
@@ -2078,6 +2170,9 @@ impl App {
         let only_tab = self.tabs.len() == 1;
         let removed = self.tabs.remove(idx);
         let closed_rel = removed.rel.clone();
+        if self.lsp_format_pending.as_ref().is_some_and(|p| p.rel == closed_rel) {
+            self.cancel_formatting();
+        }
         self.closed_tabs.push(ClosedTab {
             rel: removed.rel,
             text: removed.edit.text.clone(),
@@ -3702,6 +3797,7 @@ impl App {
             self.lsp_rename_prepare_pending = None;
             self.lsp_rename_pending = None;
         }
+        self.cancel_formatting();
         if self.show_changes || self.show_history || self.demo || !self.lsp.is_enabled() {
             return;
         }
@@ -3909,6 +4005,93 @@ impl App {
             self.set_status("No quick fixes available");
             false
         }
+    }
+
+    /// Requests whole-document formatting from the active file's ready language server.
+    pub fn format_document(&mut self, tx: &mut Tx) -> bool {
+        if self.show_changes
+            || self.show_history
+            || self.prompt.is_some()
+            || self.palette.is_some()
+            || self.completion.is_some()
+        {
+            return false;
+        }
+        let Some(tab) = self.active_tab() else {
+            self.set_status("Open a file to format");
+            return false;
+        };
+        let rel = tab.rel.clone();
+        let Some(lang) = lsp::LspManager::language_for_rel(&rel) else {
+            self.set_status("No language server for this file");
+            return false;
+        };
+        if !self.lsp.is_ready(lang) {
+            self.set_status(format!("Language server for {lang} is not ready"));
+            return false;
+        }
+        let text_len = tab.edit.text.len();
+        let text_hash = text_fingerprint(&tab.edit.text);
+        self.lsp_format_token = self.lsp_format_token.wrapping_add(1);
+        let token = self.lsp_format_token;
+        let options = lsp::FormattingOptions { tab_size: 4, insert_spaces: true };
+        if self.lsp.request_formatting(&rel, options, token) {
+            self.lsp_format_pending = Some(FormatPending {
+                token,
+                rel: rel.clone(),
+                text_len,
+                text_hash,
+            });
+            self.set_status(format!("Formatting {rel}…"));
+            let _ = tx;
+            true
+        } else {
+            self.set_status(format!("Could not request formatting for {rel}"));
+            false
+        }
+    }
+
+    #[allow(dead_code)] // used by tests and external host integrations
+    pub fn formatting_in_flight(&self) -> bool {
+        self.lsp_format_pending.is_some()
+    }
+
+    fn cancel_formatting(&mut self) {
+        if self.lsp_format_pending.take().is_some() {
+            self.lsp_format_token = self.lsp_format_token.wrapping_add(1);
+        }
+    }
+
+    /// Applies document-formatting TextEdits to one tab as a single undoable edit while keeping
+    /// the caret's line and approximate column.
+    fn apply_formatting_edits(&mut self, g: GroupId, idx: usize, edits: &[lsp::TextEdit]) -> bool {
+        let Some(tab) = self.tab_mut_in(g, idx) else { return false; };
+        let normalized = lsp::normalize_edits_for_text(edits, &tab.edit.text);
+        if normalized.is_empty() {
+            return false;
+        }
+        let mut formatted = tab.edit.text.clone();
+        for (range, new_text) in &normalized {
+            if range.end > formatted.len() || range.start > range.end {
+                return false;
+            }
+            formatted.replace_range(range.clone(), new_text);
+        }
+        if formatted == tab.edit.text {
+            return false;
+        }
+        let (anchor_line, anchor_col) = line_col_at(&tab.edit.text, tab.edit.anchor);
+        let (focus_line, focus_col) = line_col_at(&tab.edit.text, tab.edit.focus);
+        tab.edit.undo_group(|edit| {
+            for (range, new_text) in &normalized {
+                edit.set_selection(range.start, range.end);
+                edit.insert(new_text);
+            }
+        });
+        let anchor = byte_at_line_col(&tab.edit.text, anchor_line, anchor_col);
+        let focus = byte_at_line_col(&tab.edit.text, focus_line, focus_col);
+        tab.edit.set_selection(anchor, focus);
+        true
     }
 
     fn apply_workspace_edits(&mut self, edits: &[lsp::FileEdits]) -> Result<usize, String> {
@@ -4213,6 +4396,66 @@ impl App {
                     Err(e) => self.set_status(format!("Rename failed: {e}")),
                 }
             }
+            lsp::Event::Formatting { token, rel, result, .. } => {
+                let Some(pending) = self.lsp_format_pending.clone() else { return };
+                if token != pending.token || token != self.lsp_format_token {
+                    return;
+                }
+                self.lsp_format_pending = None;
+                if pending.rel != rel {
+                    return;
+                }
+                let Some((g, idx)) = self.find_tab(&pending.rel) else { return };
+                let still_same = self.tab_in(g, idx).is_some_and(|tab| {
+                    tab.edit.text.len() == pending.text_len
+                        && text_fingerprint(&tab.edit.text) == pending.text_hash
+                });
+                if !still_same {
+                    self.set_status("Formatting result discarded because the file changed");
+                    return;
+                }
+                match result {
+                    Ok(edits) if edits.is_empty() => {
+                        self.set_status(format!("No formatting changes for {rel}"));
+                    }
+                    Ok(edits) => {
+                        if self.apply_formatting_edits(g, idx, &edits) {
+                            if self.lsp_completion_pending.is_some() {
+                                self.lsp_completion_token = self.lsp_completion_token.wrapping_add(1);
+                                self.lsp_completion_pending = None;
+                            }
+                            if self.lsp_quickfix_pending.is_some() {
+                                self.lsp_quickfix_token = self.lsp_quickfix_token.wrapping_add(1);
+                                self.lsp_quickfix_pending = None;
+                            }
+                            if self.lsp_rename_prepare_pending.is_some()
+                                || self.lsp_rename_pending.is_some()
+                            {
+                                self.lsp_rename_token = self.lsp_rename_token.wrapping_add(1);
+                                self.lsp_rename_prepare_pending = None;
+                                self.lsp_rename_pending = None;
+                            }
+                            self.cancel_hover();
+                            self.lsp_sync_rel(&pending.rel);
+                            self.signature_cache = None;
+                            self.sync_find_after_edit();
+                            self.recompute_all_folds();
+                            if self.active_group == g && self.group_active(g) == idx {
+                                self.sync_active_folds();
+                            }
+                            self.invalidate_workspace_symbols();
+                            self.note_edit(tx);
+                            self.set_status(format!("Formatted {rel}"));
+                            if !self.show_changes && self.active_tab().is_some() {
+                                self.focus_editor(tx);
+                            }
+                        } else {
+                            self.set_status(format!("No formatting changes for {rel}"));
+                        }
+                    }
+                    Err(e) => self.set_status(format!("Formatting failed: {e}")),
+                }
+            }
             lsp::Event::ServerUnavailable { language, command, message } => {
                 self.lsp_unavailable.insert(language.clone(), format!("{command}: {message}"));
                 if self.lsp_completion_pending.is_some() {
@@ -4229,6 +4472,7 @@ impl App {
                     self.lsp_rename_prepare_pending = None;
                     self.lsp_rename_pending = None;
                 }
+                self.cancel_formatting();
                 self.set_status(format!("Language server {command} unavailable for {language}"));
             }
             lsp::Event::ServerError { language, message } => {
@@ -10371,6 +10615,45 @@ pub fn build_tree_with_dirs(files: &[String], folders: &[String]) -> FileModel {
     tree
 }
 
+fn text_fingerprint(text: &str) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &byte in text.as_bytes() {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash ^ (text.len() as u64)
+}
+
+fn line_col_at(text: &str, byte: usize) -> (usize, usize) {
+    let mut clamped = byte.min(text.len());
+    while clamped > 0 && !text.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    let before = &text[..clamped];
+    let line = before.bytes().filter(|&b| b == b'\n').count();
+    let line_start = before.rfind('\n').map(|i| i + 1).unwrap_or(0);
+    (line, clamped - line_start)
+}
+
+fn byte_at_line_col(text: &str, line: usize, col: usize) -> usize {
+    let mut start = 0usize;
+    for _ in 0..line {
+        match text[start..].find('\n') {
+            Some(offset) => start += offset + 1,
+            None => return text.len(),
+        }
+    }
+    let end = text[start..]
+        .find('\n')
+        .map(|offset| start + offset)
+        .unwrap_or(text.len());
+    let mut target = (start + col).min(end);
+    while target > start && !text.is_char_boundary(target) {
+        target -= 1;
+    }
+    target
+}
+
 /// Option on macOS, Ctrl (or Alt) on other platforms, copies during an Explorer drag.
 pub fn drag_copy_modifier(mods: rune::Mods) -> bool {
     if cfg!(target_os = "macos") {
@@ -11487,6 +11770,9 @@ pub fn run_palette_row(s: &mut App, row: PaletteRow, tx: &mut Tx) {
             "quick-fix" => {
                 s.request_quick_fix(tx);
             }
+            "format-document" => {
+                s.format_document(tx);
+            }
             "next-problem" => {
                 s.jump_diagnostic(1, tx);
             }
@@ -11733,6 +12019,22 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if ev.is_command('m') && ev.mods.shift && !ev.mods.alt {
         s.open_problems(tx);
+        return true;
+    }
+    // Format document: Shift+Option+F (macOS) / Shift+Alt+F (Windows/Linux).
+    let is_f = match &ev.key {
+        Key::Command(c) => c.eq_ignore_ascii_case(&'f'),
+        Key::Text(t) => t.eq_ignore_ascii_case("f"),
+        _ => false,
+    };
+    let format_chord = is_f
+        && ev.mods.alt
+        && ev.mods.shift
+        && !ev.mods.ctrl
+        && !ev.mods.logo
+        && (ev.mods.cmd || matches!(&ev.key, Key::Text(_)));
+    if format_chord {
+        s.format_document(tx);
         return true;
     }
     // Find/replace family. Test replace before find because it carries the Alt modifier.
@@ -15558,6 +15860,139 @@ mod util {
         app.reset_split_ratio();
         assert!(app.settings_dirty, "split reset persists ratio");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multiple_workspaces_and_secondary_windows_persist_independently() {
+        let base = temp_repo("multisession");
+        let a = base.join("ws-a");
+        let b = base.join("ws-b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("a1.md"), "# A1\n").unwrap();
+        std::fs::write(a.join("a2.mmd"), "flowchart LR\n  A --> B\n").unwrap();
+        std::fs::write(b.join("b1.md"), "# B1\n").unwrap();
+        std::fs::write(b.join("b2.md"), "# B2\n").unwrap();
+        let state = base.join("state.conf");
+
+        // Workspace A saves its tab set, layout, preference, and push options.
+        let mut app_a = App::load(a.clone(), Some("a1.md".to_string()));
+        app_a.open_file("a2.mmd");
+        let idx = app_a.tabs.iter().position(|t| t.rel == "a2.mmd").unwrap();
+        app_a.tabs[idx].diagram_style = 2;
+        app_a.tabs[idx].view = ViewMode::Preview;
+        app_a.font_size = 15.0;
+        app_a.push_options = "ci.skip".to_string();
+        app_a.enable_persistence(state.clone(), Settings::default(), false);
+        app_a.mark_settings_dirty();
+        app_a.flush_settings();
+        let session_a = crate::settings::session_path(&state, "main", &a.canonicalize().unwrap().to_string_lossy());
+        assert!(session_a.is_file(), "main workspace session file written");
+
+        // Switching to workspace B replaces the legacy slot but keeps A's session file.
+        let mut app_b = App::load(b.clone(), Some("b1.md".to_string()));
+        app_b.open_file("b2.md");
+        app_b.push_options = "b.option".to_string();
+        app_b.enable_persistence(state.clone(), Settings::load(&state), false);
+        app_b.mark_settings_dirty();
+        app_b.flush_settings();
+        assert_eq!(
+            Settings::load(&state).open_files,
+            vec!["b1.md".to_string(), "b2.md".to_string()],
+            "legacy mirror tracks the most recent main workspace"
+        );
+        let canon_a = std::fs::canonicalize(&a).unwrap();
+        let canon_b = std::fs::canonicalize(&b).unwrap();
+        let session_a = crate::settings::session_path(&state, "main", &canon_a.to_string_lossy());
+        let session_b = crate::settings::session_path(&state, "main", &canon_b.to_string_lossy());
+        assert!(session_a.is_file() && session_b.is_file());
+
+        // Reloading A restores A from its own file even though state.conf names B.
+        let mut restored_a = App::load(a.clone(), None);
+        restored_a.enable_persistence(state.clone(), Settings::load(&state), true);
+        let rels_a: Vec<_> = restored_a.tabs.iter().map(|t| t.rel.clone()).collect();
+        assert_eq!(rels_a, vec!["a1.md".to_string(), "a2.mmd".to_string()]);
+        let tab_a2 = restored_a.tabs.iter().find(|t| t.rel == "a2.mmd").unwrap();
+        assert_eq!(tab_a2.view, ViewMode::Preview);
+        assert_eq!(tab_a2.diagram_style, 2);
+        assert_eq!(restored_a.push_options, "ci.skip");
+        assert_eq!(restored_a.font_size, 15.0);
+
+        let mut restored_b = App::load(b.clone(), None);
+        restored_b.enable_persistence(state.clone(), Settings::load(&state), true);
+        assert_eq!(
+            restored_b.tabs.iter().map(|t| t.rel.clone()).collect::<Vec<_>>(),
+            vec!["b1.md".to_string(), "b2.md".to_string()]
+        );
+        assert_eq!(restored_b.push_options, "b.option");
+
+        // Secondary windows use their own session file and never clobber main's state.
+        let before_main = Settings::load(&state);
+        let mut secondary = App::load(a.clone(), None);
+        secondary.enable_window_persistence(state.clone(), before_main.clone(), true, "secondary-1");
+        secondary.tabs.clear();
+        secondary.open_file("a2.mmd");
+        let s_idx = secondary.tabs.iter().position(|t| t.rel == "a2.mmd").unwrap();
+        secondary.tabs[s_idx].view = ViewMode::Preview;
+        secondary.tabs[s_idx].diagram_style = 1;
+        secondary.push_options = "secondary.option".to_string();
+        secondary.mark_settings_dirty();
+        secondary.flush_settings();
+        let session_secondary = crate::settings::session_path(
+            &state,
+            "secondary-1",
+            &canon_a.to_string_lossy(),
+        );
+        assert!(session_secondary.is_file(), "secondary session file written");
+        let after_secondary = Settings::load(&state);
+        assert_eq!(after_secondary, before_main, "secondary flush left state.conf untouched");
+
+        let mut restored_secondary = App::load(a.clone(), None);
+        restored_secondary.enable_window_persistence(
+            state.clone(),
+            Settings::load(&state),
+            true,
+            "secondary-1",
+        );
+        assert_eq!(
+            restored_secondary.tabs.iter().map(|t| t.rel.clone()).collect::<Vec<_>>(),
+            vec!["a2.mmd".to_string()],
+            "secondary restores its own tab set"
+        );
+        assert_eq!(restored_secondary.tabs[0].view, ViewMode::Preview);
+        assert_eq!(restored_secondary.tabs[0].diagram_style, 1);
+        assert_eq!(restored_secondary.push_options, "secondary.option");
+
+        // Secondary window opened with an explicit file skips restoring its saved tabs.
+        let mut secondary_explicit = App::load(a.clone(), Some("a1.md".to_string()));
+        secondary_explicit.enable_window_persistence(
+            state.clone(),
+            Settings::load(&state),
+            false,
+            "secondary-1",
+        );
+        assert_eq!(secondary_explicit.tabs.len(), 1);
+        assert_eq!(secondary_explicit.tabs[0].rel, "a1.md");
+
+        // Legacy state.conf without any session files still restores main tabs.
+        let legacy_state = base.join("legacy.conf");
+        let mut legacy_saved = Settings::default();
+        legacy_saved.root = Some(canon_a.to_string_lossy().into_owned());
+        legacy_saved.open_files = vec!["a1.md".to_string()];
+        legacy_saved.active_file = Some("a1.md".to_string());
+        legacy_saved.session_saved = Some(true);
+        legacy_saved.save(&legacy_state).unwrap();
+        let mut legacy = App::load(a.clone(), None);
+        legacy.enable_persistence(legacy_state.clone(), Settings::load(&legacy_state), true);
+        assert_eq!(legacy.tabs.len(), 1);
+        assert_eq!(legacy.tabs[0].rel, "a1.md");
+
+        // Main state still restores B after all secondary/legacy activity.
+        let mut restored_b2 = App::load(b.clone(), None);
+        restored_b2.enable_persistence(state.clone(), Settings::load(&state), true);
+        assert_eq!(restored_b2.tabs.len(), 2);
+        assert_eq!(restored_b2.tabs[0].rel, "b1.md");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
 }

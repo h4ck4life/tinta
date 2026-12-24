@@ -96,6 +96,7 @@ fn editor_spec(init: fn() -> App) -> AppSpec<App> {
             ("rebase-todo", scene_rebase_todo),
             ("problems", scene_problems),
             ("quick-fix", scene_quick_fix),
+            ("formatting", scene_formatting),
             ("hover", scene_hover),
             ("rename", scene_rename),
             ("tree-rename", scene_tree_rename),
@@ -130,23 +131,32 @@ fn build_app(demo: bool) -> rune::App<App> {
     configure_app(rune::App::new(editor_spec(if demo { init_demo } else { init })))
 }
 
-fn secondary_state(root: PathBuf, open_rel: Option<String>) -> App {
+fn secondary_state(
+    root: PathBuf,
+    open_rel: Option<String>,
+    persist_path: Option<PathBuf>,
+    window_id: &str,
+) -> App {
+    let restore_tabs = open_rel.is_none();
     let mut state = App::load(root, open_rel);
-    if let Some(path) = settings::default_path() {
+    if let Some(path) = persist_path {
         let saved = settings::Settings::load(&path);
-        state.apply_settings(&saved, false);
+        state.enable_window_persistence(path, saved, restore_tabs, window_id);
     }
     state
 }
 
 static NEXT_WINDOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
 
-fn open_editor_window(root: PathBuf, open_rel: Option<String>) -> Result<(), String> {
-    let key = format!(
-        "editor-{}",
-        NEXT_WINDOW.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-    );
-    let state = secondary_state(root, open_rel);
+fn open_editor_window(
+    root: PathBuf,
+    open_rel: Option<String>,
+    persist_path: Option<PathBuf>,
+) -> Result<(), String> {
+    let n = NEXT_WINDOW.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let key = format!("editor-{n}");
+    let window_id = format!("secondary-{n}");
+    let state = secondary_state(root, open_rel, persist_path, &window_id);
     let app = configure_app(rune::App::new(editor_spec(init)).with_state(state));
     let handle = rune::open_window(rune::WindowSpec::from_app(key, app));
     if let Some(err) = handle.failure() {
@@ -828,6 +838,20 @@ fn scene_quick_fix(s: &mut App) {
     });
 }
 
+fn scene_formatting(s: &mut App) {
+    scene_source(s);
+    s.show_changes = false;
+    s.show_history = false;
+    s.find = None;
+    s.prompt = None;
+    s.hover = None;
+    s.set_status("Formatted src/main.rs");
+    let mut query = TextEdit::new("format");
+    query.set_caret(6);
+    query.focused = true;
+    s.palette = Some(Palette { kind: PaletteKind::Commands, query, sel: 0 });
+}
+
 fn scene_hover(s: &mut App) {
     s.show_changes = false;
     s.show_history = false;
@@ -966,7 +990,7 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 fn poll(s: &mut App, dt: f64, tx: &mut Tx) -> bool {
     if let Some((root, open_rel)) = s.window_request.take() {
-        match open_editor_window(root, open_rel) {
+        match open_editor_window(root, open_rel, s.persist_path.clone()) {
             Ok(()) => s.set_status("Opened new window"),
             Err(e) => s.set_status(format!("Could not open window: {e}")),
         }
@@ -3273,7 +3297,7 @@ mod tests {
         let (root, rel) = app.window_request.take().expect("file window request");
         assert_eq!(root, canon);
         assert_eq!(rel.as_deref(), Some("a.txt"));
-        let state = secondary_state(root, rel);
+        let state = secondary_state(root, rel, None, "secondary-1");
         assert_eq!(state.tabs[0].rel, "a.txt", "new window opens the requested file");
 
         app.open_new_window(None);
@@ -3299,7 +3323,7 @@ mod tests {
 
     fn native_window_fixture_scene(_: &mut App) {
         let root = native_window_fixture_root();
-        let _ = open_editor_window(root, Some("a.txt".to_string()));
+        let _ = open_editor_window(root, Some("a.txt".to_string()), None);
     }
 
     #[test]
@@ -3903,6 +3927,202 @@ while True:
         let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
         assert!(texts.iter().any(|t| t.contains("Wrap with PathBuf")), "quick fix title rendered: {texts:?}");
         assert!(texts.iter().any(|t| t == "preferred"), "preferred marker rendered: {texts:?}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn lsp_document_formatting_shortcut_undo_stale_and_errors() {
+        if std::process::Command::new("python3").arg("--version").output().is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("tinta-lsp-format-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = "fn main(){let x=1;// 😀\n}\n";
+        let formatted = "fn main() {\n    let x = 1; // 😀\n}\n";
+        std::fs::write(dir.join("main.rs"), source).unwrap();
+        let script = dir.join("fake_lsp_format.py");
+        std::fs::write(
+            &script,
+            r#"import sys, json
+def read_msg():
+    headers = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        if line in (b"\r\n", b"\n"):
+            break
+        k, v = line.decode().split(":", 1)
+        headers[k.lower()] = v.strip()
+    n = int(headers.get("content-length", "0"))
+    return json.loads(sys.stdin.buffer.read(n))
+def send(obj):
+    b = json.dumps(obj).encode()
+    sys.stdout.buffer.write(b"Content-Length: " + str(len(b)).encode() + b"\r\n\r\n" + b)
+    sys.stdout.buffer.flush()
+current = ""
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method")
+    mid = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"capabilities": {"documentFormattingProvider": True, "textDocumentSync": 1}}})
+    elif method == "textDocument/didOpen":
+        current = params["textDocument"]["text"]
+    elif method == "textDocument/didChange":
+        changes = params.get("contentChanges", [])
+        if changes:
+            current = changes[-1].get("text", current)
+    elif method == "textDocument/formatting":
+        opts = params.get("options", {})
+        if opts.get("tabSize") != 4 or opts.get("insertSpaces") is not True:
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "bad options"}})
+        elif "FAIL_FORMAT" in current:
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": "format boom"}})
+        elif "NO_CHANGES" in current:
+            send({"jsonrpc": "2.0", "id": mid, "result": []})
+        else:
+            lines = current.split("\n")
+            end_line = len(lines) - 1
+            end_char = len(lines[-1].encode("utf-16-le")) // 2
+            send({"jsonrpc": "2.0", "id": mid, "result": [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": end_line, "character": end_char}}, "newText": "fn main() {\n    let x = 1; // 😀\n}\n"}]})
+    elif method == "shutdown":
+        send({"jsonrpc": "2.0", "id": mid, "result": None})
+    elif method == "exit":
+        break
+"#,
+        )
+        .unwrap();
+        let mut app = App::load(dir.clone(), Some("main.rs".to_string()));
+        app.dark_override = Some(true);
+        let script_arg = script.to_string_lossy().into_owned();
+        app.set_lsp_server_override("rust", "python3", &[script_arg.as_str()]);
+        app.enable_lsp();
+        let mut tx = rune::Tx::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline && !app.lsp.is_ready("rust") {
+            app::poll(&mut app, 0.016, &mut tx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.lsp.is_ready("rust"), "fake formatter initialized");
+        // Let didOpen reach the fake server before requesting.
+        app::poll(&mut app, 0.016, &mut tx);
+        let wait_format = |app: &mut App, tx: &mut Tx| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < deadline && app.formatting_in_flight() {
+                app::poll(app, 0.016, tx);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(!app.formatting_in_flight(), "formatting response delivered");
+        };
+
+        // Caret on line 0 is preserved at its line after whole-document replacement.
+        let caret = app.tabs[0].edit.text.find("let x").unwrap();
+        app.tabs[0].edit.set_caret(caret);
+        app::run_palette_row(
+            &mut app,
+            app::PaletteRow::Command {
+                id: "format-document",
+                label: "Editor: Format document",
+                shortcut: "⇧⌥⌘F",
+            },
+            &mut tx,
+        );
+        assert!(app.formatting_in_flight(), "formatting request tracked");
+        wait_format(&mut app, &mut tx);
+        assert_eq!(app.tabs[0].edit.text, formatted, "server edits applied");
+        assert_eq!(app.tabs[0].edit.line_of_byte(app.tabs[0].edit.focus), 0, "caret stays on its line");
+        assert!(app.tabs[0].dirty(), "formatted buffer stays dirty until saved");
+        assert_eq!(std::fs::read_to_string(dir.join("main.rs")).unwrap(), source, "formatting does not write disk");
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("Formatted main.rs")));
+        app.tabs[0].edit.undo();
+        assert_eq!(app.tabs[0].edit.text, source, "one undo restores pre-format text");
+        assert!(!app.tabs[0].dirty(), "undo returns to saved state");
+        app.lsp_document_changed(app::GroupId::Left);
+
+        // Shift+Option+Cmd+F shortcut (and plain Text alt+shift fallback) formats.
+        let format_key = KeyEvent {
+            key: Key::Command('f'),
+            mods: Mods { cmd: true, alt: true, shift: true, ..Mods::default() },
+        };
+        assert!(app::on_key(&mut app, &format_key, &mut tx), "format shortcut handled");
+        wait_format(&mut app, &mut tx);
+        assert_eq!(app.tabs[0].edit.text, formatted);
+        app.tabs[0].edit.undo();
+        app.lsp_document_changed(app::GroupId::Left);
+        let alt_f = KeyEvent {
+            key: Key::Text("F".into()),
+            mods: Mods { alt: true, shift: true, ..Mods::default() },
+        };
+        assert!(app::on_key(&mut app, &alt_f, &mut tx), "plain Alt+Shift+F handled");
+        wait_format(&mut app, &mut tx);
+        assert_eq!(app.tabs[0].edit.text, formatted);
+        app.tabs[0].edit.undo();
+        app.lsp_document_changed(app::GroupId::Left);
+
+        // Editing while a request is in flight cancels it and leaves the typed text intact.
+        assert!(app.format_document(&mut tx));
+        app.tabs[0].edit.replace_text("changed mid-format\n".to_string());
+        wait_format(&mut app, &mut tx);
+        assert_eq!(app.tabs[0].edit.text, "changed mid-format\n", "stale result not applied");
+        app.tabs[0].edit.replace_text(source.to_string());
+        app.lsp_document_changed(app::GroupId::Left);
+        // A direct buffer mutation without lsp_document_changed is still caught by fingerprint.
+        assert!(app.format_document(&mut tx));
+        app.tabs[0].edit.replace_text("changed without notification\n".to_string());
+        wait_format(&mut app, &mut tx);
+        assert_eq!(app.tabs[0].edit.text, "changed without notification\n");
+        assert!(
+            app.status.as_ref().is_some_and(|(m, _)| m.contains("discarded")),
+            "stale format message: {:?}",
+            app.status
+        );
+        app.tabs[0].edit.replace_text(source.to_string());
+        app.lsp_document_changed(app::GroupId::Left);
+
+        // Server errors surface and leave the buffer untouched.
+        app.tabs[0].edit.replace_text("FAIL_FORMAT\n".to_string());
+        app.lsp_document_changed(app::GroupId::Left);
+        assert!(app.format_document(&mut tx));
+        wait_format(&mut app, &mut tx);
+        assert_eq!(app.tabs[0].edit.text, "FAIL_FORMAT\n");
+        assert!(
+            app.status.as_ref().is_some_and(|(m, _)| m.contains("Formatting failed: format boom")),
+            "format error status: {:?}",
+            app.status
+        );
+
+        // Empty/null result reports no changes without touching the buffer.
+        app.tabs[0].edit.replace_text("NO_CHANGES\n".to_string());
+        app.lsp_document_changed(app::GroupId::Left);
+        assert!(app.format_document(&mut tx));
+        wait_format(&mut app, &mut tx);
+        assert_eq!(app.tabs[0].edit.text, "NO_CHANGES\n");
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("No formatting changes")));
+
+        // Non-code files report the missing language server.
+        app.tabs[0].rel = "README.md".to_string();
+        assert!(!app.format_document(&mut tx));
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("No language server")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn formatting_scene_renders_command_setting() {
+        let mut rt = runtime();
+        rt.update(|s, _| scene_formatting(s));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("palette-card").is_some(), "command palette rendered");
+        let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+        let joined = texts.join(" ");
+        assert!(joined.contains("Format document"), "format command visible: {joined:?}");
+        assert!(joined.contains("⇧⌥⌘F"), "format shortcut visible: {joined:?}");
+        assert!(joined.contains("Formatted src/main.rs"), "formatted status visible: {joined:?}");
     }
 
     #[test]

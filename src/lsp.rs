@@ -106,6 +106,12 @@ pub struct RenameTarget {
     pub placeholder: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FormattingOptions {
+    pub tab_size: u32,
+    pub insert_spaces: bool,
+}
+
 #[derive(Debug)]
 #[allow(dead_code)] // fields stay part of the public event contract used by tests/UI extensions
 pub enum Event {
@@ -159,6 +165,12 @@ pub enum Event {
         language: String,
         rel: String,
         result: Result<Vec<FileEdits>, String>,
+    },
+    Formatting {
+        token: u64,
+        language: String,
+        rel: String,
+        result: Result<Vec<TextEdit>, String>,
     },
     ServerUnavailable {
         language: String,
@@ -1427,6 +1439,24 @@ fn parse_prepare_rename_result(result: &Json) -> Option<RenameTarget> {
     })
 }
 
+fn parse_formatting_result(result: &Json) -> Vec<TextEdit> {
+    let Some(items) = result.as_array() else {
+        return Vec::new();
+    };
+    let mut edits = Vec::new();
+    for item in items {
+        if edits.len() >= 10_000 {
+            break;
+        }
+        if let Some(edit) = parse_text_edit(item) {
+            if !edits.contains(&edit) {
+                edits.push(edit);
+            }
+        }
+    }
+    edits
+}
+
 fn parse_rename_result(root: &Path, result: &Json) -> Vec<FileEdits> {
     if result.is_null() {
         return Vec::new();
@@ -1569,6 +1599,11 @@ enum Pending {
         rel: String,
     },
     Rename {
+        token: u64,
+        language: String,
+        rel: String,
+    },
+    Formatting {
         token: u64,
         language: String,
         rel: String,
@@ -1811,6 +1846,10 @@ impl LspManager {
                                     ),
                                     ("contextSupport", Json::Bool(true)),
                                 ]),
+                            ),
+                            (
+                                "formatting",
+                                jobj(vec![("dynamicRegistration", Json::Bool(false))]),
                             ),
                             (
                                 "publishDiagnostics",
@@ -2278,6 +2317,54 @@ impl LspManager {
         true
     }
 
+    /// Requests whole-document formatting for an open document (or a workspace file path known
+    /// to a running language server). Returns `false` when no ready server can handle it.
+    pub fn request_formatting(
+        &mut self,
+        rel: &str,
+        options: FormattingOptions,
+        token: u64,
+    ) -> bool {
+        let language = match self.documents.get(rel) {
+            Some(doc) => doc.language.clone(),
+            None => match Self::language_for_rel(rel) {
+                Some(language) => language.to_string(),
+                None => return false,
+            },
+        };
+        if !self.is_ready(&language) {
+            return false;
+        }
+        let uri = rel_to_uri(&self.root, rel);
+        let params = jobj(vec![
+            ("textDocument", jobj(vec![("uri", jstr(uri))])),
+            (
+                "options",
+                jobj(vec![
+                    ("tabSize", jint(options.tab_size as i64)),
+                    ("insertSpaces", Json::Bool(options.insert_spaces)),
+                ]),
+            ),
+        ]);
+        let Some(server) = self.servers.get_mut(&language) else {
+            return false;
+        };
+        let id = server.alloc_id();
+        let request = make_request(id, "textDocument/formatting", params);
+        if !send_json(&server.stdin, &request) {
+            return false;
+        }
+        server.pending.insert(
+            id,
+            Pending::Formatting {
+                token,
+                language,
+                rel: rel.to_string(),
+            },
+        );
+        true
+    }
+
     pub fn poll(&mut self) -> Vec<Event> {
         let mut out: Vec<Event> = self.events.drain(..).collect();
         let mut exited: Vec<(String, String, String)> = Vec::new();
@@ -2532,6 +2619,24 @@ impl LspManager {
                         )),
                     };
                     out.push(Event::Rename {
+                        token,
+                        language: pending_language,
+                        rel,
+                        result,
+                    });
+                }
+                Pending::Formatting {
+                    token,
+                    language: pending_language,
+                    rel,
+                } => {
+                    let result = match error {
+                        Some(error) => Err(json_error_message(error)),
+                        None => Ok(parse_formatting_result(
+                            message.get("result").unwrap_or(&Json::Null),
+                        )),
+                    };
+                    out.push(Event::Formatting {
                         token,
                         language: pending_language,
                         rel,
@@ -3711,6 +3816,31 @@ while True:
     }
 
     #[test]
+    fn parses_formatting_results() {
+        let edits = parse_formatting_result(&parse_json("null").unwrap());
+        assert!(edits.is_empty(), "null means no edits");
+        assert!(parse_formatting_result(&parse_json("{}").unwrap()).is_empty());
+        let parsed = parse_formatting_result(
+            &parse_json(
+                r#"[
+                  {"range":{"start":{"line":0,"character":0},"end":{"line":1,"character":3}},"newText":"formatted 😀"},
+                  {"range":{"start":{"line":0,"character":0},"end":{"line":1,"character":3}},"newText":"formatted 😀"},
+                  {"range":{"start":{"line":2,"character":0},"end":{"line":2,"character":1}}},
+                  {"newText":"missing range"},
+                  {"range":{"start":{"line":2,"character":0},"end":{"line":2,"character":1}},"newText":"ok"}
+                ]"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(parsed.len(), 3, "duplicates and missing-range edits are dropped");
+        assert_eq!(parsed[0].new_text, "formatted 😀");
+        assert_eq!(parsed[0].range.start.line, 0);
+        assert_eq!(parsed[0].range.end.line, 1);
+        assert_eq!(parsed[1].new_text, "", "missing newText is treated as deletion");
+        assert_eq!(parsed[2].new_text, "ok");
+    }
+
+    #[test]
     fn hover_and_rename_requests_require_ready_server() {
         let root = std::env::temp_dir().join(format!(
             "tinta-lsp-hover-guard-test-{}",
@@ -3723,11 +3853,17 @@ while True:
         assert!(!manager.request_hover("src/main.rs", "fn main() {}", 0, 1));
         assert!(!manager.request_prepare_rename("src/main.rs", "fn main() {}", 0, 2));
         assert!(!manager.request_rename("src/main.rs", "fn main() {}", 0, "new", 3));
+        let options = FormattingOptions { tab_size: 4, insert_spaces: true };
+        assert!(!manager.request_formatting("src/main.rs", options, 14));
         assert!(!manager.request_hover("README.md", "x", 0, 4));
+        assert!(!manager.request_formatting("README.md", options, 15));
+        let init = json_to_string(&manager.initialize_params());
+        assert!(init.contains("\"formatting\""), "client advertises formatting capability");
 
         manager.set_enabled(false);
         assert!(!manager.open_document("src/main.rs", "fn main() {}"));
         assert!(!manager.request_hover("src/main.rs", "fn main() {}", 0, 5));
+        assert!(!manager.request_formatting("src/main.rs", options, 16));
 
         manager.set_enabled(true);
         let missing = root
@@ -3739,6 +3875,7 @@ while True:
         assert!(!manager.request_hover("src/main.rs", "fn main() {}", 0, 6));
         assert!(!manager.request_prepare_rename("src/main.rs", "fn main() {}", 0, 7));
         assert!(!manager.request_rename("src/main.rs", "fn main() {}", 0, "new", 8));
+        assert!(!manager.request_formatting("src/main.rs", options, 17));
         let events = manager.poll();
         assert_eq!(events.len(), 1);
         assert!(matches!(events[0], Event::ServerUnavailable { .. }));
@@ -3820,6 +3957,12 @@ while True:
         else:
             uri = params.get("textDocument", {}).get("uri")
             send({"jsonrpc": "2.0", "id": mid, "result": {"changes": {uri: [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}, "newText": new_name}]}}})
+    elif method == "textDocument/formatting":
+        opts = params.get("options", {})
+        if opts.get("tabSize") != 4 or opts.get("insertSpaces") is not True:
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "bad format options"}})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "result": [{"range": {"start": {"line": 0, "character": 1}, "end": {"line": 0, "character": 4}}, "newText": "FORMATTED"}]})
     elif method == "shutdown":
         if mid is not None:
             send({"jsonrpc": "2.0", "id": mid, "result": None})
@@ -3934,6 +4077,30 @@ while True:
                 result: Err(message),
                 ..
             } if message == "rename boom"
+        )));
+
+        assert!(manager.request_formatting(
+            "src/main.rs",
+            FormattingOptions { tab_size: 4, insert_spaces: true },
+            14
+        ));
+        let events = drive_until(&mut manager, 5000, |events| {
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Formatting { token: 14, .. }))
+        });
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::Formatting {
+                token: 14,
+                language,
+                rel,
+                result: Ok(edits),
+            } if language == "rust"
+                && rel == "src/main.rs"
+                && edits.len() == 1
+                && edits[0].new_text == "FORMATTED"
+                && edits[0].range == range(0, 1, 0, 4)
         )));
 
         manager.shutdown();
