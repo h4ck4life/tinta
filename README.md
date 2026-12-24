@@ -6,7 +6,7 @@ A lean, keyboard-first text editor built in Rust on [Rune](https://github.com/an
 
 ## Features
 
-- **Editor** — tabs, resizable split groups, per-tab source/split/preview modes and diagram presets, multi-window, multi-cursor, syntax highlighting, folding, word wrap, minimap with click/drag navigation and viewport tracking, auto-save, undo/redo, save/save-all, dirty-tab guards.
+- **Editor** — tabs, resizable split groups, per-tab source/split/preview modes and diagram presets, multi-window, multi-cursor, toggle line comment, move/copy/delete line, syntax highlighting, folding, word wrap, minimap with click/drag navigation and viewport tracking, auto-save, undo/redo, save/save-all, dirty-tab guards (including per-window close).
 - **Markdown** — GFM tables and task lists, Mermaid diagrams, local images, LaTeX math, and a split source/preview with two-way line-level scroll sync.
 - **Code intelligence** — external LSP diagnostics with wavy underlines and gutter markers, a Problems panel, type-aware completion, quick fixes, whole-document formatting, Markdown hover cards (mouse or `⌘I`), workspace-wide rename, signature help, and in-file/workspace symbols. Heuristic completion, snippets, symbols, and in-file rename work when no language server is installed.
 - **Search** — quick open (`⌘P`), command palette, in-file find/replace (regex, case, whole word), and background workspace search with live progress and cancel (`Esc` or Cancel).
@@ -44,6 +44,7 @@ open target/bundle/Tinta.app
 | `⌘I` | Show hover / type info |
 | `⌘.` | Quick fix at caret |
 | `⇧⌥⌘F` | Format document (language server) |
+| `⌘/` / `⌥↑↓` / `⇧⌥↑↓` / `⇧⌘K` | Toggle line comment / move, copy or delete line |
 | `F8` / `⇧F8` | Next / previous problem |
 | `⇧⌘M` | Show Problems |
 | `F2` | Rename symbol (LSP workspace rename or active file) or inline-rename a tree row |

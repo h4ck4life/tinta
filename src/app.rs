@@ -596,6 +596,7 @@ pub enum PromptKind {
     PushOptions,
     SkipOperation,
     Quit,
+    CloseWindow,
 }
 
 pub struct Prompt {
@@ -888,6 +889,12 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "add-next-occurrence", label: "Editor: Add next occurrence (multi-cursor)", shortcut: "⌘D" },
     CommandSpec { id: "add-caret-above", label: "Editor: Add caret above", shortcut: "⌥⌘↑" },
     CommandSpec { id: "add-caret-below", label: "Editor: Add caret below", shortcut: "⌥⌘↓" },
+    CommandSpec { id: "toggle-comment", label: "Editor: Toggle line comment", shortcut: "⌘/" },
+    CommandSpec { id: "move-line-up", label: "Editor: Move line up", shortcut: "⌥↑" },
+    CommandSpec { id: "move-line-down", label: "Editor: Move line down", shortcut: "⌥↓" },
+    CommandSpec { id: "copy-line-up", label: "Editor: Copy line up", shortcut: "⇧⌥↑" },
+    CommandSpec { id: "copy-line-down", label: "Editor: Copy line down", shortcut: "⇧⌥↓" },
+    CommandSpec { id: "delete-line", label: "Editor: Delete line", shortcut: "⇧⌘K" },
     CommandSpec { id: "fold-all", label: "View: Fold all", shortcut: "" },
     CommandSpec { id: "unfold-all", label: "View: Unfold all", shortcut: "" },
     CommandSpec { id: "toggle-theme", label: "Toggle light / dark theme", shortcut: "" },
@@ -3047,6 +3054,76 @@ impl App {
     pub fn clear_extra_carets(&mut self) -> bool {
         let Some(tab) = self.tabs.get_mut(self.active) else { return false };
         tab.edit.clear_extra_carets()
+    }
+
+    fn after_editor_command(&mut self, tx: &mut Tx) {
+        self.sync_find_after_edit();
+        self.sync_active_folds();
+        self.lsp_document_changed(self.active_group);
+        self.note_edit(tx);
+    }
+
+    /// Toggles line comments on every line touched by each caret/selection.
+    pub fn toggle_line_comment(&mut self, tx: &mut Tx) -> bool {
+        let Some(tab) = self.active_tab_mut() else { return false };
+        let rel = tab.rel.clone();
+        let kind = tab.kind;
+        let Some(style) = comment_style_for(&rel, kind) else {
+            self.set_status("No line comment for this file type");
+            return false;
+        };
+        let changed = toggle_comment_in_edit(&mut tab.edit, style);
+        if changed {
+            self.after_editor_command(tx);
+            self.set_status("Toggled line comment");
+        }
+        changed
+    }
+
+    fn move_lines(&mut self, dir: i32, tx: &mut Tx) -> bool {
+        let Some(tab) = self.active_tab_mut() else { return false };
+        let changed = move_lines_in_edit(&mut tab.edit, dir);
+        if changed {
+            self.after_editor_command(tx);
+            self.set_status(if dir < 0 { "Moved line up" } else { "Moved line down" });
+        }
+        changed
+    }
+
+    pub fn move_line_up(&mut self, tx: &mut Tx) -> bool {
+        self.move_lines(-1, tx)
+    }
+
+    pub fn move_line_down(&mut self, tx: &mut Tx) -> bool {
+        self.move_lines(1, tx)
+    }
+
+    fn copy_lines(&mut self, dir: i32, tx: &mut Tx) -> bool {
+        let Some(tab) = self.active_tab_mut() else { return false };
+        let changed = duplicate_lines_in_edit(&mut tab.edit, dir);
+        if changed {
+            self.after_editor_command(tx);
+            self.set_status(if dir < 0 { "Copied line up" } else { "Copied line down" });
+        }
+        changed
+    }
+
+    pub fn copy_line_up(&mut self, tx: &mut Tx) -> bool {
+        self.copy_lines(-1, tx)
+    }
+
+    pub fn copy_line_down(&mut self, tx: &mut Tx) -> bool {
+        self.copy_lines(1, tx)
+    }
+
+    pub fn delete_line(&mut self, tx: &mut Tx) -> bool {
+        let Some(tab) = self.active_tab_mut() else { return false };
+        let changed = delete_lines_in_edit(&mut tab.edit);
+        if changed {
+            self.after_editor_command(tx);
+            self.set_status("Deleted line");
+        }
+        changed
     }
 
     /// Recomputes active-tab folds, preserving the collapsed state of matching ranges.
@@ -5646,6 +5723,7 @@ impl App {
                 | PromptKind::CloseTab { .. }
                 | PromptKind::SkipOperation
                 | PromptKind::Quit
+                | PromptKind::CloseWindow
         );
         self.prompt = Some(prompt);
         if focus_card {
@@ -5687,6 +5765,16 @@ impl App {
         self.prompt = None;
         self.flush_settings();
         tx.quit();
+    }
+
+    /// Dismisses the close-window save dialog and closes only this window.
+    pub fn discard_close_window(&mut self, tx: &mut Tx) {
+        if !matches!(self.prompt.as_ref().map(|p| &p.kind), Some(PromptKind::CloseWindow)) {
+            return;
+        }
+        self.prompt = None;
+        self.flush_settings();
+        tx.close_window();
     }
 
     /// Dismisses the close-tab save dialog without touching the tab.
@@ -6559,7 +6647,8 @@ impl App {
                 }
                 self.push_remote();
             }
-            PromptKind::Quit => {
+            PromptKind::Quit | PromptKind::CloseWindow => {
+                let closing_window = matches!(self.prompt.as_ref().map(|p| &p.kind), Some(PromptKind::CloseWindow));
                 if !self.save_all() {
                     let msg = self
                         .status
@@ -6571,7 +6660,11 @@ impl App {
                 }
                 self.prompt = None;
                 self.flush_settings();
-                tx.quit();
+                if closing_window {
+                    tx.close_window();
+                } else {
+                    tx.quit();
+                }
             }
         }
     }
@@ -6602,9 +6695,7 @@ impl App {
             self.load_branches();
         }
         let sig = status_sig(&self.root);
-        let branch_now = git(&self.root, &["rev-parse", "--abbrev-ref", "HEAD"])
-            .map(|s| s.trim().trim_end_matches('\n').to_string())
-            .unwrap_or_default();
+        let branch_now = read_branch_at(&self.root);
         let op_now = detect_git_operation(&self.root);
         let todo_now = rebase_todo_rel_at(&self.root);
         if sig == self.git_sig
@@ -9911,6 +10002,22 @@ fn git_network(root: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 fn read_branch_at(root: &Path) -> String {
+    // During a rebase HEAD is detached; Git records the branch being rebased in head-name.
+    for state in ["rebase-merge/head-name", "rebase-apply/head-name"] {
+        if let Some(out) = git(root, &["rev-parse", "--git-path", state]) {
+            let raw = out.trim();
+            if !raw.is_empty() {
+                let path = PathBuf::from(raw);
+                let abs = if path.is_absolute() { path } else { root.join(path) };
+                if let Ok(head_name) = std::fs::read_to_string(abs) {
+                    let name = head_name.trim().trim_start_matches("refs/heads/");
+                    if !name.is_empty() {
+                        return name.to_string();
+                    }
+                }
+            }
+        }
+    }
     git(root, &["rev-parse", "--abbrev-ref", "HEAD"])
         .map(|s| s.trim().trim_end_matches('\n').to_string())
         .unwrap_or_default()
@@ -9918,13 +10025,15 @@ fn read_branch_at(root: &Path) -> String {
 
 fn list_branches_at(root: &Path) -> Vec<BranchInfo> {
     let mut out = Vec::new();
+    let current_branch = read_branch_at(root);
     let locals = git(root, &["branch", "--sort=-committerdate", "--format=%(HEAD)\t%(refname:short)"])
         .unwrap_or_default();
     for line in locals.lines() {
         let Some((head, name)) = line.split_once('\t') else { continue };
         let name = name.trim();
-        if !name.is_empty() {
-            out.push(BranchInfo { name: name.to_string(), current: head.trim() == "*", remote: false });
+        if !name.is_empty() && !name.starts_with('(') {
+            let current = head.trim() == "*" || name == current_branch;
+            out.push(BranchInfo { name: name.to_string(), current, remote: false });
         }
     }
     let remotes = git(
@@ -10919,6 +11028,468 @@ fn text_fingerprint(text: &str) -> u64 {
         hash = hash.wrapping_mul(0x100000001b3);
     }
     hash ^ (text.len() as u64)
+}
+
+#[derive(Clone, Copy)]
+enum CommentStyle {
+    Line { bare: &'static str, insert: &'static str },
+    Wrapped { open: &'static str, close: &'static str },
+}
+
+fn comment_style_for(rel: &str, kind: DocKind) -> Option<CommentStyle> {
+    match kind {
+        DocKind::Markdown => Some(CommentStyle::Wrapped { open: "<!--", close: "-->" }),
+        DocKind::Mermaid => Some(CommentStyle::Line { bare: "%%", insert: "%% " }),
+        DocKind::Text => None,
+        DocKind::Code => match language_for(rel)? {
+            "rust" | "go" | "c" | "cpp" | "javascript" | "typescript" | "tsx" | "jsx"
+            | "swift" | "kotlin" | "java" | "php" | "zig" | "dart" => {
+                Some(CommentStyle::Line { bare: "//", insert: "// " })
+            }
+            "python" | "toml" | "yaml" | "bash" | "ruby" | "dockerfile" | "nix" | "elixir" => {
+                Some(CommentStyle::Line { bare: "#", insert: "# " })
+            }
+            "sql" | "lua" | "haskell" => Some(CommentStyle::Line { bare: "--", insert: "-- " }),
+            "html" | "xml" | "vue" | "svelte" | "markdown" => {
+                Some(CommentStyle::Wrapped { open: "<!--", close: "-->" })
+            }
+            "css" | "scss" => Some(CommentStyle::Wrapped { open: "/*", close: "*/" }),
+            _ => None,
+        },
+    }
+}
+
+#[derive(Clone)]
+struct EditLine {
+    text: String,
+    eol: String,
+}
+
+fn split_edit_lines(text: &str) -> (Vec<EditLine>, bool, String) {
+    let bytes = text.as_bytes();
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    let mut default_eol = "\n".to_string();
+    let mut saw_eol = false;
+    for i in 0..bytes.len() {
+        if bytes[i] == b'\n' {
+            let content_end = if i > start && bytes[i - 1] == b'\r' { i - 1 } else { i };
+            let eol = &text[content_end..i + 1];
+            if !saw_eol {
+                default_eol = eol.to_string();
+                saw_eol = true;
+            }
+            lines.push(EditLine {
+                text: text[start..content_end].to_string(),
+                eol: eol.to_string(),
+            });
+            start = i + 1;
+        }
+    }
+    lines.push(EditLine {
+        text: text[start..].to_string(),
+        eol: String::new(),
+    });
+    (lines, text.ends_with('\n'), default_eol)
+}
+
+fn join_edit_lines(mut lines: Vec<EditLine>, trailing_newline: bool, default_eol: &str) -> String {
+    if lines.is_empty() {
+        lines.push(EditLine { text: String::new(), eol: String::new() });
+    }
+    let pad_count = lines.len().saturating_sub(1);
+    for line in &mut lines[..pad_count] {
+        if line.eol.is_empty() {
+            line.eol = default_eol.to_string();
+        }
+    }
+    if let Some(last) = lines.last_mut() {
+        if !trailing_newline {
+            last.eol.clear();
+        } else if last.eol.is_empty() && !last.text.is_empty() {
+            last.eol = default_eol.to_string();
+        }
+    }
+    let mut out = String::new();
+    for line in lines {
+        out.push_str(&line.text);
+        out.push_str(&line.eol);
+    }
+    out
+}
+
+fn caret_line_ranges(text: &str, carets: &[rune::edit::Caret], line_count: usize) -> Vec<(usize, usize)> {
+    carets
+        .iter()
+        .map(|caret| {
+            let (a, b) = caret.range();
+            let (sl, _) = line_col_at(text, a);
+            let (mut el, ec) = line_col_at(text, b);
+            if b > a && ec == 0 && el > sl {
+                el -= 1;
+            }
+            let sl = sl.min(line_count.saturating_sub(1));
+            let el = el.min(line_count.saturating_sub(1)).max(sl);
+            (sl, el)
+        })
+        .collect()
+}
+
+fn merge_line_blocks(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    ranges.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for (s, e) in ranges {
+        if let Some(last) = out.last_mut() {
+            if s <= last.1 + 1 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        out.push((s, e));
+    }
+    out
+}
+
+fn map_carets_via_lines(
+    carets: &[rune::edit::Caret],
+    old_text: &str,
+    new_text: &str,
+    map_pos: impl Fn(bool, usize, usize) -> (usize, usize),
+) -> Vec<rune::edit::Caret> {
+    let map_offset = |off: usize, selecting_to: bool| {
+        let (line, col) = line_col_at(old_text, off);
+        let (nl, nc) = map_pos(selecting_to, line, col);
+        byte_at_line_col(new_text, nl, nc)
+    };
+    carets
+        .iter()
+        .map(|c| {
+            let (start, end) = c.range();
+            let mapped_start = map_offset(start, false);
+            let mapped_end = if end > start {
+                map_offset(end, true)
+            } else {
+                mapped_start
+            };
+            if c.anchor <= c.focus {
+                rune::edit::Caret::selection(mapped_start, mapped_end)
+            } else {
+                rune::edit::Caret::selection(mapped_end, mapped_start)
+            }
+        })
+        .collect()
+}
+
+fn apply_text_with_carets(
+    edit: &mut TextEdit,
+    new_text: String,
+    carets: Vec<rune::edit::Caret>,
+) -> bool {
+    if new_text == edit.text {
+        return false;
+    }
+    let old_len = edit.text.len();
+    let primary = carets.first().copied().unwrap_or_else(|| rune::edit::Caret::caret(0));
+    let secondary: Vec<rune::edit::Caret> = carets.iter().skip(1).copied().collect();
+    edit.undo_group(|e| {
+        e.set_selection(0, old_len);
+        e.insert(&new_text);
+        e.set_carets(primary, secondary);
+    });
+    true
+}
+
+fn map_col_with_edits(mut col: usize, edits: &[(usize, usize, usize)]) -> usize {
+    let mut sorted: Vec<(usize, usize, usize)> = edits.to_vec();
+    sorted.sort_unstable_by_key(|e| e.0);
+    for (start, removed, inserted) in sorted.into_iter().rev() {
+        if col >= start + removed {
+            col = col - removed + inserted;
+        } else if col > start {
+            col = start + inserted;
+        }
+    }
+    col
+}
+
+fn toggle_comment_in_edit(edit: &mut TextEdit, style: CommentStyle) -> bool {
+    let old_text = edit.text.clone();
+    let carets = edit.carets();
+    let (mut lines, trailing_newline, default_eol) = split_edit_lines(&old_text);
+    let ranges = caret_line_ranges(&old_text, &carets, lines.len());
+    let blocks = merge_line_blocks(ranges);
+    let mut affected = vec![false; lines.len()];
+    for (s, e) in &blocks {
+        for flag in &mut affected[*s..=*e] {
+            *flag = true;
+        }
+    }
+    let targets: Vec<usize> = affected
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &on)| (on && !lines[i].text.trim().is_empty()).then_some(i))
+        .collect();
+    if targets.is_empty() {
+        return false;
+    }
+    let is_commented = |text: &str| -> bool {
+        let indent = text.len() - text.trim_start().len();
+        let rest = &text[indent..];
+        match style {
+            CommentStyle::Line { bare, .. } => rest.starts_with(bare),
+            CommentStyle::Wrapped { open, close } => {
+                rest.starts_with(open) && rest.trim_end().ends_with(close)
+            }
+        }
+    };
+    let uncomment = targets.iter().all(|&i| is_commented(&lines[i].text));
+    let mut line_edits: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); lines.len()];
+    for &idx in &targets {
+        let old = lines[idx].text.clone();
+        match style {
+            CommentStyle::Line { bare, insert } => {
+                let indent = old.len() - old.trim_start().len();
+                if uncomment {
+                    if !old[indent..].starts_with(bare) {
+                        continue;
+                    }
+                    let mut remove = bare.len();
+                    if old.as_bytes().get(indent + remove) == Some(&b' ') {
+                        remove += 1;
+                    }
+                    let mut new = String::with_capacity(old.len().saturating_sub(remove));
+                    new.push_str(&old[..indent]);
+                    new.push_str(&old[indent + remove..]);
+                    lines[idx].text = new;
+                    line_edits[idx].push((indent, remove, 0));
+                } else {
+                    let mut new = String::with_capacity(old.len() + insert.len());
+                    new.push_str(&old[..indent]);
+                    new.push_str(insert);
+                    new.push_str(&old[indent..]);
+                    lines[idx].text = new;
+                    line_edits[idx].push((indent, 0, insert.len()));
+                }
+            }
+            CommentStyle::Wrapped { open, close } => {
+                let indent = old.len() - old.trim_start().len();
+                let trim_end = old.trim_end().len();
+                if uncomment {
+                    let mut prefix_len = open.len();
+                    if old[indent..].starts_with(open) {
+                        if old.as_bytes().get(indent + prefix_len) == Some(&b' ') {
+                            prefix_len += 1;
+                        }
+                    } else {
+                        continue;
+                    }
+                    if trim_end < indent + prefix_len + close.len() {
+                        continue;
+                    }
+                    let mut suffix_start = trim_end - close.len();
+                    if suffix_start > indent + prefix_len && old.as_bytes()[suffix_start - 1] == b' ' {
+                        suffix_start -= 1;
+                    }
+                    let mut new = String::new();
+                    new.push_str(&old[..indent]);
+                    new.push_str(&old[indent + prefix_len..suffix_start]);
+                    new.push_str(&old[trim_end..]);
+                    lines[idx].text = new;
+                    line_edits[idx].push((indent, prefix_len, 0));
+                    line_edits[idx].push((suffix_start, trim_end - suffix_start, 0));
+                } else {
+                    let open_insert = format!("{open} ");
+                    let close_insert = format!(" {close}");
+                    let mut new = String::with_capacity(old.len() + open_insert.len() + close_insert.len());
+                    new.push_str(&old[..indent]);
+                    new.push_str(&open_insert);
+                    new.push_str(&old[indent..trim_end]);
+                    new.push_str(&close_insert);
+                    new.push_str(&old[trim_end..]);
+                    lines[idx].text = new;
+                    line_edits[idx].push((indent, 0, open_insert.len()));
+                    line_edits[idx].push((trim_end, 0, close_insert.len()));
+                }
+            }
+        }
+    }
+    let new_text = join_edit_lines(lines, trailing_newline, &default_eol);
+    let mapped = map_carets_via_lines(&carets, &old_text, &new_text, |_end, line, col| {
+        let new_col = if line < line_edits.len() && !line_edits[line].is_empty() {
+            map_col_with_edits(col, &line_edits[line])
+        } else {
+            col
+        };
+        (line, new_col)
+    });
+    apply_text_with_carets(edit, new_text, mapped)
+}
+
+fn move_lines_in_edit(edit: &mut TextEdit, dir: i32) -> bool {
+    if dir == 0 {
+        return false;
+    }
+    let old_text = edit.text.clone();
+    let carets = edit.carets();
+    let (lines, trailing_newline, default_eol) = split_edit_lines(&old_text);
+    let n = lines.len();
+    let blocks = merge_line_blocks(caret_line_ranges(&old_text, &carets, n));
+    let limit = if trailing_newline
+        && n > 1
+        && lines[n - 1].text.is_empty()
+        && lines[n - 1].eol.is_empty()
+    {
+        n - 1
+    } else {
+        n
+    };
+    let mut order: Vec<usize> = (0..n).collect();
+    let mut moved_any = false;
+    for &(s, e) in &blocks {
+        if s >= limit {
+            continue;
+        }
+        let e = e.min(limit - 1);
+        if dir < 0 {
+            if s == 0 {
+                continue;
+            }
+            for k in 0..=(e - s) {
+                order[s - 1 + k] = s + k;
+            }
+            order[e] = s - 1;
+            moved_any = true;
+        } else {
+            if e + 1 >= limit {
+                continue;
+            }
+            order[s] = e + 1;
+            for k in 0..=(e - s) {
+                order[s + 1 + k] = s + k;
+            }
+            moved_any = true;
+        }
+    }
+    if !moved_any {
+        return false;
+    }
+    let mut old_to_new = vec![0usize; n];
+    for (new_pos, &old_pos) in order.iter().enumerate() {
+        old_to_new[old_pos] = new_pos;
+    }
+    let new_lines: Vec<EditLine> = order.iter().map(|&i| lines[i].clone()).collect();
+    let new_text = join_edit_lines(new_lines, trailing_newline, &default_eol);
+    let mapped = map_carets_via_lines(&carets, &old_text, &new_text, |end, line, col| {
+        if end && col == 0 && line > 0 {
+            let prev = old_to_new.get(line - 1).copied().unwrap_or(line - 1);
+            (prev + 1, 0)
+        } else {
+            (old_to_new.get(line).copied().unwrap_or(line), col)
+        }
+    });
+    apply_text_with_carets(edit, new_text, mapped)
+}
+
+fn duplicate_lines_in_edit(edit: &mut TextEdit, dir: i32) -> bool {
+    if dir == 0 {
+        return false;
+    }
+    let old_text = edit.text.clone();
+    let carets = edit.carets();
+    let (lines, trailing_newline, default_eol) = split_edit_lines(&old_text);
+    let n = lines.len();
+    let blocks = merge_line_blocks(caret_line_ranges(&old_text, &carets, n));
+    let mut out: Vec<EditLine> = Vec::with_capacity(n + blocks.len());
+    let mut old_to_new = vec![0usize; n];
+    let mut bi = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        if bi < blocks.len() && i == blocks[bi].0 {
+            let (s, e) = blocks[bi];
+            if dir > 0 {
+                for k in s..=e {
+                    old_to_new[k] = out.len();
+                    out.push(lines[k].clone());
+                }
+                let copy_start = out.len();
+                for k in s..=e {
+                    out.push(lines[k].clone());
+                    old_to_new[k] = copy_start + (k - s);
+                }
+            } else {
+                let copy_start = out.len();
+                for k in s..=e {
+                    out.push(lines[k].clone());
+                    old_to_new[k] = copy_start + (k - s);
+                }
+                for k in s..=e {
+                    out.push(lines[k].clone());
+                }
+            }
+            i = e + 1;
+            bi += 1;
+        } else {
+            old_to_new[i] = out.len();
+            out.push(lines[i].clone());
+            i += 1;
+        }
+    }
+    let new_text = join_edit_lines(out, trailing_newline, &default_eol);
+    let mapped = map_carets_via_lines(&carets, &old_text, &new_text, |end, line, col| {
+        if end && col == 0 && line > 0 {
+            let prev = old_to_new.get(line - 1).copied().unwrap_or(line - 1);
+            (prev + 1, 0)
+        } else {
+            (old_to_new.get(line).copied().unwrap_or(line), col)
+        }
+    });
+    apply_text_with_carets(edit, new_text, mapped)
+}
+
+fn delete_lines_in_edit(edit: &mut TextEdit) -> bool {
+    let old_text = edit.text.clone();
+    let carets = edit.carets();
+    let (lines, trailing_newline, default_eol) = split_edit_lines(&old_text);
+    let n = lines.len();
+    let blocks = merge_line_blocks(caret_line_ranges(&old_text, &carets, n));
+    let mut keep = vec![true; n];
+    for &(s, e) in &blocks {
+        for flag in &mut keep[s..=e] {
+            *flag = false;
+        }
+    }
+    let mut out: Vec<EditLine> = Vec::with_capacity(n);
+    let mut old_to_new = vec![0usize; n];
+    for i in 0..n {
+        if keep[i] {
+            old_to_new[i] = out.len();
+            out.push(lines[i].clone());
+        }
+    }
+    if out.is_empty() {
+        out.push(EditLine { text: String::new(), eol: String::new() });
+    }
+    let out_len = out.len();
+    let new_text = join_edit_lines(out, trailing_newline, &default_eol);
+    let mapped = map_carets_via_lines(&carets, &old_text, &new_text, |_end, line, col| {
+        if keep.get(line).copied().unwrap_or(true) {
+            (old_to_new.get(line).copied().unwrap_or(line), col)
+        } else {
+            let (_, e) = blocks
+                .iter()
+                .copied()
+                .find(|&(s, e)| line >= s && line <= e)
+                .unwrap_or((line, line));
+            let next = e + 1;
+            let target = if next < n && keep[next] {
+                old_to_new[next]
+            } else {
+                out_len.saturating_sub(1)
+            };
+            (target, 0)
+        }
+    });
+    apply_text_with_carets(edit, new_text, mapped)
 }
 
 fn line_col_at(text: &str, byte: usize) -> (usize, usize) {
@@ -12216,6 +12787,24 @@ pub fn run_palette_row(s: &mut App, row: PaletteRow, tx: &mut Tx) {
             "add-caret-below" => {
                 s.add_caret_below();
             }
+            "toggle-comment" => {
+                s.toggle_line_comment(tx);
+            }
+            "move-line-up" => {
+                s.move_line_up(tx);
+            }
+            "move-line-down" => {
+                s.move_line_down(tx);
+            }
+            "copy-line-up" => {
+                s.copy_line_up(tx);
+            }
+            "copy-line-down" => {
+                s.copy_line_down(tx);
+            }
+            "delete-line" => {
+                s.delete_line(tx);
+            }
             "fold-all" => s.fold_all(true),
             "unfold-all" => s.fold_all(false),
             "toggle-theme" => {
@@ -12295,12 +12884,27 @@ pub fn on_quit_request(s: &mut App, tx: &mut Tx) -> rune::QuitResponse {
         s.flush_settings();
         return rune::QuitResponse::Quit;
     }
+    open_save_guard_prompt(s, PromptKind::Quit, tx);
+    rune::QuitResponse::Defer
+}
+
+/// Close guard: closing a window with unsaved buffers defers and asks Save All / Don't
+/// Save / Cancel instead of dropping edits. Confirming closes only that window.
+pub fn on_close_request(s: &mut App, tx: &mut Tx) -> rune::CloseResponse {
+    if s.demo || !s.any_tab_dirty() {
+        return rune::CloseResponse::Close;
+    }
+    open_save_guard_prompt(s, PromptKind::CloseWindow, tx);
+    rune::CloseResponse::Defer
+}
+
+fn open_save_guard_prompt(s: &mut App, kind: PromptKind, tx: &mut Tx) {
     s.palette = None;
     s.tree_menu = None;
+    s.tab_menu = None;
     s.shortcuts_open = false;
-    s.prompt = Some(Prompt { kind: PromptKind::Quit, input: TextEdit::new(""), error: None });
+    s.prompt = Some(Prompt { kind, input: TextEdit::new(""), error: None });
     tx.focus_when_shown("prompt-card", true);
-    rune::QuitResponse::Defer
 }
 
 /// Ctrl+Space arrives as `Text(" ")`; Windows/Linux also set `mods.cmd` for Ctrl.
@@ -12336,6 +12940,7 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 | PromptKind::CloseTab { .. }
                 | PromptKind::SkipOperation
                 | PromptKind::Quit
+                | PromptKind::CloseWindow
         ) && matches!(ev.key, Key::Enter | Key::Escape)
         {
             return s.prompt_key(ev, tx);
@@ -12780,6 +13385,129 @@ mod tests {
         assert_eq!(language_for("src/main.rs"), Some("rust"));
         assert_eq!(language_for("a.b.tsx"), Some("tsx"));
         assert_eq!(language_for("Makefile"), None);
+    }
+
+    #[test]
+    fn line_comment_toggle_supports_languages_blocks_html_and_undo() {
+        let dir = temp_repo("line-comment");
+        std::fs::write(
+            dir.join("main.rs"),
+            "fn main() {\n    let a = 1;\n    let b = 2;\n}\n",
+        )
+        .unwrap();
+        let mut app = App::load(dir.clone(), Some("main.rs".to_string()));
+        let mut tx = Tx::default();
+        let original = app.tabs[app.active].edit.text.clone();
+        let start = original.find("    let a").unwrap();
+        let end = original.find("    let b").unwrap() + "    let b = 2;".len();
+        app.tabs[app.active].edit.set_selection(start, end);
+        assert!(app.toggle_line_comment(&mut tx));
+        let commented = "fn main() {\n    // let a = 1;\n    // let b = 2;\n}\n";
+        assert_eq!(app.tabs[app.active].edit.text, commented);
+        assert!(app.toggle_line_comment(&mut tx));
+        assert_eq!(app.tabs[app.active].edit.text, original, "toggle back restores exact text");
+        // A toggle is one undo group.
+        assert!(app.toggle_line_comment(&mut tx));
+        assert_eq!(app.tabs[app.active].edit.text, commented);
+        app.tabs[app.active].edit.undo();
+        assert_eq!(app.tabs[app.active].edit.text, original, "undo reverts the whole toggle");
+
+        // Python uses #, and a single caret comments the current line.
+        std::fs::write(dir.join("main.py"), "print(1)\n").unwrap();
+        app.open_file("main.py");
+        app.tabs[app.active].edit.set_caret(0);
+        assert!(app.toggle_line_comment(&mut tx));
+        assert_eq!(app.tabs[app.active].edit.text, "# print(1)\n");
+        assert!(app.toggle_line_comment(&mut tx));
+        assert_eq!(app.tabs[app.active].edit.text, "print(1)\n");
+
+        // Markdown uses HTML comment markers and skips blank lines.
+        std::fs::write(dir.join("doc.md"), "# Title\n\nBody\n").unwrap();
+        app.open_file("doc.md");
+        let len = app.tabs[app.active].edit.text.len();
+        app.tabs[app.active].edit.set_selection(0, len);
+        assert!(app.toggle_line_comment(&mut tx));
+        assert_eq!(app.tabs[app.active].edit.text, "<!-- # Title -->\n\n<!-- Body -->\n");
+        assert!(app.toggle_line_comment(&mut tx));
+        assert_eq!(app.tabs[app.active].edit.text, "# Title\n\nBody\n");
+
+        // Plain text has no comment syntax.
+        std::fs::write(dir.join("notes.txt"), "hello\n").unwrap();
+        app.open_file("notes.txt");
+        assert!(!app.toggle_line_comment(&mut tx));
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("No line comment")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_copy_and_delete_lines_preserve_crlf_carets_and_multi_cursor() {
+        let dir = temp_repo("line-ops");
+        std::fs::write(dir.join("lines.txt"), "a\r\nb\r\nc\r\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("lines.txt".to_string()));
+        let mut tx = Tx::default();
+        let b_at = app.tabs[app.active].edit.text.find('b').unwrap();
+        app.tabs[app.active].edit.set_caret(b_at);
+        assert!(app.move_line_up(&mut tx));
+        assert_eq!(app.tabs[app.active].edit.text, "b\r\na\r\nc\r\n");
+        assert_eq!(line_col_at(&app.tabs[app.active].edit.text, app.tabs[app.active].edit.focus), (0, 0));
+        assert!(app.move_line_down(&mut tx));
+        assert_eq!(app.tabs[app.active].edit.text, "a\r\nb\r\nc\r\n");
+        assert_eq!(line_col_at(&app.tabs[app.active].edit.text, app.tabs[app.active].edit.focus), (1, 0));
+        assert!(app.move_line_down(&mut tx));
+        assert_eq!(app.tabs[app.active].edit.text, "a\r\nc\r\nb\r\n");
+        assert!(!app.move_line_down(&mut tx), "last line cannot move down");
+        let line1 = app.tabs[app.active].edit.text.find("c").unwrap();
+        app.tabs[app.active].edit.set_caret(line1);
+        assert!(app.copy_line_down(&mut tx));
+        assert_eq!(app.tabs[app.active].edit.text, "a\r\nc\r\nc\r\nb\r\n");
+        assert_eq!(
+            line_col_at(&app.tabs[app.active].edit.text, app.tabs[app.active].edit.focus),
+            (2, 0),
+            "caret follows copied line"
+        );
+        assert!(app.delete_line(&mut tx));
+        assert_eq!(app.tabs[app.active].edit.text, "a\r\nc\r\nb\r\n");
+
+        // Selection move, and copying the final line without a trailing newline.
+        std::fs::write(dir.join("tail.txt"), "x\ny").unwrap();
+        app.open_file("tail.txt");
+        let y_at = app.tabs[app.active].edit.text.find('y').unwrap();
+        app.tabs[app.active].edit.set_caret(y_at);
+        assert!(!app.move_line_down(&mut tx), "EOF line cannot move down");
+        assert!(app.copy_line_down(&mut tx));
+        assert_eq!(app.tabs[app.active].edit.text, "x\ny\ny");
+        assert_eq!(line_col_at(&app.tabs[app.active].edit.text, app.tabs[app.active].edit.focus), (2, 0));
+
+        // Moving a multi-line selection keeps the same lines selected.
+        std::fs::write(dir.join("sel.txt"), "one\ntwo\nthree\n").unwrap();
+        app.open_file("sel.txt");
+        let three_at = app.tabs[app.active].edit.text.find("three").unwrap();
+        app.tabs[app.active].edit.set_selection(0, three_at);
+        assert!(app.move_line_down(&mut tx));
+        assert_eq!(app.tabs[app.active].edit.text, "three\none\ntwo\n");
+        assert_eq!(app.tabs[app.active].edit.selected(), "one\ntwo\n");
+        assert!(app.move_line_up(&mut tx));
+        assert_eq!(app.tabs[app.active].edit.text, "one\ntwo\nthree\n");
+        assert_eq!(app.tabs[app.active].edit.selected(), "one\ntwo\n");
+        assert!(app.copy_line_down(&mut tx));
+        assert_eq!(app.tabs[app.active].edit.text, "one\ntwo\none\ntwo\nthree\n");
+        assert_eq!(app.tabs[app.active].edit.selected(), "one\ntwo\n");
+
+        // Multi-caret toggle comments and deletes each caret's line.
+        std::fs::write(dir.join("multi.rs"), "a\nb\nc\nd\n").unwrap();
+        app.open_file("multi.rs");
+        app.tabs[app.active].edit.set_caret(0);
+        app.tabs[app.active].edit.add_caret(4);
+        assert!(app.toggle_line_comment(&mut tx));
+        assert_eq!(app.tabs[app.active].edit.text, "// a\nb\n// c\nd\n");
+        assert!(app.toggle_line_comment(&mut tx));
+        assert_eq!(app.tabs[app.active].edit.text, "a\nb\nc\nd\n");
+        app.tabs[app.active].edit.set_caret(0);
+        app.tabs[app.active].edit.add_caret(4);
+        assert!(app.delete_line(&mut tx));
+        assert_eq!(app.tabs[app.active].edit.text, "b\nd\n");
+        assert_eq!(app.tabs[app.active].edit.carets().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -15885,6 +16613,17 @@ mod util {
             &mut tx,
         );
         assert_eq!(app.git_operation, GitOperation::Rebase, "rebase paused at break");
+        assert_eq!(app.branch, "feature", "current branch stays visible during rebase");
+        assert!(
+            app.branches.iter().any(|b| b.name == "feature" && b.current),
+            "branch picker marks feature current: {:?}",
+            app.branches
+        );
+        assert!(
+            !app.branches.iter().any(|b| b.name.starts_with('(')),
+            "pseudo detached branch hidden: {:?}",
+            app.branches
+        );
         let todo_rel = app.rebase_todo.clone().expect("todo path discovered");
         assert_eq!(todo_rel, ".git/rebase-merge/git-rebase-todo");
         assert_eq!(

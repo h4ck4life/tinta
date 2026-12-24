@@ -126,6 +126,7 @@ fn editor_spec(init: fn() -> App) -> AppSpec<App> {
 
 fn configure_app(app: rune::App<App>) -> rune::App<App> {
     app.modifier_keys()
+        .on_close_request(app::on_close_request)
         .on_quit_request(app::on_quit_request)
         .on_placement(app::on_window_placement)
         .on_close(|s: &mut App, _tx: &mut Tx| s.handle_window_close(rune::quitting()))
@@ -3963,6 +3964,51 @@ mod tests {
     }
 
     #[test]
+    fn editor_line_editing_shortcuts_comment_move_copy_and_delete() {
+        let dir = std::env::temp_dir().join(format!("tinta-line-keys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("code.rs"), "one\ntwo\nthree\nfour\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("code.rs".to_string()));
+        app.dark_override = Some(true);
+        app.tabs[0].edit.set_caret(4);
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, tx| s.focus_editor(tx));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let pump = |rt: &mut rune::Runtime<App>| {
+            for _ in 0..3 {
+                rt.frame(1.0 / 60.0);
+            }
+        };
+
+        // Cmd+/ toggles a line comment; Cmd+Shift+K deletes the line.
+        rt.key(KeyEvent { key: Key::Command('/'), mods: Mods::CMD });
+        pump(&mut rt);
+        assert_eq!(rt.state.tabs[0].edit.text, "one\n// two\nthree\nfour\n");
+        rt.key(KeyEvent { key: Key::Command('/'), mods: Mods::CMD });
+        pump(&mut rt);
+        assert_eq!(rt.state.tabs[0].edit.text, "one\ntwo\nthree\nfour\n");
+
+        // Option+Up/Down moves lines, Shift+Option+Down copies a line.
+        rt.key(KeyEvent { key: Key::Up, mods: Mods::ALT });
+        pump(&mut rt);
+        assert_eq!(rt.state.tabs[0].edit.text, "two\none\nthree\nfour\n");
+        rt.key(KeyEvent { key: Key::Down, mods: Mods::ALT });
+        pump(&mut rt);
+        assert_eq!(rt.state.tabs[0].edit.text, "one\ntwo\nthree\nfour\n");
+        rt.key(KeyEvent { key: Key::Down, mods: Mods { shift: true, ..Mods::ALT } });
+        pump(&mut rt);
+        assert_eq!(rt.state.tabs[0].edit.text, "one\ntwo\ntwo\nthree\nfour\n");
+        rt.key(KeyEvent { key: Key::Command('k'), mods: Mods { shift: true, ..Mods::CMD } });
+        pump(&mut rt);
+        assert_eq!(rt.state.tabs[0].edit.text, "one\ntwo\nthree\nfour\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn editor_vertical_multi_cursor_shortcuts_add_carets() {
         let mut rt = runtime();
         rt.update(|s, _| {
@@ -4194,6 +4240,53 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "changed by quit test\n");
         // Clean buffers quit immediately.
         assert!(matches!(app::on_quit_request(&mut app, &mut tx), rune::QuitResponse::Quit));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_window_guard_prompts_saves_or_discards_dirty_buffers() {
+        let dir = std::env::temp_dir().join(format!("tinta-close-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        let mut tx = rune::Tx::default();
+        assert!(matches!(app::on_close_request(&mut app, &mut tx), rune::CloseResponse::Close));
+        app.tabs[0].edit.replace_text("changed by close test\n".to_string());
+        assert!(matches!(app::on_close_request(&mut app, &mut tx), rune::CloseResponse::Defer));
+        assert!(matches!(
+            app.prompt.as_ref().map(|p| &p.kind),
+            Some(app::PromptKind::CloseWindow)
+        ));
+        app.submit_prompt(&mut tx);
+        assert!(app.prompt.is_none());
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "changed by close test\n");
+
+        // Discard closes without writing, and Cancel leaves the window open.
+        app.tabs[0].edit.replace_text("discard me\n".to_string());
+        let mut tx2 = rune::Tx::default();
+        assert!(matches!(app::on_close_request(&mut app, &mut tx2), rune::CloseResponse::Defer));
+        app.prompt_key(&KeyEvent { key: Key::Escape, mods: Mods::default() }, &mut tx2);
+        assert!(app.prompt.is_none());
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "changed by close test\n");
+        let mut tx3 = rune::Tx::default();
+        assert!(matches!(app::on_close_request(&mut app, &mut tx3), rune::CloseResponse::Defer));
+        app.discard_close_window(&mut tx3);
+        assert!(app.prompt.is_none(), "discard closes the prompt");
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "changed by close test\n");
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.update(|s, tx| {
+            assert!(matches!(app::on_close_request(s, tx), rune::CloseResponse::Defer));
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+        assert!(
+            texts.iter().any(|t| t.contains("closing this window")),
+            "close dialog rendered: {texts:?}"
+        );
+        assert!(rt.find("prompt-save").is_some() && rt.find("prompt-discard").is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -2344,6 +2344,35 @@ fn editor_pane(
                 s.add_next_occurrence();
                 return true;
             }
+            if ev.is_command('/') && !ev.mods.alt && !ev.mods.shift {
+                s.toggle_line_comment(tx);
+                return true;
+            }
+            if ev.is_command('k') && ev.mods.shift && !ev.mods.alt {
+                s.delete_line(tx);
+                return true;
+            }
+            if ev.mods.alt && !ev.mods.cmd {
+                match ev.key {
+                    Key::Up => {
+                        if ev.mods.shift {
+                            s.copy_line_up(tx);
+                        } else {
+                            s.move_line_up(tx);
+                        }
+                        return true;
+                    }
+                    Key::Down => {
+                        if ev.mods.shift {
+                            s.copy_line_down(tx);
+                        } else {
+                            s.move_line_down(tx);
+                        }
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
             if ev.mods.cmd && ev.mods.alt && !ev.mods.shift {
                 match ev.key {
                     Key::Up => {
@@ -3723,6 +3752,7 @@ fn shortcuts_overlay(_s: &App, k: &Kit) -> El {
             &[
                 ("⌘P", "Jump to file"),
                 ("⌘⇧P / F1", "Command palette"),
+                ("⌘/ / ⌥↑↓ / ⇧⌥↑↓ / ⇧⌘K", "Toggle comment / move, copy or delete line"),
                 ("⌘T", "Go to symbol in workspace"),
                 ("⌘N / ⌘⇧N", "New file / folder"),
                 ("F2 / ⌘⌫", "Rename symbol or tree row / move to Trash"),
@@ -4569,17 +4599,24 @@ fn prompt_overlay(s: &App, k: &Kit) -> El {
                     .child(confirm),
             )
         }
-        PromptKind::Quit => {
+        PromptKind::Quit | PromptKind::CloseWindow => {
+            let closing = matches!(p.kind, PromptKind::CloseWindow);
             let dirty: Vec<String> = s.dirty_rels();
             let discard = row().key("prompt-discard").child(
                 Button::new("Don't Save")
                     .variant(ButtonVariant::Danger)
                     .control_size(ControlSize::Small)
-                    .on_press(|s: &mut App, tx: &mut Tx| s.discard_quit(tx))
+                    .on_press(move |s: &mut App, tx: &mut Tx| {
+                        if closing {
+                            s.discard_close_window(tx);
+                        } else {
+                            s.discard_quit(tx);
+                        }
+                    })
                     .build(k),
             );
             let save = row().key("prompt-save").child(
-                Button::new("Save All & Quit")
+                Button::new(if closing { "Save All & Close" } else { "Save All & Quit" })
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
                     .on_press(|s: &mut App, tx: &mut Tx| s.submit_prompt(tx))
@@ -4596,7 +4633,15 @@ fn prompt_overlay(s: &App, k: &Kit) -> El {
                 .fill(k.c.layer_01)
                 .border(1.0, k.c.border_strong)
                 .on_press(|_: &mut App| {})
-                .child(text("Save changes before quitting?").font(k.ty.ui_medium).color(k.c.text_base))
+                .child(
+                    text(if closing {
+                        "Save changes before closing this window?"
+                    } else {
+                        "Save changes before quitting?"
+                    })
+                    .font(k.ty.ui_medium)
+                    .color(k.c.text_base),
+                )
                 .child(
                     text(format!(
                         "{} unsaved file{}: {}",
@@ -4746,7 +4791,8 @@ fn prompt_overlay(s: &App, k: &Kit) -> El {
                 | PromptKind::Discard { .. }
                 | PromptKind::CloseTab { .. }
                 | PromptKind::SkipOperation
-                | PromptKind::Quit => unreachable!(),
+                | PromptKind::Quit
+                | PromptKind::CloseWindow => unreachable!(),
             };
             let input = TextInput::new(&p.input)
                 .placeholder(placeholder)
