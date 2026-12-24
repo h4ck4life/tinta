@@ -656,6 +656,7 @@ pub struct SearchHit {
     pub rel: String,
     pub line: usize,
     pub start: usize,
+    #[allow(dead_code)]
     pub end: usize,
     pub preview: String,
 }
@@ -798,7 +799,6 @@ struct FormatPending {
 #[derive(Clone, Debug)]
 struct NavPending {
     token: u64,
-    group: GroupId,
     rel: String,
     text_len: usize,
     text_hash: u64,
@@ -3854,11 +3854,15 @@ impl App {
             && selection.chars().count() <= 200)
             .then_some(selection)
             .unwrap_or_default();
+        let seeded = !seed.is_empty();
         let mut query = TextEdit::new(seed);
         query.focused = true;
         self.find = Some(FindState::new(query, None, show_replace));
         self.prompt = None;
         self.palette = None;
+        if seeded {
+            self.update_find(tx);
+        }
         tx.focus_when_shown("find-input", true);
     }
 
@@ -4731,13 +4735,15 @@ impl App {
                 if pending.rel != rel {
                     return;
                 }
-                let still_same = self.active_tab_in(pending.group).is_some_and(|tab| {
-                    tab.rel == pending.rel
-                        && tab.edit.text.len() == pending.text_len
-                        && text_fingerprint(&tab.edit.text) == pending.text_hash
-                });
+                let still_same = self
+                    .find_tab(&pending.rel)
+                    .and_then(|(g, i)| self.tab_in(g, i))
+                    .is_some_and(|tab| {
+                        tab.edit.text.len() == pending.text_len
+                            && text_fingerprint(&tab.edit.text) == pending.text_hash
+                    });
                 if !still_same {
-                    self.set_status("Definition result discarded because the file changed");
+                    self.set_status("Definition result discarded because the file changed or closed");
                     return;
                 }
                 match result {
@@ -4754,13 +4760,15 @@ impl App {
                 if pending.rel != rel {
                     return;
                 }
-                let still_same = self.active_tab_in(pending.group).is_some_and(|tab| {
-                    tab.rel == pending.rel
-                        && tab.edit.text.len() == pending.text_len
-                        && text_fingerprint(&tab.edit.text) == pending.text_hash
-                });
+                let still_same = self
+                    .find_tab(&pending.rel)
+                    .and_then(|(g, i)| self.tab_in(g, i))
+                    .is_some_and(|tab| {
+                        tab.edit.text.len() == pending.text_len
+                            && text_fingerprint(&tab.edit.text) == pending.text_hash
+                    });
                 if !still_same {
-                    self.set_status("References result discarded because the file changed");
+                    self.set_status("References result discarded because the file changed or closed");
                     return;
                 }
                 match result {
@@ -5191,7 +5199,6 @@ impl App {
         let text = tab.edit.text.clone();
         let pending = NavPending {
             token: 0,
-            group: g,
             rel: rel.clone(),
             text_len: text.len(),
             text_hash: text_fingerprint(&text),
@@ -6047,34 +6054,47 @@ impl App {
         let query = self.search_query.text.clone();
         let opts = self.search_opts();
         let mut line = hit.line.saturating_sub(1);
+        let mut found = false;
+        let active_group = self.active_group;
         if let Some(tab) = self.tabs.get_mut(self.active) {
             let text = &tab.edit.text;
-            let mut range = (hit.start.min(text.len()), hit.end.min(text.len()));
-            let mut line0 = line;
-            if let Ok(matches) = find_matches_with(text, &query, opts) {
-                if let Some((start, end)) = matches.iter().copied().min_by_key(|&(s, _)| {
+            let matched = find_matches_with(text, &query, opts).ok().and_then(|matches| {
+                matches.into_iter().min_by_key(|&(s, _)| {
                     let ml = line_col_at(text, s).0;
                     (ml.abs_diff(line), s.abs_diff(hit.start))
-                }) {
-                    range = (start, end);
-                    line0 = line_col_at(text, start).0;
-                }
+                })
+            });
+            if let Some((start, end)) = matched {
+                let line0 = line_col_at(text, start).0;
+                tab.edit.set_selection(start, end);
+                // If the editor is already laid out, land exactly on the matched line.
+                let anchor = SourceAnchor::at_line(line0.saturating_sub(2));
+                let key = active_group.scroll_key();
+                let _ = tab.layout.scroll_to_anchor(tx, key, anchor);
+                line = line0;
+                found = true;
+            } else {
+                let last_line = text.split('\n').count().saturating_sub(1);
+                line = line.min(last_line);
+                let start = byte_at_line_col(text, line, 0);
+                tab.edit.set_caret(start);
+                let anchor = SourceAnchor::at_line(line.saturating_sub(2));
+                let key = active_group.scroll_key();
+                let _ = tab.layout.scroll_to_anchor(tx, key, anchor);
             }
-            tab.edit.set_selection(range.0, range.1);
-            // If the editor is already laid out, land exactly on the matched line.
-            let anchor = SourceAnchor::at_line(line0.saturating_sub(2));
-            let key = self.active_group.scroll_key();
-            let _ = tab.layout.scroll_to_anchor(tx, key, anchor);
-            line = line0;
         }
         // A freshly opened tab has no layout snapshot yet: queue an approximate jump (line height
         // matches the editor style in ui.rs) so the first rendered frame is already at the hit.
         let line_height = (self.font_size * 1.55).round().max(1.0);
         let y = (line as f32 * line_height).max(0.0);
-        let key = self.active_group.scroll_key();
+        let key = active_group.scroll_key();
         tx.scroll_to_instant(key, 0.0, y);
         self.focus_editor(tx);
-        self.set_status(format!("{}:{}", hit.rel, line + 1));
+        if found {
+            self.set_status(format!("{}:{}", hit.rel, line + 1));
+        } else {
+            self.set_status(format!("No matches for \"{query}\" in {}", hit.rel));
+        }
     }
 
     // ---- prompt (new file / folder, rename, delete) ----
@@ -11461,6 +11481,9 @@ fn comment_style_for(rel: &str, kind: DocKind) -> Option<CommentStyle> {
         DocKind::Mermaid => Some(CommentStyle::Line { bare: "%%", insert: "%% " }),
         DocKind::Text => None,
         DocKind::Code => match language_for(rel)? {
+            _ if rel.to_ascii_lowercase().ends_with(".jsonc") => {
+                Some(CommentStyle::Line { bare: "//", insert: "// " })
+            }
             "rust" | "go" | "c" | "cpp" | "javascript" | "typescript" | "tsx" | "jsx"
             | "swift" | "kotlin" | "java" | "php" | "zig" | "dart" => {
                 Some(CommentStyle::Line { bare: "//", insert: "// " })
@@ -12616,36 +12639,44 @@ fn parse_search_patterns(text: &str) -> Vec<String> {
 }
 
 fn glob_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    let mut dp = vec![false; t.len() + 1];
-    dp[0] = true;
-    let mut pi = 0usize;
-    while pi < p.len() {
-        if p[pi] == '*' {
+    fn go(
+        p: &[char],
+        t: &[char],
+        pi: usize,
+        ti: usize,
+        memo: &mut Vec<Vec<Option<bool>>>,
+    ) -> bool {
+        if let Some(hit) = memo[pi][ti] {
+            return hit;
+        }
+        let result = if pi == p.len() {
+            ti == t.len()
+        } else if p[pi] == '*' {
             if pi + 1 < p.len() && p[pi + 1] == '*' {
-                for j in 1..=t.len() {
-                    dp[j] = dp[j] || dp[j - 1];
+                if pi + 2 < p.len() && p[pi + 2] == '/' {
+                    // `**/` matches zero or more complete path segments.
+                    go(p, t, pi + 3, ti, memo)
+                        || (ti < t.len() && go(p, t, pi, ti + 1, memo))
+                } else {
+                    go(p, t, pi + 2, ti, memo)
+                        || (ti < t.len() && go(p, t, pi, ti + 1, memo))
                 }
-                pi += 2;
             } else {
-                for j in 1..=t.len() {
-                    dp[j] = dp[j] || (dp[j - 1] && t[j - 1] != '/');
-                }
-                pi += 1;
+                go(p, t, pi + 1, ti, memo)
+                    || (ti < t.len() && t[ti] != '/' && go(p, t, pi, ti + 1, memo))
             }
         } else {
-            let mut next = vec![false; t.len() + 1];
-            for j in 1..=t.len() {
-                if dp[j - 1] && (p[pi] == '?' && t[j - 1] != '/' || p[pi] == t[j - 1]) {
-                    next[j] = true;
-                }
-            }
-            dp = next;
-            pi += 1;
-        }
+            ti < t.len()
+                && (p[pi] == t[ti] || (p[pi] == '?' && t[ti] != '/'))
+                && go(p, t, pi + 1, ti + 1, memo)
+        };
+        memo[pi][ti] = Some(result);
+        result
     }
-    dp[t.len()]
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let mut memo = vec![vec![None; t.len() + 1]; p.len() + 1];
+    go(&p, &t, 0, 0, &mut memo)
 }
 
 fn search_filter_matches(rel_lower: &str, raw: &str) -> bool {
@@ -12664,11 +12695,12 @@ fn search_filter_matches(rel_lower: &str, raw: &str) -> bool {
     } else if pat.contains('/') {
         glob_match(&format!("{pat}/**"), rel_lower) || glob_match(pat, rel_lower)
     } else {
+        let base = rel_lower.rsplit('/').next().unwrap_or(rel_lower);
         rel_lower == pat
             || rel_lower.starts_with(&format!("{pat}/"))
             || rel_lower.contains(&format!("/{pat}/"))
-            || rel_lower.rsplit('/').next() == Some(pat)
-            || glob_match(&format!("*.{pat}"), rel_lower)
+            || base == pat
+            || glob_match(&format!("*.{pat}"), base)
     }
 }
 
@@ -14017,6 +14049,15 @@ mod tests {
         assert!(app.toggle_line_comment(&mut tx));
         assert_eq!(app.tabs[app.active].edit.text, "print(1)\n");
 
+        // JSONC shares the // line comment style.
+        std::fs::write(dir.join("config.jsonc"), "{\"a\": 1}\n").unwrap();
+        app.open_file("config.jsonc");
+        app.tabs[app.active].edit.set_caret(0);
+        assert!(app.toggle_line_comment(&mut tx));
+        assert_eq!(app.tabs[app.active].edit.text, "// {\"a\": 1}\n");
+        assert!(app.toggle_line_comment(&mut tx));
+        assert_eq!(app.tabs[app.active].edit.text, "{\"a\": 1}\n");
+
         // Markdown uses HTML comment markers and skips blank lines.
         std::fs::write(dir.join("doc.md"), "# Title\n\nBody\n").unwrap();
         app.open_file("doc.md");
@@ -14537,6 +14578,7 @@ mod tests {
         let f = app.find.as_ref().expect("find open");
         assert_eq!(f.query.text, "alpha");
         assert!(!f.show_replace);
+        assert_eq!(f.matches.len(), 2, "seeded selection computes matches immediately");
         app.update_find(&mut tx);
         assert_eq!(app.find.as_ref().unwrap().matches.len(), 2);
 
@@ -14783,11 +14825,11 @@ mod tests {
     fn workspace_search_filters_keyboard_selection_and_stale_offsets() {
         let dir = temp_repo("search-filters");
         std::fs::create_dir_all(dir.join("src")).unwrap();
-        std::fs::create_dir_all(dir.join("vendor")).unwrap();
+        std::fs::create_dir_all(dir.join("third")).unwrap();
         std::fs::create_dir_all(dir.join("docs")).unwrap();
         std::fs::write(dir.join("src/main.rs"), "hello main\n").unwrap();
         std::fs::write(dir.join("src/lib.rs"), "hello lib\n").unwrap();
-        std::fs::write(dir.join("vendor/skip.rs"), "hello vendor\n").unwrap();
+        std::fs::write(dir.join("third/skip.rs"), "hello third\n").unwrap();
         std::fs::write(dir.join("docs/readme.md"), "hello docs\n").unwrap();
         let mut app = App::load(dir.clone(), Some("src/main.rs".to_string()));
         let mut tx = Tx::default();
@@ -14804,10 +14846,10 @@ mod tests {
         assert_eq!(app.search_hits[0].rel, "docs/readme.md");
 
         app.search_include = TextEdit::new("src, *.md");
-        app.search_exclude = TextEdit::new("vendor");
+        app.search_exclude = TextEdit::new("third");
         app.run_search();
         assert_eq!(app.search_hits.len(), 3, "comma include list and unlisted exclude");
-        app.search_exclude = TextEdit::new("vendor, *.md");
+        app.search_exclude = TextEdit::new("third, *.md");
         app.run_search();
         assert_eq!(app.search_hits.len(), 2);
         assert!(app.search_hits.iter().all(|h| h.rel.starts_with("src/")));
@@ -14817,6 +14859,12 @@ mod tests {
         app.search_exclude = TextEdit::new("");
         app.run_search();
         assert_eq!(app.search_hits.len(), 2);
+        app.search_include = TextEdit::new("src/**/*.rs");
+        app.run_search();
+        assert_eq!(app.search_hits.len(), 2, "nested **/ matches zero directories");
+        app.search_include = TextEdit::new("rs");
+        app.run_search();
+        assert_eq!(app.search_hits.len(), 3, "extension shorthand matches basenames: {:?}", app.search_hits.iter().map(|h| h.rel.clone()).collect::<Vec<_>>());
         app.search_include = TextEdit::new("**/*.md");
         app.run_search();
         assert_eq!(app.search_hits.len(), 1);
@@ -14849,6 +14897,20 @@ mod tests {
         assert_eq!(tab.edit.selected(), "hello", "selection uses current match offsets");
         assert_eq!(tab.edit.line_of_byte(tab.edit.focus), 1, "moved match line");
         assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("src/main.rs:2")));
+
+        // If the query no longer matches after edits, do not select a stale range.
+        app.tabs[app.active].edit.replace_text("nothing matching here\n".to_string());
+        assert!(app.open_selected_search_hit(&mut tx));
+        let tab = &app.tabs[app.active];
+        assert!(tab.edit.selected().is_empty(), "stale range not selected");
+        assert_eq!(tab.edit.line_of_byte(tab.edit.focus), 0, "caret at remembered line start");
+        assert!(
+            app.status
+                .as_ref()
+                .is_some_and(|(m, _)| m.contains("No matches for \"hello\" in src/main.rs")),
+            "no-match feedback: {:?}",
+            app.status
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

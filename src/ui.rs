@@ -2470,10 +2470,30 @@ fn editor_pane(
 
 const MINIMAP_WIDTH: f32 = 68.0;
 
+const MINIMAP_PAD_Y: f32 = 8.0;
+const MINIMAP_MAX_SCALE: f32 = 0.35;
+
+/// Vertical scale, drawn content height, and clamped scroll offset shared by minimap drawing,
+/// the viewport thumb, and click/drag mapping.
+fn minimap_geometry(tab: &Tab, height: f32) -> Option<(f32, f32, f32)> {
+    let snapshot = tab.layout.snapshot()?;
+    let track_h = (height - MINIMAP_PAD_Y * 2.0).max(8.0);
+    let total = snapshot.total_height().max(1.0);
+    let content_h = total + 16.0;
+    let scale = (track_h / content_h).min(MINIMAP_MAX_SCALE).max(0.001);
+    let content_px = (content_h * scale).min(track_h).max(8.0);
+    let max_scroll = (content_h - height).max(0.0);
+    let scroll_y = tab.layout.scroll_offset()[1].clamp(0.0, max_scroll);
+    Some((scale, content_px, scroll_y))
+}
+
 fn minimap_column(tab: &Tab, g: GroupId, k: &Kit, height: f32) -> El {
     let width = MINIMAP_WIDTH;
     let shape = minimap_shape(tab, k, width, height);
     let thumb = minimap_thumb_rect(tab, height);
+    let drawn_h = minimap_geometry(tab, height)
+        .map(|(_, content_px, _)| content_px)
+        .unwrap_or_else(|| (height - MINIMAP_PAD_Y * 2.0).max(8.0));
     let mut panel = col()
         .key(format!("minimap{}", g.suffix()))
         .w(width)
@@ -2485,7 +2505,7 @@ fn minimap_column(tab: &Tab, g: GroupId, k: &Kit, height: f32) -> El {
         .preserve_focus_on_press(true)
         .on_drag(move |s: &mut App, d: &mut Drag, tx: &mut Tx| match d.phase {
             Phase::Down | Phase::Move => {
-                let frac = ((d.y - 8.0) / (d.h - 16.0).max(1.0)).clamp(0.0, 1.0);
+                let frac = ((d.y - MINIMAP_PAD_Y) / drawn_h.max(1.0)).clamp(0.0, 1.0);
                 s.scroll_editor_from_minimap(g, frac, d.h, tx);
             }
             Phase::Up => {}
@@ -2517,16 +2537,11 @@ fn minimap_column(tab: &Tab, g: GroupId, k: &Kit, height: f32) -> El {
 }
 
 fn minimap_thumb_rect(tab: &Tab, height: f32) -> Option<(f32, f32)> {
-    let snapshot = tab.layout.snapshot()?;
-    let pad_y = 8.0f32;
-    let track_h = (height - pad_y * 2.0).max(8.0);
-    let total = snapshot.total_height().max(1.0);
-    let content_h = total + 16.0;
-    let scale = (track_h / content_h).min(0.16).max(0.001);
-    let scroll_y = tab.layout.scroll_offset()[1].clamp(0.0, (content_h - height).max(0.0));
-    let content_px = content_h * scale;
+    let (scale, content_px, scroll_y) = minimap_geometry(tab, height)?;
+    let track_h = (height - MINIMAP_PAD_Y * 2.0).max(8.0);
     let vp_h = (height * scale).min(content_px).clamp(8.0, track_h);
-    let vp_top = (pad_y + scroll_y * scale).clamp(pad_y, (height - pad_y - vp_h).max(pad_y));
+    let max_top = (MINIMAP_PAD_Y + content_px - vp_h).max(MINIMAP_PAD_Y);
+    let vp_top = (MINIMAP_PAD_Y + scroll_y * scale).clamp(MINIMAP_PAD_Y, max_top);
     Some((vp_top, vp_h))
 }
 
@@ -2535,14 +2550,13 @@ fn minimap_shape(tab: &Tab, k: &Kit, width: f32, height: f32) -> Shape {
     if width <= 0.0 || height <= 0.0 {
         return shape;
     }
-    let pad_y = 8.0;
-    let track_h = (height - pad_y * 2.0).max(8.0);
-    let Some(snapshot) = tab.layout.snapshot() else {
+    let Some((scale, _content_px, _scroll_y)) = minimap_geometry(tab, height) else {
         return shape;
     };
+    let snapshot = tab.layout.snapshot().expect("geometry requires snapshot");
+    let track_h = (height - MINIMAP_PAD_Y * 2.0).max(8.0);
     let total = snapshot.total_height().max(1.0);
-    let content_h = total + 16.0;
-    let scale = (track_h / content_h).min(0.16).max(0.001);
+    let pad_y = MINIMAP_PAD_Y;
 
     let visible = snapshot.visible_lines();
     if visible.is_empty() {
@@ -2588,7 +2602,7 @@ fn minimap_shape(tab: &Tab, k: &Kit, width: f32, height: f32) -> Shape {
     if infos.len() <= 300 {
         for (y, h, indent, chars, color) in infos {
             let py = pad_y + y * scale;
-            let ph = (h * scale).max(1.0);
+            let ph = (h * scale).clamp(1.0, 4.0);
             if py < height {
                 shape = draw_bar(shape, indent, chars, color, py, ph.min(height - py));
             }

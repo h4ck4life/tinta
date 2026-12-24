@@ -1398,6 +1398,50 @@ mod tests {
     }
 
     #[test]
+    fn minimap_click_maps_drawn_height_for_short_documents() {
+        let dir = std::env::temp_dir().join(format!("tinta-minimap-short-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let body: String = (0..64).map(|i| format!("line {i:02} of a short document\n")).collect();
+        std::fs::write(dir.join("short.txt"), body).unwrap();
+        let mut app = App::load(dir.clone(), Some("short.txt".to_string()));
+        app.dark_override = Some(true);
+        app.minimap = true;
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        let pump = |rt: &mut rune::Runtime<App>, frames: usize| {
+            for _ in 0..frames {
+                rt.update(|s, tx| {
+                    app::poll(s, 1.0 / 60.0, tx);
+                });
+                rt.frame(1.0 / 60.0);
+            }
+        };
+        rt.frame(0.0);
+        pump(&mut rt, 4);
+        let mini = minimap_rect(&rt, "minimap");
+        let snap = rt.state.tabs[0].layout.snapshot().expect("minimap layout snapshot");
+        let content_h = snap.total_height().max(1.0) + 16.0;
+        let track_h = (mini[3] - 16.0).max(8.0);
+        let scale = (track_h / content_h).min(0.35).max(0.001);
+        let drawn_h = (content_h * scale).min(track_h).max(8.0);
+        assert!(drawn_h < track_h - 20.0, "short document uses capped scale: {drawn_h} vs {track_h}");
+        let cx = mini[0] + mini[2] * 0.5;
+        let bottom_of_drawn = mini[1] + 8.0 + drawn_h - 2.0;
+        rt.pointer_move(cx, bottom_of_drawn);
+        rt.pointer_down(cx, bottom_of_drawn);
+        pump(&mut rt, 1);
+        rt.pointer_up(cx, bottom_of_drawn);
+        pump(&mut rt, 2);
+        let offset = rt.scroll_offset_f64("scroll").map(|(_, y)| y).unwrap_or(0.0);
+        let max_scroll = (content_h - mini[3]).max(0.0) as f64;
+        assert!(
+            offset > max_scroll * 0.8,
+            "clicking bottom of drawn bars jumps near end: offset={offset} max={max_scroll}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn split_editor_groups_have_independent_minimaps() {
         let dir = std::env::temp_dir().join(format!("tinta-minimap-split-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -4986,6 +5030,7 @@ while True:
         let lib_src = "pub fn old_name() -> i32 { 1 }\n";
         std::fs::write(dir.join("main.rs"), main_src).unwrap();
         std::fs::write(dir.join("lib.rs"), lib_src).unwrap();
+        std::fs::write(dir.join("other.rs"), "fn other() {}\n").unwrap();
         let script = dir.join("fake_lsp_nav.py");
         std::fs::write(
             &script,
@@ -5117,6 +5162,23 @@ while True:
         app::run_palette_row(&mut app, lib_row, &mut tx);
         assert_eq!(app.active_tab().map(|t| t.rel.as_str()), Some("lib.rs"));
         assert_eq!(app.tabs[app.active].edit.focus, byte);
+
+        // Switching tabs while a request is in flight still accepts the response for its file.
+        app.open_file("main.rs");
+        let old_pos = app.tabs[app.active].edit.text.find("old_name").unwrap();
+        app.tabs[app.active].edit.set_caret(old_pos + 2);
+        assert!(app.go_to_definition_at_caret(&mut tx));
+        app.open_file("other.rs");
+        assert_eq!(app.active_tab().map(|t| t.rel.as_str()), Some("other.rs"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline
+            && app.active_tab().map(|t| t.rel.as_str()) != Some("lib.rs")
+        {
+            app::poll(&mut app, 0.016, &mut tx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(app.active_tab().map(|t| t.rel.as_str()), Some("lib.rs"));
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("lib.rs:1:8")));
 
         // No definition reports a status and keeps the current tab.
         app.open_file("main.rs");
