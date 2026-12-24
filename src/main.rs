@@ -20,6 +20,7 @@ mod demo;
 mod lsp;
 mod settings;
 mod theme;
+mod trash;
 mod ui;
 
 use std::path::PathBuf;
@@ -91,6 +92,8 @@ fn editor_spec(init: fn() -> App) -> AppSpec<App> {
             ("quick-fix", scene_quick_fix),
             ("hover", scene_hover),
             ("rename", scene_rename),
+            ("tree-rename", scene_tree_rename),
+            ("tree-drag", scene_tree_drag),
             ("python", scene_python),
             ("typescript", scene_typescript),
             ("bigfont", scene_bigfont),
@@ -776,6 +779,34 @@ fn open_demo_tab(s: &mut App, rel: &str) {
             t.view = app::ViewMode::Source;
         }
     }
+}
+
+fn scene_tree_rename(s: &mut App) {
+    s.show_changes = false;
+    s.show_history = false;
+    s.find = None;
+    s.palette = None;
+    s.prompt = None;
+    s.sidebar_open = true;
+    s.sidebar_tab = app::SidebarTab::Files;
+    s.tree.expand_to("README.md");
+    s.tree.select("README.md");
+    s.tree.begin_edit_stem("README.md", "README.md");
+}
+
+fn scene_tree_drag(s: &mut App) {
+    s.show_changes = false;
+    s.show_history = false;
+    s.find = None;
+    s.palette = None;
+    s.prompt = None;
+    s.sidebar_open = true;
+    s.sidebar_tab = app::SidebarTab::Files;
+    s.open_file("src/main.rs");
+    s.tree.expand_to("src/main.rs");
+    s.tree.select("src/main.rs");
+    s.tree_drop_target = Some("docs".to_string());
+    s.set_status("Drop onto a folder to move src/main.rs");
 }
 
 fn scene_python(s: &mut App) {
@@ -3423,6 +3454,253 @@ while True:
         let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
         let joined = texts.join(" ");
         assert!(joined.contains("Rename this symbol across the workspace"), "LSP rename hint: {joined:?}");
+    }
+
+    fn tree_row_center(rt: &rune::Runtime<App>, id: &str) -> (f32, f32) {
+        let rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.role == "treeitem" && e.key.as_deref() == Some(id))
+            .map(|e| e.rect)
+            .unwrap_or_else(|| {
+                let keys: Vec<_> = rt.elements().iter().filter_map(|e| e.key.clone()).collect();
+                panic!("no tree row for {id}; keys: {keys:?}")
+            });
+        (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5)
+    }
+
+    #[test]
+    fn tree_inline_rename_validation_escape_and_context_menu() {
+        let dir = std::env::temp_dir().join(format!("tinta-tree-rename-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        std::fs::write(dir.join("README.md"), "# Readme\n").unwrap();
+        std::fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(dir.join("docs/guide.md"), "# Guide\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("src/main.rs".to_string()));
+        app.dark_override = Some(true);
+        app.sidebar_open = true;
+        app.sidebar_tab = app::SidebarTab::Files;
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+
+        // Context-menu Rename starts inline editing, selecting only the file stem.
+        let (rx, ry) = tree_row_center(&rt, "README.md");
+        rt.button_down(rx, ry, PointerButton::Secondary);
+        rt.frame(1.0 / 60.0);
+        rt.button_up(rx, ry, PointerButton::Secondary);
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(rt.state.tree_menu.as_ref().map(|(id, _)| id.as_str()), Some("README.md"));
+        let item = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("tree-menu-item3"))
+            .expect("Rename menu item")
+            .rect;
+        let (ix, iy) = (item[0] + item[2] * 0.5, item[1] + item[3] * 0.5);
+        rt.pointer_down(ix, iy);
+        rt.pointer_up(ix, iy);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.tree.editing(), Some("README.md"));
+        assert!(
+            rt.find("files-edit").is_some(),
+            "inline rename editor mounted; keys: {:?}",
+            rt.elements().iter().filter_map(|e| e.key.clone()).filter(|k| k.contains("tree")).collect::<Vec<_>>()
+        );
+        assert!(rt.state.tree.editor().expect("editor").focused);
+        assert_eq!(rt.state.tree.editor().expect("editor").selected(), "README");
+
+        // Typing replaces the selected stem; Enter commits to disk and returns to the tree.
+        rt.key(KeyEvent { key: Key::Text("NOTES".into()), mods: Mods::NONE });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.tree.editor().expect("editor").text, "NOTES.md");
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods::NONE });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.tree.editing(), None);
+        assert!(dir.join("NOTES.md").is_file());
+        assert!(!dir.join("README.md").exists());
+        assert!(rt.state.tree.get("NOTES.md").is_some());
+        assert!(rt.state.status.as_ref().is_some_and(|(m, _)| m.contains("Renamed README.md")));
+
+        // Escape cancels inline rename without touching disk.
+        rt.update(|s, _| assert!(s.begin_tree_rename("src/main.rs")));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.tree.editor().expect("editor").selected(), "main");
+        rt.key(KeyEvent { key: Key::Text("discard".into()), mods: Mods::NONE });
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::NONE });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.tree.editing(), None);
+        assert!(dir.join("src/main.rs").is_file());
+        assert!(rt.state.status.as_ref().is_some_and(|(m, _)| m.contains("Rename cancelled")));
+
+        // Invalid path keeps the inline editor open; a valid name then commits and updates the tab.
+        rt.update(|s, _| assert!(s.begin_tree_rename("src/main.rs")));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, _| {
+            s.tree.editor_mut().expect("inline editor").replace_text("../escape.rs");
+        });
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods::NONE });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.tree.editing(), Some("src/main.rs"), "validation reopens inline edit");
+        assert!(rt.state.tree.editor().expect("editor").focused);
+        assert!(dir.join("src/main.rs").is_file());
+        assert!(!dir.join("escape.rs").exists());
+        assert!(rt.state.status.as_ref().is_some_and(|(m, _)| m.contains("..")));
+        rt.update(|s, _| {
+            s.tree.editor_mut().expect("inline editor").replace_text("app.rs");
+        });
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods::NONE });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.tree.editing(), None);
+        assert!(dir.join("src/app.rs").is_file());
+        assert!(!dir.join("src/main.rs").exists());
+        assert!(rt.state.tabs.iter().any(|t| t.rel == "src/app.rs"), "open tab follows inline rename");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tree_drag_drop_moves_files_and_folders_and_cancel_restores() {
+        let dir = std::env::temp_dir().join(format!("tinta-tree-drag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src/sub")).unwrap();
+        std::fs::create_dir_all(dir.join("dest")).unwrap();
+        std::fs::write(dir.join("src/a.txt"), "a\n").unwrap();
+        std::fs::write(dir.join("src/keep.txt"), "keep\n").unwrap();
+        std::fs::write(dir.join("src/sub/c.txt"), "c\n").unwrap();
+        std::fs::write(dir.join("dest/b.txt"), "b\n").unwrap();
+        std::fs::write(dir.join("root.txt"), "root\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("src/a.txt".to_string()));
+        app.dark_override = Some(true);
+        app.sidebar_open = true;
+        app.sidebar_tab = app::SidebarTab::Files;
+        app.open_file("src/sub/c.txt");
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, _| {
+            s.tree.expand_to("src/sub/c.txt");
+            s.tree.expand_to("src/a.txt");
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+
+        // Drag a file onto a folder row.
+        let (sx, sy) = tree_row_center(&rt, "src/a.txt");
+        let (dx, dy) = tree_row_center(&rt, "dest");
+        rt.pointer_down(sx, sy);
+        rt.pointer_move((sx + dx) * 0.5, (sy + dy) * 0.5);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(dx, dy);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.tree_drop_target.as_deref(), Some("dest"), "folder highlighted");
+        rt.pointer_up(dx, dy);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(dir.join("dest/a.txt").is_file(), "file moved into folder");
+        assert!(!dir.join("src/a.txt").exists());
+        assert!(rt.state.tabs.iter().any(|t| t.rel == "dest/a.txt"), "open tab followed drag");
+        assert!(rt.state.tree.get("dest/a.txt").is_some());
+        assert_eq!(rt.state.tree_drop_target, None);
+        assert!(rt.state.status.as_ref().is_some_and(|(m, _)| m.contains("Moved src/a.txt → dest/a.txt")));
+
+        // Drag a folder onto another folder: tabs under it follow too.
+        rt.update(|s, _| {
+            s.tree.expand_to("src/sub/c.txt");
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let (sx, sy) = tree_row_center(&rt, "src");
+        let (dx, dy) = tree_row_center(&rt, "dest");
+        rt.pointer_down(sx, sy);
+        rt.pointer_move((sx + dx) * 0.5, (sy + dy) * 0.5);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(dx, dy);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.tree_drop_target.as_deref(), Some("dest"));
+        rt.pointer_up(dx, dy);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(dir.join("dest/src/sub/c.txt").is_file(), "folder moved into folder");
+        assert!(!dir.join("src").exists());
+        assert!(rt.state.tabs.iter().any(|t| t.rel == "dest/src/sub/c.txt"), "nested tab followed folder drag");
+
+        // Dropping onto a file targets that file's parent folder.
+        rt.update(|s, _| {
+            s.tree.expand_to("dest/src/sub/c.txt");
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let (sx, sy) = tree_row_center(&rt, "root.txt");
+        let (dx, dy) = tree_row_center(&rt, "dest/src");
+        // Drop on the folder row itself (dest/src); root.txt moves inside it.
+        rt.pointer_down(sx, sy);
+        rt.pointer_move(dx, dy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(dx, dy);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(dir.join("dest/src/root.txt").is_file());
+        assert!(!dir.join("root.txt").exists());
+
+        // Escape cancels an active drag without moving the source.
+        let (sx, sy) = tree_row_center(&rt, "dest/a.txt");
+        let (dx, dy) = tree_row_center(&rt, "dest");
+        rt.pointer_down(sx, sy);
+        rt.pointer_move(dx, dy);
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::NONE });
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(dx, dy);
+        rt.frame(1.0 / 60.0);
+        assert!(dir.join("dest/a.txt").is_file());
+        assert_eq!(rt.state.tree_drop_target, None);
+
+        // Validation refuses self/descendant/current-parent moves.
+        rt.update(|s, _| {
+            assert!(!s.can_move_tree_entry("dest", "dest"));
+            assert!(!s.can_move_tree_entry("dest", "dest/src"));
+            assert!(!s.can_move_tree_entry("dest/a.txt", "dest"));
+            assert!(!s.can_move_tree_entry("dest/a.txt", "missing-dir"));
+            assert!(s.can_move_tree_entry("dest/a.txt", "dest/src"));
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tree_explorer_scenes_render_headlessly() {
+        let mut rt = runtime();
+        rt.update(|s, _| scene_tree_rename(s));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.tree.editing(), Some("README.md"));
+        assert!(rt.find("files-edit").is_some(), "inline tree rename input rendered");
+        assert!(rt.state.tree.editor().expect("inline editor").focused);
+
+        let mut rt = runtime();
+        rt.update(|s, _| scene_tree_drag(s));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.tree_drop_target.as_deref(), Some("docs"));
+        assert!(rt.find("tree-drop-root").is_some(), "tree drop wrapper rendered");
+        let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+        assert!(texts.iter().any(|t| t.contains("Drop onto a folder")), "drag hint status: {texts:?}");
     }
 
     #[test]

@@ -2,20 +2,20 @@
 //! mutates the app in a queued callback.
 
 use rune::{
-    Color, Cursor, Cx, Drag, El, Key, KeyEvent, Phase, ScrollPos, ScrollSpec, TextStyle, Tx, col, el, icon,
-    row, text,
+    Color, Cursor, Cx, Drag, DragPayload, El, Key, KeyEvent, Phase, ScrollPos, ScrollSpec, TextStyle, Tx, col, el,
+    icon, row, text,
 };
 use rune_kit::diff::{DiffMode, DiffView, FileStatus};
 use rune_kit::code_editor::{GutterMarker, MarkerTone};
 use rune_kit::{
     Button, ButtonVariant, CodeEditor, ControlSize, FileNode, FoldRange, Kit, Markdown, MarkdownStyle,
-    ScrollBar, SegmentedControl, TextInput, Tree, TreeItem, context_menu, MenuItem,
+    ScrollBar, SegmentedControl, TextInput, Tree, TreeItem, TreeRow, context_menu, MenuItem,
 };
 
 use crate::app::{
     App, ChangedEntry, ConflictChoice, DocKind, FindState, GitOperation, GroupId, PaletteKind, PaletteRow,
-    PromptKind, SidebarTab, Tab, ViewMode, file_name, kind_for, language_for, palette_key, palette_rows,
-    parse_conflict_blocks, view_from_index, view_index,
+    PromptKind, SidebarTab, Tab, TreeDrag, ViewMode, file_name, kind_for, language_for, palette_key,
+    palette_rows, parse_conflict_blocks, view_from_index, view_index,
 };
 use crate::lsp::{self, Diagnostic, Severity};
 use crate::theme::{DIAGRAM_PRESETS, diagram_style};
@@ -126,9 +126,9 @@ fn tree_context_menu(s: &App, sidebar: El, k: &Kit, layers: &mut Vec<El>) -> El 
         )
         .item(
             MenuItem::new("Rename…")
-                .on_select_tx(move |s: &mut App, tx: &mut Tx| {
+                .on_select_tx(move |s: &mut App, _tx: &mut Tx| {
                     s.tree_menu = None;
-                    s.open_rename_prompt(rename_target.clone(), tx);
+                    s.begin_tree_rename(&rename_target);
                 }),
         )
         .item(
@@ -430,6 +430,7 @@ fn files_panel(s: &App, k: &Kit) -> El {
         .on_edit(|s: &mut App| &mut s.filter)
         .on_change(|s: &mut App, _| s.apply_tree_filter())
         .build(k);
+    let row_kit = k.clone();
     let tree = Tree::new(
         |s: &App| &s.tree,
         |s: &mut App| &mut s.tree,
@@ -446,11 +447,94 @@ fn files_panel(s: &App, k: &Kit) -> El {
         s.tree.select(id);
         s.tree_menu = Some((id.to_owned(), p));
     })
+    .on_drag_payload(|s: &App, id| {
+        s.tree.get(id).map(|_| {
+            DragPayload::new(TreeDrag { root: s.root.clone(), rel: id.to_owned() })
+        })
+    })
+    .on_rename(|s: &mut App, id, draft, tx| s.finish_tree_rename(id, draft, tx))
+    .on_rename_cancel(|s: &mut App, id, _tx| s.set_status(format!("Rename cancelled for {id}")))
+    .row_el(move |s: &App, node: &FileNode<()>, r: &TreeRow<'_>, el: El| {
+        let target_dir = if node.dir { r.id.to_owned() } else { dir_of(r.id).to_string() };
+        let mut el = el.drag_preview_label(node.name.clone());
+        if r.is_editing() {
+            return el;
+        }
+        if node.dir
+            && !target_dir.is_empty()
+            && s.tree_drop_target.as_deref() == Some(target_dir.as_str())
+        {
+            el = el.fill(row_kit.c.layer_03).outline(1.0, -1.0, row_kit.c.text_accent);
+        }
+        let hover_dir = target_dir.clone();
+        let drop_dir = target_dir;
+        el.accepts_payload(move |s: &App, p| {
+            p.downcast_ref::<TreeDrag>().is_some_and(|d| d.root == s.root)
+        })
+        .on_payload_hover(move |s: &mut App, h, _tx| {
+            if h.left() {
+                if s.tree_drop_target.as_deref() == Some(hover_dir.as_str()) {
+                    s.tree_drop_target = None;
+                }
+            } else if h.over() {
+                let valid = h.downcast_ref::<TreeDrag>().is_some_and(|d| {
+                    d.root == s.root && s.can_move_tree_entry(&d.rel, &hover_dir)
+                });
+                if valid {
+                    if s.tree_drop_target.as_deref() != Some(hover_dir.as_str()) {
+                        s.tree_drop_target = Some(hover_dir.clone());
+                    }
+                } else if s.tree_drop_target.as_deref() == Some(hover_dir.as_str()) {
+                    s.tree_drop_target = None;
+                }
+            }
+        })
+        .on_payload_drop(move |s: &mut App, p, _point, tx| {
+            s.tree_drop_target = None;
+            if let Some(d) = p.downcast_ref::<TreeDrag>() {
+                if d.root == s.root {
+                    s.move_tree_entry(&d.rel, &drop_dir, tx);
+                }
+            }
+        })
+        .on_payload_drag_end(move |s: &mut App, _outcome, _tx| {
+            s.tree_drop_target = None;
+        })
+    })
     .scroll_bar(true)
     .build(s, k)
     .grow(1.0)
     .min_h(0.0)
     .min_w(0.0);
+
+    let tree = col()
+        .key("tree-drop-root")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .min_w(0.0)
+        .accepts_payload(|s: &App, p| {
+            p.downcast_ref::<TreeDrag>()
+                .is_some_and(|d| d.root == s.root && s.can_move_tree_entry(&d.rel, ""))
+        })
+        .on_payload_hover(|s: &mut App, h, _tx| {
+            if h.left() {
+                if s.tree_drop_target.as_deref() == Some("") {
+                    s.tree_drop_target = None;
+                }
+            } else if h.over() {
+                s.tree_drop_target = Some(String::new());
+            }
+        })
+        .on_payload_drop(|s: &mut App, p, _point, tx| {
+            s.tree_drop_target = None;
+            if let Some(d) = p.downcast_ref::<TreeDrag>() {
+                if d.root == s.root {
+                    s.move_tree_entry(&d.rel, "", tx);
+                }
+            }
+        })
+        .child(tree);
 
     let mut panel = col()
         .key("files-panel")
@@ -2981,7 +3065,7 @@ fn shortcuts_overlay(_s: &App, k: &Kit) -> El {
                 ("⌘⇧P / F1", "Command palette"),
                 ("⌘T", "Go to symbol in workspace"),
                 ("⌘N / ⌘⇧N", "New file / folder"),
-                ("F2 / ⌘⌫", "Rename symbol or file / delete file"),
+                ("F2 / ⌘⌫", "Rename symbol or tree row / move to Trash"),
                 ("⌘S / ⌘⇧S", "Save / save as"),
                 ("⌥⌘S", "Save all"),
                 ("⌘W / ⌘⇧T", "Close tab / reopen closed tab"),
@@ -3627,7 +3711,7 @@ fn prompt_overlay(s: &App, k: &Kit) -> El {
         }
         PromptKind::Delete { path } => {
             let confirm = row().key("prompt-confirm").child(
-                Button::new("Delete")
+                Button::new("Move to Trash")
                     .variant(ButtonVariant::Danger)
                     .control_size(ControlSize::Small)
                     .on_press(|s: &mut App, tx: &mut Tx| s.submit_prompt(tx))
@@ -3637,17 +3721,17 @@ fn prompt_overlay(s: &App, k: &Kit) -> El {
                 .key("prompt-card")
                 .focusable(true)
                 .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| s.prompt_key(ev, tx))
-                .w(520.0)
+                .w(540.0)
                 .padding(16.0)
                 .gap(10.0)
                 .radius(12.0)
                 .fill(k.c.layer_01)
                 .border(1.0, k.c.border_strong)
                 .on_press(|_: &mut App| {})
-                .child(text("Delete file or folder?").font(k.ty.ui_medium).color(k.c.text_base))
+                .child(text("Move to Trash?").font(k.ty.ui_medium).color(k.c.text_base))
                 .child(
                     text(format!(
-                        "Delete \"{path}\"? This cannot be undone. Folders are deleted recursively."
+                        "Move \"{path}\" to the system Trash? Folders move with their contents and can be restored from the Trash."
                     ))
                     .font(k.ty.ui)
                     .color(k.c.text_muted)

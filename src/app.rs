@@ -698,6 +698,14 @@ pub struct RenameContext {
     pub byte: usize,
 }
 
+/// In-app drag payload for moving a file or folder in the Explorer tree. The workspace root
+/// keeps drags from one Tinta window from being accepted by another workspace's window.
+#[derive(Clone, Debug)]
+pub struct TreeDrag {
+    pub root: PathBuf,
+    pub rel: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignatureHelp {
     pub name: String,
@@ -897,6 +905,11 @@ pub struct App {
     search_rx: std::sync::mpsc::Receiver<(u64, SearchOutcome)>,
     pub prompt: Option<Prompt>,
     pub tree_menu: Option<(String, PointerPress)>,
+    /// Folder row currently highlighted as an Explorer drop target (empty string = root).
+    pub tree_drop_target: Option<String>,
+    /// Test-only replacement trash directory; when set, deletes move entries there instead of
+    /// invoking the platform Trash service.
+    pub trash_override_dir: Option<PathBuf>,
     pub tab_menu: Option<(usize, PointerPress)>,
     pub tab_menu_group: GroupId,
     pub palette: Option<Palette>,
@@ -1044,6 +1057,8 @@ impl App {
             search_rx,
             prompt: None,
             tree_menu: None,
+            tree_drop_target: None,
+            trash_override_dir: None,
             tab_menu: None,
             tab_menu_group: GroupId::Left,
             palette: None,
@@ -1601,8 +1616,21 @@ impl App {
     }
 
     pub fn refresh_files(&mut self) {
+        self.tree_drop_target = None;
+        let expanded: Vec<String> = (0..self.tree.visible_len())
+            .filter_map(|row| {
+                let id = self.tree.visible_id(row)?.to_string();
+                (self.tree.get(&id).is_some_and(|n| n.dir) && self.tree.is_expanded(&id))
+                    .then_some(id)
+            })
+            .collect();
         self.files = list_files(&self.root);
         self.tree = build_tree(&self.files);
+        for id in expanded {
+            if self.tree.get(&id).is_some_and(|n| n.dir) {
+                self.tree.set_expanded(&id, true);
+            }
+        }
         if let Some(rel) = self.active_rel() {
             if self.files.iter().any(|f| f == &rel) {
                 self.tree.expand_to(&rel);
@@ -4863,6 +4891,247 @@ impl App {
         );
     }
 
+    fn send_path_to_trash(&self, rel: &str) -> Result<(), String> {
+        let abs = self.root.join(rel);
+        if self.trash_override_dir.is_none() && !crate::trash::platform_supported() {
+            return Err("Trash is not available on this platform".to_string());
+        }
+        if let Some(dir) = &self.trash_override_dir {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("Could not create Trash folder: {e}"))?;
+            let name = file_name(rel);
+            let mut dest = dir.join(name);
+            let mut n = 1usize;
+            while dest.exists() {
+                dest = dir.join(format!("{name}-{n}"));
+                n += 1;
+            }
+            return std::fs::rename(&abs, &dest)
+                .map_err(|e| format!("Could not move {rel} to Trash: {e}"));
+        }
+        crate::trash::move_to_trash(&abs)
+    }
+
+    /// Moves a file or folder (and any open tabs, folds, diagnostics and LSP documents under it)
+    /// from one workspace-relative path to another, refreshing the Explorer and git state.
+    pub fn move_path(&mut self, old_rel: &str, new_rel: &str) -> Result<(), String> {
+        if old_rel == new_rel {
+            return Ok(());
+        }
+        let old_abs = self.root.join(old_rel);
+        let is_dir = old_abs.is_dir();
+        let new_rel = normalize_rel(new_rel, is_dir)?;
+        if new_rel == old_rel {
+            return Ok(());
+        }
+        let new_abs = self.root.join(&new_rel);
+        if !old_abs.exists() {
+            self.refresh_files();
+            return Err(format!("{old_rel} no longer exists"));
+        }
+        if is_dir && new_rel.starts_with(&format!("{old_rel}/")) {
+            return Err(format!("Cannot move {old_rel} inside itself"));
+        }
+        if new_abs.exists() {
+            return Err(format!("{new_rel} already exists"));
+        }
+        let was_expanded = is_dir && self.tree.is_expanded(old_rel);
+        if let Some(parent) = new_abs.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                return Err(format!("Could not create folder for {new_rel}: {e}"));
+            }
+        }
+        if let Err(e) = std::fs::rename(&old_abs, &new_abs) {
+            return Err(format!("Could not move {old_rel} → {new_rel}: {e}"));
+        }
+        let prefix = format!("{old_rel}/");
+        let map_rel = |rel: &str| -> Option<String> {
+            if rel == old_rel {
+                Some(new_rel.clone())
+            } else {
+                rel.strip_prefix(&prefix).map(|rest| format!("{new_rel}/{rest}"))
+            }
+        };
+        let renamed: Vec<(String, String)> = self
+            .tabs
+            .iter()
+            .chain(self.right.iter().flat_map(|r| r.tabs.iter()))
+            .filter_map(|tab| map_rel(&tab.rel).map(|next| (tab.rel.clone(), next)))
+            .collect();
+        for tab in self
+            .tabs
+            .iter_mut()
+            .chain(self.right.iter_mut().flat_map(|r| r.tabs.iter_mut()))
+        {
+            if let Some(next) = map_rel(&tab.rel) {
+                tab.rel = next;
+            }
+        }
+        for (old, new) in &renamed {
+            self.lsp.close_document(old);
+            let text = self
+                .tabs
+                .iter()
+                .chain(self.right.iter().flat_map(|r| r.tabs.iter()))
+                .find(|t| &t.rel == new)
+                .map(|t| t.edit.text.clone());
+            if let Some(text) = text {
+                self.lsp.open_document(new, &text);
+            }
+        }
+        let old_diags = std::mem::take(&mut self.diagnostics);
+        for (rel, ds) in old_diags {
+            self.diagnostics.insert(map_rel(&rel).unwrap_or(rel), ds);
+        }
+        let old_folds = std::mem::take(&mut self.folds);
+        for (rel, folds) in old_folds {
+            self.folds.insert(map_rel(&rel).unwrap_or(rel), folds);
+        }
+        if let Some((staged, rel)) = self.change_filter.take() {
+            self.change_filter = Some((staged, map_rel(&rel).unwrap_or(rel)));
+        }
+        self.tree_menu = None;
+        self.find = None;
+        self.tree_drop_target = None;
+        self.refresh_files();
+        if was_expanded {
+            self.tree.set_expanded(&new_rel, true);
+        }
+        self.tree.expand_to(&new_rel);
+        self.tree.select(&new_rel);
+        if !self.demo {
+            self.rebuild_changes();
+        }
+        self.mark_settings_dirty();
+        self.sync_active_folds();
+        self.invalidate_workspace_symbols();
+        Ok(())
+    }
+
+    /// Starts an inline rename of a tree row, selecting the filename stem for files.
+    pub fn begin_tree_rename(&mut self, id: &str) -> bool {
+        if self.show_changes || self.show_history || self.tree.editing().is_some() {
+            return false;
+        }
+        if self.tree.get(id).is_none() {
+            self.set_status("Select a file or folder to rename");
+            return false;
+        }
+        let base = file_name(id).to_string();
+        if !self.tree.begin_edit_stem(id, base) {
+            self.set_status("Cannot rename this item");
+            return false;
+        }
+        self.sidebar_open = true;
+        self.sidebar_tab = SidebarTab::Files;
+        self.tree_menu = None;
+        self.tree_drop_target = None;
+        true
+    }
+
+    /// Commits an inline Explorer rename. Invalid or colliding names reopen the inline editor.
+    pub fn finish_tree_rename(&mut self, id: &str, draft: &str, tx: &mut Tx) {
+        let draft = draft.trim();
+        let parent = id.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        let joined = if parent.is_empty() { draft.to_string() } else { format!("{parent}/{draft}") };
+        let is_dir = self
+            .tree
+            .get(id)
+            .map(|n| n.dir)
+            .unwrap_or_else(|| self.root.join(id).is_dir());
+        let new_rel = match normalize_rel(&joined, is_dir) {
+            Ok(r) => r,
+            Err(e) => {
+                self.set_status(e);
+                self.tree.begin_edit(id, draft);
+                return;
+            }
+        };
+        if new_rel == id {
+            let _ = tx;
+            return;
+        }
+        match self.move_path(id, &new_rel) {
+            Ok(()) => {
+                self.set_status(format!("Renamed {id} → {new_rel}"));
+                let _ = tx;
+            }
+            Err(e) => {
+                self.set_status(e);
+                self.tree.begin_edit(id, draft);
+            }
+        }
+    }
+
+    /// Whether a tree drag may move `src` into the folder `target_dir` (empty = workspace root).
+    pub fn can_move_tree_entry(&self, src: &str, target_dir: &str) -> bool {
+        if src.is_empty() || self.tree.get(src).is_none() {
+            return false;
+        }
+        let current_parent = src.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        if current_parent == target_dir {
+            return false;
+        }
+        if src == target_dir
+            || (!target_dir.is_empty() && target_dir.starts_with(&format!("{src}/")))
+        {
+            return false;
+        }
+        if !target_dir.is_empty() {
+            let is_target_dir = self
+                .tree
+                .get(target_dir)
+                .map(|n| n.dir)
+                .unwrap_or_else(|| self.root.join(target_dir).is_dir());
+            if !is_target_dir {
+                return false;
+            }
+        }
+        let dest = if target_dir.is_empty() {
+            file_name(src).to_string()
+        } else {
+            format!("{target_dir}/{}", file_name(src))
+        };
+        self.tree.get(&dest).is_none() && !self.root.join(&dest).exists()
+    }
+
+    /// Moves a dragged Explorer file/folder into `target_dir` (empty = workspace root).
+    pub fn move_tree_entry(&mut self, src: &str, target_dir: &str, tx: &mut Tx) -> bool {
+        self.tree_drop_target = None;
+        if !self.can_move_tree_entry(src, target_dir) {
+            let current_parent = src.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+            let dest = if target_dir.is_empty() {
+                file_name(src).to_string()
+            } else {
+                format!("{target_dir}/{}", file_name(src))
+            };
+            if current_parent != target_dir {
+                if self.root.join(&dest).exists() || self.tree.get(&dest).is_some() {
+                    self.set_status(format!("{dest} already exists"));
+                } else {
+                    self.set_status(format!("Cannot move {src} here"));
+                }
+            }
+            return false;
+        }
+        let dest = if target_dir.is_empty() {
+            file_name(src).to_string()
+        } else {
+            format!("{target_dir}/{}", file_name(src))
+        };
+        match self.move_path(src, &dest) {
+            Ok(()) => {
+                self.set_status(format!("Moved {src} → {dest}"));
+                let _ = tx;
+                true
+            }
+            Err(e) => {
+                self.set_status(e);
+                false
+            }
+        }
+    }
+
     pub fn cancel_prompt(&mut self, tx: &mut Tx) {
         self.prompt = None;
         self.rename_lsp = None;
@@ -4974,78 +5243,16 @@ impl App {
                     self.prompt = None;
                     return;
                 }
-                if is_dir && new_rel.starts_with(&format!("{path}/")) {
-                    self.prompt_error(format!("Cannot move {path} inside itself"));
-                    return;
-                }
-                let old_abs = self.root.join(&path);
-                let new_abs = self.root.join(&new_rel);
-                if !old_abs.exists() {
-                    self.refresh_files();
-                    self.prompt_error(format!("{path} no longer exists"));
-                    return;
-                }
-                if new_abs.exists() {
-                    self.prompt_error(format!("{new_rel} already exists"));
-                    return;
-                }
-                if let Some(parent) = new_abs.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                if let Err(e) = std::fs::rename(&old_abs, &new_abs) {
-                    self.prompt_error(format!("Rename failed: {e}"));
-                    return;
-                }
-                let prefix = format!("{path}/");
-                let renamed: Vec<(String, String)> = self
-                    .tabs
-                    .iter()
-                    .chain(self.right.iter().flat_map(|r| r.tabs.iter()))
-                    .filter_map(|tab| {
-                        if tab.rel == path {
-                            Some((tab.rel.clone(), new_rel.clone()))
-                        } else {
-                            tab.rel.strip_prefix(&prefix).map(|rest| {
-                                (tab.rel.clone(), format!("{new_rel}/{rest}"))
-                            })
+                match self.move_path(&path, &new_rel) {
+                    Ok(()) => {
+                        self.prompt = None;
+                        if !self.show_changes && self.tabs.get(self.active).is_some() {
+                            self.focus_editor(tx);
                         }
-                    })
-                    .collect();
-                for tab in self
-                    .tabs
-                    .iter_mut()
-                    .chain(self.right.iter_mut().flat_map(|r| r.tabs.iter_mut()))
-                {
-                    if tab.rel == path {
-                        tab.rel = new_rel.clone();
-                    } else if let Some(rest) = tab.rel.strip_prefix(&prefix) {
-                        tab.rel = format!("{new_rel}/{rest}");
+                        self.set_status(format!("Renamed {path} → {new_rel}"));
                     }
+                    Err(e) => self.prompt_error(e),
                 }
-                for (old, new) in &renamed {
-                    self.lsp.close_document(old);
-                    self.diagnostics.remove(old);
-                    let text = self
-                        .tabs
-                        .iter()
-                        .chain(self.right.iter().flat_map(|r| r.tabs.iter()))
-                        .find(|t| &t.rel == new)
-                        .map(|t| t.edit.text.clone());
-                    if let Some(text) = text {
-                        self.lsp.open_document(new, &text);
-                    }
-                }
-                self.prompt = None;
-                self.find = None;
-                self.refresh_files();
-                if !self.demo {
-                    self.rebuild_changes();
-                }
-                self.mark_settings_dirty();
-                if !self.show_changes && self.tabs.get(self.active).is_some() {
-                    self.focus_editor(tx);
-                }
-                self.set_status(format!("Renamed {path} → {new_rel}"));
             }
             PromptKind::Delete { path } => {
                 let prefix = format!("{path}/");
@@ -5060,9 +5267,8 @@ impl App {
                 }
                 let abs = self.root.join(&path);
                 let is_dir = abs.is_dir();
-                let res = if is_dir { std::fs::remove_dir_all(&abs) } else { std::fs::remove_file(&abs) };
-                if let Err(e) = res {
-                    self.prompt_error(format!("Delete failed: {e}"));
+                if let Err(e) = self.send_path_to_trash(&path) {
+                    self.prompt_error(format!("Move to Trash failed: {e}"));
                     return;
                 }
                 self.prompt = None;
@@ -5097,7 +5303,7 @@ impl App {
                 if !self.show_changes && self.active_tab().is_some() {
                     self.focus_editor(tx);
                 }
-                self.set_status(format!("Deleted {what}"));
+                self.set_status(format!("Moved {what} to Trash"));
             }
             PromptKind::Discard { request } => {
                 let job = match self.build_discard_job(&request) {
@@ -10063,10 +10269,21 @@ pub fn run_palette_row(s: &mut App, row: PaletteRow, tx: &mut Tx) {
             }
             "new-file" => s.open_new_file_prompt(None, tx),
             "new-folder" => s.open_new_folder_prompt(None, tx),
-            "rename" => match s.target_path() {
-                Some(path) => s.open_rename_prompt(path, tx),
-                None => s.set_status("Select a file or folder to rename"),
-            },
+            "rename" => {
+                if s.sidebar_open
+                    && s.sidebar_tab == SidebarTab::Files
+                    && s.tree.cursor().is_some()
+                {
+                    if let Some(id) = s.tree.cursor().map(str::to_string) {
+                        s.begin_tree_rename(&id);
+                    }
+                } else {
+                    match s.target_path() {
+                        Some(path) => s.open_rename_prompt(path, tx),
+                        None => s.set_status("Select a file or folder to rename"),
+                    }
+                }
+            }
             "delete" => match s.target_path() {
                 Some(path) => s.open_delete_prompt(path, tx),
                 None => s.set_status("Select a file or folder to delete"),
@@ -10158,7 +10375,8 @@ fn set_active_view(s: &mut App, view: ViewMode) {
 // ---- global key handling ----
 
 fn tree_has_focus(tx: &Tx) -> bool {
-    tx.focused().is_some_and(|k| k.contains("tree") || k == "files-filter" || k == "files-panel")
+    tx.focused()
+        .is_some_and(|k| k == "files" || k == "files-edit" || k == "files-filter" || k == "files-panel")
 }
 
 /// Quit guard: stops an interactive quit while unsaved buffers exist and offers
@@ -10302,8 +10520,18 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
     };
     if matches!(ev.key, Key::Function(2)) && !ev.mods.cmd && !ev.mods.alt {
+        if s.tree.editing().is_some() {
+            return true;
+        }
         if editor_focus {
             s.open_rename_symbol_prompt(tx);
+        } else if tree_focus && s.sidebar_tab == SidebarTab::Files {
+            match s.target_path() {
+                Some(path) => {
+                    s.begin_tree_rename(&path);
+                }
+                None => s.set_status("Select a file or folder to rename"),
+            }
         } else {
             match file_target(s) {
                 Some(path) => s.open_rename_prompt(path, tx),
@@ -11087,8 +11315,10 @@ mod tests {
     #[test]
     fn create_rename_and_delete_files_and_folders() {
         let dir = temp_repo("fileops");
+        let trash_dir = temp_repo("fileops-trash");
         std::fs::write(dir.join("README.md"), "# Ops\n").unwrap();
         let mut app = App::load(dir.clone(), Some("README.md".to_string()));
+        app.trash_override_dir = Some(trash_dir.clone());
         let mut tx = Tx::default();
 
         // Keyboard bindings: ⌘N new file, ⌘⇧N new folder, F2 rename, ⌘⌫ delete.
@@ -11171,22 +11401,26 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.join("lib/sub/a.txt")).unwrap(), "nested\n");
         assert!(app.tabs.iter().any(|t| t.rel == "lib/sub/a.txt"));
 
-        // Delete a file: removed from disk, its tab closes.
+        // Delete a file: moved to Trash, its tab closes.
         app.open_delete_prompt("docs/renamed.md".to_string(), &mut tx);
         assert!(matches!(app.prompt.as_ref().map(|p| &p.kind), Some(PromptKind::Delete { .. })));
         app.submit_prompt(&mut tx);
         assert!(!dir.join("docs/renamed.md").exists());
+        assert!(trash_dir.join("renamed.md").is_file(), "file moved to Trash");
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("to Trash")));
         assert!(!app.tabs.iter().any(|t| t.rel == "docs/renamed.md"));
 
-        // Delete a folder recursively: nested tab closes as well.
+        // Delete a folder recursively: moved to Trash and nested tab closes as well.
         app.open_delete_prompt("lib".to_string(), &mut tx);
         app.submit_prompt(&mut tx);
         assert!(!dir.join("lib").exists());
+        assert!(trash_dir.join("lib/sub/a.txt").is_file(), "folder moved to Trash with contents");
         assert!(!app.tabs.iter().any(|t| t.rel == "lib/sub/a.txt"));
         assert_eq!(app.tabs.len(), 1);
         assert_eq!(app.tabs[0].rel, "README.md");
 
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&trash_dir);
     }
 
     #[test]
