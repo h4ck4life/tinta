@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime};
 
 use regex::{Regex, RegexBuilder};
-use rune::{Key, KeyEvent, PointerPress, ScrollPos, ScrollSource, TextEdit, Tx, WakeKey, Waker, WindowPlacement};
+use rune::{Key, KeyEvent, Live, PointerPress, ScrollPos, ScrollSource, TextEdit, Tx, WakeKey, Waker, WindowPlacement};
 use rune_kit::code_editor::{toggle_fold as toggle_fold_range, FoldRange};
 use rune_kit::diff::{DiffMode, DiffState, FileDiff, LineKind, LineRef, Side};
 use rune_kit::{CodeLayoutHandle, FileNode, FileTree, SourceAnchor, TreeModel};
@@ -957,6 +957,14 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "shortcuts", label: "Help: Keyboard shortcuts", shortcut: "" },
 ];
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct MinimapMetrics {
+    pub scale: f32,
+    pub content_px: f32,
+    pub vp_h: f32,
+    pub max_scroll: f32,
+}
+
 pub struct App {
     pub root: PathBuf,
     pub project_name: String,
@@ -1117,8 +1125,10 @@ pub struct App {
     pub scroll_sync: bool,
     pub word_wrap: bool,
     pub minimap: bool,
-    /// Last observed editor vertical scroll offsets per group, for minimap viewport redraws.
-    minimap_scroll: [f32; 2],
+    /// Live vertical translation of each group's minimap viewport thumb; updated on scroll
+    /// without re-running the whole view.
+    minimap_offsets: [Live<[f32; 2]>; 2],
+    minimap_metrics: [Cell<MinimapMetrics>; 2],
     /// Save edited buffers automatically after a short idle delay (persisted preference).
     pub auto_save: bool,
     pub pull_mode: PullMode,
@@ -1305,7 +1315,8 @@ impl App {
             scroll_sync: true,
             word_wrap: false,
             minimap: true,
-            minimap_scroll: [0.0; 2],
+            minimap_offsets: [Live::new([0.0, 0.0]), Live::new([0.0, 0.0])],
+            minimap_metrics: [Cell::new(MinimapMetrics::default()), Cell::new(MinimapMetrics::default())],
             auto_save: false,
             pull_mode: PullMode::FfOnly,
             push_options: String::new(),
@@ -3316,6 +3327,18 @@ impl App {
         self.mark_settings_dirty();
     }
 
+    pub(crate) fn minimap_ui(
+        &self,
+        g: GroupId,
+    ) -> Option<(&Live<[f32; 2]>, &Cell<MinimapMetrics>)> {
+        self.minimap.then(|| {
+            (
+                &self.minimap_offsets[g.index()],
+                &self.minimap_metrics[g.index()],
+            )
+        })
+    }
+
     pub fn toggle_minimap(&mut self) {
         self.minimap = !self.minimap;
         self.set_status(if self.minimap { "Minimap shown" } else { "Minimap hidden" });
@@ -3351,28 +3374,36 @@ impl App {
         if tab.layout.scroll_to_anchor(tx, key, anchor).is_none() {
             tx.scroll_to_instant(key, 0.0, scroll_y);
         }
-        self.minimap_scroll[g.index()] = scroll_y;
+        self.sync_minimap_offset(g);
         true
     }
 
-    /// Detects CodeEditor scroll changes (its layout handle updates without an app callback) and
-    /// requests a redraw so the minimap viewport highlight stays in sync.
+    fn sync_minimap_offset(&mut self, g: GroupId) {
+        let metrics = self.minimap_metrics[g.index()].get();
+        if metrics.scale <= 0.0 || metrics.content_px <= 0.0 {
+            return;
+        }
+        let Some(scroll) = self
+            .active_tab_in(g)
+            .map(|tab| tab.layout.scroll_offset()[1].clamp(0.0, metrics.max_scroll))
+        else {
+            return;
+        };
+        let max_y = (metrics.content_px - metrics.vp_h).max(0.0);
+        let y = (scroll * metrics.scale).clamp(0.0, max_y);
+        let _ = self.minimap_offsets[g.index()].set([0.0, y]);
+    }
+
+    /// Keeps the minimap viewport thumb in sync with CodeEditor scroll offsets through a live
+    /// offset binding, without rebuilding the full view on every animated scroll frame.
     fn poll_minimap_scroll(&mut self) -> bool {
         if !self.minimap || self.show_changes || self.show_history {
             return false;
         }
-        let mut changed = false;
         for g in [GroupId::Left, GroupId::Right] {
-            let offset = self
-                .active_tab_in(g)
-                .map(|tab| tab.layout.scroll_offset()[1])
-                .unwrap_or(0.0);
-            if (self.minimap_scroll[g.index()] - offset).abs() > 0.25 {
-                self.minimap_scroll[g.index()] = offset;
-                changed = true;
-            }
+            self.sync_minimap_offset(g);
         }
-        changed
+        false
     }
 
     pub fn reset_scroll_sync(&mut self) {

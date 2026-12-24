@@ -1,8 +1,10 @@
 //! All rendering for Tinta. `view` is a pure function of [`App`]; every button and key handler
 //! mutates the app in a queued callback.
 
+use std::cell::Cell;
+
 use rune::{
-    Color, Cursor, Cx, Drag, DragPayload, El, Key, KeyEvent, Phase, ScrollPos, ScrollSpec, Shape, TextStyle, Tx,
+    Color, Cursor, Cx, Drag, DragPayload, El, Key, KeyEvent, Live, Phase, ScrollPos, ScrollSpec, Shape, TextStyle, Tx,
     canvas, col, el, icon, row, text,
 };
 use rune_kit::diff::{DiffMode, DiffView, FileStatus};
@@ -13,7 +15,7 @@ use rune_kit::{
 };
 
 use crate::app::{
-    App, ChangedEntry, ConflictChoice, DocKind, FindState, GitOperation, GitPaneTab, GroupId, PaletteKind,
+    App, ChangedEntry, ConflictChoice, DocKind, FindState, GitOperation, GitPaneTab, GroupId, MinimapMetrics, PaletteKind,
     PaletteRow, PromptKind, SidebarTab, Tab, TreeDrag, ViewMode, commit_graph_rows, drag_copy_modifier,
     file_name, kind_for,
     language_for, palette_key, palette_rows, parse_conflict_blocks, view_from_index, view_index,
@@ -2209,27 +2211,27 @@ fn tab_body(s: &App, g: GroupId, tab: &Tab, k: &Kit, dark: bool, editor_h: f32) 
     let diags: &[Diagnostic] = s.diagnostics.get(&tab.rel).map(Vec::as_slice).unwrap_or(&[]);
     match tab.kind {
         DocKind::Markdown => match tab.view {
-            ViewMode::Source => editor_pane(g, tab, k, editor_h, s.font_size, wrap, &folds, highlights, diags, s.minimap),
+            ViewMode::Source => editor_pane(g, tab, k, editor_h, s.font_size, wrap, &folds, highlights, diags, s.minimap_ui(g)),
             ViewMode::Split => split_panes(
                 g,
-                editor_pane(g, tab, k, editor_h, s.font_size, wrap, &folds, highlights, diags, s.minimap),
+                editor_pane(g, tab, k, editor_h, s.font_size, wrap, &folds, highlights, diags, s.minimap_ui(g)),
                 markdown_preview(s, g, tab, k, true, scale),
                 k,
             ),
             ViewMode::Preview => markdown_preview(s, g, tab, k, false, scale),
         },
         DocKind::Mermaid => match tab.view {
-            ViewMode::Source => editor_pane(g, tab, k, editor_h, s.font_size, wrap, &folds, highlights, diags, s.minimap),
+            ViewMode::Source => editor_pane(g, tab, k, editor_h, s.font_size, wrap, &folds, highlights, diags, s.minimap_ui(g)),
             ViewMode::Split => split_panes(
                 g,
-                editor_pane(g, tab, k, editor_h, s.font_size, wrap, &folds, highlights, diags, s.minimap),
+                editor_pane(g, tab, k, editor_h, s.font_size, wrap, &folds, highlights, diags, s.minimap_ui(g)),
                 diagram_pane(s, g, tab, k, dark),
                 k,
             ),
             ViewMode::Preview => diagram_pane(s, g, tab, k, dark),
         },
         DocKind::Code | DocKind::Text => {
-            editor_pane(g, tab, k, editor_h, s.font_size, wrap, &folds, highlights, diags, s.minimap)
+            editor_pane(g, tab, k, editor_h, s.font_size, wrap, &folds, highlights, diags, s.minimap_ui(g))
         }
     }
 }
@@ -2261,7 +2263,7 @@ fn editor_pane(
     folds: &[FoldRange],
     highlights: Vec<rune::TextHighlight>,
     diags: &[Diagnostic],
-    minimap: bool,
+    minimap: Option<(&Live<[f32; 2]>, &Cell<MinimapMetrics>)>,
 ) -> El {
     let lang = match tab.kind {
         DocKind::Markdown => Some("markdown".to_string()),
@@ -2451,7 +2453,7 @@ fn editor_pane(
         .min_w(0.0)
         .min_h(0.0)
         .fill(k.c.bg_base);
-    if minimap {
+    if let Some(minimap) = minimap {
         pane = pane.child(
             row()
                 .w_full()
@@ -2460,7 +2462,7 @@ fn editor_pane(
                 .min_h(0.0)
                 .child(editor_col)
                 .child(el().w(1.0).h_full().fill(k.c.border_weak))
-                .child(minimap_column(tab, g, k, height)),
+                .child(minimap_column(tab, g, k, height, minimap)),
         );
     } else {
         pane = pane.child(editor_col);
@@ -2473,9 +2475,18 @@ const MINIMAP_WIDTH: f32 = 68.0;
 const MINIMAP_PAD_Y: f32 = 8.0;
 const MINIMAP_MAX_SCALE: f32 = 0.35;
 
+#[derive(Clone, Copy)]
+struct MinimapView {
+    scale: f32,
+    content_px: f32,
+    scroll_y: f32,
+    vp_h: f32,
+    max_scroll: f32,
+}
+
 /// Vertical scale, drawn content height, and clamped scroll offset shared by minimap drawing,
 /// the viewport thumb, and click/drag mapping.
-fn minimap_geometry(tab: &Tab, height: f32) -> Option<(f32, f32, f32)> {
+fn minimap_view(tab: &Tab, height: f32) -> Option<MinimapView> {
     let snapshot = tab.layout.snapshot()?;
     let track_h = (height - MINIMAP_PAD_Y * 2.0).max(8.0);
     let total = snapshot.total_height().max(1.0);
@@ -2484,16 +2495,41 @@ fn minimap_geometry(tab: &Tab, height: f32) -> Option<(f32, f32, f32)> {
     let content_px = (content_h * scale).min(track_h).max(8.0);
     let max_scroll = (content_h - height).max(0.0);
     let scroll_y = tab.layout.scroll_offset()[1].clamp(0.0, max_scroll);
-    Some((scale, content_px, scroll_y))
+    let vp_h = (height * scale).min(content_px).clamp(8.0, track_h);
+    Some(MinimapView {
+        scale,
+        content_px,
+        scroll_y,
+        vp_h,
+        max_scroll,
+    })
 }
 
-fn minimap_column(tab: &Tab, g: GroupId, k: &Kit, height: f32) -> El {
+fn minimap_column(
+    tab: &Tab,
+    g: GroupId,
+    k: &Kit,
+    height: f32,
+    minimap: (&Live<[f32; 2]>, &Cell<MinimapMetrics>),
+) -> El {
+    let (offset_live, metrics_cell) = minimap;
     let width = MINIMAP_WIDTH;
+    let view = minimap_view(tab, height);
     let shape = minimap_shape(tab, k, width, height);
-    let thumb = minimap_thumb_rect(tab, height);
-    let drawn_h = minimap_geometry(tab, height)
-        .map(|(_, content_px, _)| content_px)
+    let drawn_h = view
+        .map(|v| v.content_px)
         .unwrap_or_else(|| (height - MINIMAP_PAD_Y * 2.0).max(8.0));
+    if let Some(v) = view {
+        let max_y = (v.content_px - v.vp_h).max(0.0);
+        let y = (v.scroll_y * v.scale).clamp(0.0, max_y);
+        let _ = offset_live.set([0.0, y]);
+        metrics_cell.set(MinimapMetrics {
+            scale: v.scale,
+            content_px: v.content_px,
+            vp_h: v.vp_h,
+            max_scroll: v.max_scroll,
+        });
+    }
     let mut panel = col()
         .key(format!("minimap{}", g.suffix()))
         .w(width)
@@ -2520,29 +2556,21 @@ fn minimap_column(tab: &Tab, g: GroupId, k: &Kit, height: f32) -> El {
                 .w_full()
                 .h_full(),
         );
-    if let Some((top, h)) = thumb {
+    if let Some(v) = view {
         panel = panel.child(
             el()
                 .key(format!("minimap-thumb{}", g.suffix()))
-                .absolute(0.0, top)
+                .absolute(0.0, MINIMAP_PAD_Y)
                 .w_full()
-                .h(h)
+                .h(v.vp_h)
                 .radius(2.0)
                 .fill(k.c.text_accent.alpha(0.16))
                 .border(1.0, k.c.text_accent.alpha(0.45))
+                .live_offset(offset_live)
                 .inert(),
         );
     }
     panel.a11y_hidden()
-}
-
-fn minimap_thumb_rect(tab: &Tab, height: f32) -> Option<(f32, f32)> {
-    let (scale, content_px, scroll_y) = minimap_geometry(tab, height)?;
-    let track_h = (height - MINIMAP_PAD_Y * 2.0).max(8.0);
-    let vp_h = (height * scale).min(content_px).clamp(8.0, track_h);
-    let max_top = (MINIMAP_PAD_Y + content_px - vp_h).max(MINIMAP_PAD_Y);
-    let vp_top = (MINIMAP_PAD_Y + scroll_y * scale).clamp(MINIMAP_PAD_Y, max_top);
-    Some((vp_top, vp_h))
 }
 
 fn minimap_shape(tab: &Tab, k: &Kit, width: f32, height: f32) -> Shape {
@@ -2550,10 +2578,13 @@ fn minimap_shape(tab: &Tab, k: &Kit, width: f32, height: f32) -> Shape {
     if width <= 0.0 || height <= 0.0 {
         return shape;
     }
-    let Some((scale, _content_px, _scroll_y)) = minimap_geometry(tab, height) else {
+    let Some(view) = minimap_view(tab, height) else {
         return shape;
     };
-    let snapshot = tab.layout.snapshot().expect("geometry requires snapshot");
+    let scale = view.scale;
+    let Some(snapshot) = tab.layout.snapshot() else {
+        return shape;
+    };
     let track_h = (height - MINIMAP_PAD_Y * 2.0).max(8.0);
     let total = snapshot.total_height().max(1.0);
     let pad_y = MINIMAP_PAD_Y;
