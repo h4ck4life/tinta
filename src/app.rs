@@ -35,6 +35,32 @@ pub const SEARCH_MAX_HITS: usize = 200;
 pub const SEARCH_MAX_FILES_LIMIT: usize = 50_000;
 pub const SEARCH_MAX_HITS_LIMIT: usize = 5_000;
 const SEARCH_MAX_FILE_BYTES: u64 = 512 * 1024;
+const MAX_OPEN_BYTES: u64 = 8 * 1024 * 1024;
+
+enum TextReadError {
+    TooLarge(f64),
+    NotUtf8,
+    Io(String),
+}
+
+fn read_text_bounded(path: &Path) -> Result<String, TextReadError> {
+    let meta = std::fs::metadata(path).map_err(|e| TextReadError::Io(e.to_string()))?;
+    if meta.len() > MAX_OPEN_BYTES {
+        return Err(TextReadError::TooLarge(meta.len() as f64 / (1024.0 * 1024.0)));
+    }
+    let bytes = std::fs::read(path).map_err(|e| TextReadError::Io(e.to_string()))?;
+    String::from_utf8(bytes).map_err(|_| TextReadError::NotUtf8)
+}
+
+fn text_read_message(rel: &str, err: &TextReadError) -> String {
+    match err {
+        TextReadError::TooLarge(mb) => {
+            format!("{rel} is too large to open ({mb:.1} MB; limit 8 MB)")
+        }
+        TextReadError::NotUtf8 => format!("{rel} is not UTF-8 text"),
+        TextReadError::Io(e) => format!("Could not open {rel}: {e}"),
+    }
+}
 const SEARCH_WAKE: WakeKey = WakeKey::new(1);
 const AUTO_SAVE_DELAY: f64 = 1.0;
 const AUTO_SAVE_WAKE: WakeKey = WakeKey::new(2);
@@ -1790,9 +1816,12 @@ impl App {
         self.normalize_groups();
     }
 
-    pub fn move_active_to_other_group(&mut self) {
+    pub fn move_active_to_other_group(&mut self, tx: &mut Tx) {
         if self.right.is_none() {
             self.toggle_split_editor();
+            if self.tabs.get(self.active).is_some() {
+                self.focus_editor(tx);
+            }
             return;
         }
         let from = self.active_group;
@@ -1823,9 +1852,12 @@ impl App {
         self.reset_scroll_sync_in(GroupId::Left);
         self.reset_scroll_sync_in(GroupId::Right);
         self.mark_settings_dirty();
+        if self.tabs.get(self.active).is_some() {
+            self.focus_editor(tx);
+        }
     }
 
-    pub fn focus_other_group(&mut self) {
+    pub fn focus_other_group(&mut self, tx: &mut Tx) {
         if self.right.is_none() {
             self.set_status("No split editor group");
             return;
@@ -1835,6 +1867,7 @@ impl App {
             GroupId::Right => GroupId::Left,
         };
         self.focus_group(target);
+        self.focus_editor_in(target, tx);
     }
 
     /// Loads a real workspace directory.
@@ -2047,8 +2080,7 @@ impl App {
         if restore_tabs && same_root && has_saved_session {
             let load_tab = |rel: &String| -> Option<Tab> {
                 let abs = self.root.join(rel);
-                let bytes = std::fs::read(&abs).ok()?;
-                let text = String::from_utf8(bytes).ok()?;
+                let text = read_text_bounded(&abs).ok()?;
                 let kind = kind_for(rel);
                 let default_view = match kind {
                     DocKind::Markdown | DocKind::Mermaid => ViewMode::Split,
@@ -2448,24 +2480,34 @@ impl App {
         for tab in tabs {
             let abs = root.join(&tab.rel);
             let meta = std::fs::metadata(&abs).ok().and_then(|m| m.modified().ok());
-            if meta != tab.mtime {
-                if tab.dirty() {
-                    tab.disk_conflict = true;
-                    continue;
-                }
-                tab.mtime = meta;
-            } else if tab.dirty() {
+            if meta == tab.mtime {
                 continue;
             }
-            if let Ok(bytes) = std::fs::read(&abs) {
-                if let Ok(text) = String::from_utf8(bytes) {
-                    if text != tab.saved {
-                        tab.edit.replace_text(text.clone());
-                        tab.saved = text;
-                        reloaded += 1;
-                        reloaded_rels.push(tab.rel.clone());
-                    }
+            if tab.dirty() {
+                tab.disk_conflict = true;
+                continue;
+            }
+            match meta {
+                None => {
+                    tab.mtime = None;
+                    tab.disk_conflict = true;
                 }
+                Some(_) => match read_text_bounded(&abs) {
+                    Ok(text) => {
+                        tab.mtime = meta;
+                        tab.disk_conflict = false;
+                        if text != tab.saved {
+                            tab.edit.replace_text(text.clone());
+                            tab.saved = text;
+                            reloaded += 1;
+                            reloaded_rels.push(tab.rel.clone());
+                        }
+                    }
+                    Err(_) => {
+                        tab.mtime = meta;
+                        tab.disk_conflict = true;
+                    }
+                },
             }
         }
         if reloaded > 0 {
@@ -2579,27 +2621,10 @@ impl App {
             return;
         }
         let abs = self.root.join(rel);
-        const MAX_OPEN_BYTES: u64 = 8 * 1024 * 1024;
-        if let Ok(meta) = std::fs::metadata(&abs) {
-            if meta.len() > MAX_OPEN_BYTES {
-                let mb = meta.len() as f64 / (1024.0 * 1024.0);
-                self.set_status(format!(
-                    "{rel} is too large to open ({mb:.1} MB; limit 8 MB)"
-                ));
-                return;
-            }
-        }
-        let bytes = match std::fs::read(&abs) {
-            Ok(b) => b,
-            Err(e) => {
-                self.set_status(format!("Could not open {rel}: {e}"));
-                return;
-            }
-        };
-        let text = match String::from_utf8(bytes) {
+        let text = match read_text_bounded(&abs) {
             Ok(t) => t,
-            Err(_) => {
-                self.set_status(format!("{rel} is not UTF-8 text"));
+            Err(err) => {
+                self.set_status(text_read_message(rel, &err));
                 return;
             }
         };
@@ -3132,15 +3157,20 @@ impl App {
         let msg = {
             let Some(tab) = self.tabs.get_mut(self.active) else { return };
             let abs = root.join(&tab.rel);
-            match std::fs::read(&abs).ok().and_then(|b| String::from_utf8(b).ok()) {
-                Some(text) => {
+            let rel_name = tab.rel.clone();
+            match read_text_bounded(&abs) {
+                Ok(text) => {
                     tab.edit.replace_text(text.clone());
                     tab.saved = text;
                     tab.mtime = std::fs::metadata(&abs).ok().and_then(|m| m.modified().ok());
+                    tab.disk_conflict = false;
                     reloaded = true;
-                    format!("Reloaded {} from disk", tab.rel)
+                    format!("Reloaded {rel_name} from disk")
                 }
-                None => format!("Could not reload {}", tab.rel),
+                Err(err) => {
+                    tab.disk_conflict = true;
+                    text_read_message(&rel_name, &err)
+                }
             }
         };
         self.sync_active_folds();
@@ -14407,6 +14437,7 @@ fn parse_status(out: &str) -> Vec<StatusEntry> {
 enum FileText {
     Missing,
     Binary,
+    Oversized,
     Text(String),
 }
 
@@ -14436,12 +14467,29 @@ impl FileText {
         !matches!(self, FileText::Missing)
     }
     fn binary(&self) -> bool {
-        matches!(self, FileText::Binary)
+        matches!(self, FileText::Binary | FileText::Oversized)
     }
 }
 
+fn git_blob_text(root: &Path, spec: &str) -> FileText {
+    if let Some(size) = git(root, &["cat-file", "-s", spec])
+        .and_then(|out| out.trim().parse::<u64>().ok())
+    {
+        if size > MAX_OPEN_BYTES {
+            return FileText::Oversized;
+        }
+    }
+    FileText::from_bytes(git_bytes(root, &["show", spec]))
+}
+
 fn read_worktree(root: &Path, rel: &str) -> FileText {
-    FileText::from_bytes(std::fs::read(root.join(rel)).ok())
+    let abs = root.join(rel);
+    if let Ok(meta) = std::fs::metadata(&abs) {
+        if meta.is_file() && meta.len() > MAX_OPEN_BYTES {
+            return FileText::Oversized;
+        }
+    }
+    FileText::from_bytes(std::fs::read(abs).ok())
 }
 
 /// Builds one change entry (and optionally its diff) for a file whose old/new versions are known.
@@ -14503,8 +14551,8 @@ pub fn working_tree_changes(root: &Path) -> ChangeSet {
         cache.entry(e.rel.clone()).or_insert_with(|| {
             // Renames/copies: HEAD holds the old path, the index/worktree hold the new path.
             let head_rel = e.orig.as_deref().unwrap_or(&e.rel);
-            let head = FileText::from_bytes(git_bytes(root, &["show", &format!("HEAD:{}", head_rel)]));
-            let index = FileText::from_bytes(git_bytes(root, &["show", &format!(":{}", e.rel)]));
+            let head = git_blob_text(root, &format!("HEAD:{}", head_rel));
+            let index = git_blob_text(root, &format!(":{}", e.rel));
             let work = read_worktree(root, &e.rel);
             (head, index, work)
         });
@@ -15403,6 +15451,13 @@ fn run_workspace_replace_job(
             }
         } else {
             let abs = root.join(rel);
+            let Ok(meta) = std::fs::metadata(&abs) else {
+                failures += 1;
+                continue;
+            };
+            if !meta.is_file() || meta.len() > SEARCH_MAX_FILE_BYTES {
+                continue;
+            }
             let Ok(bytes) = std::fs::read(&abs) else {
                 failures += 1;
                 continue;
@@ -15981,8 +16036,8 @@ pub fn run_palette_row(s: &mut App, row: PaletteRow, tx: &mut Tx) {
             "open-tabs" => {
                 s.open_tabs_palette(tx);
             }
-            "move-tab-other-group" => s.move_active_to_other_group(),
-            "focus-other-group" => s.focus_other_group(),
+            "move-tab-other-group" => s.move_active_to_other_group(tx),
+            "focus-other-group" => s.focus_other_group(tx),
             "changes" => s.show_changes_view(),
             "view-source" => set_active_view(s, ViewMode::Source),
             "view-split" => set_active_view(s, ViewMode::Split),
@@ -16194,7 +16249,11 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if let Some(prompt) = &s.prompt {
-        // Confirmation dialogs with no text field handle Enter/Esc globally.
+        // Confirmation dialogs with no text field handle Enter globally; Escape closes any prompt
+        // even if a click moved focus off the prompt input.
+        if matches!(ev.key, Key::Escape) {
+            return s.prompt_key(ev, tx);
+        }
         if matches!(
             prompt.kind,
             PromptKind::Delete { .. }
@@ -16205,13 +16264,17 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 | PromptKind::SkipOperation
                 | PromptKind::Quit
                 | PromptKind::CloseWindow
-        ) && matches!(ev.key, Key::Enter | Key::Escape)
+        ) && matches!(ev.key, Key::Enter)
         {
             return s.prompt_key(ev, tx);
         }
         return false;
     }
     if s.palette.is_some() {
+        if matches!(ev.key, Key::Escape) {
+            s.close_palette(tx);
+            return true;
+        }
         if ev.is_command('p') {
             let want = if ev.mods.shift { PaletteKind::Commands } else { PaletteKind::Files };
             if s.palette.as_ref().map(|p| p.kind) == Some(want) {
@@ -16321,36 +16384,43 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // editor, F2 and Cmd+Backspace belong to the editor (rename symbol, delete to line start).
     let tree_focus = s.sidebar_open && s.sidebar_tab == SidebarTab::Files && tree_has_focus(tx);
     let editor_focus = tx.focus_within("editor") || tx.focus_within("editor-1");
-    let file_target = |s: &App| -> Option<String> {
-        if tree_focus {
-            s.target_path()
-        } else {
-            s.active_rel().or_else(|| s.target_path())
-        }
-    };
+    // Focus on an unrelated control (toolbar/status/sidebar buttons) must not make F2 or
+    // Cmd+Backspace silently target the hidden active editor file. With no focus information at
+    // all (startup/headless tests before first render), keep the active-file fallback.
+    let unrelated_focus = tx.focused().is_some() && !tree_focus && !editor_focus;
     if matches!(ev.key, Key::Function(2)) && !ev.mods.cmd && !ev.mods.alt {
         if s.tree.editing().is_some() {
             return true;
         }
         if editor_focus {
             s.open_rename_symbol_prompt(tx);
-        } else if tree_focus && s.sidebar_tab == SidebarTab::Files {
+            return true;
+        }
+        if unrelated_focus {
+            return false;
+        }
+        if tree_focus {
             match s.target_path() {
                 Some(path) => {
                     s.begin_tree_rename(&path);
                 }
                 None => s.set_status("Select a file or folder to rename"),
             }
-        } else {
-            match file_target(s) {
-                Some(path) => s.open_rename_prompt(path, tx),
-                None => s.set_status("Select a file or folder to rename"),
+            return true;
+        }
+        match s.target_path().or_else(|| s.active_rel()) {
+            Some(path) => {
+                s.open_rename_prompt(path, tx);
             }
+            None => s.set_status("Select a file or folder to rename"),
         }
         return true;
     }
     if ev.mods.cmd && matches!(ev.key, Key::Backspace) && !editor_focus {
-        match file_target(s) {
+        if unrelated_focus {
+            return false;
+        }
+        match s.target_path().or_else(|| s.active_rel()) {
             Some(path) => s.open_delete_prompt(path, tx),
             None => s.set_status("Select a file or folder to delete"),
         }
@@ -16647,23 +16717,30 @@ pub fn poll(s: &mut App, dt: f64, tx: &mut Tx) -> bool {
             }
             continue;
         }
-        tab.mtime = m;
         match m {
             None => {
+                tab.mtime = None;
                 deleted += 1;
             }
-            Some(_) => {
-                if let Ok(bytes) = std::fs::read(&abs) {
-                    if let Ok(text) = String::from_utf8(bytes) {
-                        if text != tab.saved {
-                            tab.edit.replace_text(text.clone());
-                            tab.saved = text;
-                            reloaded += 1;
-                            reloaded_rels.push(tab.rel.clone());
-                        }
+            Some(_) => match read_text_bounded(&abs) {
+                Ok(text) => {
+                    tab.mtime = m;
+                    tab.disk_conflict = false;
+                    if text != tab.saved {
+                        tab.edit.replace_text(text.clone());
+                        tab.saved = text;
+                        reloaded += 1;
+                        reloaded_rels.push(tab.rel.clone());
                     }
                 }
-            }
+                Err(_) => {
+                    tab.mtime = m;
+                    if !tab.disk_conflict {
+                        tab.disk_conflict = true;
+                        conflicts += 1;
+                    }
+                }
+            },
         }
     }
     if reloaded > 0 {
@@ -17252,7 +17329,8 @@ mod tests {
 
         // Move the dirty active tab to the other group; text and dirty state travel together.
         app.active_tab_mut().unwrap().edit.replace_text("a dirty\n".to_string());
-        app.move_active_to_other_group();
+        let mut tx = Tx::default();
+        app.move_active_to_other_group(&mut tx);
         assert_eq!(app.active_group, GroupId::Right);
         assert_eq!(app.group_tabs(GroupId::Left).len(), 1);
         assert_eq!(app.group_tabs(GroupId::Left)[0].rel, "b.txt");
@@ -22127,6 +22205,115 @@ mod util {
         assert_eq!(app.tabs.len(), 1, "oversized file not opened");
         assert!(matches!(&app.status, Some((m, _)) if m.contains("too large")));
         assert_eq!(app.tabs[0].rel, "ok.txt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn external_unreadable_and_oversized_changes_mark_conflict_and_clear_after_reload() {
+        let dir = temp_repo("external-conflict");
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        let mut tx = Tx::default();
+        assert!(!app.tabs[0].disk_conflict);
+
+        // External binary replacement is rejected without advancing mtime or overwriting later.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(dir.join("a.txt"), [0xff_u8, 0xfe, 0x00]).unwrap();
+        poll(&mut app, 2.0, &mut tx);
+        assert_eq!(app.tabs[0].edit.text, "one\n");
+        assert!(app.tabs[0].disk_conflict, "unreadable external change flagged as conflict");
+        // User edit + auto-save path must skip conflicted tab rather than overwrite binary file.
+        app.tabs[0].edit.replace_text("local draft\n".to_string());
+        app.auto_save = true;
+        assert_eq!(app.auto_save_dirty(), true);
+        assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), vec![0xff, 0xfe, 0x00]);
+        app.tabs[0].edit.replace_text("one\n".to_string());
+
+        // Restoring valid text clears the conflict after a successful reload.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+        poll(&mut app, 2.0, &mut tx);
+        assert_eq!(app.tabs[0].edit.text, "two\n");
+        assert!(!app.tabs[0].disk_conflict, "successful reload clears conflict");
+
+        // Explicit reload also rejects an oversized external file, then clears after a good reload.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(dir.join("a.txt"), vec![b'a'; 8 * 1024 * 1024 + 1]).unwrap();
+        app.reload_active();
+        assert_eq!(app.tabs[0].edit.text, "two\n");
+        assert!(app.tabs[0].disk_conflict);
+        assert!(matches!(&app.status, Some((m, _)) if m.contains("too large")));
+        app.tabs[0].disk_conflict = true;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(dir.join("a.txt"), "three\n").unwrap();
+        app.refresh_all();
+        assert_eq!(app.tabs[0].edit.text, "three\n");
+        assert!(!app.tabs[0].disk_conflict, "refresh reload clears conflict");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_replace_skips_closed_files_above_search_size_cap() {
+        let dir = temp_repo("replace-size-cap");
+        std::fs::write(dir.join("a.txt"), "foo alpha\n").unwrap();
+        let big = format!("foo {}\n", "x".repeat(600 * 1024));
+        std::fs::write(dir.join("big.txt"), &big).unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        let mut tx = Tx::default();
+        app.search_query = TextEdit::new("foo");
+        app.search_replace = TextEdit::new("bar");
+        app.run_search();
+        assert!(app.search_hits.iter().all(|h| h.rel != "big.txt"), "search skips oversized file");
+        assert_eq!(app.replace_in_workspace(&mut tx), 1);
+        assert_eq!(app.tabs[0].edit.text, "bar alpha\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("big.txt")).unwrap(),
+            big,
+            "replace does not mutate an oversized closed file search skipped"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_changes_mark_oversized_worktree_blob_binary_without_diff() {
+        let dir = git_repo("huge-git", &[("a.txt", "one\n"), ("tracked.txt", "small\n")]);
+        std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+        std::fs::write(dir.join("tracked.txt"), vec![b'x'; 8 * 1024 * 1024 + 1]).unwrap();
+        let big = std::fs::File::create(dir.join("untracked.bin")).unwrap();
+        big.set_len(8 * 1024 * 1024 + 1).unwrap();
+        drop(big);
+        let changes = working_tree_changes(&dir);
+        assert!(
+            changes.unstaged.iter().any(|e| e.rel == "tracked.txt" && e.binary),
+            "oversized tracked file surfaces as binary entry"
+        );
+        assert!(
+            changes.unstaged.iter().any(|e| e.rel == "untracked.bin" && e.binary),
+            "oversized untracked file surfaces as binary entry"
+        );
+        assert!(
+            changes.all_diffs.iter().all(|d| d.path() != "tracked.txt" && d.path() != "untracked.bin"),
+            "oversized files produce no huge diff payload"
+        );
+        assert!(changes.unstaged_diffs.is_empty() || changes.unstaged_diffs.iter().all(|d| d.path() != "tracked.txt"));
+    }
+
+
+    #[test]
+    fn file_shortcuts_ignore_unrelated_focus_and_focus_other_group_moves_editor_focus() {
+        let dir = temp_repo("focus-routing");
+        std::fs::write(dir.join("a.txt"), "alpha\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "beta\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.open_file("b.txt");
+        let mut tx = Tx::default();
+        // Focus other group updates active_group and marks the target group's buffer focused.
+        app.toggle_split_editor();
+        let before = app.active_group;
+        app.focus_other_group(&mut tx);
+        assert_ne!(app.active_group, before);
+        assert!(app.active_tab().is_some_and(|t| t.edit.focused), "target editor marked focused");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

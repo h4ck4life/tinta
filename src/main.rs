@@ -1276,6 +1276,88 @@ mod tests {
     }
 
     #[test]
+    fn file_shortcuts_do_not_target_active_tab_from_unrelated_focus() {
+        let mut rt = runtime();
+        rt.key(KeyEvent {
+            key: Key::Command('f'),
+            mods: Mods { shift: true, ..Mods::CMD },
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.sidebar_tab, app::SidebarTab::Search);
+        let focused = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.focused)
+            .map(|e| e.path.clone());
+        assert!(focused.is_some(), "search input owns focus");
+        rt.key(KeyEvent { key: Key::Function(2), mods: Mods::NONE });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.prompt.is_none(), "F2 from search input does not rename active tab");
+        rt.key(KeyEvent { key: Key::Backspace, mods: Mods::CMD });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.prompt.is_none(), "Cmd+Backspace from search input does not delete active tab");
+    }
+
+    #[test]
+    fn prompt_and_palette_cards_keep_keyboard_focus_and_escape_works() {
+        let mut rt = runtime();
+        rt.key(KeyEvent { key: Key::Command('n'), mods: Mods::CMD });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.prompt.is_some(), "new file prompt open");
+        let card = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("prompt-card"))
+            .expect("prompt card")
+            .rect;
+        let (cx, cy) = (card[0] + card[2] - 14.0, card[1] + 14.0);
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.prompt.is_some());
+        rt.key(KeyEvent { key: Key::Text("x".into()), mods: Mods::NONE });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.prompt.as_ref().expect("prompt open").input.text,
+            "x",
+            "typing still reaches prompt input after clicking static card area"
+        );
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::NONE });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.prompt.is_none(), "Escape closes prompt after card click");
+
+        rt.key(KeyEvent { key: Key::Command('p'), mods: Mods::CMD });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.palette.is_some(), "file palette open");
+        let card = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("palette-card"))
+            .expect("palette card")
+            .rect;
+        let (cx, cy) = (card[0] + card[2] - 10.0, card[1] + card[3] - 10.0);
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.palette.is_some());
+        rt.key(KeyEvent { key: Key::Text("m".into()), mods: Mods::NONE });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.palette.as_ref().expect("palette open").query.text,
+            "m",
+            "palette input still receives keys after clicking card padding"
+        );
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::NONE });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.palette.is_none(), "Escape closes palette after card click");
+    }
+
+    #[test]
     fn command_shift_p_opens_commands_and_enter_runs_one() {
         let mut rt = runtime();
         let open = KeyEvent { key: Key::Command('p'), mods: Mods { shift: true, ..Mods::CMD } };
