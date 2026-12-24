@@ -1650,6 +1650,57 @@ mod tests {
     }
 
     #[test]
+    fn commit_box_accepts_multiline_body_and_cmd_enter_submits() {
+        let dir = std::env::temp_dir().join(format!("tinta-commit-multiline-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| -> String {
+            let out = std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().expect("git runs");
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "t@example.com"]);
+        run(&["config", "user.name", "T"]);
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "init"]);
+        std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.dark_override = Some(true);
+        app.sidebar_open = true;
+        app.sidebar_tab = app::SidebarTab::Changes;
+        app.stage_file("a.txt");
+        app.commit_msg = rune::TextEdit::new("subject line");
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let (ix, iy) = rt.find("commit-input").expect("commit box rendered");
+        rt.pointer_down(ix, iy);
+        rt.pointer_up(ix, iy);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.commit_msg.text, "subject line\n", "plain Enter adds a newline");
+        rt.key(KeyEvent { key: Key::Text("body text".into()), mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.commit_msg.text, "subject line\nbody text");
+        assert!(!rt.state.staged.is_empty(), "typing a body did not commit");
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods::CMD });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.staged.is_empty(), "Cmd+Enter commits staged changes");
+        let body = run(&["log", "-1", "--pretty=%B"]);
+        assert!(body.contains("subject line") && body.contains("body text"), "commit body: {body:?}");
+        assert!(rt.state.commit_msg.text.is_empty(), "commit message clears after success");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn find_bar_shortcut_searches_and_steps_through_matches() {
         let mut rt = runtime();
         rt.update(|s, _| {
@@ -3194,6 +3245,37 @@ mod tests {
     }
 
     #[test]
+    fn workspace_search_filters_and_keyboard_navigation_ui() {
+        let dir = std::env::temp_dir().join(format!("tinta-search-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "needle one\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "needle two\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.dark_override = Some(true);
+        app.search_query = rune::TextEdit::new("needle");
+        app.run_search();
+        assert_eq!(app.search_hits.len(), 2);
+        let second_rel = app.search_hits[1].rel.clone();
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.update(|s, tx| s.focus_search(tx));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("search-include").is_some() && rt.find("search-exclude").is_some());
+        assert!(rt.find("search-hit-0").is_some() && rt.find("search-hit-1").is_some());
+        rt.key(KeyEvent { key: Key::Down, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.search_selected, 1, "Down selects next result");
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.active_tab().map(|t| t.rel.as_str()), Some(second_rel.as_str()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn workspace_search_progress_and_cancel_ui() {
         let mut rt = runtime();
         rt.update(|s, _| scene_search_progress(s));
@@ -3689,6 +3771,68 @@ mod tests {
         let (root, rel) = app.window_request.take().expect("directory window request");
         assert_eq!(root, canon.join("sub"));
         assert_eq!(rel, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_folder_prompt_resolves_paths_and_requests_a_new_window() {
+        let dir = std::env::temp_dir().join(format!("tinta-open-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::create_dir_all(dir.join("other")).unwrap();
+        std::fs::write(dir.join("file.txt"), "x\n").unwrap();
+        let mut app = App::load(dir.clone(), None);
+        let mut tx = rune::Tx::default();
+
+        app.open_open_folder_prompt(&mut tx);
+        assert!(matches!(
+            app.prompt.as_ref().map(|p| &p.kind),
+            Some(app::PromptKind::OpenFolder)
+        ));
+        app.prompt.as_mut().unwrap().input.replace_text("sub".to_string());
+        app.submit_prompt(&mut tx);
+        let (root, rel) = app.window_request.take().expect("new window request");
+        assert_eq!(root, std::fs::canonicalize(dir.join("sub")).unwrap());
+        assert_eq!(rel, None);
+        assert!(app.prompt.is_none(), "prompt closes after valid folder");
+
+        // Files and missing paths keep the prompt open with an error.
+        app.open_open_folder_prompt(&mut tx);
+        app.prompt.as_mut().unwrap().input.replace_text("file.txt".to_string());
+        app.submit_prompt(&mut tx);
+        assert!(app.window_request.is_none());
+        assert!(app
+            .prompt
+            .as_ref()
+            .is_some_and(|p| p.error.as_deref().is_some_and(|e| e.contains("not a folder"))));
+        app.prompt.as_mut().unwrap().input.replace_text("missing-dir".to_string());
+        app.submit_prompt(&mut tx);
+        assert!(app.window_request.is_none());
+        assert!(app.prompt.as_ref().is_some_and(|p| p.error.is_some()));
+
+        // Absolute paths open directly.
+        app.prompt.as_mut().unwrap().input.replace_text(
+            std::fs::canonicalize(dir.join("other"))
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        );
+        app.submit_prompt(&mut tx);
+        let (root, rel) = app.window_request.take().expect("absolute folder request");
+        assert_eq!(root, std::fs::canonicalize(dir.join("other")).unwrap());
+        assert_eq!(rel, None);
+
+        // The prompt renders its folder-specific title and placeholder.
+        app.open_open_folder_prompt(&mut tx);
+        app.dark_override = Some(true);
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("prompt-card").is_some());
+        let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+        let joined = texts.join(" ");
+        assert!(joined.contains("Open folder"), "open folder prompt rendered: {joined:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

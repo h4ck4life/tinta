@@ -582,6 +582,7 @@ struct GitJobDone {
 pub enum PromptKind {
     NewFile,
     NewFolder,
+    OpenFolder,
     Rename { path: String },
     Delete { path: String },
     Discard { request: DiscardRequest },
@@ -888,6 +889,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "focus-explorer", label: "Focus file explorer", shortcut: "⇧⌘E" },
     CommandSpec { id: "new-file", label: "File: New file…", shortcut: "⌘N" },
     CommandSpec { id: "new-folder", label: "File: New folder…", shortcut: "⌘⇧N" },
+    CommandSpec { id: "open-folder", label: "File: Open folder…", shortcut: "" },
     CommandSpec { id: "rename", label: "File: Rename…", shortcut: "F2" },
     CommandSpec { id: "duplicate", label: "File: Duplicate", shortcut: "" },
     CommandSpec { id: "delete", label: "File: Delete…", shortcut: "⌘⌫" },
@@ -1053,6 +1055,9 @@ pub struct App {
     pub font_size: f32,
     pub find: Option<FindState>,
     pub search_query: TextEdit,
+    pub search_include: TextEdit,
+    pub search_exclude: TextEdit,
+    pub search_selected: usize,
     pub search_hits: Vec<SearchHit>,
     pub search_files: usize,
     pub search_truncated: bool,
@@ -1141,6 +1146,9 @@ pub struct App {
     tab_drag: Option<(usize, usize)>,
     /// Active tab whose chip should be scrolled into view on the next poll.
     reveal_tab: Option<(GroupId, usize)>,
+    /// Measured tab chip rectangles per group, used for drag reorder steps.
+    pub(crate) tab_rects: [Vec<[f32; 4]>; 2],
+    tab_drag_step: f32,
     /// Optional settings file; enabled by the real entry point (tests opt in explicitly).
     pub persist_path: Option<PathBuf>,
     /// Persistent window identity: "main" or "secondary-N" (separate from Rune's transient key).
@@ -1245,6 +1253,9 @@ impl App {
             font_size: FONT_DEFAULT,
             find: None,
             search_query: TextEdit::new(""),
+            search_include: TextEdit::new(""),
+            search_exclude: TextEdit::new(""),
+            search_selected: 0,
             search_hits: Vec::new(),
             search_files: 0,
             search_truncated: false,
@@ -1310,6 +1321,8 @@ impl App {
             closed_tabs: Vec::new(),
             tab_drag: None,
             reveal_tab: None,
+            tab_rects: [Vec::new(), Vec::new()],
+            tab_drag_step: 132.0,
             persist_path: None,
             window_id: "main".to_string(),
             restore_queue: Vec::new(),
@@ -2370,6 +2383,12 @@ impl App {
     /// Starts dragging a tab in the strip (pointer position is tracked through `tab_drag_move`).
     pub fn tab_drag_begin(&mut self, index: usize) {
         if index < self.tabs.len() {
+            let step = self.tab_rects[self.active_group.index()]
+                .get(index)
+                .map(|r| r[2] + 3.0)
+                .filter(|w| w.is_finite() && *w > 24.0)
+                .unwrap_or(132.0);
+            self.tab_drag_step = step;
             self.tab_drag = Some((index, index));
         }
     }
@@ -2379,7 +2398,7 @@ impl App {
         if !dx.is_finite() || self.tabs.is_empty() {
             return;
         }
-        let delta = (dx / 132.0).round() as isize;
+        let delta = (dx / self.tab_drag_step.max(24.0)).round() as isize;
         let target = (origin as isize + delta).clamp(0, self.tabs.len() as isize - 1) as usize;
         if target == current || target >= self.tabs.len() {
             return;
@@ -5762,6 +5781,34 @@ impl App {
         }
     }
 
+    fn filtered_search_files(&self) -> Vec<String> {
+        search_filter_files(self.files.iter().cloned(), &self.search_include.text, &self.search_exclude.text)
+            .into_iter()
+            .take(SEARCH_MAX_FILES)
+            .collect()
+    }
+
+    /// Moves the selected workspace-search result with wrap-around and reveals it.
+    pub fn search_step(&mut self, delta: i32, tx: &mut Tx) -> bool {
+        let n = self.search_hits.len();
+        if n == 0 {
+            return false;
+        }
+        let next = (self.search_selected as i64 + delta as i64).rem_euclid(n as i64) as usize;
+        self.search_selected = next;
+        tx.scroll_into_view(format!("search-hit-{next}"));
+        true
+    }
+
+    pub fn open_selected_search_hit(&mut self, tx: &mut Tx) -> bool {
+        if self.search_hits.is_empty() {
+            return false;
+        }
+        let idx = self.search_selected.min(self.search_hits.len() - 1);
+        self.open_search_hit(idx, tx);
+        true
+    }
+
     pub fn toggle_search_case(&mut self, tx: &mut Tx) {
         self.search_match_case = !self.search_match_case;
         self.search_query_changed(tx);
@@ -5793,9 +5840,10 @@ impl App {
         self.search_pending = false;
         self.search_cancelled = false;
         self.search_hits.clear();
+        self.search_selected = 0;
         self.search_files = 0;
         self.search_scanned = 0;
-        self.search_total = self.files.iter().take(SEARCH_MAX_FILES).count();
+        self.search_total = self.filtered_search_files().len();
         self.search_truncated = false;
         self.search_error = None;
         let query = self.search_query.text.clone();
@@ -5836,6 +5884,9 @@ impl App {
 
     fn apply_search_outcome(&mut self, out: SearchOutcome) {
         self.search_hits = out.hits;
+        self.search_selected = self
+            .search_selected
+            .min(self.search_hits.len().saturating_sub(1));
         self.search_files = out.files;
         self.search_truncated = out.truncated;
         self.search_error = out.error;
@@ -5887,7 +5938,7 @@ impl App {
         };
         let generation = self.search_gen;
         let root = self.root.clone();
-        let files: Vec<String> = self.files.iter().take(SEARCH_MAX_FILES).cloned().collect();
+        let files = self.filtered_search_files();
         self.search_total = files.len();
         self.search_scanned = 0;
         let open: std::collections::BTreeMap<String, String> = self
@@ -5957,9 +6008,11 @@ impl App {
         self.search_pending = false;
         self.search_cancelled = false;
         self.search_hits.clear();
+        self.search_selected = 0;
         self.search_files = 0;
         self.search_scanned = 0;
-        self.search_total = self.files.iter().take(SEARCH_MAX_FILES).count();
+        let files = self.filtered_search_files();
+        self.search_total = files.len();
         self.search_truncated = false;
         self.search_error = None;
         let query = self.search_query.text.clone();
@@ -5978,21 +6031,36 @@ impl App {
             .chain(self.right.iter().flat_map(|r| r.tabs.iter()))
             .map(|t| (t.rel.clone(), t.edit.text.clone()))
             .collect();
-        let out = search_workspace(&self.root, &self.files, &open, &query, opts);
+        let out = search_workspace(&self.root, &files, &open, &query, opts);
         self.apply_search_outcome(out);
     }
 
     pub fn open_search_hit(&mut self, index: usize, tx: &mut Tx) {
         let Some(hit) = self.search_hits.get(index).cloned() else { return };
         self.open_file(&hit.rel);
-        let line = hit.line.saturating_sub(1);
+        self.search_selected = index;
+        let query = self.search_query.text.clone();
+        let opts = self.search_opts();
+        let mut line = hit.line.saturating_sub(1);
         if let Some(tab) = self.tabs.get_mut(self.active) {
-            let len = tab.edit.text.len();
-            tab.edit.set_selection(hit.start.min(len), hit.end.min(len));
+            let text = &tab.edit.text;
+            let mut range = (hit.start.min(text.len()), hit.end.min(text.len()));
+            let mut line0 = line;
+            if let Ok(matches) = find_matches_with(text, &query, opts) {
+                if let Some((start, end)) = matches.iter().copied().min_by_key(|&(s, _)| {
+                    let ml = line_col_at(text, s).0;
+                    (ml.abs_diff(line), s.abs_diff(hit.start))
+                }) {
+                    range = (start, end);
+                    line0 = line_col_at(text, start).0;
+                }
+            }
+            tab.edit.set_selection(range.0, range.1);
             // If the editor is already laid out, land exactly on the matched line.
-            let anchor = SourceAnchor::at_line(line.saturating_sub(2));
+            let anchor = SourceAnchor::at_line(line0.saturating_sub(2));
             let key = self.active_group.scroll_key();
             let _ = tab.layout.scroll_to_anchor(tx, key, anchor);
+            line = line0;
         }
         // A freshly opened tab has no layout snapshot yet: queue an approximate jump (line height
         // matches the editor style in ui.rs) so the first rendered frame is already at the hit.
@@ -6001,7 +6069,7 @@ impl App {
         let key = self.active_group.scroll_key();
         tx.scroll_to_instant(key, 0.0, y);
         self.focus_editor(tx);
-        self.set_status(format!("{}:{}", hit.rel, hit.line));
+        self.set_status(format!("{}:{}", hit.rel, line + 1));
     }
 
     // ---- prompt (new file / folder, rename, delete) ----
@@ -6103,6 +6171,46 @@ impl App {
         input.focused = true;
         input.set_selection(base.len(), base.len());
         self.open_prompt(Prompt { kind: PromptKind::NewFile, input, error: None }, tx);
+    }
+
+    pub fn open_open_folder_prompt(&mut self, tx: &mut Tx) {
+        let mut input = TextEdit::new("");
+        input.focused = true;
+        self.open_prompt(Prompt { kind: PromptKind::OpenFolder, input, error: None }, tx);
+    }
+
+    /// Opens a folder path in a new window. Relative paths resolve from the current workspace.
+    pub fn open_folder_in_new_window(&mut self, raw: &str) -> Result<(), String> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return Err("Enter a folder path".to_string());
+        }
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from);
+        let expanded = if raw == "~" {
+            home.ok_or_else(|| "Cannot resolve home folder".to_string())?
+        } else if let Some(rest) = raw
+            .strip_prefix("~/")
+            .or_else(|| raw.strip_prefix("~\\"))
+        {
+            home.ok_or_else(|| "Cannot resolve home folder".to_string())?.join(rest)
+        } else {
+            PathBuf::from(raw)
+        };
+        let candidate = if expanded.is_absolute() {
+            expanded
+        } else {
+            self.root.join(expanded)
+        };
+        let abs = std::fs::canonicalize(&candidate)
+            .map_err(|e| format!("Cannot open {}: {e}", candidate.display()))?;
+        if !abs.is_dir() {
+            return Err(format!("{} is not a folder", abs.display()));
+        }
+        self.window_request = Some((abs, None));
+        self.set_status("Opening folder in a new window…");
+        Ok(())
     }
 
     pub fn open_new_folder_prompt(&mut self, dir_hint: Option<&str>, tx: &mut Tx) {
@@ -6606,6 +6714,10 @@ impl App {
                 }
                 self.set_status(format!("Created folder {rel}"));
             }
+            PromptKind::OpenFolder => match self.open_folder_in_new_window(&input_text) {
+                Ok(()) => self.prompt = None,
+                Err(e) => self.prompt_error(e),
+            },
             PromptKind::Rename { path } => {
                 let is_dir = self
                     .tree
@@ -12490,6 +12602,89 @@ fn workspace_symbols_scan(
     WorkspaceSymbolOutcome { hits, truncated, error: None }
 }
 
+fn parse_search_patterns(text: &str) -> Vec<String> {
+    text.split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let mut dp = vec![false; t.len() + 1];
+    dp[0] = true;
+    let mut pi = 0usize;
+    while pi < p.len() {
+        if p[pi] == '*' {
+            if pi + 1 < p.len() && p[pi + 1] == '*' {
+                for j in 1..=t.len() {
+                    dp[j] = dp[j] || dp[j - 1];
+                }
+                pi += 2;
+            } else {
+                for j in 1..=t.len() {
+                    dp[j] = dp[j] || (dp[j - 1] && t[j - 1] != '/');
+                }
+                pi += 1;
+            }
+        } else {
+            let mut next = vec![false; t.len() + 1];
+            for j in 1..=t.len() {
+                if dp[j - 1] && (p[pi] == '?' && t[j - 1] != '/' || p[pi] == t[j - 1]) {
+                    next[j] = true;
+                }
+            }
+            dp = next;
+            pi += 1;
+        }
+    }
+    dp[t.len()]
+}
+
+fn search_filter_matches(rel_lower: &str, raw: &str) -> bool {
+    let pat = raw.trim().trim_start_matches("./").trim_end_matches('/');
+    if pat.is_empty() {
+        return false;
+    }
+    if pat.contains('*') || pat.contains('?') {
+        let base = rel_lower.rsplit('/').next().unwrap_or(rel_lower);
+        if pat.contains('/') {
+            glob_match(pat, rel_lower)
+                || pat.strip_prefix("**/").is_some_and(|rest| glob_match(rest, rel_lower))
+        } else {
+            glob_match(pat, base) || glob_match(pat, rel_lower)
+        }
+    } else if pat.contains('/') {
+        glob_match(&format!("{pat}/**"), rel_lower) || glob_match(pat, rel_lower)
+    } else {
+        rel_lower == pat
+            || rel_lower.starts_with(&format!("{pat}/"))
+            || rel_lower.contains(&format!("/{pat}/"))
+            || rel_lower.rsplit('/').next() == Some(pat)
+            || glob_match(&format!("*.{pat}"), rel_lower)
+    }
+}
+
+fn search_filter_files(
+    files: impl Iterator<Item = String>,
+    include: &str,
+    exclude: &str,
+) -> Vec<String> {
+    let includes = parse_search_patterns(include);
+    let excludes = parse_search_patterns(exclude);
+    files
+        .filter(|rel| {
+            let lower = rel.to_lowercase();
+            let included = includes.is_empty()
+                || includes.iter().any(|p| search_filter_matches(&lower, p));
+            let excluded = excludes.iter().any(|p| search_filter_matches(&lower, p));
+            included && !excluded
+        })
+        .collect()
+}
+
 fn search_workspace(
     root: &Path,
     files: &[String],
@@ -13087,6 +13282,7 @@ pub fn run_palette_row(s: &mut App, row: PaletteRow, tx: &mut Tx) {
             }
             "new-file" => s.open_new_file_prompt(None, tx),
             "new-folder" => s.open_new_folder_prompt(None, tx),
+            "open-folder" => s.open_open_folder_prompt(tx),
             "rename" => {
                 if s.sidebar_open
                     && s.sidebar_tab == SidebarTab::Files
@@ -14575,6 +14771,79 @@ mod tests {
         assert!(!app.search_ran);
         assert!(app.search_hits.is_empty());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_search_filters_keyboard_selection_and_stale_offsets() {
+        let dir = temp_repo("search-filters");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("vendor")).unwrap();
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        std::fs::write(dir.join("src/main.rs"), "hello main\n").unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "hello lib\n").unwrap();
+        std::fs::write(dir.join("vendor/skip.rs"), "hello vendor\n").unwrap();
+        std::fs::write(dir.join("docs/readme.md"), "hello docs\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("src/main.rs".to_string()));
+        let mut tx = Tx::default();
+
+        app.search_query = TextEdit::new("hello");
+        app.search_include = TextEdit::new("src");
+        app.run_search();
+        assert_eq!(app.search_files, 2, "include dir filters to src/");
+        assert!(app.search_hits.iter().all(|h| h.rel.starts_with("src/")));
+
+        app.search_include = TextEdit::new("*.md");
+        app.run_search();
+        assert_eq!(app.search_hits.len(), 1);
+        assert_eq!(app.search_hits[0].rel, "docs/readme.md");
+
+        app.search_include = TextEdit::new("src, *.md");
+        app.search_exclude = TextEdit::new("vendor");
+        app.run_search();
+        assert_eq!(app.search_hits.len(), 3, "comma include list and unlisted exclude");
+        app.search_exclude = TextEdit::new("vendor, *.md");
+        app.run_search();
+        assert_eq!(app.search_hits.len(), 2);
+        assert!(app.search_hits.iter().all(|h| h.rel.starts_with("src/")));
+
+        // Include/exclude glob patterns match paths or basenames.
+        app.search_include = TextEdit::new("src/**.rs");
+        app.search_exclude = TextEdit::new("");
+        app.run_search();
+        assert_eq!(app.search_hits.len(), 2);
+        app.search_include = TextEdit::new("**/*.md");
+        app.run_search();
+        assert_eq!(app.search_hits.len(), 1);
+
+        // Arrow-style navigation wraps the selected result and Enter opens it.
+        app.search_include = TextEdit::new("src,*.md");
+        app.search_exclude = TextEdit::new("");
+        app.run_search();
+        app.search_selected = 0;
+        assert!(app.search_step(1, &mut tx));
+        assert_eq!(app.search_selected, 1);
+        assert!(app.search_step(-1, &mut tx));
+        assert_eq!(app.search_selected, 0);
+        assert!(app.search_step(-1, &mut tx));
+        assert_eq!(app.search_selected, app.search_hits.len() - 1, "wraps backwards");
+        assert!(app.open_selected_search_hit(&mut tx));
+        assert_eq!(app.search_selected, app.search_hits.len() - 1);
+
+        // A stale hit offset is re-located against the edited buffer before selecting.
+        app.activate_tab(0);
+        app.search_query = TextEdit::new("hello");
+        app.search_include = TextEdit::new("src/main.rs");
+        app.search_exclude = TextEdit::new("");
+        app.run_search();
+        assert_eq!(app.search_hits.len(), 1);
+        assert_eq!(app.search_hits[0].line, 1);
+        app.tabs[0].edit.replace_text("// inserted line\nhello moved\n".to_string());
+        assert!(app.open_selected_search_hit(&mut tx));
+        let tab = &app.tabs[app.active];
+        assert_eq!(tab.edit.selected(), "hello", "selection uses current match offsets");
+        assert_eq!(tab.edit.line_of_byte(tab.edit.focus), 1, "moved match line");
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("src/main.rs:2")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

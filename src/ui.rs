@@ -9,7 +9,7 @@ use rune_kit::diff::{DiffMode, DiffView, FileStatus};
 use rune_kit::code_editor::{GutterMarker, MarkerTone};
 use rune_kit::{
     Button, ButtonVariant, CodeEditor, ControlSize, FileNode, FoldRange, Kit, Markdown, MarkdownStyle,
-    ScrollBar, SegmentedControl, TextInput, Tree, TreeItem, TreeRow, context_menu, MenuItem,
+    ScrollBar, SegmentedControl, TextArea, TextInput, Tree, TreeItem, TreeRow, context_menu, MenuItem,
 };
 
 use crate::app::{
@@ -283,6 +283,13 @@ fn tab_chip(s: &App, g: GroupId, i: usize, tab: &Tab, k: &Kit) -> El {
     let dirty = tab.dirty();
     let mut r = row()
         .key(format!("tab{}-{i}", g.suffix()))
+        .on_layout(move |s: &mut App, rect: [f32; 4]| {
+            let rects = &mut s.tab_rects[g.index()];
+            if rects.len() <= i {
+                rects.resize(i + 1, [0.0; 4]);
+            }
+            rects[i] = rect;
+        })
         .h(28.0)
         .px(9.0)
         .gap(6.0)
@@ -926,6 +933,19 @@ fn dir_of(rel: &str) -> &str {
     rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("")
 }
 
+fn search_input_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    match &ev.key {
+        Key::Escape if s.search_pending => {
+            s.cancel_search(tx);
+            true
+        }
+        Key::Down if !s.search_hits.is_empty() => s.search_step(1, tx),
+        Key::Up if !s.search_hits.is_empty() => s.search_step(-1, tx),
+        Key::Enter if !s.search_hits.is_empty() => s.open_selected_search_hit(tx),
+        _ => false,
+    }
+}
+
 fn search_panel(s: &App, k: &Kit) -> El {
     let input = TextInput::new(&s.search_query)
         .placeholder("Search in files…")
@@ -933,14 +953,23 @@ fn search_panel(s: &App, k: &Kit) -> El {
         .width(None)
         .on_edit(|s: &mut App| &mut s.search_query)
         .on_change(|s: &mut App, tx: &mut Tx| s.search_query_changed(tx))
-        .on_key_preview(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| {
-            if matches!(ev.key, Key::Escape) && s.search_pending {
-                s.cancel_search(tx);
-                true
-            } else {
-                false
-            }
-        })
+        .on_key_preview(search_input_key)
+        .build(k);
+    let include_input = TextInput::new(&s.search_include)
+        .placeholder("include: src/, *.rs")
+        .label("Files to include")
+        .width(None)
+        .on_edit(|s: &mut App| &mut s.search_include)
+        .on_change(|s: &mut App, tx: &mut Tx| s.search_query_changed(tx))
+        .on_key_preview(search_input_key)
+        .build(k);
+    let exclude_input = TextInput::new(&s.search_exclude)
+        .placeholder("exclude: vendor/, *.min.js")
+        .label("Files to exclude")
+        .width(None)
+        .on_edit(|s: &mut App| &mut s.search_exclude)
+        .on_change(|s: &mut App, tx: &mut Tx| s.search_query_changed(tx))
+        .on_key_preview(search_input_key)
         .build(k);
     let summary = if let Some(err) = &s.search_error {
         format!("Invalid regex: {err}")
@@ -1006,6 +1035,7 @@ fn search_panel(s: &App, k: &Kit) -> El {
                 results = results.child(hdr);
                 last_file = hit.rel.clone();
             }
+            let selected_hit = i == s.search_selected;
             results = results.child(
                 row()
                     .key(format!("search-hit-{i}"))
@@ -1016,6 +1046,7 @@ fn search_panel(s: &App, k: &Kit) -> El {
                     .gap(8.0)
                     .items_center()
                     .radius(4.0)
+                    .fill(if selected_hit { k.c.layer_03 } else { Color::TRANSPARENT })
                     .hover_fill(k.c.hover)
                     .on_press(move |s: &mut App, tx: &mut Tx| s.open_search_hit(i, tx))
                     .child(
@@ -1075,6 +1106,13 @@ fn search_panel(s: &App, k: &Kit) -> El {
                 .color(if s.search_error.is_some() { k.c.danger.fg } else { k.c.text_faint })
                 .max_lines(1),
         );
+    let filters = row()
+        .key("search-filters")
+        .w_full()
+        .gap(4.0)
+        .items_center()
+        .child(el().key("search-include").grow(1.0).min_w(0.0).child(include_input))
+        .child(el().key("search-exclude").grow(1.0).min_w(0.0).child(exclude_input));
     let mut panel = col()
         .key("search-panel")
         .w_full()
@@ -1082,6 +1120,7 @@ fn search_panel(s: &App, k: &Kit) -> El {
         .min_h(0.0)
         .gap(6.0)
         .child(el().key("search-input").w_full().child(input))
+        .child(filters)
         .child(toggles);
     if s.search_pending || s.search_cancelled {
         let total = s.search_total;
@@ -1196,11 +1235,15 @@ fn scm_panel(s: &App, k: &Kit) -> El {
         .child(scm_tool_button("scm-history", "History", "Show commit history", k, git_busy, |s, _| {
             s.show_history_view();
         }));
-    // Commit box (same pattern as VS Code's Source Control view).
-    let commit_input = TextInput::new(&s.commit_msg)
-        .placeholder("Commit message")
+    // Commit box (same pattern as VS Code's Source Control view): Enter adds a body line,
+    // Cmd/Ctrl+Enter commits.
+    let commit_input = TextArea::new(&s.commit_msg)
+        .placeholder("Commit message (⌘↩ to commit)")
         .label("Commit message")
         .width(None)
+        .auto_grow(1, 6)
+        .scroll_bar(true)
+        .return_inserts_newline(true)
         .on_edit(|s: &mut App| &mut s.commit_msg)
         .on_submit(|s: &mut App, _tx: &mut Tx| {
             s.commit_staged();
@@ -4747,6 +4790,12 @@ fn prompt_overlay(s: &App, k: &Kit) -> El {
                     "Folder path relative to the workspace.",
                     "Create",
                     "path/to/folder",
+                ),
+                PromptKind::OpenFolder => (
+                    "Open folder",
+                    "Open a folder in a new window. Relative paths resolve from the current workspace; ~ expands to home.",
+                    "Open",
+                    "/path/to/folder",
                 ),
                 PromptKind::Rename { .. } => (
                     "Rename",
