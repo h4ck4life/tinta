@@ -2274,6 +2274,7 @@ impl App {
     /// written by other windows, so every window sees the same authoritative preferences.
     fn sync_preferences(&mut self, path: &Path) -> bool {
         let prefs_path = crate::settings::prefs_path(path);
+        let _lock = crate::settings::acquire_file_lock(&prefs_path.with_extension("lock"));
         let prefs_file = Settings::load(&prefs_path);
         let current = self.snapshot_prefs();
         if current != self.synced_prefs {
@@ -3531,15 +3532,18 @@ impl App {
                 self.history = page.commits;
                 self.history_has_more = page.has_more;
                 self.history_error = None;
+                self.revalidate_history_selection(selected_hash);
             }
             Err(e) => {
                 self.history.clear();
                 self.history_has_more = false;
+                self.history_selected = None;
+                self.history_file_selected = None;
+                self.history_diff = DiffState::new(Vec::new());
                 self.history_error = Some(e.clone());
                 self.set_status(format!("Could not load commit history: {e}"));
             }
         }
-        self.revalidate_history_selection(selected_hash);
     }
 
     /// Loads the next page of older commits, appending them to the history list.
@@ -5336,7 +5340,11 @@ impl App {
         }
         let mut formatted = tab.edit.text.clone();
         for (range, new_text) in &normalized {
-            if range.end > formatted.len() || range.start > range.end {
+            if range.end > formatted.len()
+                || range.start > range.end
+                || !formatted.is_char_boundary(range.start)
+                || !formatted.is_char_boundary(range.end)
+            {
                 return false;
             }
             formatted.replace_range(range.clone(), new_text);
@@ -5393,6 +5401,13 @@ impl App {
                 }
                 let mut new_text = text;
                 for (range, new_text_part) in &normalized {
+                    if range.end > new_text.len()
+                        || range.start > range.end
+                        || !new_text.is_char_boundary(range.start)
+                        || !new_text.is_char_boundary(range.end)
+                    {
+                        return Err(format!("Invalid edit range for {}", fe.rel));
+                    }
                     new_text.replace_range(range.clone(), new_text_part);
                 }
                 std::fs::write(&abs, new_text)
@@ -9293,7 +9308,13 @@ impl App {
                         snapshot,
                         refresh_workspace: worker_job.refresh_workspace(),
                         reload_tabs: worker_job.reload_tabs(),
-                        refresh_on_error: matches!(worker_job, GitJob::ContinueOperation(_) | GitJob::SkipOperation(_)),
+                        refresh_on_error: matches!(
+                            worker_job,
+                            GitJob::ContinueOperation(_)
+                                | GitJob::SkipOperation(_)
+                                | GitJob::Pull(_)
+                                | GitJob::AbortOperation(_)
+                        ),
                         commit_snapshot: worker_job.commit_snapshot(),
                         started_interactive_rebase,
                     };
@@ -9315,7 +9336,13 @@ impl App {
             snapshot,
             refresh_workspace: job.refresh_workspace(),
             reload_tabs: job.reload_tabs(),
-            refresh_on_error: matches!(job, GitJob::ContinueOperation(_) | GitJob::SkipOperation(_)),
+            refresh_on_error: matches!(
+                job,
+                GitJob::ContinueOperation(_)
+                    | GitJob::SkipOperation(_)
+                    | GitJob::Pull(_)
+                    | GitJob::AbortOperation(_)
+            ),
             commit_snapshot: job.commit_snapshot(),
             started_interactive_rebase,
         };
@@ -12665,9 +12692,17 @@ fn commit_patch(root: &Path, hash: &str) -> Result<String, String> {
 /// commits remain without a separate count query.
 fn git_log_page(root: &Path, skip: usize, limit: usize) -> Result<HistoryPage, String> {
     const FORMAT: &str = "%H%x00%h%x00%P%x00%an%x00%ad%x00%D%x00%s";
+    if git(root, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_none() {
+        // Unborn/uninitialized HEAD is an empty repository, not a failure.
+        return Ok(HistoryPage {
+            commits: Vec::new(),
+            has_more: false,
+        });
+    }
     let fetch = limit.saturating_add(1).to_string();
     let skip_arg = format!("--skip={skip}");
-    let out = git_bytes(
+    let format_arg = format!("--pretty=format:{FORMAT}");
+    let out = git_run(
         root,
         &[
             "log",
@@ -12680,15 +12715,14 @@ fn git_log_page(root: &Path, skip: usize, limit: usize) -> Result<HistoryPage, S
             &fetch,
             &skip_arg,
             "--date=short",
-            &format!("--pretty=format:{FORMAT}"),
+            &format_arg,
             "HEAD",
             "--",
         ],
-    )
-    .unwrap_or_default();
+    )?;
     let mut fields: Vec<String> = out
-        .split(|b| *b == 0)
-        .map(|f| String::from_utf8_lossy(f).into_owned())
+        .split('\0')
+        .map(str::to_string)
         .collect();
     if fields.last().is_some_and(|f| f.is_empty()) {
         fields.pop();
@@ -13093,18 +13127,30 @@ fn run_git_job(root: &Path, job: &GitJob) -> Result<String, String> {
                 && git(root, &["ls-files", "-u", "--", rel]).is_some_and(|s| !s.trim().is_empty())
             {
                 let abs = root.join(rel);
-                let Ok(bytes) = std::fs::read(&abs) else {
-                    return Err(format!("Resolve conflict in {rel} with Ours/Theirs/Both first"));
-                };
-                let Ok(text) = std::str::from_utf8(&bytes) else {
-                    return Err(format!("Resolve binary conflict in {rel} with Ours/Theirs first"));
-                };
-                match parse_conflict_blocks(text) {
-                    Ok(blocks) if !blocks.is_empty() => {
-                        return Err(format!("Resolve conflict markers in {rel} first"));
+                match std::fs::read(&abs) {
+                    Ok(bytes) => {
+                        if let Ok(text) = std::str::from_utf8(&bytes) {
+                            match parse_conflict_blocks(text) {
+                                Ok(blocks) if !blocks.is_empty() => {
+                                    return Err(format!("Resolve conflict markers in {rel} first"));
+                                }
+                                Ok(_) => {}
+                                Err(e) => {
+                                    return Err(format!(
+                                        "Could not parse conflict markers in {rel}: {e}"
+                                    ));
+                                }
+                            }
+                        }
+                        // Binary/non-UTF-8 content has no conflict markers to validate; the user's
+                        // explicit Stage action accepts the current bytes.
                     }
-                    Ok(_) => {}
-                    Err(e) => return Err(format!("Could not parse conflict markers in {rel}: {e}")),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        // Deleted file is a valid modify/delete conflict resolution.
+                    }
+                    Err(e) => {
+                        return Err(format!("Could not read {rel} to stage it: {e}"));
+                    }
                 }
             }
             git_run(root, &["add", "--", rel])
@@ -14484,10 +14530,18 @@ fn git_blob_text(root: &Path, spec: &str) -> FileText {
 
 fn read_worktree(root: &Path, rel: &str) -> FileText {
     let abs = root.join(rel);
-    if let Ok(meta) = std::fs::metadata(&abs) {
-        if meta.is_file() && meta.len() > MAX_OPEN_BYTES {
-            return FileText::Oversized;
-        }
+    let Ok(meta) = std::fs::symlink_metadata(&abs) else {
+        return FileText::Missing;
+    };
+    if meta.file_type().is_symlink() {
+        // Git stores a symlink's blob as its target path string, not the target's contents.
+        return match std::fs::read_link(&abs) {
+            Ok(target) => FileText::from_bytes(Some(target.to_string_lossy().into_owned().into_bytes())),
+            Err(_) => FileText::Missing,
+        };
+    }
+    if meta.is_file() && meta.len() > MAX_OPEN_BYTES {
+        return FileText::Oversized;
     }
     FileText::from_bytes(std::fs::read(abs).ok())
 }
@@ -22315,6 +22369,102 @@ mod util {
         assert_ne!(app.active_group, before);
         assert!(app.active_tab().is_some_and(|t| t.edit.focused), "target editor marked focused");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn stage_file_accepts_deleted_and_binary_conflict_resolutions() {
+        let dir = merge_conflict_repo("stage-del-conflict", "a.txt", "base\n", "ours\n", "theirs\n");
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        std::fs::remove_file(dir.join("a.txt")).unwrap();
+        app.stage_file("a.txt");
+        assert!(run_in(&dir, &["ls-files", "-u", "--", "a.txt"]).trim().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dir = merge_conflict_repo("stage-bin-conflict", "a.txt", "base\n", "ours\n", "theirs\n");
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        std::fs::write(dir.join("a.txt"), [0u8, 255, 1, 2]).unwrap();
+        app.stage_file("a.txt");
+        assert!(run_in(&dir, &["ls-files", "-u", "--", "a.txt"]).trim().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_changes_read_symlink_targets_without_following_them() {
+        let dir = git_repo("symlink-diff", &[("a", "alpha\n"), ("b", "beta\n")]);
+        std::os::unix::fs::symlink("a", dir.join("link")).unwrap();
+        run_in(&dir, &["add", "link"]);
+        run_in(&dir, &["commit", "-q", "-m", "symlink"]);
+        std::fs::remove_file(dir.join("link")).unwrap();
+        std::os::unix::fs::symlink("b", dir.join("link")).unwrap();
+        let changes = working_tree_changes(&dir);
+        let entry = changes.unstaged.iter().find(|e| e.rel == "link").expect("link modified");
+        assert!(!entry.binary);
+        let diff = changes.unstaged_diffs.iter().find(|d| d.path() == "link").expect("link diff");
+        let patch = diff.patch();
+        assert!(patch.contains("-a") && patch.contains("+b"), "link target diff: {patch}");
+        assert!(!patch.contains("beta"), "does not follow symlink target contents");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_reports_corrupt_log_errors_but_unborn_head_is_empty() {
+        let dir = git_repo("history-corrupt", &[("a.txt", "one\n")]);
+        let head = run_in(&dir, &["rev-parse", "HEAD"]).trim().to_string();
+        let obj = dir.join(".git/objects").join(&head[..2]).join(&head[2..]);
+        std::fs::remove_file(&obj).unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.show_history_view();
+        assert!(app.history.is_empty());
+        assert!(app.history_error.is_some(), "corrupt git log surfaces an error");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dir = temp_repo("history-unborn");
+        run_in(&dir, &["init", "-q", "-b", "main"]);
+        let mut app = App::load(dir.clone(), Some("missing.txt".to_string()));
+        app.show_history_view();
+        assert!(app.history.is_empty());
+        assert!(app.history_error.is_none(), "unborn HEAD is an empty history, not an error");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pull_conflict_refreshes_files_and_reloads_conflicted_tab() {
+        let base = temp_repo("pull-conflict-refresh");
+        let bare = base.join("remote.git");
+        let run_base = |args: &[&str]| {
+            let out = Command::new("git").arg("-C").arg(&base).args(args).output().expect("git runs");
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        run_base(&["init", "--bare", "-q", "remote.git"]);
+        let a = base.join("a");
+        init_repo_at(&a);
+        std::fs::write(a.join("a.txt"), "base\n").unwrap();
+        run_in(&a, &["add", "."]);
+        run_in(&a, &["commit", "-q", "-m", "base"]);
+        run_in(&a, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        run_in(&a, &["push", "-q", "-u", "origin", "main"]);
+        run_in(&base, &["clone", "-q", "remote.git", "b"]);
+        let b = base.join("b");
+        run_in(&b, &["config", "user.email", "t@example.com"]);
+        run_in(&b, &["config", "user.name", "T"]);
+        std::fs::write(b.join("a.txt"), "upstream\n").unwrap();
+        std::fs::write(b.join("upstream.txt"), "new file\n").unwrap();
+        run_in(&b, &["add", "."]);
+        run_in(&b, &["commit", "-q", "-m", "upstream"]);
+        run_in(&b, &["push", "-q"]);
+
+        std::fs::write(a.join("a.txt"), "local\n").unwrap();
+        run_in(&a, &["add", "a.txt"]);
+        run_in(&a, &["commit", "-q", "-m", "local"]);
+        let mut app = App::load(a.clone(), Some("a.txt".to_string()));
+        app.pull_mode = PullMode::Merge;
+        assert!(!app.pull_remote(), "conflicting merge pull fails");
+        assert!(app.conflicts.iter().any(|e| e.rel == "a.txt"), "conflict recorded");
+        assert!(app.files.iter().any(|f| f == "upstream.txt"), "pull failure refreshes explorer snapshot");
+        assert!(app.tabs[0].edit.text.contains("<<<<<<<"), "conflicted tab reloaded from disk: {:?}", app.tabs[0].edit.text);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
 }

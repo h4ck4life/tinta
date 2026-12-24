@@ -48,8 +48,13 @@ fn init() -> App {
         let saved = settings::Settings::load(&path);
         app.enable_persistence(path.clone(), saved, !explicit_file);
         if !explicit_file {
-            let registry = settings::WindowRegistry::load(&settings::windows_path(&path));
-            app.restore_queue = restore_plan(registry, false);
+            let registry_path = settings::windows_path(&path);
+            let mut registry = settings::WindowRegistry::load(&registry_path);
+            let before = registry.windows.clone();
+            app.restore_queue = prune_registry(&mut registry);
+            if registry.windows != before {
+                let _ = registry.save(&registry_path);
+            }
         }
     }
     app
@@ -198,6 +203,14 @@ fn restore_plan(
         }
     }
     out
+}
+
+/// Drop stale/duplicate entries from a loaded registry and persist the pruned set, returning
+/// the valid records to restore.
+fn prune_registry(registry: &mut settings::WindowRegistry) -> Vec<settings::WindowRecord> {
+    let plan = restore_plan(registry.clone(), false);
+    registry.windows = plan.clone();
+    plan
 }
 
 fn window_key_for(window_id: &str) -> String {
@@ -6285,4 +6298,39 @@ while True:
         assert_eq!(std::fs::read_to_string(dir.join("note.md")).unwrap(), "# Note\n\nEdited.\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn prune_registry_drops_stale_entries_from_plan_and_registry() {
+        let base = std::env::temp_dir().join(format!("tinta-prune-registry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let valid = base.join("valid");
+        std::fs::create_dir_all(&valid).unwrap();
+        let stale = base.join("missing");
+        let mut registry = settings::WindowRegistry {
+            next_secondary: 4,
+            windows: vec![
+                settings::WindowRecord {
+                    id: "secondary-1".into(),
+                    root: stale.to_string_lossy().into_owned(),
+                    open_rel: None,
+                },
+                settings::WindowRecord {
+                    id: "secondary-2".into(),
+                    root: valid.to_string_lossy().into_owned(),
+                    open_rel: None,
+                },
+            ],
+        };
+        let plan = prune_registry(&mut registry);
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].id, "secondary-2");
+        assert_eq!(registry.windows.len(), 1);
+        assert_eq!(
+            registry.windows[0].root,
+            std::fs::canonicalize(&valid).unwrap().to_string_lossy()
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
 }

@@ -514,11 +514,14 @@ impl WindowRegistry {
         let mut n = self.next_secondary.max(1);
         loop {
             let id = format!("secondary-{n}");
-            n = n.saturating_add(1);
             if !self.windows.iter().any(|w| w.id == id) {
-                self.next_secondary = n.max(1);
+                self.next_secondary = match n.checked_add(1) {
+                    Some(next) => next,
+                    None => n,
+                };
                 return Some(id);
             }
+            n = n.checked_add(1)?;
         }
     }
 }
@@ -529,6 +532,49 @@ fn valid_secondary_id(id: &str) -> bool {
         .parse::<u32>()
         .ok()
         .is_some_and(|n| n > 0 && format!("secondary-{n}") == id)
+}
+
+/// Best-effort cross-process lock using an exclusive sibling lock file. Stale locks older than
+/// 30 seconds are reclaimed so a crashed process cannot block persistence forever.
+pub struct FileLock {
+    path: PathBuf,
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+pub fn acquire_file_lock(lock_path: &Path) -> Option<FileLock> {
+    if let Some(parent) = lock_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    for _ in 0..400 {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(lock_path)
+        {
+            Ok(_) => return Some(FileLock { path: lock_path.to_path_buf() }),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if let Ok(meta) = std::fs::metadata(lock_path) {
+                    if meta
+                        .modified()
+                        .ok()
+                        .and_then(|m| m.elapsed().ok())
+                        .is_some_and(|age| age.as_secs() > 30)
+                    {
+                        let _ = std::fs::remove_file(lock_path);
+                        continue;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 /// Sibling file holding authoritative global preferences shared by all windows.
@@ -556,6 +602,7 @@ pub fn register_open_window(
     open_rel: Option<&str>,
 ) -> Result<WindowRecord, String> {
     let path = windows_path(state_path);
+    let _lock = acquire_file_lock(&path.with_extension("lock"));
     let mut registry = WindowRegistry::load(&path);
     let Some(id) = registry.allocate_id() else {
         return Err(format!(
@@ -580,6 +627,7 @@ pub fn unregister_window(state_path: &Path, window_id: &str) -> bool {
         return false;
     }
     let path = windows_path(state_path);
+    let _lock = acquire_file_lock(&path.with_extension("lock"));
     let mut registry = WindowRegistry::load(&path);
     let Some(pos) = registry.windows.iter().position(|w| w.id == window_id) else {
         return false;
@@ -904,6 +952,50 @@ mod tests {
         assert_eq!(merged.word_wrap, Some(false));
         assert!(merged.open_files.is_empty());
         assert_eq!(crate::settings::prefs_path(Path::new("/tmp/dir/state.conf")), Path::new("/tmp/dir/prefs.conf"));
+    }
+
+
+    #[test]
+    fn allocate_id_exhaustion_does_not_loop_forever() {
+        let mut reg = WindowRegistry::parse(
+            "next_secondary=4294967295\nwindow=secondary-1\t/tmp/a\t\n",
+        );
+        assert_eq!(reg.next_secondary, u32::MAX);
+        assert_eq!(reg.allocate_id().as_deref(), Some("secondary-4294967295"));
+        reg.windows.push(WindowRecord {
+            id: "secondary-4294967295".into(),
+            root: "/tmp/a".into(),
+            open_rel: None,
+        });
+        assert!(reg.allocate_id().is_none(), "exhausted id space returns None");
+    }
+
+    #[test]
+    fn concurrent_registrations_are_serialized_with_unique_ids() {
+        let dir = std::env::temp_dir().join(format!("tinta-registry-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = dir.join("state.conf");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let state = state.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                register_open_window(&state, "/tmp/ws", None).expect("register succeeds")
+            }));
+        }
+        let mut ids: Vec<String> = handles
+            .into_iter()
+            .map(|h| h.join().unwrap().id)
+            .collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 4, "all concurrent registrations kept with unique ids");
+        let loaded = WindowRegistry::load(&windows_path(&state));
+        assert_eq!(loaded.windows.len(), 4);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }

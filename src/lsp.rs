@@ -9,6 +9,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -828,6 +829,10 @@ pub fn normalize_edits_for_text(
             .cmp(&a.0.start)
             .then_with(|| b.0.end.cmp(&a.0.end))
     });
+    // Overlapping edits cannot be applied safely as byte-range replacements; reject the batch.
+    if normalized.windows(2).any(|w| w[1].0.end > w[0].0.start) {
+        return Vec::new();
+    }
     normalized
 }
 
@@ -1004,6 +1009,7 @@ fn reader_loop(
     inbox: Arc<Mutex<VecDeque<Incoming>>>,
     waker: Arc<Mutex<Option<Waker>>>,
     language: String,
+    reader_dead: Arc<AtomicBool>,
 ) {
     let mut reader = BufReader::new(stdout);
     loop {
@@ -1011,9 +1017,15 @@ fn reader_loop(
         loop {
             let mut line = Vec::new();
             match reader.read_until(b'\n', &mut line) {
-                Ok(0) => return,
+                Ok(0) => {
+                    reader_dead.store(true, Ordering::SeqCst);
+                    return;
+                }
                 Ok(_) => {}
-                Err(_) => return,
+                Err(_) => {
+                    reader_dead.store(true, Ordering::SeqCst);
+                    return;
+                }
             }
             let line = trim_ascii_eol(&line);
             if line.is_empty() {
@@ -1033,10 +1045,12 @@ fn reader_loop(
             continue;
         };
         if len > 64 * 1024 * 1024 {
+            reader_dead.store(true, Ordering::SeqCst);
             return;
         }
         let mut body = vec![0u8; len];
         if reader.read_exact(&mut body).is_err() {
+            reader_dead.store(true, Ordering::SeqCst);
             return;
         }
         let Ok(text) = std::str::from_utf8(&body) else {
@@ -1093,10 +1107,10 @@ fn reader_loop(
 // LSP payload parsing
 // ---------------------------------------------------------------------------
 
-fn nonneg_u32(value: Option<&Json>) -> u32 {
+fn nonneg_u32(value: Option<&Json>) -> Option<u32> {
     match value.and_then(|v| v.as_i64()) {
-        Some(n) if n > 0 => n.min(u32::MAX as i64) as u32,
-        _ => 0,
+        Some(n) if n >= 0 => Some(n.min(u32::MAX as i64) as u32),
+        _ => None,
     }
 }
 
@@ -1105,8 +1119,8 @@ fn parse_position(value: &Json) -> Option<Position> {
         return None;
     }
     Some(Position {
-        line: nonneg_u32(value.get("line")),
-        character: nonneg_u32(value.get("character")),
+        line: nonneg_u32(value.get("line"))?,
+        character: nonneg_u32(value.get("character"))?,
     })
 }
 
@@ -1834,6 +1848,7 @@ struct Server {
     stdin: Arc<Mutex<ChildStdin>>,
     initialized: bool,
     init_failed: bool,
+    reader_dead: Arc<AtomicBool>,
     next_id: i64,
     pending: HashMap<i64, Pending>,
     queued: Vec<Json>,
@@ -1923,6 +1938,10 @@ impl LspManager {
         self.overrides
             .insert(language.to_string(), (program, args));
         self.unavailable.remove(language);
+        if let Some(mut server) = self.servers.remove(language) {
+            let _ = server.child.kill();
+            let _ = server.child.wait();
+        }
     }
 
     pub fn language_for_rel(rel: &str) -> Option<&'static str> {
@@ -2153,8 +2172,17 @@ impl LspManager {
         let waker = Arc::clone(&self.waker);
         let reader_stdin = Arc::clone(&stdin);
         let reader_language = language.to_string();
+        let reader_dead = Arc::new(AtomicBool::new(false));
+        let reader_dead_thread = Arc::clone(&reader_dead);
         thread::spawn(move || {
-            reader_loop(stdout, reader_stdin, inbox, waker, reader_language)
+            reader_loop(
+                stdout,
+                reader_stdin,
+                inbox,
+                waker,
+                reader_language,
+                reader_dead_thread,
+            )
         });
 
         let mut server = Server {
@@ -2163,6 +2191,7 @@ impl LspManager {
             stdin,
             initialized: false,
             init_failed: false,
+            reader_dead,
             next_id: 2,
             pending: HashMap::new(),
             queued: Vec::new(),
@@ -2190,6 +2219,9 @@ impl LspManager {
         };
         if !self.enabled || self.unavailable.contains(language) {
             return false;
+        }
+        if self.servers.get(language).is_some_and(|server| server.init_failed) {
+            self.servers.remove(language);
         }
         if !self.servers.contains_key(language) && !self.spawn_server(language) {
             return false;
@@ -2841,16 +2873,30 @@ impl LspManager {
             if let Ok(Some(status)) = server.child.try_wait() {
                 server.init_failed = true;
                 exited.push((language.clone(), server.command.clone(), status.to_string()));
+            } else if server.reader_dead.load(Ordering::SeqCst) {
+                server.init_failed = true;
+                exited.push((
+                    language.clone(),
+                    server.command.clone(),
+                    "protocol reader stopped".to_string(),
+                ));
             }
         }
         for (language, command, status) in exited {
             self.unavailable.insert(language.clone());
+            if let Some(mut server) = self.servers.remove(&language) {
+                // A dead protocol reader usually means a hung/broken server process; make sure
+                // it cannot linger after we drop it from the table.
+                let _ = server.child.kill();
+                let _ = server.child.wait();
+            }
             out.push(Event::ServerUnavailable {
                 language,
                 command,
                 message: format!("server exited: {status}"),
             });
         }
+        let mut dead_after_error: Vec<String> = Vec::new();
         let incoming: Vec<Incoming> = {
             let mut queue = match self.inbox.lock() {
                 Ok(guard) => guard,
@@ -2901,9 +2947,15 @@ impl LspManager {
             if id == 1 && !server.initialized && !server.init_failed {
                 if let Some(error) = message.get("error").filter(|e| !e.is_null()) {
                     server.init_failed = true;
+                    dead_after_error.push(language.clone());
                     out.push(Event::ServerError {
                         language: language.clone(),
                         message: json_error_message(error),
+                    });
+                    out.push(Event::ServerUnavailable {
+                        language: language.clone(),
+                        command: server.command.clone(),
+                        message: "initialize failed".to_string(),
                     });
                     continue;
                 }
@@ -2922,6 +2974,8 @@ impl LspManager {
                     }
                 }
                 if !write_ok {
+                    server.init_failed = true;
+                    dead_after_error.push(language.clone());
                     out.push(Event::ServerError {
                         language: language.clone(),
                         message: "failed to write to LSP server".into(),
@@ -3192,6 +3246,13 @@ impl LspManager {
                         result,
                     });
                 }
+            }
+        }
+        for language in dead_after_error {
+            self.unavailable.insert(language.clone());
+            if let Some(mut server) = self.servers.remove(&language) {
+                let _ = server.child.kill();
+                let _ = server.child.wait();
             }
         }
         out
@@ -4748,6 +4809,124 @@ while True:
         assert_eq!(ws_entries[1].line, 0);
         assert!(parse_workspace_symbols_result(root, &Json::Null).is_empty());
         assert!(parse_document_symbols_result(&Json::Null).is_empty());
+    }
+
+
+    #[test]
+    fn rejects_malformed_positions_and_overlapping_edits() {
+        let bad_type = parse_json(r#"{"line":"10","character":0}"#).unwrap();
+        assert!(parse_position(&bad_type).is_none());
+        let negative = parse_json(r#"{"line":-1,"character":0}"#).unwrap();
+        assert!(parse_position(&negative).is_none());
+        let missing = parse_json("{}").unwrap();
+        assert!(parse_position(&missing).is_none());
+        let good = parse_json(r#"{"line":1,"character":2}"#).unwrap();
+        assert_eq!(parse_position(&good), Some(Position { line: 1, character: 2 }));
+
+        let overlapping = vec![
+            TextEdit { range: range(0, 1, 0, 2), new_text: "x".into() },
+            TextEdit { range: range(0, 0, 0, 2), new_text: "y".into() },
+        ];
+        assert!(normalize_edits_for_text(&overlapping, "aéb").is_empty());
+        let adjacent = vec![
+            TextEdit { range: range(0, 0, 0, 1), new_text: "A".into() },
+            TextEdit { range: range(0, 1, 0, 2), new_text: "E".into() },
+        ];
+        assert_eq!(normalize_edits_for_text(&adjacent, "aéb").len(), 2);
+    }
+
+    #[test]
+    fn dead_reader_reports_unavailable_and_override_can_restart_server() {
+        if Command::new("python3").arg("--version").output().is_err() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!(
+            "tinta-lsp-dead-reader-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let good_script = root.join("good_lsp.py");
+        fs::write(
+            &good_script,
+            r#"import sys, json
+def read_msg():
+    headers = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        if line in (b"\r\n", b"\n"):
+            break
+        text = line.decode("utf-8", "replace").strip()
+        if ":" in text:
+            k, v = text.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    n = int(headers.get("content-length", "0"))
+    body = sys.stdin.buffer.read(n)
+    return json.loads(body.decode("utf-8")) if len(body) == n else None
+def send(obj):
+    body = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(b"Content-Length: %d\r\n\r\n" % len(body))
+    sys.stdout.buffer.write(body)
+    sys.stdout.buffer.flush()
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": msg.get("id"), "result": {"capabilities": {}}})
+    elif method == "shutdown":
+        send({"jsonrpc": "2.0", "id": msg.get("id"), "result": None})
+    elif method == "exit":
+        break
+"#,
+        )
+        .unwrap();
+        let bad_script = root.join("bad_reader.py");
+        fs::write(
+            &bad_script,
+            "import time, sys\nsys.stdout.buffer.write(b'Content-Length: 999999999\\r\\n\\r\\n')\nsys.stdout.buffer.flush()\ntime.sleep(5)\n",
+        )
+        .unwrap();
+        let mut manager = LspManager::new(root.clone());
+        manager.set_server_override(
+            "rust",
+            "python3".into(),
+            vec![bad_script.to_string_lossy().into_owned()],
+        );
+        assert!(manager.open_document("src/main.rs", "fn main() {}"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut saw_unavailable = false;
+        while std::time::Instant::now() < deadline && !saw_unavailable {
+            for event in manager.poll() {
+                if matches!(event, Event::ServerUnavailable { ref language, .. } if language == "rust") {
+                    saw_unavailable = true;
+                }
+            }
+            if !saw_unavailable {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        assert!(saw_unavailable, "dead reader reported unavailable");
+        assert!(!manager.is_ready("rust"));
+        assert!(manager.servers.is_empty(), "dead server entry removed for respawn");
+
+        manager.set_server_override(
+            "rust",
+            "python3".into(),
+            vec![good_script.to_string_lossy().into_owned()],
+        );
+        assert!(manager.open_document("src/main.rs", "fn main() {}"), "override respawns server");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline && !manager.is_ready("rust") {
+            let _ = manager.poll();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(manager.is_ready("rust"), "restarted server becomes ready");
+        manager.shutdown();
+        let _ = fs::remove_dir_all(&root);
     }
 
 }
