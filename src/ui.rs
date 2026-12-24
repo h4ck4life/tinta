@@ -4,7 +4,8 @@
 use std::cell::Cell;
 
 use rune::{
-    Color, Cursor, Cx, Drag, DragPayload, El, Key, KeyEvent, Live, Phase, ScrollPos, ScrollSpec, Shape, Span, TextStyle, Tx,
+    Color, Cursor, Cx, Drag, DragPayload, El, InputPress, Key, KeyEvent, Live, Phase, PointerEvent, ScrollPos, ScrollSpec,
+    Shape, Span, TextStyle, Tx,
     canvas, col, el, icon, row, text,
 };
 use rune_kit::diff::{DiffMode, DiffView, FileStatus};
@@ -2544,9 +2545,6 @@ fn editor_pane(
         .text_highlights(highlights)
         .text_decorations(decorations)
         .folds(folds)
-        .on_hover_offset(move |s: &mut App, off: Option<usize>, tx: &mut Tx| {
-            s.hover_pointer_moved(g, off, tx);
-        })
         .on_fold_toggle(move |s: &mut App, start_line, _tx: &mut Tx| {
             s.toggle_fold_in(g, start_line)
         })
@@ -2565,6 +2563,10 @@ fn editor_pane(
             if g == s.active_group {
                 s.schedule_auto_completion(tx);
             }
+        })
+        .on_input_press(move |s: &mut App, _press: &InputPress, _tx: &mut Tx| {
+            s.editor_pointer_pressed();
+            false
         })
         .on_focus_change(move |s: &mut App, focused, _tx: &mut Tx| {
             if s.active_group == g {
@@ -2688,6 +2690,12 @@ fn editor_pane(
         .key(format!("editor-area{}", g.suffix()))
         .on_layout(move |s: &mut App, rect: [f32; 4]| {
             s.editor_rects[g.index()] = rect;
+        })
+        .on_hover_change(move |s: &mut App, inside, tx: &mut Tx| {
+            s.editor_hover_changed(g, inside, tx);
+        })
+        .on_pointer_move_local(move |s: &mut App, ev: PointerEvent, tx: &mut Tx| {
+            s.editor_pointer_moved(g, ev.window_x, ev.window_y, ev.pressing, tx);
         })
         .grow(1.0)
         .min_w(0.0)
@@ -4544,18 +4552,31 @@ fn hover_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
     let gi = g.index();
     let line_height = (s.font_size * 1.55).round().max(1.0);
     let tab = s.active_tab_in(g);
+    let snap = tab.and_then(|t| t.layout.snapshot());
     let local = tab.and_then(|t| t.layout.position_for_byte(hover.anchor_byte));
     let text_rect = tab.and_then(|t| t.layout.text_rect());
+    let row_h = snap
+        .as_ref()
+        .and_then(|s| s.visual_row_for_byte(hover.anchor_byte))
+        .map(|r| r.height)
+        .filter(|h| h.is_finite() && *h > 0.0)
+        .unwrap_or(line_height);
     let rect = s.editor_rects[gi];
     let (anchor_x, anchor_y) = match (local, text_rect) {
         (Some([x, y]), Some([rx, ry, rw, rh])) if rw > 0.0 && rh > 0.0 => (rx + x, ry + y),
         _ => {
-            let scroll_y = tab.map(|t| t.layout.scroll_offset()[1]).unwrap_or(0.0);
-            let x = rect[0] + 62.0 + local.map(|p| p[0]).unwrap_or(0.0);
-            let y = rect[1] + 12.0 + local.map(|p| p[1]).unwrap_or(0.0) - scroll_y;
+            let scroll = tab.map(|t| t.layout.scroll_offset()).unwrap_or([0.0, 0.0]);
+            let x = rect[0] + 62.0 + local.map(|p| p[0]).unwrap_or(0.0) - scroll[0];
+            let y = rect[1] + 12.0 + local.map(|p| p[1]).unwrap_or(0.0) - scroll[1];
             (x, y)
         }
     };
+    // Do not pin an off-screen card to the edge while its anchored line is scrolled away.
+    let visible_top = rect[1].max(48.0);
+    let visible_bottom = (rect[1] + rect[3]).min(win_h - 30.0);
+    if anchor_y + row_h <= visible_top || anchor_y >= visible_bottom {
+        return el();
+    }
     let (left, top, right, bottom) = overlay_bounds(rect, win_w, win_h);
     let width = 480.0_f32.min((right - left).max(200.0));
     let max_body_h = (bottom - top - 42.0).clamp(48.0, 240.0);
@@ -4575,13 +4596,21 @@ fn hover_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
     let body_h = (est_lines as f32 * (k.ty.ui.size * 1.55).max(16.0) + 12.0).clamp(48.0, max_body_h);
     let total_h = body_h + 42.0;
     let x = (anchor_x - 12.0).clamp(left, (right - width).max(left));
-    let below = anchor_y + line_height + 6.0;
+    // Place below or above the hovered visual row, never over the row itself when space allows.
+    let below = anchor_y + row_h + 6.0;
     let above = anchor_y - total_h - 6.0;
-    let y = if below + total_h <= bottom || above < top {
-        below.min((bottom - total_h).max(top)).max(top)
+    let space_below = bottom - below;
+    let space_above = anchor_y - 6.0 - top;
+    let y = if space_below >= total_h {
+        below
+    } else if space_above >= total_h {
+        above
+    } else if space_below >= space_above {
+        below.min(bottom - total_h)
     } else {
-        above.clamp(top, (bottom - total_h).max(top))
-    };
+        above.max(top)
+    }
+    .clamp(top, (bottom - total_h).max(top));
     let style = MarkdownStyle::from_kit(k).diagram_max_width((width - 28.0).max(40.0));
     let content = Markdown::new(hover.markdown.clone())
         .key("hover-content")
@@ -4599,6 +4628,9 @@ fn hover_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
         .fill(k.c.layer_02)
         .border(1.0, k.c.border_strong)
         .preserve_focus_on_press(true)
+        .on_hover_change(move |s: &mut App, inside, tx: &mut Tx| {
+            s.hover_popup_hovered(g, inside, tx);
+        })
         .on_press(|_: &mut App| {})
         .child(
             col()

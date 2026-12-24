@@ -1038,6 +1038,7 @@ fn scene_hover(s: &mut App) {
             anchor_byte: anchor,
             group: app::GroupId::Left,
             rel: "src/main.rs".to_string(),
+            scroll_offset: [0.0, 0.0],
             sticky: true,
         });
     }
@@ -6715,6 +6716,175 @@ while True:
         let after = rt.state.tabs[0].layout.text_rect().expect("editor text rect after diagnostics");
         assert!((before[0] - after[0]).abs() < 0.5, "diagnostics do not shift text: {before:?} -> {after:?}");
         assert!(rt.find("editor").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn scrolled_diagnostic_hover_stays_visible_and_anchored_near_pointer() {
+        let dir = std::env::temp_dir().join(format!("tinta-hover-diag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut src = String::new();
+        for i in 0..100 {
+            if i == 55 {
+                src.push_str("const needle_token = 1;
+");
+            } else {
+                src.push_str(&format!("const line_{i:03} = {i};
+"));
+            }
+        }
+        std::fs::write(dir.join("a.ts"), &src).unwrap();
+        let mut app = App::load(dir.clone(), Some("a.ts".to_string()));
+        app.dark_override = Some(true);
+        app.diagnostics.insert(
+            "a.ts".to_string(),
+            vec![crate::lsp::Diagnostic {
+                range: crate::lsp::Range {
+                    start: crate::lsp::Position { line: 55, character: 6 },
+                    end: crate::lsp::Position { line: 55, character: 18 },
+                },
+                severity: crate::lsp::Severity::Warning,
+                message: "`needle_token` is declared but its value is never read".into(),
+                source: "typescript".into(),
+                code: Some("6133".into()),
+            }],
+        );
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        let step = 1.0 / 60.0;
+        let advance = |rt: &mut rune::Runtime<App>, frames: usize| {
+            for _ in 0..frames {
+                rt.update(|s, tx| {
+                    app::poll(s, step, tx);
+                });
+                rt.frame(step);
+            }
+        };
+        rt.frame(0.0);
+        advance(&mut rt, 3);
+        rt.update(|s, tx| {
+            let _ = s.tabs[0].layout.scroll_to_anchor(
+                tx,
+                app::GroupId::Left.scroll_key(),
+                rune_kit::SourceAnchor::at_line(52),
+            );
+        });
+        advance(&mut rt, 6);
+        let line_start = src[..src.find("const needle_token").unwrap()].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let byte = line_start + "const nee".len();
+        let (ix, iy, iw, ih, p_local, line_h) = {
+            let tab = &rt.state.tabs[0];
+            let el = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("input") && e.path.contains("editor"))
+                .expect("editor input");
+            let p = tab.layout.position_for_byte(byte).expect("position for byte");
+            let lh = (rt.state.font_size * 1.55).round().max(1.0);
+            (el.rect[0], el.rect[1], el.rect[2], el.rect[3], p, lh)
+        };
+        assert!(iw > 50.0 && ih > 50.0, "editor laid out: {ix},{iy},{iw},{ih}");
+        let px = ix + p_local[0] + 3.0;
+        let py = iy + p_local[1] + line_h * 0.5;
+        assert!(px > 0.0 && py > 0.0 && px < 1180.0 && py < 760.0, "pointer in window: {px},{py}");
+
+        // Hovering after a vertical scroll shows once after the debounce, anchored to the held row.
+        rt.pointer_move(px, py);
+        advance(&mut rt, 20);
+        let hover = rt.state.hover.as_ref().expect("scrolled diagnostic hover appears");
+        assert_eq!(hover.anchor_byte, byte, "hover maps the pointer to the scrolled byte");
+        let popup = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("hover-popup"))
+            .expect("hover popup rendered")
+            .rect;
+        assert!(popup[2] > 50.0 && popup[3] > 20.0);
+        assert!(
+            !(px >= popup[0]
+                && px <= popup[0] + popup[2]
+                && py >= popup[1]
+                && py <= popup[1] + popup[3]),
+            "popup must not cover the pointer: pointer=({px},{py}) popup={popup:?}"
+        );
+        assert!(
+            (popup[0] - (px - 20.0)).abs() < 180.0,
+            "popup horizontally near pointer: pointer=({px},{py}) popup={popup:?}"
+        );
+        assert!(
+            popup[1] > py && popup[1] < py + line_h * 4.0,
+            "popup sits just below hovered line: pointer=({px},{py}) popup={popup:?}"
+        );
+
+        // Resting over the same token keeps the card through subsequent layout/repaint frames.
+        advance(&mut rt, 30);
+        assert!(rt.state.hover.is_some(), "diagnostic hover stays visible while resting");
+        assert!(
+            rt.elements().into_iter().any(|e| e.key.as_deref() == Some("hover-popup")),
+            "hover popup remains rendered"
+        );
+
+        // Moving the pointer onto the popup keeps it open with no flicker or premature dismissal.
+        rt.pointer_move(popup[0] + popup[2] * 0.5, popup[1] + popup[3] * 0.5);
+        advance(&mut rt, 30);
+        assert!(rt.state.hover.is_some(), "hover stays open while pointer is over popup");
+        assert!(
+            rt.elements().into_iter().any(|e| e.key.as_deref() == Some("hover-popup")),
+            "popup remains rendered while hovered"
+        );
+
+        // Moving to plain text away from the diagnostic starts the hide grace and clears the card.
+        let plain_byte = src.find("const line_057").unwrap();
+        let plain = rt.state.tabs[0].layout.position_for_byte(plain_byte).expect("plain row position");
+        rt.pointer_move(ix + plain[0] + 20.0, iy + plain[1] + line_h * 0.5);
+        advance(&mut rt, 30);
+        assert!(rt.state.hover.is_none(), "hover clears after leaving the diagnostic range");
+        assert!(
+            !rt.elements().into_iter().any(|e| e.key.as_deref() == Some("hover-popup")),
+            "popup removed after hide grace"
+        );
+
+        // Returning to the token shows again; clicking the editor dismisses immediately.
+        rt.pointer_move(px, py);
+        advance(&mut rt, 20);
+        assert!(rt.state.hover.is_some(), "hover returns when pointer re-enters the token");
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(step);
+        assert!(rt.state.hover.is_none(), "clicking the editor dismisses pointer hover");
+
+        // Leaving the editor also clears the card after the hide grace.
+        rt.pointer_move(px, py);
+        advance(&mut rt, 20);
+        assert!(rt.state.hover.is_some(), "hover shows again after the click");
+        rt.pointer_move(100.0, 300.0);
+        advance(&mut rt, 30);
+        assert!(rt.state.hover.is_none(), "hover clears after leaving the editor area");
+
+        // Dragging/selecting with the button held must not open a pointer card.
+        rt.pointer_move(px, py);
+        advance(&mut rt, 20);
+        assert!(rt.state.hover.is_some(), "hover shows before press");
+        rt.pointer_down(px, py);
+        rt.pointer_move(px + 1.0, py);
+        advance(&mut rt, 30);
+        assert!(rt.state.hover.is_none(), "hover suppressed while pressing or dragging");
+        rt.pointer_up(px + 1.0, py);
+
+        // Scrolling under a resting pointer removes the card instead of leaving it at a stale spot.
+        rt.pointer_move(px + 2.0, py);
+        advance(&mut rt, 20);
+        assert!(rt.state.hover.is_some(), "hover shows after releasing the pointer");
+        rt.update(|s, tx| {
+            let _ = s.tabs[0].layout.scroll_to_anchor(
+                tx,
+                app::GroupId::Left.scroll_key(),
+                rune_kit::SourceAnchor::at_line(48),
+            );
+        });
+        advance(&mut rt, 3);
+        assert!(rt.state.hover.is_none(), "scrolling hides the pointer hover card");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -77,6 +77,39 @@ fn ensure_no_symlink_path(root: &Path, rel: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Inclusive byte span of the word (identifier-like run) under `byte`, used as a stable hover
+/// range when a language server omits `Hover.range`.
+fn hover_word_bounds(text: &str, byte: usize) -> (usize, usize) {
+    let mut anchor = byte.min(text.len());
+    while anchor > 0 && !text.is_char_boundary(anchor) {
+        anchor -= 1;
+    }
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let Some(first) = text[anchor..].chars().next() else {
+        return (anchor, anchor);
+    };
+    if !is_word(first) {
+        return (anchor, anchor);
+    }
+    let mut start = anchor;
+    for (i, c) in text[..anchor].char_indices().rev() {
+        if is_word(c) {
+            start = i;
+        } else {
+            break;
+        }
+    }
+    let mut end = anchor;
+    for (i, c) in text[anchor..].char_indices() {
+        if is_word(c) {
+            end = anchor + i + c.len_utf8() - 1;
+        } else {
+            break;
+        }
+    }
+    (start, end)
+}
+
 fn text_read_message(rel: &str, err: &TextReadError) -> String {
     match err {
         TextReadError::TooLarge(mb) => {
@@ -90,6 +123,7 @@ const SEARCH_WAKE: WakeKey = WakeKey::new(1);
 const AUTO_SAVE_DELAY: f64 = 1.0;
 const AUTO_SAVE_WAKE: WakeKey = WakeKey::new(2);
 const HOVER_DEBOUNCE: f64 = 0.22;
+const HOVER_HIDE_DELAY: f64 = 0.25;
 const HOVER_WAKE: WakeKey = WakeKey::new(3);
 const COMPLETION_WAKE: WakeKey = WakeKey::new(4);
 const COMPLETION_DELAY: f64 = 0.14;
@@ -924,6 +958,9 @@ pub struct HoverState {
     pub anchor_byte: usize,
     pub group: GroupId,
     pub rel: String,
+    /// Editor scroll offset when the hover was opened, so scrolling hides a pointer card instead
+    /// of leaving it anchored to a stale location.
+    pub scroll_offset: [f32; 2],
     /// True for an explicit keyboard/Cmd+I request, which stays until Escape or editing.
     pub sticky: bool,
 }
@@ -1262,6 +1299,12 @@ pub struct App {
     hover_token: u64,
     hover_pending: Option<(u64, GroupId, String, usize, bool)>,
     hover_due: Option<(f64, GroupId, String, usize)>,
+    hover_hide_due: Option<f64>,
+    /// Actual pointer regions tracked from editor/popup hover callbacks, so leaving the text
+    /// range starts a grace timer while moving onto the card keeps it open.
+    hover_pointer_in_editor: bool,
+    hover_pointer_on_popup: bool,
+    hover_pointer_pos: Option<(GroupId, f32, f32)>,
     /// Language-server rename context active while the rename prompt is open.
     pub rename_lsp: Option<RenameContext>,
     lsp_rename_token: u64,
@@ -1516,6 +1559,10 @@ impl App {
             hover_token: 0,
             hover_pending: None,
             hover_due: None,
+            hover_hide_due: None,
+            hover_pointer_in_editor: false,
+            hover_pointer_on_popup: false,
+            hover_pointer_pos: None,
             rename_lsp: None,
             lsp_rename_token: 0,
             lsp_rename_prepare_pending: None,
@@ -5922,11 +5969,16 @@ impl App {
                     return;
                 }
                 self.hover_pending = None;
+                self.hover_hide_due = None;
                 if pending_rel != rel
                     || self.active_tab_in(g).map(|t| t.rel.as_str()) != Some(rel.as_str())
                 {
                     return;
                 }
+                let scroll_offset = self
+                    .active_tab_in(g)
+                    .map(|t| t.layout.scroll_offset())
+                    .unwrap_or([0.0, 0.0]);
                 match result {
                     Ok(Some(h)) if !h.markdown.trim().is_empty() => {
                         self.hover = Some(HoverState {
@@ -5935,17 +5987,20 @@ impl App {
                             anchor_byte: anchor,
                             group: g,
                             rel,
+                            scroll_offset,
                             sticky,
                         });
                     }
                     Ok(_) => {
                         self.hover = None;
+                        self.hover_pointer_on_popup = false;
                         if sticky {
                             self.set_status("No hover information");
                         }
                     }
                     Err(e) => {
                         self.hover = None;
+                        self.hover_pointer_on_popup = false;
                         if sticky {
                             self.set_status(format!("Hover failed: {e}"));
                         }
@@ -6473,6 +6528,8 @@ impl App {
         self.hover = None;
         self.hover_due = None;
         self.hover_pending = None;
+        self.hover_hide_due = None;
+        self.hover_pointer_on_popup = false;
         self.hover_token = self.hover_token.wrapping_add(1);
     }
 
@@ -6550,62 +6607,257 @@ impl App {
             anchor_byte: anchor,
             group: g,
             rel: rel.to_string(),
+            scroll_offset: tab.layout.scroll_offset(),
             sticky,
         })
     }
 
-    /// Called by CodeEditor when the pointer enters, moves over, or leaves source text.
-    pub fn hover_pointer_moved(&mut self, g: GroupId, off: Option<usize>, tx: &mut Tx) {
-        if self.show_changes || self.show_history || self.prompt.is_some() || self.palette.is_some() {
-            return;
-        }
-        let Some(anchor) = off else {
-            self.hover_due = None;
-            if self.hover_pending.as_ref().is_some_and(|p| !p.4) {
-                self.hover_pending = None;
-                self.hover_token = self.hover_token.wrapping_add(1);
-            }
-            if self.hover.as_ref().is_some_and(|h| !h.sticky) {
-                self.hover = None;
-            }
-            return;
-        };
-        let (rel, within, ready) = {
-            let Some(tab) = self.active_tab_in(g) else { return };
-            let rel = tab.rel.clone();
-            let within = self.hover.as_ref().is_some_and(|h| {
-                h.group == g
-                    && h.rel == rel
-                    && h.range.is_some_and(|range| {
-                        let (a, b) = lsp::range_to_bytes(&tab.edit.text, &range);
-                        anchor >= a && anchor <= b
-                    })
-            });
-            let ready = lsp::LspManager::language_for_rel(&rel)
-                .is_some_and(|lang| self.lsp.is_ready(lang));
-            (rel, within, ready)
-        };
-        if within {
-            return;
-        }
+    fn clear_pending_pointer_hover(&mut self) {
+        self.hover_due = None;
         if self.hover_pending.as_ref().is_some_and(|p| !p.4) {
             self.hover_pending = None;
             self.hover_token = self.hover_token.wrapping_add(1);
         }
+    }
+
+    fn schedule_hover_hide(&mut self, tx: &mut Tx) {
         if self.hover.as_ref().is_some_and(|h| !h.sticky) {
-            self.hover = None;
+            let due = tx.clock() + HOVER_HIDE_DELAY;
+            self.hover_hide_due = Some(due);
+            tx.wake_at_key(HOVER_WAKE, due);
+        } else {
+            self.hover_hide_due = None;
         }
-        if let Some(hover) = self.diagnostic_hover_at(g, &rel, anchor, false) {
-            self.hover = Some(hover);
-            self.hover_due = None;
+    }
+
+    fn update_hover_hide_timer(&mut self, tx: &mut Tx) {
+        if self.hover.as_ref().is_some_and(|h| h.sticky) {
+            self.hover_hide_due = None;
+        } else if self.hover_pointer_on_popup {
+            self.hover_hide_due = None;
+        } else if !self.hover_pointer_in_editor {
+            self.clear_pending_pointer_hover();
+            if self.hover.as_ref().is_some_and(|h| !h.sticky) {
+                self.schedule_hover_hide(tx);
+            }
+        }
+        tx.live_only();
+    }
+
+    /// Tracks whether the pointer is over the editor area so leaving the editor starts a short
+    /// hide grace period instead of snapping the card away.
+    pub fn editor_hover_changed(&mut self, g: GroupId, inside: bool, tx: &mut Tx) {
+        self.hover_pointer_in_editor = inside;
+        if !inside {
+            self.hover_pointer_pos = None;
+        }
+        if self.hover.as_ref().is_none_or(|h| h.group == g) {
+            self.update_hover_hide_timer(tx);
+        } else {
+            tx.live_only();
+        }
+    }
+
+    /// Maps a window-space pointer point to the source byte under it using the latest layout
+    /// snapshot. Paint hit-test geometry can briefly lag behind layout while overlays are
+    /// inserted or the editor scrolls, so pointer hover must not depend on it.
+    fn hover_byte_at_window_point(&self, g: GroupId, wx: f32, wy: f32) -> Option<usize> {
+        if !wx.is_finite() || !wy.is_finite() {
+            return None;
+        }
+        let tab = self.active_tab_in(g)?;
+        let text = tab.edit.text.as_str();
+        let rect = tab.layout.text_rect()?;
+        if !(rect[2].is_finite() && rect[3].is_finite() && rect[2] > 0.0 && rect[3] > 0.0) {
+            return None;
+        }
+        let lx = wx - rect[0];
+        let ly = wy - rect[1];
+        if lx < 0.0 || ly < 0.0 || lx > rect[2] || ly > rect[3] {
+            return None;
+        }
+        let snap = tab.layout.snapshot()?;
+        let row = snap.visual_row_at_y(ly)?;
+        if ly < row.y || ly > row.y + row.height {
+            return None;
+        }
+        let start = row.byte_start.min(text.len());
+        let end = row.byte_end.min(text.len());
+        if start >= end || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+            return None;
+        }
+        let slice = &text[start..end];
+        // Long single-line minified rows: estimate the monospace cell from a short prefix rather
+        // than shaping large prefixes for every binary-search probe on each pointer move.
+        if slice.len() > 512 && slice.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+            let x_start = snap.position_for_byte(start)[0];
+            let probe = slice.len().min(32);
+            let x_probe = snap.position_for_byte(start + probe)[0];
+            let cell = (x_probe - x_start) / probe as f32;
+            if cell.is_finite() && cell > 0.5 {
+                let col = ((lx - x_start) / cell).floor();
+                if !(0.0..slice.len() as f32).contains(&col) {
+                    return None;
+                }
+                let b = start + col as usize;
+                if slice.as_bytes()[col as usize].is_ascii_whitespace() {
+                    return None;
+                }
+                let x0 = x_start + col * cell;
+                return (lx >= x0 && lx <= x0 + cell).then_some(b);
+            }
+        }
+        // Binary-search the last character boundary whose glyph starts at or left of the pointer.
+        let mut lo = start;
+        let mut hi = end;
+        while lo < hi {
+            let mid = lo + (hi - lo + 1) / 2;
+            let mut rel = mid - start;
+            while rel > 0 && !slice.is_char_boundary(rel) {
+                rel -= 1;
+            }
+            let x = snap.position_for_byte(start + rel)[0];
+            if x <= lx {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        let mut rel = lo.saturating_sub(start).min(slice.len());
+        while rel > 0 && !slice.is_char_boundary(rel) {
+            rel -= 1;
+        }
+        let b = start + rel;
+        if b >= end {
+            return None;
+        }
+        let c = text[b..].chars().next()?;
+        if c.is_whitespace() {
+            return None;
+        }
+        let x0 = snap.position_for_byte(b)[0];
+        let next = b + c.len_utf8();
+        let x1 = if next < end {
+            snap.position_for_byte(next)[0]
+        } else {
+            snap.position_for_byte(end)[0]
+        };
+        (lx >= x0 && lx <= x1).then_some(b)
+    }
+
+    /// Called from the editor area's pointer-move handler with reliable window coordinates.
+    pub fn editor_pointer_moved(&mut self, g: GroupId, wx: f32, wy: f32, pressing: bool, tx: &mut Tx) {
+        self.hover_pointer_in_editor = true;
+        self.hover_pointer_pos = Some((g, wx, wy));
+        if self.show_changes || self.show_history || self.prompt.is_some() || self.palette.is_some() {
             return;
         }
-        if !ready || !self.lsp.is_enabled() {
+        if self.hover.as_ref().is_some_and(|h| h.sticky) {
             return;
+        }
+        if pressing {
+            // Selecting text or dragging a scrollbar must not open or keep a pointer card.
+            self.clear_pending_pointer_hover();
+            if self.hover.as_ref().is_some_and(|h| !h.sticky) {
+                self.schedule_hover_hide(tx);
+            }
+            tx.live_only();
+            return;
+        }
+        let byte = self.hover_byte_at_window_point(g, wx, wy);
+        self.hover_pointer_moved(g, byte, tx);
+    }
+
+    /// A click in a source editor dismisses a pointer hover card immediately; the card itself
+    /// keeps focus out of the editor so clicking its selectable content does not reach here.
+    pub fn editor_pointer_pressed(&mut self) {
+        if self.hover.as_ref().is_some_and(|h| !h.sticky) {
+            self.cancel_hover();
+        }
+    }
+
+    /// Keeps the card open while the pointer is over it; leaving starts the same hide grace.
+    pub fn hover_popup_hovered(&mut self, g: GroupId, inside: bool, tx: &mut Tx) {
+        if let Some(hover) = &self.hover {
+            if hover.group != g {
+                return;
+            }
+        } else {
+            self.hover_pointer_on_popup = false;
+            return;
+        }
+        self.hover_pointer_on_popup = inside;
+        self.update_hover_hide_timer(tx);
+    }
+
+    /// Debounced pointer hover over source text: waits briefly before opening and grants a
+    /// short grace period before closing, matching editor hover conventions.
+    pub fn hover_pointer_moved(&mut self, g: GroupId, off: Option<usize>, tx: &mut Tx) {
+        if self.show_changes || self.show_history || self.prompt.is_some() || self.palette.is_some() {
+            return;
+        }
+        if self.hover.as_ref().is_some_and(|h| h.sticky) {
+            return;
+        }
+        let Some(anchor) = off else {
+            self.clear_pending_pointer_hover();
+            if self.hover.as_ref().is_some_and(|h| !h.sticky) {
+                self.schedule_hover_hide(tx);
+            }
+            tx.live_only();
+            return;
+        };
+        let Some(tab) = self.active_tab_in(g) else { return };
+        let rel = tab.rel.clone();
+        let text = tab.edit.text.as_str();
+        let within = self.hover.as_ref().is_some_and(|h| {
+            if h.group != g || h.rel != rel {
+                return false;
+            }
+            if let Some(range) = &h.range {
+                let (a, b) = lsp::range_to_bytes(text, range);
+                anchor >= a && anchor <= b
+            } else {
+                let (a, b) = hover_word_bounds(text, h.anchor_byte);
+                anchor >= a && anchor <= b
+            }
+        });
+        if within {
+            self.hover_hide_due = None;
+            self.clear_pending_pointer_hover();
+            tx.live_only();
+            return;
+        }
+        self.clear_pending_pointer_hover();
+        if self.hover.as_ref().is_some_and(|h| !h.sticky) {
+            self.schedule_hover_hide(tx);
         }
         let due = tx.clock() + HOVER_DEBOUNCE;
         self.hover_due = Some((due, g, rel, anchor));
         tx.wake_at_key(HOVER_WAKE, due);
+        tx.live_only();
+    }
+
+    /// Called from the poll loop once the pointer has rested on a byte.
+    fn show_pointer_hover(&mut self, g: GroupId, rel: &str, anchor: usize) {
+        if self.hover.as_ref().is_some_and(|h| h.sticky) {
+            return;
+        }
+        let Some(tab) = self.active_tab_in(g) else { return };
+        if tab.rel != rel {
+            return;
+        }
+        if let Some(hover) = self.diagnostic_hover_at(g, rel, anchor, false) {
+            if self.hover_pending.as_ref().is_some_and(|p| !p.4) {
+                self.hover_pending = None;
+                self.hover_token = self.hover_token.wrapping_add(1);
+            }
+            self.hover = Some(hover);
+            self.hover_hide_due = None;
+            self.hover_pointer_on_popup = false;
+            return;
+        }
+        self.request_hover_in(g, rel, anchor, false);
     }
 
     fn request_hover_in(&mut self, g: GroupId, rel: &str, anchor: usize, sticky: bool) -> bool {
@@ -6651,6 +6903,7 @@ impl App {
         self.hover_pending = None;
         self.hover_token = self.hover_token.wrapping_add(1);
         self.hover_due = None;
+        self.hover_hide_due = None;
         if let Some(hover) = self.diagnostic_hover_at(g, &rel, focus, true) {
             self.hover = Some(hover);
             return true;
@@ -17425,10 +17678,40 @@ pub fn poll(s: &mut App, dt: f64, tx: &mut Tx) -> bool {
         s.spawn_search_job();
         changed = true;
     }
+    if let Some((g, old_scroll)) = s
+        .hover
+        .as_ref()
+        .filter(|h| !h.sticky)
+        .map(|h| (h.group, h.scroll_offset))
+    {
+        let scrolled = s.active_tab_in(g).is_none_or(|t| {
+            let cur = t.layout.scroll_offset();
+            (cur[0] - old_scroll[0]).abs() > 0.5 || (cur[1] - old_scroll[1]).abs() > 0.5
+        });
+        if scrolled {
+            s.hover = None;
+            s.hover_hide_due = None;
+            s.hover_pointer_on_popup = false;
+            changed = true;
+        }
+    }
     if let Some((due, g, rel, anchor)) = s.hover_due.clone() {
         if now + 1e-9 >= due {
             s.hover_due = None;
-            s.request_hover_in(g, &rel, anchor, false);
+            // If layout/scroll moved under a resting pointer, do not open a card at a stale byte.
+            if s.hover_pointer_pos
+                .is_some_and(|(pg, px, py)| pg == g && s.hover_byte_at_window_point(g, px, py) == Some(anchor))
+            {
+                s.show_pointer_hover(g, &rel, anchor);
+            }
+            changed = true;
+        }
+    }
+    if s.hover_hide_due.is_some_and(|due| now + 1e-9 >= due) {
+        s.hover_hide_due = None;
+        if s.hover.as_ref().is_some_and(|h| !h.sticky) {
+            s.hover = None;
+            s.hover_pointer_on_popup = false;
             changed = true;
         }
     }
@@ -23638,19 +23921,29 @@ mod util {
         );
         let mut tx = Tx::default();
         app.hover_pointer_moved(GroupId::Left, Some(byte), &mut tx);
+        assert!(app.hover.is_none(), "pointer hover waits for debounce");
+        app.show_pointer_hover(GroupId::Left, "a.rs", byte);
         let hover = app.hover.as_ref().expect("diagnostic hover shown");
         assert!(hover.markdown.contains("Warning"), "severity label: {}", hover.markdown);
         assert!(hover.markdown.contains("unused"), "problem message: {}", hover.markdown);
         assert!(hover.markdown.contains("typescript 6133"), "source/code: {}", hover.markdown);
-        // Leaving the range clears the non-sticky hover card.
+        // Leaving the range starts a hide grace, then clears the non-sticky card.
         let far = src.find("fn main").unwrap();
         app.hover_pointer_moved(GroupId::Left, Some(far), &mut tx);
+        assert!(app.hover.is_some(), "leaving range keeps hover during hide grace");
+        app.hover_hide_due = Some(-1.0);
+        poll(&mut app, 0.016, &mut tx);
         assert!(app.hover.is_none());
 
         // Cmd+I / caret hover also reports diagnostics even when no language server is running.
         app.tabs[0].edit.set_caret(byte);
         assert!(app.show_hover_at_caret(&mut tx));
         assert!(app.hover.as_ref().is_some_and(|h| h.sticky && h.markdown.contains("never read")));
+        app.hover_pointer_moved(GroupId::Left, Some(far), &mut tx);
+        assert!(
+            app.hover.as_ref().is_some_and(|h| h.sticky && h.markdown.contains("never read")),
+            "sticky Cmd+I hover is not replaced by pointer movement"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
