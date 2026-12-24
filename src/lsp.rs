@@ -107,6 +107,23 @@ pub struct Location {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocumentSymbolEntry {
+    pub name: String,
+    pub kind: u32,
+    pub line: u32,
+    pub character: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceSymbolEntry {
+    pub rel: String,
+    pub name: String,
+    pub kind: u32,
+    pub line: u32,
+    pub character: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RenameTarget {
     pub range: Range,
     pub placeholder: String,
@@ -189,6 +206,17 @@ pub enum Event {
         language: String,
         rel: String,
         result: Result<Vec<Location>, String>,
+    },
+    DocumentSymbols {
+        token: u64,
+        language: String,
+        rel: String,
+        result: Result<Vec<DocumentSymbolEntry>, String>,
+    },
+    WorkspaceSymbols {
+        token: u64,
+        language: String,
+        result: Result<Vec<WorkspaceSymbolEntry>, String>,
     },
     ServerUnavailable {
         language: String,
@@ -1500,6 +1528,114 @@ fn parse_location_value(root: &Path, value: &Json) -> Option<Location> {
     Some(Location { rel, range })
 }
 
+fn json_pos(value: &Json) -> (u32, u32) {
+    let line = value
+        .get("line")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+        .max(0) as u32;
+    let character = value
+        .get("character")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+        .max(0) as u32;
+    (line, character)
+}
+
+fn parse_document_symbols_result(result: &Json) -> Vec<DocumentSymbolEntry> {
+    fn walk(items: &[Json], out: &mut Vec<DocumentSymbolEntry>, depth: usize) {
+        if depth > 8 || out.len() >= 4000 {
+            return;
+        }
+        for item in items {
+            if out.len() >= 4000 {
+                return;
+            }
+            let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let kind = item
+                .get("kind")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0)
+                .clamp(0, 25) as u32;
+            let range = item
+                .get("selectionRange")
+                .or_else(|| item.get("range"))
+                .or_else(|| {
+                    item.get("location")
+                        .and_then(|loc| loc.get("range"))
+                });
+            let (line, character) = range
+                .and_then(|r| r.get("start"))
+                .map(json_pos)
+                .unwrap_or((0, 0));
+            if !name.trim().is_empty() {
+                out.push(DocumentSymbolEntry {
+                    name: name.to_string(),
+                    kind,
+                    line,
+                    character,
+                });
+            }
+            if let Some(children) = item.get("children").and_then(|v| v.as_array()) {
+                walk(children, out, depth + 1);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(items) = result.as_array() {
+        walk(items, &mut out, 0);
+    }
+    out
+}
+
+fn parse_workspace_symbols_result(root: &Path, result: &Json) -> Vec<WorkspaceSymbolEntry> {
+    let Some(items) = result.as_array() else {
+        return Vec::new();
+    };
+    let mut out: Vec<WorkspaceSymbolEntry> = Vec::new();
+    for item in items {
+        if out.len() >= 5000 {
+            break;
+        }
+        let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if name.trim().is_empty() {
+            continue;
+        }
+        let location = item.get("location");
+        let uri = location
+            .and_then(|loc| loc.get("uri"))
+            .and_then(|v| v.as_str())
+            .or_else(|| item.get("uri").and_then(|v| v.as_str()));
+        let Some(rel) = uri.and_then(|uri| rel_from_uri(root, uri)) else {
+            continue;
+        };
+        let range = location
+            .and_then(|loc| loc.get("range"))
+            .or_else(|| item.get("range"));
+        let (line, character) = range
+            .and_then(|r| r.get("start"))
+            .map(json_pos)
+            .unwrap_or((0, 0));
+        let kind = item
+            .get("kind")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
+            .clamp(0, 25) as u32;
+        out.push(WorkspaceSymbolEntry {
+            rel,
+            name: name.to_string(),
+            kind,
+            line,
+            character,
+        });
+    }
+    out
+}
+
 fn parse_locations_result(root: &Path, result: &Json) -> Vec<Location> {
     let mut out = Vec::new();
     let mut push = |loc: Location| {
@@ -1672,6 +1808,15 @@ enum Pending {
         token: u64,
         language: String,
         rel: String,
+    },
+    DocumentSymbols {
+        token: u64,
+        language: String,
+        rel: String,
+    },
+    WorkspaceSymbols {
+        token: u64,
+        language: String,
     },
 }
 
@@ -2561,6 +2706,70 @@ impl LspManager {
         true
     }
 
+    /// Requests hierarchical document symbols for a file.
+    pub fn request_document_symbols(
+        &mut self,
+        rel: &str,
+        _text: &str,
+        token: u64,
+    ) -> bool {
+        let language = match self.documents.get(rel) {
+            Some(doc) => doc.language.clone(),
+            None => match Self::language_for_rel(rel) {
+                Some(language) => language.to_string(),
+                None => return false,
+            },
+        };
+        if !self.is_ready(&language) {
+            return false;
+        }
+        let uri = rel_to_uri(&self.root, rel);
+        let params = jobj(vec![("textDocument", jobj(vec![("uri", jstr(uri))]))]);
+        let Some(server) = self.servers.get_mut(&language) else {
+            return false;
+        };
+        let id = server.alloc_id();
+        let request = make_request(id, "textDocument/documentSymbol", params);
+        if !send_json(&server.stdin, &request) {
+            return false;
+        }
+        server.pending.insert(
+            id,
+            Pending::DocumentSymbols {
+                token,
+                language,
+                rel: rel.to_string(),
+            },
+        );
+        true
+    }
+
+    /// Requests workspace symbols from the first ready language server.
+    pub fn request_workspace_symbols(&mut self, query: &str, token: u64) -> bool {
+        let language = self
+            .servers
+            .iter()
+            .find(|(_, server)| server.initialized && !server.init_failed)
+            .map(|(language, _)| language.clone());
+        let Some(language) = language else {
+            return false;
+        };
+        let params = jobj(vec![("query", jstr(query))]);
+        let Some(server) = self.servers.get_mut(&language) else {
+            return false;
+        };
+        let id = server.alloc_id();
+        let request = make_request(id, "workspace/symbol", params);
+        if !send_json(&server.stdin, &request) {
+            return false;
+        }
+        server.pending.insert(
+            id,
+            Pending::WorkspaceSymbols { token, language },
+        );
+        true
+    }
+
     pub fn poll(&mut self) -> Vec<Event> {
         let mut out: Vec<Event> = self.events.drain(..).collect();
         let mut exited: Vec<(String, String, String)> = Vec::new();
@@ -2884,6 +3093,41 @@ impl LspManager {
                         token,
                         language: pending_language,
                         rel,
+                        result,
+                    });
+                }
+                Pending::DocumentSymbols {
+                    token,
+                    language: pending_language,
+                    rel,
+                } => {
+                    let result = match error {
+                        Some(error) => Err(json_error_message(error)),
+                        None => Ok(parse_document_symbols_result(
+                            message.get("result").unwrap_or(&Json::Null),
+                        )),
+                    };
+                    out.push(Event::DocumentSymbols {
+                        token,
+                        language: pending_language,
+                        rel,
+                        result,
+                    });
+                }
+                Pending::WorkspaceSymbols {
+                    token,
+                    language: pending_language,
+                } => {
+                    let result = match error {
+                        Some(error) => Err(json_error_message(error)),
+                        None => Ok(parse_workspace_symbols_result(
+                            &root,
+                            message.get("result").unwrap_or(&Json::Null),
+                        )),
+                    };
+                    out.push(Event::WorkspaceSymbols {
+                        token,
+                        language: pending_language,
                         result,
                     });
                 }
@@ -4399,4 +4643,50 @@ while True:
         drop(manager);
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn parses_document_and_workspace_symbols_with_fallbacks() {
+        let doc = parse_json(
+            r#"[
+              {"name":"Root","kind":12,"range":{"start":{"line":0,"character":0},"end":{"line":2,"character":1}},"selectionRange":{"start":{"line":0,"character":4},"end":{"line":0,"character":8}},"children":[
+                {"name":"Child","kind":6,"selectionRange":{"start":{"line":1,"character":2},"end":{"line":1,"character":5}}}
+              ]},
+              {"name":"Legacy","kind":23,"location":{"uri":"file:///proj/src/a.rs","range":{"start":{"line":3,"character":1},"end":{"line":3,"character":4}}}}
+            ]"#,
+        )
+        .unwrap();
+        let entries = parse_document_symbols_result(&doc);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].name, "Root");
+        assert_eq!(entries[0].kind, 12);
+        assert_eq!(entries[0].line, 0);
+        assert_eq!(entries[0].character, 4);
+        assert_eq!(entries[1].name, "Child");
+        assert_eq!(entries[1].kind, 6);
+        assert_eq!(entries[1].line, 1);
+        assert_eq!(entries[2].name, "Legacy");
+        assert_eq!(entries[2].kind, 23);
+        assert_eq!(entries[2].line, 3);
+
+        let root = Path::new("/proj");
+        let ws = parse_json(
+            r#"[
+              {"name":"Full","kind":12,"location":{"uri":"file:///proj/src/a.rs","range":{"start":{"line":2,"character":5},"end":{"line":2,"character":8}}}},
+              {"name":"UriOnly","kind":5,"location":{"uri":"file:///proj/src/b.rs"}},
+              {"name":"Outside","kind":12,"location":{"uri":"file:///other/c.rs","range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}}}},
+              {"kind":12}
+            ]"#,
+        )
+        .unwrap();
+        let ws_entries = parse_workspace_symbols_result(root, &ws);
+        assert_eq!(ws_entries.len(), 2);
+        assert_eq!(ws_entries[0].rel, "src/a.rs");
+        assert_eq!(ws_entries[0].line, 2);
+        assert_eq!(ws_entries[0].character, 5);
+        assert_eq!(ws_entries[1].rel, "src/b.rs");
+        assert_eq!(ws_entries[1].line, 0);
+        assert!(parse_workspace_symbols_result(root, &Json::Null).is_empty());
+        assert!(parse_document_symbols_result(&Json::Null).is_empty());
+    }
+
 }

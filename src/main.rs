@@ -5356,7 +5356,9 @@ while True:
     if method == "initialize":
         send({"jsonrpc": "2.0", "id": mid, "result": {"capabilities": {"definitionProvider": True, "referencesProvider": True, "textDocumentSync": 1}}})
     elif method == "textDocument/didOpen":
-        main_uri = params["textDocument"]["uri"]
+        uri = params["textDocument"]["uri"]
+        if main_uri is None or uri.endswith("/main.rs"):
+            main_uri = uri
     elif method == "textDocument/definition":
         line = params["position"]["line"]
         if line == 0:
@@ -5380,6 +5382,27 @@ while True:
     elif method in ("textDocument/typeDefinition", "textDocument/implementation", "textDocument/declaration"):
         base = main_uri.rsplit("/", 1)[0]
         send({"jsonrpc": "2.0", "id": mid, "result": {"uri": base + "/lib.rs", "range": {"start": {"line": 0, "character": 7}, "end": {"line": 0, "character": 15}}}})
+    elif method == "textDocument/documentSymbol":
+        uri = params["textDocument"]["uri"]
+        if uri.endswith("other.rs"):
+            send({"jsonrpc": "2.0", "id": mid, "result": []})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "result": [
+                {"name": "ServerSymbol", "kind": 12,
+                 "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 10}},
+                 "selectionRange": {"start": {"line": 0, "character": 3}, "end": {"line": 0, "character": 8}},
+                 "children": [
+                     {"name": "NestedSymbol", "kind": 6,
+                      "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 12}},
+                      "selectionRange": {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 8}}}
+                 ]}
+            ]})
+    elif method == "workspace/symbol":
+        base = main_uri.rsplit("/", 1)[0]
+        send({"jsonrpc": "2.0", "id": mid, "result": [
+            {"name": "WorkspaceFn", "kind": 12, "location": {"uri": base + "/lib.rs", "range": {"start": {"line": 0, "character": 7}, "end": {"line": 0, "character": 15}}}},
+            {"name": "MainFn", "kind": 12, "location": {"uri": main_uri, "range": {"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 8}}}}
+        ]})
     elif method == "shutdown":
         send({"jsonrpc": "2.0", "id": mid, "result": None})
     elif method == "exit":
@@ -5503,6 +5526,65 @@ while True:
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(app.active_tab().map(|t| t.rel.as_str()), Some("lib.rs"), "implementation opened lib.rs");
+
+        // Server-backed document symbols upgrade the palette; an empty response keeps heuristics.
+        app.close_palette(&mut tx);
+        app.open_file("main.rs");
+        app.open_symbol_palette(&mut tx);
+        assert!(app.palette.as_ref().is_some_and(|p| p.kind == app::PaletteKind::Symbols));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline
+            && !app.symbols.iter().any(|s| s.name == "ServerSymbol")
+        {
+            app::poll(&mut app, 0.016, &mut tx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            app.symbols.iter().any(|s| s.name == "ServerSymbol" && s.kind.label() == "fn"),
+            "server document symbol loaded: {:?}",
+            app.symbols
+        );
+        assert!(
+            app.symbols.iter().any(|s| s.name == "NestedSymbol" && s.kind.label() == "method"),
+            "nested server symbol flattened with kind mapping"
+        );
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("from language server")));
+        app.close_palette(&mut tx);
+        app.open_file("other.rs");
+        app.open_symbol_palette(&mut tx);
+        assert!(app.symbols.iter().any(|s| s.name == "other"), "heuristic symbols shown immediately");
+        for _ in 0..40 {
+            app::poll(&mut app, 0.016, &mut tx);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(
+            app.symbols.iter().any(|s| s.name == "other"),
+            "empty server documentSymbol response keeps heuristic fallback"
+        );
+        app.close_palette(&mut tx);
+
+        // Server-backed workspace symbols replace heuristic hits when the server answers.
+        app.open_file("main.rs");
+        app.open_workspace_symbol_palette(&mut tx);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline
+            && !app.workspace_symbols.iter().any(|h| h.symbol.name == "WorkspaceFn")
+        {
+            app::poll(&mut app, 0.016, &mut tx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            app.workspace_symbols.iter().any(|h| h.rel == "lib.rs" && h.symbol.name == "WorkspaceFn"),
+            "workspace symbol from server: {:?}",
+            app.workspace_symbols
+        );
+        assert!(app.workspace_symbols.iter().any(|h| h.rel == "main.rs" && h.symbol.name == "MainFn"));
+        assert!(
+            !app.workspace_symbols.iter().any(|h| h.symbol.name == "old_name"),
+            "server workspace symbols replace heuristic ones"
+        );
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("workspace symbols from language server")));
+        app.close_palette(&mut tx);
 
         // Switching tabs while a request is in flight still accepts the response for its file.
         app.open_file("main.rs");

@@ -1232,7 +1232,12 @@ pub struct App {
     pub tab_menu_group: GroupId,
     pub palette: Option<Palette>,
     pub symbols: Vec<DocumentSymbol>,
+    lsp_symbols_token: u64,
+    lsp_symbols_pending: Option<(u64, String, u64)>,
     pub workspace_symbols: Vec<WorkspaceSymbolHit>,
+    workspace_symbols_prefer_lsp: bool,
+    lsp_workspace_symbols_token: u64,
+    lsp_workspace_symbols_pending: Option<(u64, u64)>,
     pub workspace_symbols_pending: bool,
     pub workspace_symbols_truncated: bool,
     pub workspace_symbols_error: Option<String>,
@@ -1459,7 +1464,12 @@ impl App {
             tab_menu_group: GroupId::Left,
             palette: None,
             symbols: Vec::new(),
+            lsp_symbols_token: 0,
+            lsp_symbols_pending: None,
             workspace_symbols: Vec::new(),
+            workspace_symbols_prefer_lsp: false,
+            lsp_workspace_symbols_token: 0,
+            lsp_workspace_symbols_pending: None,
             workspace_symbols_pending: false,
             workspace_symbols_truncated: false,
             workspace_symbols_error: None,
@@ -5583,6 +5593,80 @@ impl App {
                     Err(e) => self.set_status(format!("Formatting failed: {e}")),
                 }
             }
+            lsp::Event::DocumentSymbols { token, rel, result, .. } => {
+                let Some((pending_token, pending_rel, hash)) = self.lsp_symbols_pending.clone() else {
+                    return;
+                };
+                if token != pending_token || token != self.lsp_symbols_token || pending_rel != rel {
+                    return;
+                }
+                self.lsp_symbols_pending = None;
+                if self.palette.as_ref().map(|p| p.kind) != Some(PaletteKind::Symbols) {
+                    return;
+                }
+                let Some(tab) = self.active_tab() else { return };
+                if tab.rel != rel || text_fingerprint(&tab.edit.text) != hash {
+                    return;
+                }
+                if let Ok(entries) = result {
+                    let symbols = convert_lsp_document_symbols(&tab.edit.text, &entries);
+                    if !symbols.is_empty() {
+                        self.symbols = symbols;
+                        if let Some(palette) = self.palette.as_mut() {
+                            palette.sel = 0;
+                        }
+                        self.set_status(format!(
+                            "{} symbol{} from language server",
+                            self.symbols.len(),
+                            if self.symbols.len() == 1 { "" } else { "s" }
+                        ));
+                    } else {
+                        self.set_status("Using heuristic symbols");
+                    }
+                }
+            }
+            lsp::Event::WorkspaceSymbols { token, result, .. } => {
+                let Some((pending_token, generation)) = self.lsp_workspace_symbols_pending else {
+                    return;
+                };
+                if token != pending_token || token != self.lsp_workspace_symbols_token {
+                    return;
+                }
+                self.lsp_workspace_symbols_pending = None;
+                if generation != self.workspace_symbols_gen {
+                    return;
+                }
+                if self.palette.as_ref().map(|p| p.kind) != Some(PaletteKind::WorkspaceSymbols) {
+                    return;
+                }
+                if let Ok(entries) = result {
+                    let open: HashMap<String, String> = self
+                        .tabs
+                        .iter()
+                        .chain(self.right.iter().flat_map(|r| r.tabs.iter()))
+                        .map(|t| (t.rel.clone(), t.edit.text.clone()))
+                        .collect();
+                    let hits = convert_lsp_workspace_symbols(&self.root, &open, &entries);
+                    if !hits.is_empty() {
+                        self.workspace_symbols = hits;
+                        self.workspace_symbols_prefer_lsp = true;
+                        self.workspace_symbols_pending = false;
+                        if let Some(cancel) = self.workspace_symbols_cancel.take() {
+                            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        self.workspace_symbols_truncated = false;
+                        self.workspace_symbols_error = None;
+                        if let Some(palette) = self.palette.as_mut() {
+                            palette.sel = 0;
+                        }
+                        self.set_status(format!(
+                            "{} workspace symbol{} from language server",
+                            self.workspace_symbols.len(),
+                            if self.workspace_symbols.len() == 1 { "" } else { "s" }
+                        ));
+                    }
+                }
+            }
             lsp::Event::ServerUnavailable { language, command, message } => {
                 self.lsp_unavailable.insert(language.clone(), format!("{command}: {message}"));
                 if self.lsp_completion_pending.is_some() {
@@ -5625,19 +5709,38 @@ impl App {
 
     // ---- lean code intelligence: symbols, completion, rename ----
 
-    /// Opens the in-file symbol palette using heuristic document symbols for the active tab.
+    /// Opens the in-file symbol palette with heuristic symbols immediately and, when a ready
+    /// language server supports `textDocument/documentSymbol`, upgrades the list when its
+    /// response arrives (kept only if the file/text still match).
     pub fn open_symbol_palette(&mut self, tx: &mut Tx) {
         if self.show_changes || self.show_history {
             return;
         }
         let Some(tab) = self.active_tab() else { return };
         let symbols = document_symbols(&tab.edit.text, &tab.rel);
-        if symbols.is_empty() {
+        let rel = tab.rel.clone();
+        let text = tab.edit.text.clone();
+        let hash = text_fingerprint(&text);
+        let mut requested = false;
+        if let Some(language) = lsp::LspManager::language_for_rel(&rel) {
+            if self.lsp.is_ready(language) {
+                self.lsp_symbols_token = self.lsp_symbols_token.wrapping_add(1);
+                let token = self.lsp_symbols_token;
+                if self.lsp.request_document_symbols(&rel, &text, token) {
+                    self.lsp_symbols_pending = Some((token, rel.clone(), hash));
+                    requested = true;
+                }
+            }
+        }
+        if symbols.is_empty() && !requested {
             self.set_status("No symbols found in this file");
             return;
         }
         self.symbols = symbols;
         self.open_palette(PaletteKind::Symbols, tx);
+        if requested {
+            self.set_status("Loading symbols…");
+        }
     }
 
     /// Jumps to a document symbol, selecting its name and scrolling it into view.
@@ -5663,6 +5766,9 @@ impl App {
     fn invalidate_workspace_symbols(&mut self) {
         self.workspace_symbols_gen = self.workspace_symbols_gen.wrapping_add(1);
         self.workspace_symbols_pending = false;
+        self.workspace_symbols_prefer_lsp = false;
+        self.lsp_workspace_symbols_token = self.lsp_workspace_symbols_token.wrapping_add(1);
+        self.lsp_workspace_symbols_pending = None;
         if let Some(cancel) = self.workspace_symbols_cancel.take() {
             cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
@@ -5675,8 +5781,16 @@ impl App {
         self.workspace_symbols.clear();
         self.workspace_symbols_truncated = false;
         self.workspace_symbols_error = None;
+        self.workspace_symbols_prefer_lsp = false;
         let generation = self.workspace_symbols_gen;
         self.workspace_symbols_pending = true;
+        if self.lsp.is_enabled() {
+            self.lsp_workspace_symbols_token = self.lsp_workspace_symbols_token.wrapping_add(1);
+            let token = self.lsp_workspace_symbols_token;
+            if self.lsp.request_workspace_symbols("", token) {
+                self.lsp_workspace_symbols_pending = Some((token, generation));
+            }
+        }
         let files: Vec<String> = self.files.iter().take(WS_MAX_FILES).cloned().collect();
         let open: HashMap<String, String> = self
             .tabs
@@ -5722,6 +5836,9 @@ impl App {
         if generation != self.workspace_symbols_gen {
             return false;
         }
+        if self.workspace_symbols_prefer_lsp {
+            return false;
+        }
         self.workspace_symbols_pending = false;
         self.workspace_symbols_cancel = None;
         self.workspace_symbols = outcome.hits;
@@ -5741,6 +5858,11 @@ impl App {
                 .as_ref()
                 .is_some_and(|p| p.kind == PaletteKind::WorkspaceSymbols);
             if !active {
+                self.workspace_symbols_pending = false;
+                self.workspace_symbols_cancel = None;
+                continue;
+            }
+            if self.workspace_symbols_prefer_lsp {
                 self.workspace_symbols_pending = false;
                 self.workspace_symbols_cancel = None;
                 continue;
@@ -10272,6 +10394,91 @@ fn indent_width(s: &str) -> usize {
 
 /// Lean document symbol extraction for common languages (plus Markdown headings). Strings and
 /// comments are masked out first; Markdown skips frontmatter, fences and HTML comments.
+fn lsp_symbol_kind(kind: u32) -> SymbolKind {
+    match kind {
+        2 | 3 | 4 => SymbolKind::Module,
+        5 => SymbolKind::Class,
+        6 | 9 => SymbolKind::Method,
+        7 | 8 | 13 => SymbolKind::Variable,
+        10 => SymbolKind::Enum,
+        11 => SymbolKind::Interface,
+        12 => SymbolKind::Function,
+        14 => SymbolKind::Const,
+        23 => SymbolKind::Struct,
+        26 => SymbolKind::Type,
+        _ => SymbolKind::Other,
+    }
+}
+
+fn convert_lsp_document_symbols(
+    text: &str,
+    entries: &[lsp::DocumentSymbolEntry],
+) -> Vec<DocumentSymbol> {
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let line = (entry.line as usize).min(u32::MAX as usize);
+            let byte = lsp::position_to_byte(
+                text,
+                lsp::Position { line: entry.line, character: entry.character },
+            )
+            .min(text.len());
+            Some(DocumentSymbol {
+                name: entry.name.clone(),
+                kind: lsp_symbol_kind(entry.kind),
+                line,
+                col: entry.character as usize,
+                byte,
+            })
+        })
+        .collect()
+}
+
+fn convert_lsp_workspace_symbols(
+    root: &Path,
+    open: &HashMap<String, String>,
+    entries: &[lsp::WorkspaceSymbolEntry],
+) -> Vec<WorkspaceSymbolHit> {
+    let mut texts: HashMap<String, Option<String>> = HashMap::new();
+    let mut out = Vec::new();
+    for entry in entries {
+        let text = texts
+            .entry(entry.rel.clone())
+            .or_insert_with(|| {
+                open.get(&entry.rel)
+                    .cloned()
+                    .or_else(|| std::fs::read_to_string(root.join(&entry.rel)).ok())
+            });
+        let Some(text) = text.as_deref() else { continue };
+        let mut byte = lsp::position_to_byte(
+            text,
+            lsp::Position { line: entry.line, character: entry.character },
+        )
+        .min(text.len());
+        let mut line = entry.line as usize;
+        let mut col = entry.character as usize;
+        if entry.line == 0 && entry.character == 0 {
+            if let Some(pos) = text.find(&entry.name) {
+                byte = pos;
+                line = text[..byte].bytes().filter(|b| *b == b'\n').count();
+                let line_start = text[..byte].rfind('\n').map(|i| i + 1).unwrap_or(0);
+                col = text[line_start..byte].chars().count();
+            }
+        }
+        out.push(WorkspaceSymbolHit {
+            rel: entry.rel.clone(),
+            symbol: DocumentSymbol {
+                name: entry.name.clone(),
+                kind: lsp_symbol_kind(entry.kind),
+                line,
+                col,
+                byte,
+            },
+        });
+    }
+    out
+}
+
 pub fn document_symbols(text: &str, rel: &str) -> Vec<DocumentSymbol> {
     let lang = language_for(rel).unwrap_or("");
     let is_markdown = lang == "markdown";
