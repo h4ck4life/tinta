@@ -6485,6 +6485,75 @@ impl App {
         self.lsp_rename_pending.is_some()
     }
 
+    /// Builds a hover card for any diagnostic under `anchor` in `rel` (works without a ready
+    /// language server because diagnostics are cached locally).
+    fn diagnostic_hover_at(
+        &self,
+        g: GroupId,
+        rel: &str,
+        anchor: usize,
+        sticky: bool,
+    ) -> Option<HoverState> {
+        let tab = self.active_tab_in(g)?;
+        if tab.rel != rel {
+            return None;
+        }
+        let diags = self.diagnostics.get(rel)?;
+        let text = &tab.edit.text;
+        let mut matching: Vec<&lsp::Diagnostic> = diags
+            .iter()
+            .filter(|d| {
+                let (a, b) = lsp::range_to_bytes(text, &d.range);
+                if a == b {
+                    anchor == a
+                } else {
+                    anchor >= a && anchor <= b
+                }
+            })
+            .collect();
+        if matching.is_empty() {
+            return None;
+        }
+        matching.sort_by_key(|d| d.severity.rank());
+        let mut markdown = String::new();
+        for (i, d) in matching.iter().take(4).enumerate() {
+            if i > 0 {
+                markdown.push_str("\n\n---\n\n");
+            }
+            let title = match d.severity {
+                lsp::Severity::Error => "Error",
+                lsp::Severity::Warning => "Warning",
+                lsp::Severity::Information => "Info",
+                lsp::Severity::Hint => "Hint",
+            };
+            markdown.push_str(&format!("**{title}**"));
+            let mut meta: Vec<String> = Vec::new();
+            if !d.source.is_empty() {
+                meta.push(d.source.clone());
+            }
+            if let Some(code) = &d.code {
+                if !code.is_empty() {
+                    meta.push(code.clone());
+                }
+            }
+            if !meta.is_empty() {
+                markdown.push_str(&format!(" · `{}`", meta.join(" ")));
+            }
+            markdown.push_str("
+
+");
+            markdown.push_str(&d.message);
+        }
+        Some(HoverState {
+            markdown,
+            range: Some(matching[0].range),
+            anchor_byte: anchor,
+            group: g,
+            rel: rel.to_string(),
+            sticky,
+        })
+    }
+
     /// Called by CodeEditor when the pointer enters, moves over, or leaves source text.
     pub fn hover_pointer_moved(&mut self, g: GroupId, off: Option<usize>, tx: &mut Tx) {
         if self.show_changes || self.show_history || self.prompt.is_some() || self.palette.is_some() {
@@ -6525,6 +6594,11 @@ impl App {
         }
         if self.hover.as_ref().is_some_and(|h| !h.sticky) {
             self.hover = None;
+        }
+        if let Some(hover) = self.diagnostic_hover_at(g, &rel, anchor, false) {
+            self.hover = Some(hover);
+            self.hover_due = None;
+            return;
         }
         if !ready || !self.lsp.is_enabled() {
             return;
@@ -6574,6 +6648,13 @@ impl App {
         let Some(tab) = self.active_tab_in(g) else { return false };
         let rel = tab.rel.clone();
         let focus = tab.edit.focus;
+        self.hover_pending = None;
+        self.hover_token = self.hover_token.wrapping_add(1);
+        self.hover_due = None;
+        if let Some(hover) = self.diagnostic_hover_at(g, &rel, focus, true) {
+            self.hover = Some(hover);
+            return true;
+        }
         let Some(lang) = lsp::LspManager::language_for_rel(&rel) else {
             self.set_status("No language server for this file");
             return false;
@@ -23532,6 +23613,44 @@ mod util {
         let esc = KeyEvent { key: Key::Escape, mods: Mods::default() };
         assert!(on_key(&mut app, &esc, &mut tx));
         assert!(app.completion.is_none(), "Escape dismisses local completion");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diagnostic_hover_shows_problem_message_without_language_server() {
+        let dir = temp_repo("diag-hover");
+        let src = "fn main() {\n    let unused = 1;\n}\n";
+        std::fs::write(dir.join("a.rs"), src).unwrap();
+        let mut app = App::load(dir.clone(), Some("a.rs".to_string()));
+        let byte = src.find("unused").unwrap() + 2;
+        app.diagnostics.insert(
+            "a.rs".to_string(),
+            vec![lsp::Diagnostic {
+                range: lsp::Range {
+                    start: lsp::Position { line: 1, character: 8 },
+                    end: lsp::Position { line: 1, character: 14 },
+                },
+                severity: lsp::Severity::Warning,
+                message: "`unused` is declared but its value is never read".into(),
+                source: "typescript".into(),
+                code: Some("6133".into()),
+            }],
+        );
+        let mut tx = Tx::default();
+        app.hover_pointer_moved(GroupId::Left, Some(byte), &mut tx);
+        let hover = app.hover.as_ref().expect("diagnostic hover shown");
+        assert!(hover.markdown.contains("Warning"), "severity label: {}", hover.markdown);
+        assert!(hover.markdown.contains("unused"), "problem message: {}", hover.markdown);
+        assert!(hover.markdown.contains("typescript 6133"), "source/code: {}", hover.markdown);
+        // Leaving the range clears the non-sticky hover card.
+        let far = src.find("fn main").unwrap();
+        app.hover_pointer_moved(GroupId::Left, Some(far), &mut tx);
+        assert!(app.hover.is_none());
+
+        // Cmd+I / caret hover also reports diagnostics even when no language server is running.
+        app.tabs[0].edit.set_caret(byte);
+        assert!(app.show_hover_at_caret(&mut tx));
+        assert!(app.hover.as_ref().is_some_and(|h| h.sticky && h.markdown.contains("never read")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
