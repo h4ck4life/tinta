@@ -40,6 +40,9 @@ pub struct Settings {
     pub indent_width: Option<u32>,
     /// Whether Tab inserts literal tabs instead of spaces; defaults to false.
     pub use_tabs: Option<bool>,
+    /// Workspace-search scan cap (files) and match cap (hits); defaults are 3000 / 200.
+    pub search_max_files: Option<usize>,
+    pub search_max_hits: Option<usize>,
     pub auto_save: Option<bool>,
     /// Git pull strategy: "ff-only", "merge" or "rebase".
     pub pull_mode: Option<String>,
@@ -79,6 +82,8 @@ impl Settings {
             minimap: self.minimap,
             indent_width: self.indent_width,
             use_tabs: self.use_tabs,
+            search_max_files: self.search_max_files,
+            search_max_hits: self.search_max_hits,
             auto_save: self.auto_save,
             pull_mode: self.pull_mode.clone(),
             ..Settings::default()
@@ -119,6 +124,12 @@ impl Settings {
         }
         if let Some(v) = from.use_tabs {
             self.use_tabs = Some(v);
+        }
+        if let Some(v) = from.search_max_files {
+            self.search_max_files = Some(v);
+        }
+        if let Some(v) = from.search_max_hits {
+            self.search_max_hits = Some(v);
         }
         if let Some(v) = from.auto_save {
             self.auto_save = Some(v);
@@ -166,6 +177,12 @@ impl Settings {
         if cur.use_tabs != base.use_tabs {
             out.use_tabs = cur.use_tabs;
         }
+        if cur.search_max_files != base.search_max_files {
+            out.search_max_files = cur.search_max_files;
+        }
+        if cur.search_max_hits != base.search_max_hits {
+            out.search_max_hits = cur.search_max_hits;
+        }
         if cur.auto_save != base.auto_save {
             out.auto_save = cur.auto_save;
         }
@@ -196,6 +213,12 @@ impl Settings {
                 "minimap" => s.minimap = parse_bool(&val),
                 "indent_width" => s.indent_width = val.parse::<u32>().ok().map(|v| v.clamp(1, 16)),
                 "use_tabs" => s.use_tabs = parse_bool(&val),
+                "search_max_files" => {
+                    s.search_max_files = val.parse::<usize>().ok().filter(|v| *v > 0)
+                }
+                "search_max_hits" => {
+                    s.search_max_hits = val.parse::<usize>().ok().filter(|v| *v > 0)
+                }
                 "auto_save" => s.auto_save = parse_bool(&val),
                 "pull_mode" => s.pull_mode = (!val.is_empty()).then_some(val),
                 "push_options" => s.push_options = (!val.is_empty()).then_some(val),
@@ -294,6 +317,12 @@ impl Settings {
         }
         if let Some(v) = self.use_tabs {
             out.push_str(&format!("use_tabs={v}\n"));
+        }
+        if let Some(v) = self.search_max_files {
+            out.push_str(&format!("search_max_files={v}\n"));
+        }
+        if let Some(v) = self.search_max_hits {
+            out.push_str(&format!("search_max_hits={v}\n"));
         }
         if let Some(v) = self.auto_save {
             out.push_str(&format!("auto_save={v}\n"));
@@ -675,6 +704,8 @@ mod tests {
             minimap: Some(false),
             indent_width: Some(2),
             use_tabs: Some(true),
+            search_max_files: Some(10000),
+            search_max_hits: Some(1000),
             auto_save: Some(true),
             pull_mode: Some("rebase".into()),
             push_options: Some("ci.skip merge_request.create".into()),

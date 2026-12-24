@@ -5397,6 +5397,16 @@ while True:
                       "selectionRange": {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 8}}}
                  ]}
             ]})
+    elif method == "textDocument/codeAction":
+        only = (params.get("context") or {}).get("only") or []
+        if "source.organizeImports" in only:
+            send({"jsonrpc": "2.0", "id": mid, "result": [
+                {"title": "Organize imports", "kind": "source.organizeImports", "edit": {"changes": {main_uri: [
+                    {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}, "newText": "// organized\n"}
+                ]}}}
+            ]})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "result": []})
     elif method == "workspace/symbol":
         base = main_uri.rsplit("/", 1)[0]
         send({"jsonrpc": "2.0", "id": mid, "result": [
@@ -5584,6 +5594,28 @@ while True:
             "server workspace symbols replace heuristic ones"
         );
         assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("workspace symbols from language server")));
+        app.close_palette(&mut tx);
+
+        // Server-backed organize-imports refactor action applies its workspace edit.
+        app.close_palette(&mut tx);
+        app.open_file("main.rs");
+        assert!(app::COMMANDS.iter().any(|c| c.id == "organize-imports"));
+        assert!(app.organize_imports(&mut tx), "organize imports request sent");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline
+            && !app.palette.as_ref().is_some_and(|p| p.kind == app::PaletteKind::QuickFixes)
+        {
+            app::poll(&mut app, 0.016, &mut tx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            app.palette.as_ref().is_some_and(|p| p.kind == app::PaletteKind::QuickFixes),
+            "organize imports opens the code action palette"
+        );
+        assert!(app.quick_fixes.iter().any(|a| a.title == "Organize imports"));
+        assert!(app.apply_quick_fix(0, &mut tx), "organize imports action applied");
+        assert!(app.tabs[app.active].edit.text.starts_with("// organized\n"));
+        app.tabs[app.active].edit.undo();
         app.close_palette(&mut tx);
 
         // Switching tabs while a request is in flight still accepts the response for its file.

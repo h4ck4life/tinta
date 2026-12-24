@@ -1063,9 +1063,9 @@ fn search_panel(s: &App, k: &Kit) -> El {
             s.search_files,
             if s.search_files == 1 { "" } else { "s" },
             if s.search_truncated {
-                format!(" (first {})", crate::app::SEARCH_MAX_HITS)
+                format!(" (first {})", s.search_max_hits)
             } else if s.search_files_truncated {
-                format!(" (first {} files)", crate::app::SEARCH_MAX_FILES)
+                format!(" (first {} files)", s.search_max_files)
             } else {
                 String::new()
             }
@@ -1080,7 +1080,7 @@ fn search_panel(s: &App, k: &Kit) -> El {
         if s.search_truncated {
             note.push_str(&format!(
                 "Showing the first {} matches.",
-                crate::app::SEARCH_MAX_HITS
+                s.search_max_hits
             ));
         }
         if s.search_files_truncated {
@@ -1089,7 +1089,7 @@ fn search_panel(s: &App, k: &Kit) -> El {
             }
             note.push_str(&format!(
                 "Only the first {} matching files were scanned.",
-                crate::app::SEARCH_MAX_FILES
+                s.search_max_files
             ));
         }
         note.push_str(" Narrow include/exclude filters to see more.");
@@ -4213,7 +4213,13 @@ fn palette_overlay(s: &App, k: &Kit) -> El {
         PaletteKind::WorkspaceSymbols => "Go to symbol in workspace…",
         PaletteKind::Locations => "Go to location…",
         PaletteKind::OpenTabs => "Switch to open tab…",
-        PaletteKind::QuickFixes => "Select a quick fix…",
+        PaletteKind::QuickFixes => {
+            if s.organize_imports_active() {
+                "Select organize imports action…"
+            } else {
+                "Select a quick fix…"
+            }
+        }
     };
     let input = TextInput::new(&p.query)
         .placeholder(placeholder)
@@ -4258,7 +4264,11 @@ fn palette_overlay(s: &App, k: &Kit) -> El {
         } else if p.kind == PaletteKind::OpenTabs {
             "No open tabs".to_string()
         } else if p.kind == PaletteKind::QuickFixes {
-            "No quick fixes".to_string()
+            if s.organize_imports_active() {
+                "No organize imports actions".to_string()
+            } else {
+                "No quick fixes".to_string()
+            }
         } else {
             "No matches".to_string()
         };
@@ -4333,7 +4343,13 @@ fn palette_overlay(s: &App, k: &Kit) -> El {
             ),
             PaletteRow::QuickFix { title, preferred, .. } => (
                 if *preferred { format!("★ {title}") } else { title.clone() },
-                if *preferred { "preferred".to_string() } else { "quick fix".to_string() },
+                if s.organize_imports_active() {
+                    "source action".to_string()
+                } else if *preferred {
+                    "preferred".to_string()
+                } else {
+                    "quick fix".to_string()
+                },
             ),
         };
         let click_item = item.clone();

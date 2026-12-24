@@ -2399,6 +2399,56 @@ impl LspManager {
         true
     }
 
+    /// Requests source-organize-imports code actions for the whole document.
+    pub fn request_organize_imports(&mut self, rel: &str, text: &str, token: u64) -> bool {
+        let language = match self.documents.get(rel) {
+            Some(doc) => doc.language.clone(),
+            None => match Self::language_for_rel(rel) {
+                Some(language) => language.to_string(),
+                None => return false,
+            },
+        };
+        if !self.is_ready(&language) {
+            return false;
+        }
+        let uri = rel_to_uri(&self.root, rel);
+        let range = Range {
+            start: Position { line: 0, character: 0 },
+            end: byte_to_position(text, text.len()),
+        };
+        let params = jobj(vec![
+            ("textDocument", jobj(vec![("uri", jstr(uri))])),
+            ("range", range_json(&range)),
+            (
+                "context",
+                jobj(vec![
+                    ("diagnostics", Json::Array(Vec::new())),
+                    (
+                        "only",
+                        Json::Array(vec![jstr("source.organizeImports")]),
+                    ),
+                ]),
+            ),
+        ]);
+        let Some(server) = self.servers.get_mut(&language) else {
+            return false;
+        };
+        let id = server.alloc_id();
+        let request = make_request(id, "textDocument/codeAction", params);
+        if !send_json(&server.stdin, &request) {
+            return false;
+        }
+        server.pending.insert(
+            id,
+            Pending::CodeActions {
+                token,
+                language,
+                rel: rel.to_string(),
+            },
+        );
+        true
+    }
+
     pub fn request_hover(
         &mut self,
         rel: &str,

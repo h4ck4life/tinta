@@ -32,6 +32,8 @@ const SEARCH_DEBOUNCE: f64 = 0.09;
 const SEARCH_PROGRESS_EVERY: usize = 8;
 pub const SEARCH_MAX_FILES: usize = 3000;
 pub const SEARCH_MAX_HITS: usize = 200;
+pub const SEARCH_MAX_FILES_LIMIT: usize = 50_000;
+pub const SEARCH_MAX_HITS_LIMIT: usize = 5_000;
 const SEARCH_MAX_FILE_BYTES: u64 = 512 * 1024;
 const SEARCH_WAKE: WakeKey = WakeKey::new(1);
 const AUTO_SAVE_DELAY: f64 = 1.0;
@@ -1011,6 +1013,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "go-type-definition", label: "Go: Go to type definition", shortcut: "" },
     CommandSpec { id: "go-implementation", label: "Go: Go to implementation", shortcut: "" },
     CommandSpec { id: "go-declaration", label: "Go: Go to declaration", shortcut: "" },
+    CommandSpec { id: "organize-imports", label: "Editor: Organize imports", shortcut: "" },
     CommandSpec { id: "nav-back", label: "Go: Back", shortcut: if cfg!(target_os = "macos") { "⌃-" } else { "⌥←" } },
     CommandSpec { id: "nav-forward", label: "Go: Forward", shortcut: if cfg!(target_os = "macos") { "⌃⇧-" } else { "⌥→" } },
     CommandSpec { id: "find-references", label: "Go: Find all references", shortcut: "⇧F12" },
@@ -1032,6 +1035,9 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "undo-workspace-replace", label: "Search: Undo last workspace replace", shortcut: "" },
     CommandSpec { id: "redo-workspace-replace", label: "Search: Redo workspace replace", shortcut: "" },
     CommandSpec { id: "replace-search-hit", label: "Search: Replace selected match", shortcut: "" },
+    CommandSpec { id: "search-limits-default", label: "Search: Use default limits (3,000 files / 200 hits)", shortcut: "" },
+    CommandSpec { id: "search-limits-extended", label: "Search: Use extended limits (10,000 files / 1,000 hits)", shortcut: "" },
+    CommandSpec { id: "search-limits-max", label: "Search: Use maximum limits (50,000 files / 5,000 hits)", shortcut: "" },
     CommandSpec { id: "toggle-theme", label: "Toggle light / dark theme", shortcut: "" },
     CommandSpec { id: "git-checkout", label: "Git: Checkout branch…", shortcut: "" },
     CommandSpec { id: "git-rebase-interactive", label: "Git: Rebase (interactive)…", shortcut: "" },
@@ -1167,6 +1173,7 @@ pub struct App {
     lsp_completion_pending: Option<(u64, GroupId)>,
     /// Code actions returned for the current quick-fix request.
     pub quick_fixes: Vec<lsp::CodeAction>,
+    lsp_code_action_organize: bool,
     lsp_quickfix_token: u64,
     lsp_quickfix_pending: Option<(u64, GroupId, String)>,
     /// Floating hover card for the focused editor, if present.
@@ -1207,6 +1214,9 @@ pub struct App {
     pub search_whole_word: bool,
     pub search_regex: bool,
     pub search_error: Option<String>,
+    /// Configurable workspace-search caps (persisted global preferences).
+    pub search_max_files: usize,
+    pub search_max_hits: usize,
     /// True while a debounced or background search is pending.
     pub search_pending: bool,
     /// True after the user cancelled the current search; partial hits remain visible.
@@ -1410,6 +1420,7 @@ impl App {
             lsp_completion_token: 0,
             lsp_completion_pending: None,
             quick_fixes: Vec::new(),
+            lsp_code_action_organize: false,
             lsp_quickfix_token: 0,
             lsp_quickfix_pending: None,
             hover: None,
@@ -1445,6 +1456,8 @@ impl App {
             search_whole_word: false,
             search_regex: false,
             search_error: None,
+            search_max_files: SEARCH_MAX_FILES,
+            search_max_hits: SEARCH_MAX_HITS,
             search_pending: false,
             search_cancelled: false,
             search_scanned: 0,
@@ -1992,6 +2005,12 @@ impl App {
         if let Some(tabs) = saved.use_tabs {
             self.use_tabs = tabs;
         }
+        if let Some(files) = saved.search_max_files {
+            self.search_max_files = files.clamp(100, SEARCH_MAX_FILES_LIMIT);
+        }
+        if let Some(hits) = saved.search_max_hits {
+            self.search_max_hits = hits.clamp(20, SEARCH_MAX_HITS_LIMIT);
+        }
         if let Some(auto_save) = saved.auto_save {
             self.auto_save = auto_save;
         }
@@ -2202,6 +2221,8 @@ impl App {
             minimap: Some(self.minimap),
             indent_width: Some(self.indent_width),
             use_tabs: Some(self.use_tabs),
+            search_max_files: Some(self.search_max_files),
+            search_max_hits: Some(self.search_max_hits),
             auto_save: Some(self.auto_save),
             pull_mode: Some(self.pull_mode.key().to_string()),
             ..Settings::default()
@@ -2258,6 +2279,8 @@ impl App {
             minimap: Some(self.minimap),
             indent_width: Some(self.indent_width),
             use_tabs: Some(self.use_tabs),
+            search_max_files: Some(self.search_max_files),
+            search_max_hits: Some(self.search_max_hits),
             auto_save: Some(self.auto_save),
             pull_mode: Some(self.pull_mode.key().to_string()),
             push_options: Some(self.push_options.clone()),
@@ -4870,6 +4893,7 @@ impl App {
         if self.lsp_quickfix_pending.is_some() {
             self.lsp_quickfix_token = self.lsp_quickfix_token.wrapping_add(1);
             self.lsp_quickfix_pending = None;
+            self.lsp_code_action_organize = false;
         }
         if self.hover.is_some() || self.hover_pending.is_some() || self.hover_due.is_some() {
             self.cancel_hover();
@@ -5079,6 +5103,7 @@ impl App {
             .unwrap_or_default();
         self.lsp_quickfix_token = self.lsp_quickfix_token.wrapping_add(1);
         let token = self.lsp_quickfix_token;
+        self.lsp_code_action_organize = false;
         let g = self.active_group;
         if self.lsp.request_code_actions(&rel, &text, range, &diags, token) {
             self.lsp_quickfix_pending = Some((token, g, rel));
@@ -5087,6 +5112,44 @@ impl App {
             true
         } else {
             self.set_status("No quick fixes available");
+            false
+        }
+    }
+
+    /// Requests server-provided source-organizeImports refactor actions for the active file and
+    /// opens the code-action palette with any returned edits.
+    pub fn organize_imports(&mut self, tx: &mut Tx) -> bool {
+        if self.show_changes
+            || self.show_history
+            || self.prompt.is_some()
+            || self.palette.is_some()
+            || self.completion.is_some()
+        {
+            return false;
+        }
+        let Some(tab) = self.active_tab() else { return false };
+        let rel = tab.rel.clone();
+        let Some(lang) = lsp::LspManager::language_for_rel(&rel) else {
+            self.set_status("No language server for this file");
+            return false;
+        };
+        if !self.lsp.is_ready(lang) {
+            self.set_status(format!("Language server for {lang} is not ready"));
+            return false;
+        }
+        let text = tab.edit.text.clone();
+        self.lsp_quickfix_token = self.lsp_quickfix_token.wrapping_add(1);
+        let token = self.lsp_quickfix_token;
+        self.lsp_code_action_organize = true;
+        let g = self.active_group;
+        if self.lsp.request_organize_imports(&rel, &text, token) {
+            self.lsp_quickfix_pending = Some((token, g, rel));
+            self.set_status("Organizing imports…");
+            let _ = tx;
+            true
+        } else {
+            self.lsp_code_action_organize = false;
+            self.set_status("Organize imports request failed");
             false
         }
     }
@@ -5241,23 +5304,41 @@ impl App {
         Ok(changed_files)
     }
 
-    /// Applies a quick fix from the last code-action response to open buffers or workspace files.
+    pub fn organize_imports_active(&self) -> bool {
+        self.lsp_code_action_organize
+    }
+
+    /// Applies a code action from the last code-action response to open buffers or workspace files.
     pub fn apply_quick_fix(&mut self, index: usize, tx: &mut Tx) -> bool {
         let Some(action) = self.quick_fixes.get(index).cloned() else { return false };
+        let organize = self.lsp_code_action_organize;
+        self.lsp_code_action_organize = false;
         if action.edits.is_empty() {
-            self.set_status("Quick fix has no workspace edits");
+            self.set_status(if organize {
+                "Organize imports action has no workspace edits"
+            } else {
+                "Quick fix has no workspace edits"
+            });
             return false;
         }
         match self.apply_workspace_edits(&action.edits) {
             Ok(n) if n > 0 => {
-                self.set_status(format!("Applied quick fix: {}", action.title));
+                self.set_status(if organize {
+                    format!("Applied code action: {}", action.title)
+                } else {
+                    format!("Applied quick fix: {}", action.title)
+                });
                 if !self.show_changes && self.active_tab().is_some() {
                     self.focus_editor(tx);
                 }
                 true
             }
             Ok(_) => {
-                self.set_status("Quick fix made no changes");
+                self.set_status(if organize {
+                    "Organize imports made no changes"
+                } else {
+                    "Quick fix made no changes"
+                });
                 false
             }
             Err(e) => {
@@ -5361,7 +5442,11 @@ impl App {
                 let actions: Vec<lsp::CodeAction> =
                     actions.into_iter().filter(|a| !a.edits.is_empty()).collect();
                 if actions.is_empty() {
-                    self.set_status("No quick fixes available");
+                    self.set_status(if self.lsp_code_action_organize {
+                        "No organize imports action available"
+                    } else {
+                        "No quick fixes available"
+                    });
                 } else {
                     self.quick_fixes = actions;
                     self.open_palette(PaletteKind::QuickFixes, tx);
@@ -5373,7 +5458,11 @@ impl App {
                     return;
                 }
                 self.lsp_quickfix_pending = None;
-                self.set_status(format!("Quick fixes failed for {rel}: {message}"));
+                self.set_status(if self.lsp_code_action_organize {
+                    format!("Organize imports failed for {rel}: {message}")
+                } else {
+                    format!("Quick fixes failed for {rel}: {message}")
+                });
             }
             lsp::Event::Hover { token, rel, result, .. } => {
                 let Some((_, g, pending_rel, anchor, sticky)) = self.hover_pending.clone() else {
@@ -6706,8 +6795,21 @@ impl App {
     fn filtered_search_files_capped(&self) -> (Vec<String>, bool) {
         let filtered =
             search_filter_files(self.files.iter().cloned(), &self.search_include.text, &self.search_exclude.text);
-        let truncated = filtered.len() > SEARCH_MAX_FILES;
-        (filtered.into_iter().take(SEARCH_MAX_FILES).collect(), truncated)
+        let truncated = filtered.len() > self.search_max_files;
+        (filtered.into_iter().take(self.search_max_files).collect(), truncated)
+    }
+
+    pub fn set_search_limits(&mut self, files: usize, hits: usize, tx: &mut Tx) {
+        self.search_max_files = files.clamp(100, SEARCH_MAX_FILES_LIMIT);
+        self.search_max_hits = hits.clamp(20, SEARCH_MAX_HITS_LIMIT);
+        self.mark_settings_dirty();
+        self.set_status(format!(
+            "Search limits: {} files / {} hits",
+            self.search_max_files, self.search_max_hits
+        ));
+        if self.search_ran && !self.search_query.text.trim().is_empty() {
+            self.search_query_changed(tx);
+        }
     }
 
     /// Moves the selected workspace-search result with wrap-around and reveals it.
@@ -6874,6 +6976,8 @@ impl App {
             .collect();
         let query = self.search_query.text.clone();
         let opts = self.search_opts();
+        let max_files = self.search_max_files;
+        let max_hits = self.search_max_hits;
         let sender = self.search_tx.clone();
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.search_cancel = Some(cancel.clone());
@@ -6889,6 +6993,8 @@ impl App {
                     &open,
                     &query,
                     opts,
+                    max_files,
+                    max_hits,
                     Some(cancel.as_ref()),
                     |progress, hits| {
                         if hits.len() > last_hits {
@@ -6957,7 +7063,15 @@ impl App {
             .chain(self.right.iter().flat_map(|r| r.tabs.iter()))
             .map(|t| (t.rel.clone(), t.edit.text.clone()))
             .collect();
-        let out = search_workspace(&self.root, &files, &open, &query, opts);
+        let out = search_workspace(
+            &self.root,
+            &files,
+            &open,
+            &query,
+            opts,
+            self.search_max_files,
+            self.search_max_hits,
+        );
         self.apply_search_outcome(out);
     }
 
@@ -14519,11 +14633,69 @@ fn workspace_symbols_scan(
 }
 
 fn parse_search_patterns(text: &str) -> Vec<String> {
-    text.split(',')
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .map(str::to_lowercase)
-        .collect()
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0i32;
+    for ch in text.chars() {
+        match ch {
+            '{' => {
+                depth += 1;
+                current.push(ch);
+            }
+            '}' => {
+                depth = (depth - 1).max(0);
+                current.push(ch);
+            }
+            ',' if depth == 0 => {
+                let trimmed = current.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_lowercase());
+                }
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+    let trimmed = current.trim();
+    if !trimmed.is_empty() {
+        out.push(trimmed.to_lowercase());
+    }
+    out
+}
+
+fn glob_char_class_matches(class: &[char], ch: char, case_insensitive: bool) -> bool {
+    let (negated, chars) = match class.first() {
+        Some('!') | Some('^') => (true, &class[1..]),
+        _ => (false, class),
+    };
+    let eq = |a: char, b: char| {
+        a == b
+            || (case_insensitive
+                && a.to_ascii_lowercase() == b.to_ascii_lowercase())
+    };
+    let mut matched = false;
+    let mut i = 0;
+    while i < chars.len() {
+        if i + 2 < chars.len() && chars[i + 1] == '-' {
+            let lo = chars[i];
+            let hi = chars[i + 2];
+            let c = if case_insensitive { ch.to_ascii_lowercase() } else { ch };
+            let lo = if case_insensitive { lo.to_ascii_lowercase() } else { lo };
+            let hi = if case_insensitive { hi.to_ascii_lowercase() } else { hi };
+            if lo <= c && c <= hi {
+                matched = true;
+                break;
+            }
+            i += 3;
+        } else {
+            if eq(chars[i], ch) {
+                matched = true;
+                break;
+            }
+            i += 1;
+        }
+    }
+    if negated { !matched } else { matched }
 }
 
 fn glob_match(pattern: &str, text: &str) -> bool {
@@ -14553,6 +14725,17 @@ fn glob_match(pattern: &str, text: &str) -> bool {
                 go(p, t, pi + 1, ti, memo)
                     || (ti < t.len() && t[ti] != '/' && go(p, t, pi, ti + 1, memo))
             }
+        } else if p[pi] == '\\' && pi + 1 < p.len() {
+            ti < t.len() && p[pi + 1] == t[ti] && go(p, t, pi + 2, ti + 1, memo)
+        } else if p[pi] == '[' {
+            if let Some(close) = (pi + 1..p.len()).find(|&j| p[j] == ']') {
+                ti < t.len()
+                    && t[ti] != '/'
+                    && glob_char_class_matches(&p[pi + 1..close], t[ti], true)
+                    && go(p, t, close + 1, ti + 1, memo)
+            } else {
+                ti < t.len() && t[ti] == '[' && go(p, t, pi + 1, ti + 1, memo)
+            }
         } else {
             ti < t.len()
                 && (p[pi] == t[ti] || (p[pi] == '?' && t[ti] != '/'))
@@ -14567,21 +14750,55 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     go(&p, &t, 0, 0, &mut memo)
 }
 
-fn search_filter_matches(rel_lower: &str, raw: &str) -> bool {
-    let pat = raw.trim().trim_start_matches("./").trim_end_matches('/');
+fn expand_braces(pattern: &str) -> Vec<String> {
+    let Some(open) = pattern.find('{') else {
+        return vec![pattern.to_string()];
+    };
+    let Some(close_rel) = pattern[open..].find('}') else {
+        return vec![pattern.to_string()];
+    };
+    let close = open + close_rel;
+    let inner = &pattern[open + 1..close];
+    if !inner.contains(',') {
+        return vec![pattern.to_string()];
+    }
+    let mut out = Vec::new();
+    for alt in inner.split(',') {
+        let candidate = format!("{}{}{}", &pattern[..open], alt, &pattern[close + 1..]);
+        for expanded in expand_braces(&candidate) {
+            if !out.contains(&expanded) {
+                out.push(expanded);
+            }
+            if out.len() >= 64 {
+                return out;
+            }
+        }
+    }
+    out
+}
+
+fn search_filter_matches_single(rel_lower: &str, pat: &str, anchored: bool) -> bool {
     if pat.is_empty() {
         return false;
     }
-    if pat.contains('*') || pat.contains('?') {
+    let has_glob = pat.contains('*')
+        || pat.contains('?')
+        || pat.contains('[')
+        || pat.contains('\\');
+    if has_glob {
         let base = rel_lower.rsplit('/').next().unwrap_or(rel_lower);
         if pat.contains('/') {
             glob_match(pat, rel_lower)
                 || pat.strip_prefix("**/").is_some_and(|rest| glob_match(rest, rel_lower))
+        } else if anchored {
+            glob_match(pat, rel_lower)
         } else {
             glob_match(pat, base) || glob_match(pat, rel_lower)
         }
     } else if pat.contains('/') {
         glob_match(&format!("{pat}/**"), rel_lower) || glob_match(pat, rel_lower)
+    } else if anchored {
+        rel_lower == pat || rel_lower.starts_with(&format!("{pat}/"))
     } else {
         let base = rel_lower.rsplit('/').next().unwrap_or(rel_lower);
         rel_lower == pat
@@ -14590,6 +14807,22 @@ fn search_filter_matches(rel_lower: &str, raw: &str) -> bool {
             || base == pat
             || glob_match(&format!("*.{pat}"), base)
     }
+}
+
+fn search_filter_matches(rel_lower: &str, raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let anchored = trimmed.starts_with('/') || trimmed.starts_with("./") || trimmed.ends_with('/');
+    let pat = trimmed
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .trim_end_matches('/')
+        .to_lowercase();
+    if pat.is_empty() {
+        return false;
+    }
+    expand_braces(&pat)
+        .iter()
+        .any(|expanded| search_filter_matches_single(rel_lower, expanded, anchored))
 }
 
 fn search_filter_files(
@@ -14616,8 +14849,20 @@ fn search_workspace(
     open: &std::collections::BTreeMap<String, String>,
     query: &str,
     opts: MatchOpts,
+    max_files: usize,
+    max_hits: usize,
 ) -> SearchOutcome {
-    search_workspace_inner(root, files, open, query, opts, None, |_, _| {})
+    search_workspace_inner(
+        root,
+        files,
+        open,
+        query,
+        opts,
+        max_files,
+        max_hits,
+        None,
+        |_, _| {},
+    )
 }
 
 fn search_workspace_inner(
@@ -14626,10 +14871,12 @@ fn search_workspace_inner(
     open: &std::collections::BTreeMap<String, String>,
     query: &str,
     opts: MatchOpts,
+    max_files: usize,
+    max_hits: usize,
     cancel: Option<&std::sync::atomic::AtomicBool>,
     mut on_progress: impl FnMut(SearchProgress, &[SearchHit]),
 ) -> SearchOutcome {
-    let total = files.iter().take(SEARCH_MAX_FILES).count();
+    let total = files.iter().take(max_files).count();
     let mut scanned = 0usize;
     let mut hits: Vec<SearchHit> = Vec::new();
     let mut file_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
@@ -14637,7 +14884,7 @@ fn search_workspace_inner(
     let cancelled = || {
         cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
     };
-    'files: for rel in files.iter().take(SEARCH_MAX_FILES) {
+    'files: for rel in files.iter().take(max_files) {
         if cancelled() {
             break;
         }
@@ -14676,7 +14923,7 @@ fn search_workspace_inner(
             if cancelled() {
                 break 'files;
             }
-            if hits.len() >= SEARCH_MAX_HITS {
+            if hits.len() >= max_hits {
                 truncated = true;
                 break 'files;
             }
@@ -14752,7 +14999,7 @@ fn replace_all_matches(
 }
 
 const REPLACE_JOURNAL_MAGIC: &[u8] = b"TINTA-WREPLACE-1\n";
-const REPLACE_JOURNAL_MAX_BYTES: usize = 16 * 1024 * 1024;
+const REPLACE_JOURNAL_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 fn push_u32(out: &mut Vec<u8>, v: u32) {
     out.extend_from_slice(&v.to_le_bytes());
@@ -15586,6 +15833,12 @@ pub fn run_palette_row(s: &mut App, row: PaletteRow, tx: &mut Tx) {
             "replace-search-hit" => {
                 s.replace_selected_search_hit(tx);
             }
+            "organize-imports" => {
+                s.organize_imports(tx);
+            }
+            "search-limits-default" => s.set_search_limits(SEARCH_MAX_FILES, SEARCH_MAX_HITS, tx),
+            "search-limits-extended" => s.set_search_limits(10_000, 1_000, tx),
+            "search-limits-max" => s.set_search_limits(50_000, 5_000, tx),
             "toggle-theme" => {
                 let dark_now = s.dark_override.unwrap_or_else(|| s.system_dark.get());
                 s.toggle_theme(dark_now);
@@ -17378,6 +17631,8 @@ mod tests {
             &std::collections::BTreeMap::new(),
             "needle",
             MatchOpts { match_case: false, whole_word: false, regex: false },
+            SEARCH_MAX_FILES,
+            SEARCH_MAX_HITS,
             Some(&cancel),
             |progress, hits| {
                 updates.push((progress.scanned, progress.total, hits.len()));
@@ -21326,6 +21581,85 @@ mod util {
         let (capped, truncated) = app.filtered_search_files_capped();
         assert!(capped.len() < SEARCH_MAX_FILES);
         assert!(!truncated, "narrow include filter clears truncation");
+    }
+
+
+    #[test]
+    fn workspace_search_filters_support_braces_classes_and_anchoring() {
+        let files = vec![
+            "src/main.rs".to_string(),
+            "src/lib.rs".to_string(),
+            "src/util.rs".to_string(),
+            "docs/src/notes.md".to_string(),
+            "tests/test_a.js".to_string(),
+            "tests/test_b.ts".to_string(),
+            "notes.txt".to_string(),
+        ];
+        let names = |include: &str, exclude: &str| -> Vec<String> {
+            search_filter_files(files.clone().into_iter(), include, exclude)
+        };
+        assert_eq!(
+            names("src/{main,lib}.rs", ""),
+            vec!["src/main.rs".to_string(), "src/lib.rs".to_string()]
+        );
+        assert_eq!(
+            names("src/[ml]*.rs", ""),
+            vec!["src/main.rs".to_string(), "src/lib.rs".to_string()]
+        );
+        assert_eq!(
+            names("src/[!m]*.rs", ""),
+            vec!["src/lib.rs".to_string(), "src/util.rs".to_string()]
+        );
+        // Anchored leading slash matches only from the workspace root.
+        assert_eq!(
+            names("/src/*.rs", ""),
+            vec![
+                "src/main.rs".to_string(),
+                "src/lib.rs".to_string(),
+                "src/util.rs".to_string()
+            ]
+        );
+        assert_eq!(
+            names("**/test_*.{js,ts}", ""),
+            vec!["tests/test_a.js".to_string(), "tests/test_b.ts".to_string()]
+        );
+        assert_eq!(names("*.{rs,md}", "").len(), 4);
+        assert_eq!(
+            names("src/", "src/{lib,util}.rs"),
+            vec!["src/main.rs".to_string()]
+        );
+        // Escaped wildcard matches a literal asterisk filename.
+        assert!(search_filter_matches_single("weird*name.txt", "weird\\*name.txt", false));
+        assert!(!search_filter_matches_single("weirdXname.txt", "weird\\*name.txt", false));
+    }
+
+    #[test]
+    fn configurable_search_limits_persist_and_drive_file_cap() {
+        let files: Vec<String> = (0..600).map(|i| format!("f{i:03}.txt")).collect();
+        let mut app = App::skeleton(PathBuf::from("/tmp"), files.clone(), build_tree(&files));
+        let mut tx = Tx::default();
+        app.set_search_limits(200, 50, &mut tx);
+        assert_eq!(app.search_max_files, 200);
+        assert_eq!(app.search_max_hits, 50);
+        let (capped, truncated) = app.filtered_search_files_capped();
+        assert_eq!(capped.len(), 200);
+        assert!(truncated);
+        let saved = app.snapshot_prefs();
+        assert_eq!(saved.search_max_files, Some(200));
+        assert_eq!(saved.search_max_hits, Some(50));
+        let round = Settings::parse(&saved.render());
+        let mut restored = App::skeleton(PathBuf::from("/tmp"), files, build_tree(&[]));
+        restored.apply_settings(&round, false);
+        assert_eq!(restored.search_max_files, 200);
+        assert_eq!(restored.search_max_hits, 50);
+        assert_eq!(restored.snapshot_prefs().search_max_files, Some(200));
+        // Lower bounds clamp to safe minimums; presets exist in the command palette.
+        app.set_search_limits(1, 1, &mut tx);
+        assert_eq!(app.search_max_files, 100);
+        assert_eq!(app.search_max_hits, 20);
+        assert!(COMMANDS.iter().any(|c| c.id == "search-limits-extended"));
+        assert!(COMMANDS.iter().any(|c| c.id == "search-limits-max"));
+        assert!(COMMANDS.iter().any(|c| c.id == "search-limits-default"));
     }
 
 }
