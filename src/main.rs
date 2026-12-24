@@ -1241,9 +1241,13 @@ fn poll(s: &mut App, dt: f64, tx: &mut Tx) -> bool {
 }
 
 fn main() {
-    // Dock / taskbar / window icon: on macOS Rune applies this to NSApplication once the app
-    // launches; on Windows and Linux it applies to windows opened after this call.
-    let _ = rune::set_app_icon(include_bytes!("../assets/icon.png").to_vec());
+    // Dock / taskbar / window icon: on macOS the .icns matches the app bundle (Retina sizes);
+    // Windows and Linux windows take the PNG. Rune applies this before the first window shows.
+    #[cfg(target_os = "macos")]
+    let icon: &[u8] = include_bytes!("../assets/icon.icns");
+    #[cfg(not(target_os = "macos"))]
+    let icon: &[u8] = include_bytes!("../assets/icon.png");
+    let _ = rune::set_app_icon(icon.to_vec());
     build_app(false).run();
 }
 

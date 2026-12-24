@@ -398,10 +398,10 @@ fn sidebar(s: &App, k: &Kit, width: f32) -> El {
         .w(width)
         .h_full()
         .min_h(0.0)
-        .px(10.0)
-        .pt(10.0)
-        .pb(8.0)
-        .gap(8.0)
+        .px(12.0)
+        .pt(12.0)
+        .pb(10.0)
+        .gap(10.0)
         .fill(k.c.layer_01)
         .child(sidebar_switcher(s, k))
         .child(match s.sidebar_tab {
@@ -423,29 +423,36 @@ fn side_tab(
     let mut r = row()
         .key(key)
         .a11y_selected(active)
-        .h(28.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .h(30.0)
         .px(4.0)
-        .gap(3.0)
+        .gap(4.0)
         .items_center()
-        .radius(6.0)
+        .justify_center()
+        .radius(7.0)
         .fill(if active { k.c.layer_03 } else { Color::TRANSPARENT })
         .hover_fill(k.c.hover)
         .on_press(on_press)
         .child(
             text(label)
-                .font(if active { k.ty.ui_medium } else { k.ty.ui })
-                .color(if active { k.c.text_base } else { k.c.text_muted }),
+                .font(TextStyle {
+                    weight: if active { 600.0 } else { 500.0 },
+                    ..k.ty.small
+                })
+                .color(if active { k.c.text_base } else { k.c.text_muted })
+                .max_lines(1),
         );
     if let Some(n) = badge {
         if n > 0 {
             r = r.child(
                 row()
-                    .h(16.0)
+                    .h(15.0)
                     .px(4.0)
-                    .radius(8.0)
+                    .radius(7.5)
                     .center()
                     .fill(k.c.warning.bg)
-                    .child(text(n.to_string()).font(TextStyle::new(10.0, 600.0)).color(k.c.warning.fg)),
+                    .child(text(n.to_string()).font(TextStyle::new(9.5, 600.0)).color(k.c.warning.fg)),
             );
         }
     }
@@ -458,8 +465,9 @@ fn sidebar_switcher(s: &App, k: &Kit) -> El {
     row()
         .key("sidebar-switcher")
         .w_full()
-        .gap(1.0)
+        .gap(4.0)
         .items_center()
+        .pb(2.0)
         .child(side_tab(
             "Files",
             "side-tab-files",
@@ -495,7 +503,6 @@ fn sidebar_switcher(s: &App, k: &Kit) -> El {
             k,
             |s: &mut App, _tx: &mut Tx| s.set_sidebar_tab(SidebarTab::Problems),
         ))
-        .child(row().grow(1.0))
 }
 
 fn files_panel(s: &App, k: &Kit) -> El {
@@ -672,7 +679,7 @@ fn files_panel(s: &App, k: &Kit) -> El {
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .gap(8.0)
+        .gap(10.0)
         .child(el().key("files-filter").w_full().child(filter))
         .child(tree);
     let dir_hint = s
@@ -700,44 +707,52 @@ fn files_panel(s: &App, k: &Kit) -> El {
         (format!("{} files", s.files.len()), k.c.text_faint)
     };
     panel = panel.child(
-        row()
+        col()
+            .key("files-footer")
             .w_full()
-            .gap(4.0)
-            .items_center()
-            .child(
-                Button::new("New file")
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
-                    .help("New file (⌘N)")
-                    .on_press(move |s: &mut App, tx: &mut Tx| {
-                        let hint = (!new_file_dir.is_empty()).then_some(new_file_dir.as_str());
-                        s.open_new_file_prompt(hint, tx);
-                    })
-                    .build(k),
-            )
-            .child(
-                Button::new("New folder")
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
-                    .help("New folder (⌘⇧N)")
-                    .on_press(move |s: &mut App, tx: &mut Tx| {
-                        let hint = (!new_folder_dir.is_empty()).then_some(new_folder_dir.as_str());
-                        s.open_new_folder_prompt(hint, tx);
-                    })
-                    .build(k),
-            )
-            .child(row().grow(1.0))
-            .child(text(footer_text).font(k.ty.small).color(footer_color))
+            .gap(8.0)
+            .child(el().w_full().h(1.0).fill(k.c.border_weak))
             .child(
                 row()
-                    .key("refresh-all")
-                    .label("Refresh workspace")
-                    .size(22.0, 22.0)
-                    .radius(5.0)
-                    .center()
-                    .hover_fill(k.c.layer_03)
-                    .on_press(|s: &mut App| s.refresh_all())
-                    .child(text("↻").font(TextStyle::new(12.0, 500.0)).color(k.c.text_muted)),
+                    .w_full()
+                    .h(28.0)
+                    .gap(8.0)
+                    .items_center()
+                    .child(
+                        Button::new("New file")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .help("New file (⌘N)")
+                            .on_press(move |s: &mut App, tx: &mut Tx| {
+                                let hint = (!new_file_dir.is_empty()).then_some(new_file_dir.as_str());
+                                s.open_new_file_prompt(hint, tx);
+                            })
+                            .build(k),
+                    )
+                    .child(
+                        Button::new("New folder")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .help("New folder (⌘⇧N)")
+                            .on_press(move |s: &mut App, tx: &mut Tx| {
+                                let hint = (!new_folder_dir.is_empty()).then_some(new_folder_dir.as_str());
+                                s.open_new_folder_prompt(hint, tx);
+                            })
+                            .build(k),
+                    )
+                    .child(row().grow(1.0))
+                    .child(text(footer_text).font(k.ty.small).color(footer_color))
+                    .child(
+                        row()
+                            .key("refresh-all")
+                            .label("Refresh workspace")
+                            .size(24.0, 24.0)
+                            .radius(6.0)
+                            .center()
+                            .hover_fill(k.c.layer_03)
+                            .on_press(|s: &mut App| s.refresh_all())
+                            .child(text("↻").font(TextStyle::new(12.0, 500.0)).color(k.c.text_muted)),
+                    ),
             ),
     );
     panel
@@ -2466,6 +2481,7 @@ fn editor_pane(
         .layout_handle(&tab.layout)
         .wrap(wrap)
         .wrap_anywhere(wrap)
+        .plain()
         .tab_width(indent_width.max(1) as usize)
         .use_tabs(use_tabs)
         .auto_indent(true)

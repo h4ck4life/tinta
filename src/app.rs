@@ -2847,7 +2847,21 @@ impl App {
             view: removed.view,
             diagram_style: removed.diagram_style,
         });
-        if self.closed_tabs.len() > 30 {
+        while self.closed_tabs.len() > 30 {
+            self.closed_tabs.remove(0);
+        }
+        // Keep the reopen stack bounded in memory as well as count: closed large files should
+        // not retain hundreds of MB across many tabs in an idle window.
+        const CLOSED_TAB_BYTES: usize = 8 * 1024 * 1024;
+        let mut total: usize = self
+            .closed_tabs
+            .iter()
+            .map(|t| t.text.len() + t.saved.len())
+            .sum();
+        while self.closed_tabs.len() > 1 && total > CLOSED_TAB_BYTES {
+            if let Some(old) = self.closed_tabs.first() {
+                total = total.saturating_sub(old.text.len() + old.saved.len());
+            }
             self.closed_tabs.remove(0);
         }
         let _ = (closing_active, only_tab);
