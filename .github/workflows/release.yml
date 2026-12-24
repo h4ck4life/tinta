@@ -122,3 +122,75 @@ jobs:
             - macOS builds are unsigned: right-click → Open, or `xattr -dr com.apple.quarantine Tinta.app` if Gatekeeper blocks it.
             - Windows builds are unsigned; if SmartScreen warns, choose "More info" → "Run anyway".
             - Run with a folder or file: `tinta .` / `tinta path/to/dir`.
+
+  update-packages:
+    name: Update Homebrew & Scoop
+    needs: [release]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve release asset digests
+        id: hashes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh api "repos/${{ github.repository }}/releases/tags/${GITHUB_REF_NAME}" \
+            --jq '.assets[] | [.name, (.digest // "")] | @tsv' > assets.tsv
+          cat assets.tsv
+          mac=$(awk -F '\t' '$1 == "tinta-macos-universal.zip" { print $2 }' assets.tsv | sed 's/^sha256://')
+          win64=$(awk -F '\t' '$1 == "tinta-windows-x64.zip" { print $2 }' assets.tsv | sed 's/^sha256://')
+          winarm=$(awk -F '\t' '$1 == "tinta-windows-arm64.zip" { print $2 }' assets.tsv | sed 's/^sha256://')
+          for hash in "$mac" "$win64" "$winarm"; do
+            printf '%s' "$hash" | grep -Eq '^[0-9a-f]{64}$' || {
+              echo "Missing sha256 digest in release assets" >&2
+              exit 1
+            }
+          done
+          {
+            echo "mac=$mac"
+            echo "win64=$win64"
+            echo "winarm=$winarm"
+          } >> "$GITHUB_OUTPUT"
+      - name: Check out packaging repos
+        env:
+          DEPLOY_KEY: ${{ secrets.PACKAGING_DEPLOY_KEY }}
+        run: |
+          set -eu
+          if [ -z "$DEPLOY_KEY" ]; then
+            echo "PACKAGING_DEPLOY_KEY secret is not configured" >&2
+            exit 1
+          fi
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/tinta_packaging
+          chmod 600 ~/.ssh/tinta_packaging
+          ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/tinta_packaging -o IdentitiesOnly=yes"
+          git clone git@github.com:h4ck4life/homebrew-tinta.git /tmp/homebrew-tinta
+          git clone git@github.com:h4ck4life/scoop-tinta.git /tmp/scoop-tinta
+          for repo in /tmp/homebrew-tinta /tmp/scoop-tinta; do
+            git -C "$repo" config user.name "github-actions[bot]"
+            git -C "$repo" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          done
+      - name: Update manifests
+        run: |
+          set -eu
+          scripts/update-packages.sh \
+            "$GITHUB_REF_NAME" \
+            "${{ steps.hashes.outputs.mac }}" \
+            "${{ steps.hashes.outputs.win64 }}" \
+            "${{ steps.hashes.outputs.winarm }}" \
+            /tmp/homebrew-tinta /tmp/scoop-tinta
+      - name: Push manifest updates
+        run: |
+          set -eu
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/tinta_packaging -o IdentitiesOnly=yes"
+          for repo in /tmp/homebrew-tinta /tmp/scoop-tinta; do
+            git -C "$repo" add -A
+            if git -C "$repo" diff --cached --quiet; then
+              continue
+            fi
+            git -C "$repo" commit -m "Update Tinta to ${GITHUB_REF_NAME}"
+            git -C "$repo" push
+          done

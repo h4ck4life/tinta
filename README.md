@@ -21,6 +21,21 @@ A lean, keyboard-first text editor built in Rust on [Rune](https://github.com/an
 | **Merge conflicts** | **Branches & remotes** |
 | ![Merge conflict](assets/screenshots/conflict.png) | ![Branch picker](assets/screenshots/branches.png) |
 
+## Install
+
+macOS (Homebrew):
+
+```sh
+brew install --cask h4ck4life/tinta/tinta
+```
+
+Windows (Scoop):
+
+```powershell
+scoop bucket add tinta https://github.com/h4ck4life/scoop-tinta
+scoop install tinta
+```
+
 ## Run
 
 ```sh
@@ -68,6 +83,14 @@ cargo test
 cargo check --release
 TINTA_DEMO=1 cargo run -- --snap /tmp/tinta.png --scene markdown-split --size 1180x760
 ```
+
+## Release
+
+```sh
+scripts/release.sh 0.1.4
+```
+
+Pushing the `vX.Y.Z` tag runs the Release workflow: it builds the universal macOS app bundle and Windows x64/ARM64 zips, publishes the GitHub release, and updates the `homebrew-tinta` cask and `scoop-tinta` manifest through the `PACKAGING_DEPLOY_KEY` deploy key. `SKIP_CHECKS=1 scripts/release.sh 0.1.4` skips the local test/build preflight.
 
 Scenes: `source`, `minimap`, `preview`, `guide`, `markdown-split`, `split`, `split-ratio`, `completion`, `symbols`, `workspace-symbols`, `snippets`, `signature`, `diagram`, `diagram-paper`, `diff`, `diff-split`, `diff-one`, `find`, `replace`, `goto`, `shortcuts`, `history`, `git-graph`, `blame`, `search`, `search-progress`, `newfile`, `delete`, `palette`, `commands`, `branches`, `pull-mode`, `push-options`, `scm`, `conflict`, `rebase-conflict`, `rebase-todo`, `problems`, `quick-fix`, `formatting`, `hover`, `rename`, `tree-rename`, `tree-drag`, `tree-copy`, `python`, `typescript`, `bigfont`, `bigpreview`, `light`, `light-diff`, `light-source`, `folded`, `wrap`, `multicursor`, `save-guard`.
 
