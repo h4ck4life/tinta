@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use rune::TextEdit;
 use rune_kit::diff::{DiffState, FileDiff};
 
-use crate::app::{build_tree, App, ChangedEntry, DocKind, Tab, ViewMode};
+use crate::app::{build_tree_with_dirs, App, ChangedEntry, DocKind, Tab, ViewMode};
 
 const README: &str = r#"# Tinta
 
@@ -196,8 +196,10 @@ pub fn demo_app() -> App {
     .iter()
     .map(|s| s.to_string())
     .collect();
-    let tree = build_tree(&files);
+    let folders: Vec<String> = ["docs/notes", "drafts"].iter().map(|s| s.to_string()).collect();
+    let tree = build_tree_with_dirs(&files, &folders);
     let mut app = App::skeleton(root, files, tree);
+    app.folders = folders;
     app.project_name = "workspace".to_string();
     app.branch = "main".to_string();
     app.demo = true;

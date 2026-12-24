@@ -6,12 +6,12 @@ A lean, keyboard-first text editor built in Rust on [Rune](https://github.com/an
 
 ## Features
 
-- **Editor** — tabs, split groups, multi-window, multi-cursor, syntax highlighting, folding, word wrap, auto-save, undo/redo, save/save-all, dirty-tab guards.
+- **Editor** — tabs, resizable split groups, per-tab source/split/preview modes and diagram presets, multi-window, multi-cursor, syntax highlighting, folding, word wrap, auto-save, undo/redo, save/save-all, dirty-tab guards.
 - **Markdown** — GFM tables and task lists, Mermaid diagrams, local images, LaTeX math, and a split source/preview with two-way line-level scroll sync.
 - **Code intelligence** — external LSP diagnostics with wavy underlines and gutter markers, a Problems panel, type-aware completion, quick fixes, Markdown hover cards (mouse or `⌘I`), workspace-wide rename, signature help, and in-file/workspace symbols. Heuristic completion, snippets, symbols, and in-file rename work when no language server is installed.
 - **Search** — quick open (`⌘P`), command palette, in-file find/replace (regex, case, whole word), and background workspace search with live progress and cancel (`Esc` or Cancel).
 - **Git** — staged/unstaged lists, file/hunk/line staging, commit history with a graph rail and commit diffs, file blame, branch picker with remote-tracking branches, safe + force delete, merge/rebase/ff-only pull strategies, fetch/pull/push (with saved push options), conflict resolution, editable rebase todo, and Continue/Skip/Abort banners (with Skip confirmation) for merge, rebase, cherry-pick, and revert.
-- **Workspace** — gitignore-aware tree with inline rename and drag-to-move between folders, Trash-backed file/folder delete, resizable sidebar, light/dark themes, adjustable font size, and persisted settings.
+- **Workspace** — gitignore-aware tree with empty folders, inline rename, drag-to-move and Option/Alt-drag (Ctrl on Windows/Linux) copy/duplicate with collision-safe names, Trash-backed delete, resizable sidebar, light/dark themes, adjustable font size, and persisted layout/settings.
 
 ## Screenshots
 
@@ -65,14 +65,14 @@ cargo check --release
 TINTA_DEMO=1 cargo run -- --snap /tmp/tinta.png --scene markdown-split --size 1180x760
 ```
 
-Scenes: `source`, `preview`, `guide`, `markdown-split`, `split`, `completion`, `symbols`, `workspace-symbols`, `snippets`, `signature`, `diagram`, `diagram-paper`, `diff`, `diff-split`, `diff-one`, `find`, `replace`, `goto`, `shortcuts`, `history`, `git-graph`, `blame`, `search`, `search-progress`, `newfile`, `delete`, `palette`, `commands`, `branches`, `pull-mode`, `push-options`, `scm`, `conflict`, `rebase-conflict`, `rebase-todo`, `problems`, `quick-fix`, `hover`, `rename`, `tree-rename`, `tree-drag`, `python`, `typescript`, `bigfont`, `bigpreview`, `light`, `light-diff`.
+Scenes: `source`, `preview`, `guide`, `markdown-split`, `split`, `split-ratio`, `completion`, `symbols`, `workspace-symbols`, `snippets`, `signature`, `diagram`, `diagram-paper`, `diff`, `diff-split`, `diff-one`, `find`, `replace`, `goto`, `shortcuts`, `history`, `git-graph`, `blame`, `search`, `search-progress`, `newfile`, `delete`, `palette`, `commands`, `branches`, `pull-mode`, `push-options`, `scm`, `conflict`, `rebase-conflict`, `rebase-todo`, `problems`, `quick-fix`, `hover`, `rename`, `tree-rename`, `tree-drag`, `tree-copy`, `python`, `typescript`, `bigfont`, `bigpreview`, `light`, `light-diff`.
 
 ## Limits
 
 - Language servers are external: Tinta auto-starts `rust-analyzer`, `clangd`, `pyright-langserver`, `typescript-language-server`, or `gopls` when present on `PATH`; without one, completion/symbols/rename fall back to heuristics and hover is unavailable. No minimap, document formatting, or refactors beyond server quick fixes and rename. Snippets select the first placeholder; signatures are line-based.
 - Git push options are space-separated saved tokens applied to Push; servers that do not advertise push options reject the push. Rebase todo editing requires the merge backend (the legacy am backend has no todo), and there is no UI to start an interactive rebase. Line/hunk actions cover modified text files; blame reflects the saved file.
-- Workspace search scans up to 3,000 files and stops at 200 hits (cancellable while running); Explorer drag-and-drop moves into folders or the workspace root but has no copy/duplicate gesture; empty folders are not listed.
-- Window/layout persistence is partial; native secondary windows use Rune's `open_window` and request handling is tested headlessly.
+- Workspace search scans up to 3,000 files and stops at 200 hits (cancellable while running). Explorer drag-and-drop moves or copies (Option/Alt, or Ctrl on Windows/Linux) with ` copy` collision naming; folder copy includes hidden contents but skips symlinks and nested `.git` directories; empty ignored folders stay hidden.
+- Main-window layout persists per active workspace (tabs, split groups and ratio, per-tab view/diagram preset, sidebar, preferences, and explicitly empty sessions); switching workspaces replaces the saved tab slot. Secondary windows inherit preferences, open independently, and are verified headlessly through Rune's `open_window`, but their tabs and native window geometry are not restored across launches.
 - macOS arm64 is the primary interactive target; CI builds Windows and Intel macOS.
 
 ## License

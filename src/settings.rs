@@ -5,12 +5,23 @@
 
 use std::path::{Path, PathBuf};
 
+/// Persisted per-tab display state (view mode and diagram preset) keyed by relative path.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TabLayout {
+    pub rel: String,
+    /// "source", "split" or "preview"; validated by the app when restoring.
+    pub view: String,
+    pub diagram_style: usize,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Settings {
     pub font_size: Option<f32>,
     pub sidebar_w: Option<f32>,
     pub sidebar_open: Option<bool>,
     pub sidebar_tab: Option<String>,
+    /// Fraction of the editor area used by the left split group (0.2–0.8).
+    pub split_ratio: Option<f32>,
     pub dark_override: Option<bool>,
     pub scroll_sync: Option<bool>,
     pub word_wrap: Option<bool>,
@@ -30,6 +41,10 @@ pub struct Settings {
     pub active_group: Option<String>,
     /// Workspace this state belongs to (absolute path). Prevents restoring tabs into another repo.
     pub root: Option<String>,
+    /// True when tab lists were explicitly saved (including an intentionally empty session).
+    pub session_saved: Option<bool>,
+    /// Per-tab view mode and diagram preset. Unknown/missing entries use defaults.
+    pub tab_layouts: Vec<TabLayout>,
 }
 
 impl Settings {
@@ -47,6 +62,7 @@ impl Settings {
                 "sidebar_w" => s.sidebar_w = val.parse::<f32>().ok().filter(|v| v.is_finite()),
                 "sidebar_open" => s.sidebar_open = parse_bool(&val),
                 "sidebar_tab" => s.sidebar_tab = (!val.is_empty()).then_some(val),
+                "split_ratio" => s.split_ratio = val.parse::<f32>().ok().filter(|v| v.is_finite()),
                 "dark_override" => s.dark_override = parse_bool(&val),
                 "scroll_sync" => s.scroll_sync = parse_bool(&val),
                 "word_wrap" => s.word_wrap = parse_bool(&val),
@@ -57,6 +73,23 @@ impl Settings {
                 "active_file" => s.active_file = (!val.is_empty()).then_some(val),
                 "right_active_file" => s.right_active_file = (!val.is_empty()).then_some(val),
                 "active_group" => s.active_group = (!val.is_empty()).then_some(val),
+                "session_saved" => s.session_saved = parse_bool(&val),
+                "tab_layout" => {
+                    let mut parts = raw.trim().splitn(3, '\t');
+                    if let (Some(rel), Some(view)) = (parts.next(), parts.next()) {
+                        let rel = unescape(rel);
+                        let view = unescape(view);
+                        if !rel.is_empty() && !view.is_empty() {
+                            let diagram_style = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                            if let Some(existing) = s.tab_layouts.iter_mut().find(|l| l.rel == rel) {
+                                existing.view = view;
+                                existing.diagram_style = diagram_style;
+                            } else {
+                                s.tab_layouts.push(TabLayout { rel, view, diagram_style });
+                            }
+                        }
+                    }
+                }
                 "open_file" => {
                     if !val.is_empty() {
                         s.open_files.push(val);
@@ -70,8 +103,8 @@ impl Settings {
                 _ => {}
             }
         }
-        s.open_files.dedup();
-        s.right_open_files.dedup();
+        dedup_in_place(&mut s.open_files);
+        dedup_in_place(&mut s.right_open_files);
         s
     }
 
@@ -88,6 +121,9 @@ impl Settings {
         }
         if let Some(v) = &self.sidebar_tab {
             out.push_str(&format!("sidebar_tab={}\n", escape(v)));
+        }
+        if let Some(v) = self.split_ratio {
+            out.push_str(&format!("split_ratio={v}\n"));
         }
         if let Some(v) = self.dark_override {
             out.push_str(&format!("dark_override={v}\n"));
@@ -109,6 +145,17 @@ impl Settings {
         }
         if let Some(v) = &self.root {
             out.push_str(&format!("root={}\n", escape(v)));
+        }
+        if let Some(v) = self.session_saved {
+            out.push_str(&format!("session_saved={v}\n"));
+        }
+        for layout in &self.tab_layouts {
+            out.push_str(&format!(
+                "tab_layout={}\t{}\t{}\n",
+                escape(&layout.rel),
+                escape(&layout.view),
+                layout.diagram_style
+            ));
         }
         if let Some(v) = &self.active_file {
             out.push_str(&format!("active_file={}\n", escape(v)));
@@ -143,6 +190,11 @@ impl Settings {
     }
 }
 
+fn dedup_in_place(v: &mut Vec<String>) {
+    let mut seen = std::collections::HashSet::new();
+    v.retain(|item| seen.insert(item.clone()));
+}
+
 fn parse_bool(s: &str) -> Option<bool> {
     match s {
         "true" | "1" | "yes" => Some(true),
@@ -158,6 +210,7 @@ fn escape(s: &str) -> String {
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
             _ => out.push(c),
         }
     }
@@ -175,6 +228,7 @@ fn unescape(s: &str) -> String {
         match chars.next() {
             Some('n') => out.push('\n'),
             Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
             Some('\\') => out.push('\\'),
             Some(other) => {
                 out.push('\\');
@@ -219,6 +273,7 @@ mod tests {
             sidebar_w: Some(320.0),
             sidebar_open: Some(false),
             sidebar_tab: Some("search".into()),
+            split_ratio: Some(0.37),
             dark_override: Some(true),
             scroll_sync: Some(false),
             word_wrap: Some(true),
@@ -231,6 +286,11 @@ mod tests {
             right_active_file: Some("web/app.ts".into()),
             active_group: Some("right".into()),
             root: Some("/tmp/ws".into()),
+            session_saved: Some(true),
+            tab_layouts: vec![
+                TabLayout { rel: "src/main.rs".into(), view: "split".into(), diagram_style: 2 },
+                TabLayout { rel: "docs/a\tb.md".into(), view: "preview".into(), diagram_style: 0 },
+            ],
         };
         let text = s.render();
         assert_eq!(Settings::parse(&text), s);
@@ -243,6 +303,22 @@ mod tests {
         assert_eq!(s.sidebar_w, None);
         assert_eq!(s.sidebar_open, Some(true));
         assert_eq!(s.open_files, vec!["a".to_string()]);
+    }
+
+    #[test]
+    fn legacy_files_default_new_layout_fields_and_deduplicate_globally() {
+        let s = Settings::parse("root=/tmp/ws\nopen_file=a\nopen_file=b\nopen_file=a\n");
+        assert_eq!(s.split_ratio, None);
+        assert_eq!(s.session_saved, None);
+        assert!(s.tab_layouts.is_empty());
+        assert_eq!(s.open_files, vec!["a".to_string(), "b".to_string()]);
+        let bad = Settings::parse(
+            "split_ratio=nan\nsplit_ratio=inf\ntab_layout=missing\ntab_layout=\tview\ntab_layout=a\tbogus\t7\n",
+        );
+        assert_eq!(bad.split_ratio, None);
+        assert_eq!(bad.tab_layouts.len(), 1);
+        assert_eq!(bad.tab_layouts[0].view, "bogus", "app validates view names");
+        assert_eq!(bad.tab_layouts[0].diagram_style, 7);
     }
 
     #[test]

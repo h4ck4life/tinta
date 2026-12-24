@@ -14,7 +14,8 @@ use rune_kit::{
 
 use crate::app::{
     App, ChangedEntry, ConflictChoice, DocKind, FindState, GitOperation, GitPaneTab, GroupId, PaletteKind,
-    PaletteRow, PromptKind, SidebarTab, Tab, TreeDrag, ViewMode, commit_graph_rows, file_name, kind_for,
+    PaletteRow, PromptKind, SidebarTab, Tab, TreeDrag, ViewMode, commit_graph_rows, drag_copy_modifier,
+    file_name, kind_for,
     language_for, palette_key, palette_rows, parse_conflict_blocks, view_from_index, view_index,
 };
 use crate::lsp::{self, Diagnostic, Severity};
@@ -31,9 +32,15 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let titlebar_inset = cx.titlebar_inset();
     let mut layers = Vec::new();
     let mut body_row = row().key("body").w_full().grow(1.0).min_h(0.0).min_w(0.0);
+    // Keep at least ~420 pt for the editor/search pane on narrow windows.
+    let side_w = if s.sidebar_open {
+        s.sidebar_w.min((win_w - 420.0).max(crate::app::SIDEBAR_MIN))
+    } else {
+        0.0
+    };
+    let main_w = (win_w - if s.sidebar_open { side_w + 6.0 } else { 0.0 }).max(1.0);
+    s.split_width.set(main_w);
     if s.sidebar_open {
-        // Keep at least ~420 pt for the editor/search pane on narrow windows.
-        let side_w = s.sidebar_w.min((win_w - 420.0).max(crate::app::SIDEBAR_MIN));
         let mut side = sidebar(s, k, side_w);
         if s.sidebar_tab == SidebarTab::Files {
             side = tree_context_menu(s, side, k, &mut layers);
@@ -81,11 +88,11 @@ fn sidebar_grip(k: &Kit) -> El {
         .cursor(Cursor::ResizeEw)
         .hover_fill(k.c.layer_03)
         .on_drag(|s: &mut App, d: &mut Drag, _tx: &mut Tx| match d.phase {
+            Phase::Down if d.clicks >= 2 => s.reset_sidebar_width(),
             Phase::Down => s.sidebar_drag_begin(),
             Phase::Move => s.sidebar_drag_to(d.dx),
             Phase::Up => {}
         })
-        .on_double_press(|s: &mut App| s.reset_sidebar_width())
         .child(el().w(1.0).h_full().fill(k.c.border_weak))
 }
 
@@ -98,6 +105,7 @@ fn tree_context_menu(s: &App, sidebar: El, k: &Kit, layers: &mut Vec<El>) -> El 
     let new_file_dir = Some(dir_hint.clone());
     let new_folder_dir = Some(dir_hint);
     let rename_target = target.clone();
+    let duplicate_target = target.clone();
     let delete_target = target.clone();
     let window_target = target.clone();
     context_menu("tree-menu", sidebar, s.tree_menu.as_ref().map(|(_, p)| *p))
@@ -129,6 +137,15 @@ fn tree_context_menu(s: &App, sidebar: El, k: &Kit, layers: &mut Vec<El>) -> El 
                 .on_select_tx(move |s: &mut App, _tx: &mut Tx| {
                     s.tree_menu = None;
                     s.begin_tree_rename(&rename_target);
+                }),
+        )
+        .item(
+            MenuItem::new("Duplicate")
+                .on_select_tx(move |s: &mut App, tx: &mut Tx| {
+                    s.tree_menu = None;
+                    if !duplicate_target.is_empty() {
+                        s.duplicate_tree_entry(&duplicate_target, tx);
+                    }
                 }),
         )
         .item(
@@ -464,41 +481,69 @@ fn files_panel(s: &App, k: &Kit) -> El {
             && !target_dir.is_empty()
             && s.tree_drop_target.as_deref() == Some(target_dir.as_str())
         {
-            el = el.fill(row_kit.c.layer_03).outline(1.0, -1.0, row_kit.c.text_accent);
+            let accent = if s.tree_drop_copy {
+                row_kit.c.success.fg
+            } else {
+                row_kit.c.text_accent
+            };
+            el = el.fill(row_kit.c.layer_03).outline(1.0, -1.0, accent);
         }
         let hover_dir = target_dir.clone();
+        let accept_dir = target_dir.clone();
         let drop_dir = target_dir;
         el.accepts_payload(move |s: &App, p| {
-            p.downcast_ref::<TreeDrag>().is_some_and(|d| d.root == s.root)
+            p.downcast_ref::<TreeDrag>().is_some_and(|d| {
+                d.root == s.root
+                    && (s.can_move_tree_entry(&d.rel, &accept_dir)
+                        || s.can_copy_tree_entry(&d.rel, &accept_dir))
+            })
         })
-        .on_payload_hover(move |s: &mut App, h, _tx| {
+        .on_payload_hover(move |s: &mut App, h, tx| {
             if h.left() {
                 if s.tree_drop_target.as_deref() == Some(hover_dir.as_str()) {
                     s.tree_drop_target = None;
+                    s.tree_drop_copy = false;
                 }
             } else if h.over() {
+                let copy = drag_copy_modifier(tx.mods());
                 let valid = h.downcast_ref::<TreeDrag>().is_some_and(|d| {
-                    d.root == s.root && s.can_move_tree_entry(&d.rel, &hover_dir)
+                    if d.root != s.root {
+                        return false;
+                    }
+                    if copy {
+                        s.can_copy_tree_entry(&d.rel, &hover_dir)
+                    } else {
+                        s.can_move_tree_entry(&d.rel, &hover_dir)
+                    }
                 });
                 if valid {
                     if s.tree_drop_target.as_deref() != Some(hover_dir.as_str()) {
                         s.tree_drop_target = Some(hover_dir.clone());
                     }
+                    s.tree_drop_copy = copy;
                 } else if s.tree_drop_target.as_deref() == Some(hover_dir.as_str()) {
                     s.tree_drop_target = None;
+                    s.tree_drop_copy = false;
                 }
             }
         })
         .on_payload_drop(move |s: &mut App, p, _point, tx| {
+            let copy = drag_copy_modifier(tx.mods());
             s.tree_drop_target = None;
+            s.tree_drop_copy = false;
             if let Some(d) = p.downcast_ref::<TreeDrag>() {
                 if d.root == s.root {
-                    s.move_tree_entry(&d.rel, &drop_dir, tx);
+                    if copy {
+                        s.copy_tree_entry(&d.rel, &drop_dir, tx);
+                    } else {
+                        s.move_tree_entry(&d.rel, &drop_dir, tx);
+                    }
                 }
             }
         })
         .on_payload_drag_end(move |s: &mut App, _outcome, _tx| {
             s.tree_drop_target = None;
+            s.tree_drop_copy = false;
         })
     })
     .scroll_bar(true)
@@ -514,23 +559,50 @@ fn files_panel(s: &App, k: &Kit) -> El {
         .min_h(0.0)
         .min_w(0.0)
         .accepts_payload(|s: &App, p| {
-            p.downcast_ref::<TreeDrag>()
-                .is_some_and(|d| d.root == s.root && s.can_move_tree_entry(&d.rel, ""))
+            p.downcast_ref::<TreeDrag>().is_some_and(|d| {
+                d.root == s.root
+                    && (s.can_move_tree_entry(&d.rel, "")
+                        || s.can_copy_tree_entry(&d.rel, ""))
+            })
         })
-        .on_payload_hover(|s: &mut App, h, _tx| {
+        .on_payload_hover(|s: &mut App, h, tx| {
             if h.left() {
                 if s.tree_drop_target.as_deref() == Some("") {
                     s.tree_drop_target = None;
+                    s.tree_drop_copy = false;
                 }
             } else if h.over() {
-                s.tree_drop_target = Some(String::new());
+                let copy = drag_copy_modifier(tx.mods());
+                let valid = h.downcast_ref::<TreeDrag>().is_some_and(|d| {
+                    if d.root != s.root {
+                        return false;
+                    }
+                    if copy {
+                        s.can_copy_tree_entry(&d.rel, "")
+                    } else {
+                        s.can_move_tree_entry(&d.rel, "")
+                    }
+                });
+                if valid {
+                    s.tree_drop_target = Some(String::new());
+                    s.tree_drop_copy = copy;
+                } else if s.tree_drop_target.as_deref() == Some("") {
+                    s.tree_drop_target = None;
+                    s.tree_drop_copy = false;
+                }
             }
         })
         .on_payload_drop(|s: &mut App, p, _point, tx| {
+            let copy = drag_copy_modifier(tx.mods());
             s.tree_drop_target = None;
+            s.tree_drop_copy = false;
             if let Some(d) = p.downcast_ref::<TreeDrag>() {
                 if d.root == s.root {
-                    s.move_tree_entry(&d.rel, "", tx);
+                    if copy {
+                        s.copy_tree_entry(&d.rel, "", tx);
+                    } else {
+                        s.move_tree_entry(&d.rel, "", tx);
+                    }
                 }
             }
         })
@@ -558,6 +630,16 @@ fn files_panel(s: &App, k: &Kit) -> El {
         .unwrap_or_default();
     let new_file_dir = dir_hint.clone();
     let new_folder_dir = dir_hint;
+    let (footer_text, footer_color) = if let Some(target) = &s.tree_drop_target {
+        let dest = if target.is_empty() { "workspace root" } else { target.as_str() };
+        if s.tree_drop_copy {
+            (format!("Copy to {dest}"), k.c.success.fg)
+        } else {
+            (format!("Move to {dest}"), k.c.text_accent)
+        }
+    } else {
+        (format!("{} files", s.files.len()), k.c.text_faint)
+    };
     panel = panel.child(
         row()
             .w_full()
@@ -586,7 +668,7 @@ fn files_panel(s: &App, k: &Kit) -> El {
                     .build(k),
             )
             .child(row().grow(1.0))
-            .child(text(format!("{} files", s.files.len())).font(k.ty.small).color(k.c.text_faint))
+            .child(text(footer_text).font(k.ty.small).color(footer_color))
             .child(
                 row()
                     .key("refresh-all")
@@ -1648,8 +1730,8 @@ fn main_pane(s: &App, k: &Kit, dark: bool, win_h: f32) -> El {
     if s.show_changes {
         return pane.child(changes_header(s, k)).child(changes_body(s, k));
     }
-    let left = editor_group_pane(s, GroupId::Left, k, dark, win_h);
     if s.right.is_some() {
+        let ratio = s.split_ratio.clamp(crate::app::SPLIT_MIN, crate::app::SPLIT_MAX);
         pane.child(
             row()
                 .key("split-groups")
@@ -1657,19 +1739,38 @@ fn main_pane(s: &App, k: &Kit, dark: bool, win_h: f32) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .min_w(0.0)
-                .child(left)
-                .child(el().w(1.0).h_full().fill(k.c.border_weak))
-                .child(editor_group_pane(s, GroupId::Right, k, dark, win_h)),
+                .child(editor_group_pane(s, GroupId::Left, k, dark, win_h, ratio))
+                .child(split_grip(k))
+                .child(editor_group_pane(s, GroupId::Right, k, dark, win_h, 1.0 - ratio)),
         )
     } else {
-        pane.child(left)
+        pane.child(editor_group_pane(s, GroupId::Left, k, dark, win_h, 1.0))
     }
 }
 
-fn editor_group_pane(s: &App, g: GroupId, k: &Kit, dark: bool, win_h: f32) -> El {
+/// Draggable divider between the two editor groups; double-click resets to an even split.
+fn split_grip(k: &Kit) -> El {
+    row()
+        .key("split-grip")
+        .w(7.0)
+        .h_full()
+        .items_center()
+        .justify_center()
+        .cursor(Cursor::ResizeEw)
+        .hover_fill(k.c.layer_03)
+        .on_drag(|s: &mut App, d: &mut Drag, _tx: &mut Tx| match d.phase {
+            Phase::Down if d.clicks >= 2 => s.reset_split_ratio(),
+            Phase::Down => s.split_drag_begin(),
+            Phase::Move => s.split_drag_to(d.dx),
+            Phase::Up => {}
+        })
+        .child(el().w(1.0).h_full().fill(k.c.border_weak))
+}
+
+fn editor_group_pane(s: &App, g: GroupId, k: &Kit, dark: bool, win_h: f32, grow: f32) -> El {
     let pane = col()
         .key(format!("editor-group{}", g.suffix()))
-        .grow(1.0)
+        .grow(grow)
         .min_w(0.0)
         .min_h(0.0)
         .h_full()

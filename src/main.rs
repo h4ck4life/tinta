@@ -71,6 +71,7 @@ fn editor_spec(init: fn() -> App) -> AppSpec<App> {
             ("goto", scene_goto),
             ("markdown-split", scene_markdown_split),
             ("split", scene_split),
+            ("split-ratio", scene_split_ratio),
             ("completion", scene_completion),
             ("symbols", scene_symbols),
             ("workspace-symbols", scene_workspace_symbols),
@@ -99,6 +100,7 @@ fn editor_spec(init: fn() -> App) -> AppSpec<App> {
             ("rename", scene_rename),
             ("tree-rename", scene_tree_rename),
             ("tree-drag", scene_tree_drag),
+            ("tree-copy", scene_tree_copy),
             ("python", scene_python),
             ("typescript", scene_typescript),
             ("bigfont", scene_bigfont),
@@ -118,6 +120,7 @@ fn editor_spec(init: fn() -> App) -> AppSpec<App> {
 fn configure_app(app: rune::App<App>) -> rune::App<App> {
     app.modifier_keys()
         .on_quit_request(app::on_quit_request)
+        .on_close(|s: &mut App, _tx: &mut Tx| s.flush_settings())
         // No wheel easing / trackpad coasting: scrolling lands exactly where the gesture ends.
         .wheel_glide(false)
         .trackpad_momentum(false)
@@ -329,6 +332,11 @@ fn scene_split(s: &mut App) {
     s.focus_group(app::GroupId::Left);
     s.reset_scroll_sync_in(app::GroupId::Left);
     s.reset_scroll_sync_in(app::GroupId::Right);
+}
+
+fn scene_split_ratio(s: &mut App) {
+    scene_split(s);
+    s.split_ratio = 0.62;
 }
 
 fn scene_completion(s: &mut App) {
@@ -908,6 +916,12 @@ fn scene_tree_drag(s: &mut App) {
     s.set_status("Drop onto a folder to move src/main.rs");
 }
 
+fn scene_tree_copy(s: &mut App) {
+    scene_tree_drag(s);
+    s.tree_drop_copy = true;
+    s.set_status("Option/Alt-drop to copy src/main.rs → docs");
+}
+
 fn scene_python(s: &mut App) {
     open_demo_tab(s, "scripts/demo.py");
 }
@@ -970,7 +984,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rune::{Env, Key, Mods, PointerButton};
+    use rune::{Env, Key, Mods, PhysicalInput, PointerButton};
 
     fn runtime() -> rune::Runtime<App> {
         let mut rt = build_app(true).headless_runtime((1180.0, 760.0), Env::new(true, 1.0));
@@ -1313,6 +1327,83 @@ mod tests {
     }
 
     #[test]
+    fn split_grip_drags_ratio_clamps_and_double_click_resets() {
+        let dir = std::env::temp_dir().join(format!("tinta-split-grip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "alpha\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "beta\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.open_file("b.txt");
+        app.toggle_split_editor();
+        app.dark_override = Some(true);
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let pane_width = |rt: &rune::Runtime<App>, key: &str| {
+            rt.elements()
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .map(|e| e.rect[2])
+                .unwrap_or_else(|| panic!("missing pane {key}"))
+        };
+        let left_before = pane_width(&rt, "editor-group");
+        let right_before = pane_width(&rt, "editor-group-1");
+        assert!((left_before - right_before).abs() < 3.0, "starts even: {left_before} vs {right_before}");
+        let grip = rt
+            .elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some("split-grip"))
+            .map(|e| e.rect)
+            .expect("split grip rendered");
+        let (gx, gy) = (grip[0] + grip[2] * 0.5, grip[1] + 80.0);
+        rt.pointer_down(gx, gy);
+        rt.pointer_move(gx + 120.0, gy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(gx + 120.0, gy);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.split_ratio > 0.55, "drag right widens left group: {}", rt.state.split_ratio);
+        assert!(rt.state.snapshot_settings().split_ratio.unwrap() > 0.55, "ratio is part of snapshot");
+        let left_after = pane_width(&rt, "editor-group");
+        let right_after = pane_width(&rt, "editor-group-1");
+        assert!(left_after > left_before + 80.0, "left pane grew: {left_before} → {left_after}");
+        assert!(right_after < right_before - 80.0, "right pane shrank: {right_before} → {right_after}");
+
+        // Clamp both extremes through the drag API.
+        rt.update(|s, _| {
+            s.split_width.set(600.0);
+            s.split_drag_begin();
+            s.split_drag_to(-10_000.0);
+        });
+        assert_eq!(rt.state.split_ratio, app::SPLIT_MIN);
+        rt.update(|s, _| s.split_drag_to(10_000.0));
+        assert_eq!(rt.state.split_ratio, app::SPLIT_MAX);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+
+        // Double-click the grip to reset the split to even.
+        let grip = rt
+            .elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some("split-grip"))
+            .map(|e| e.rect)
+            .expect("split grip rendered");
+        let (gx, gy) = (grip[0] + grip[2] * 0.5, grip[1] + 80.0);
+        rt.pointer_move(gx, gy);
+        rt.pointer_down(gx, gy);
+        rt.pointer_up(gx, gy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_down(gx, gy);
+        rt.pointer_up(gx, gy);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!((rt.state.split_ratio - app::SPLIT_DEFAULT).abs() < 1e-5, "double click resets ratio: {}", rt.state.split_ratio);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn opening_a_workspace_search_hit_scrolls_to_its_line() {
         let dir = std::env::temp_dir().join(format!("tinta-searchscroll-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1542,6 +1633,7 @@ mod tests {
             .collect();
         assert!(texts.iter().any(|t| t.contains("New File")), "context menu items rendered: {texts:?}");
         assert!(texts.iter().any(|t| t.contains("Rename")), "rename item rendered");
+        assert!(texts.iter().any(|t| t.contains("Duplicate")), "duplicate item rendered");
         assert!(texts.iter().any(|t| t.contains("Delete")), "delete item rendered");
         rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
         rt.frame(1.0 / 60.0);
@@ -3196,6 +3288,66 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn native_window_fixture_root() -> PathBuf {
+        std::env::temp_dir().join(format!("tinta-native-window-{}", std::process::id()))
+    }
+
+    fn native_window_fixture_init() -> App {
+        let root = native_window_fixture_root();
+        App::load(root, Some("a.txt".to_string()))
+    }
+
+    fn native_window_fixture_scene(_: &mut App) {
+        let root = native_window_fixture_root();
+        let _ = open_editor_window(root, Some("a.txt".to_string()));
+    }
+
+    #[test]
+    fn native_secondary_window_opens_and_captures_its_file_headlessly() {
+        let root = native_window_fixture_root();
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "secondary window content\n").unwrap();
+        let snap = root.join("secondary.png");
+        let tree = root.join("secondary.json");
+
+        let spec = rune::AppSpec {
+            scenes: &[("open-native", native_window_fixture_scene)],
+            fonts: rune_theme_opencode::FONTS,
+            families: rune_theme_opencode::FAMILIES,
+            setup: Some(setup),
+            poll: Some(poll),
+            on_key: Some(on_key),
+            ..rune::AppSpec::new("tinta-native-test", (1180.0, 760.0), native_window_fixture_init, ui::view)
+        };
+        let app = configure_app(rune::App::new(spec));
+        let args = [
+            "--scene",
+            "open-native",
+            "--window",
+            "editor-1",
+            "--scale",
+            "1",
+            "--snap",
+            snap.to_str().unwrap(),
+            "--tree",
+            tree.to_str().unwrap(),
+        ];
+        rune::try_run_windows_with_args(rune::RunOptions::default(), args.map(String::from), move |_| {
+            vec![rune::WindowSpec::from_app("main", app)]
+        })
+        .expect("headless run should host the dynamically opened secondary window");
+
+        let image = std::fs::read(&snap).expect("secondary window snapshot written");
+        assert!(image.len() > 10_000, "snapshot has rendered pixels: {} bytes", image.len());
+        let tree_text = std::fs::read_to_string(&tree).expect("secondary window tree written");
+        assert!(tree_text.contains("a.txt"), "secondary window opened requested file: {tree_text}");
+        assert!(tree_text.contains("secondary window content"), "secondary editor rendered file text");
+        assert!(!tree_text.contains("tinta-native-test"), "captured tree is the secondary window, not main");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn split_groups_render_two_editors_and_route_typing_to_the_focused_group() {
         let dir = std::env::temp_dir().join(format!("tinta-split-ui-{}", std::process::id()));
@@ -4132,6 +4284,78 @@ while True:
     }
 
     #[test]
+    fn tree_drag_copy_duplicates_on_alt_and_duplicate_command_creates_copy() {
+        let dir = std::env::temp_dir().join(format!("tinta-tree-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src/empty")).unwrap();
+        std::fs::create_dir_all(dir.join("dest")).unwrap();
+        std::fs::write(dir.join("src/a.txt"), "alpha\n").unwrap();
+        std::fs::write(dir.join("dest/a.txt"), "existing\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("src/a.txt".to_string()));
+        app.dark_override = Some(true);
+        app.sidebar_open = true;
+        app.sidebar_tab = app::SidebarTab::Files;
+        // Empty folders are listed even without files inside.
+        assert!(app.folders.iter().any(|d| d == "src/empty"));
+        assert!(app.tree.get("src/empty").is_some_and(|n| n.dir));
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, _| {
+            s.tree.expand_to("src/a.txt");
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+
+        // Option/Alt-drag copies into a folder; an existing name gets a "copy" suffix.
+        let (sx, sy) = tree_row_center(&rt, "src/a.txt");
+        let (dx, dy) = tree_row_center(&rt, "dest");
+        rt.physical_input(PhysicalInput::Modifiers(Mods { alt: true, ..Mods::default() }));
+        rt.pointer_down(sx, sy);
+        rt.pointer_move((sx + dx) * 0.5, (sy + dy) * 0.5);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(dx, dy);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.tree_drop_target.as_deref(), Some("dest"));
+        assert!(rt.state.tree_drop_copy, "Alt sets copy mode");
+        let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+        assert!(texts.iter().any(|t| t.contains("Copy to dest")), "copy footer: {texts:?}");
+        rt.pointer_up(dx, dy);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(dir.join("src/a.txt").is_file(), "source remains after copy");
+        assert_eq!(std::fs::read_to_string(dir.join("dest/a.txt")).unwrap(), "existing\n");
+        assert_eq!(std::fs::read_to_string(dir.join("dest/a copy.txt")).unwrap(), "alpha\n");
+        assert!(rt.state.status.as_ref().is_some_and(|(m, _)| m.contains("Copied src/a.txt → dest/a copy.txt")));
+
+        // Copying onto its current folder duplicates beside the source.
+        rt.update(|s, _| s.tree.expand_to("src/a.txt"));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let (sx, sy) = tree_row_center(&rt, "src/a.txt");
+        let (dx, dy) = tree_row_center(&rt, "src");
+        rt.pointer_down(sx, sy);
+        rt.pointer_move(dx, dy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(dx, dy);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(std::fs::read_to_string(dir.join("src/a copy.txt")).unwrap(), "alpha\n");
+        assert_eq!(std::fs::read_to_string(dir.join("src/a.txt")).unwrap(), "alpha\n");
+
+        // Duplicate action uses the same collision-safe copy naming for folders too.
+        rt.update(|s, tx| {
+            assert!(s.duplicate_tree_entry("src/empty", tx));
+        });
+        assert!(dir.join("src/empty copy").is_dir());
+        assert!(dir.join("src/empty").is_dir());
+        assert!(rt.state.status.as_ref().is_some_and(|(m, _)| m.contains("Duplicated")));
+        rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn tree_explorer_scenes_render_headlessly() {
         let mut rt = runtime();
         rt.update(|s, _| scene_tree_rename(s));
@@ -4147,9 +4371,21 @@ while True:
         rt.frame(1.0 / 60.0);
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.tree_drop_target.as_deref(), Some("docs"));
+        assert!(!rt.state.tree_drop_copy);
         assert!(rt.find("tree-drop-root").is_some(), "tree drop wrapper rendered");
         let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
         assert!(texts.iter().any(|t| t.contains("Drop onto a folder")), "drag hint status: {texts:?}");
+        assert!(texts.iter().any(|t| t.contains("Move to docs")), "move footer hint rendered: {texts:?}");
+        assert!(texts.iter().any(|t| t.contains("drafts")), "empty folder listed in demo tree: {texts:?}");
+
+        let mut rt = runtime();
+        rt.update(|s, _| scene_tree_copy(s));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.tree_drop_target.as_deref(), Some("docs"));
+        assert!(rt.state.tree_drop_copy, "copy state rendered");
+        let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+        assert!(texts.iter().any(|t| t.contains("Copy to docs")), "copy footer hint rendered: {texts:?}");
     }
 
     #[test]

@@ -16,11 +16,12 @@ use rune_kit::diff::{DiffMode, DiffState, FileDiff, LineKind, LineRef, Side};
 use rune_kit::{CodeLayoutHandle, FileNode, FileTree, SourceAnchor, TreeModel};
 
 use crate::lsp::{self, LspManager};
-use crate::settings::Settings;
+use crate::settings::{Settings, TabLayout};
 
 pub type FileModel = TreeModel<FileNode<()>>;
 
 const MAX_FILES: usize = 20_000;
+const MAX_FOLDERS: usize = 10_000;
 const WS_MAX_FILES: usize = 2000;
 const WS_MAX_BYTES: usize = 128 * 1024;
 const WS_PER_FILE: usize = 300;
@@ -551,6 +552,7 @@ struct GitSnapshot {
     diff_unstaged: Vec<FileDiff>,
     history: Option<Vec<CommitInfo>>,
     files: Vec<String>,
+    folders: Vec<String>,
     merge_in_progress: bool,
     git_operation: GitOperation,
     rebase_todo: Option<String>,
@@ -768,8 +770,9 @@ pub struct RenameContext {
     pub byte: usize,
 }
 
-/// In-app drag payload for moving a file or folder in the Explorer tree. The workspace root
-/// keeps drags from one Tinta window from being accepted by another workspace's window.
+/// In-app drag payload for moving or copying a file or folder in the Explorer tree. The
+/// workspace root keeps drags from one Tinta window from being accepted by another workspace's
+/// window.
 #[derive(Clone, Debug)]
 pub struct TreeDrag {
     pub root: PathBuf,
@@ -807,6 +810,10 @@ pub struct CommandSpec {
     pub shortcut: &'static str,
 }
 
+pub(crate) const SPLIT_DEFAULT: f32 = 0.5;
+pub(crate) const SPLIT_MIN: f32 = 0.2;
+pub(crate) const SPLIT_MAX: f32 = 0.8;
+
 pub const FONT_MIN: f32 = 10.0;
 pub const FONT_MAX: f32 = 24.0;
 pub const FONT_DEFAULT: f32 = 13.0;
@@ -836,6 +843,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "new-file", label: "File: New file…", shortcut: "⌘N" },
     CommandSpec { id: "new-folder", label: "File: New folder…", shortcut: "⌘⇧N" },
     CommandSpec { id: "rename", label: "File: Rename…", shortcut: "F2" },
+    CommandSpec { id: "duplicate", label: "File: Duplicate", shortcut: "" },
     CommandSpec { id: "delete", label: "File: Delete…", shortcut: "⌘⌫" },
     CommandSpec { id: "save", label: "Save file", shortcut: "⌘S" },
     CommandSpec { id: "save-as", label: "File: Save as…", shortcut: "⇧⌘S" },
@@ -894,11 +902,18 @@ pub struct App {
     pub branch: String,
     pub branches: Vec<BranchInfo>,
     pub files: Vec<String>,
+    /// All visible workspace-relative folders, including empty ones.
+    pub folders: Vec<String>,
     pub tree: FileModel,
     pub filter: TextEdit,
     pub sidebar_open: bool,
     pub sidebar_w: f32,
     pub sidebar_drag_from: f32,
+    /// Fraction of the editor area occupied by the left split group (0.2–0.8).
+    pub split_ratio: f32,
+    pub split_drag_from: f32,
+    /// Last rendered available editor-area width, used to translate split grip drags.
+    pub split_width: Cell<f32>,
     pub sidebar_tab: SidebarTab,
     pub tabs: Vec<Tab>,
     pub active: usize,
@@ -993,6 +1008,8 @@ pub struct App {
     pub tree_menu: Option<(String, PointerPress)>,
     /// Folder row currently highlighted as an Explorer drop target (empty string = root).
     pub tree_drop_target: Option<String>,
+    /// True while the active tree drop will copy (Option/Alt held) rather than move.
+    pub tree_drop_copy: bool,
     /// Test-only replacement trash directory; when set, deletes move entries there instead of
     /// invoking the platform Trash service.
     pub trash_override_dir: Option<PathBuf>,
@@ -1075,11 +1092,15 @@ impl App {
             branch: String::new(),
             branches: Vec::new(),
             files,
+            folders: Vec::new(),
             tree,
             filter: TextEdit::new(""),
             sidebar_open: true,
             sidebar_w: SIDEBAR_DEFAULT,
             sidebar_drag_from: SIDEBAR_DEFAULT,
+            split_ratio: SPLIT_DEFAULT,
+            split_drag_from: SPLIT_DEFAULT,
+            split_width: Cell::new(0.0),
             sidebar_tab: SidebarTab::Files,
             tabs: Vec::new(),
             active: 0,
@@ -1157,6 +1178,7 @@ impl App {
             prompt: None,
             tree_menu: None,
             tree_drop_target: None,
+            tree_drop_copy: false,
             trash_override_dir: None,
             tab_menu: None,
             tab_menu_group: GroupId::Left,
@@ -1498,8 +1520,10 @@ impl App {
     pub fn load(root: PathBuf, open_rel: Option<String>) -> App {
         let root = std::fs::canonicalize(&root).unwrap_or(root);
         let files = list_files(&root);
-        let tree = build_tree(&files);
+        let folders = list_folders(&root);
+        let tree = build_tree_with_dirs(&files, &folders);
         let mut app = App::skeleton(root.clone(), files, tree);
+        app.folders = folders;
         app.is_git = git(&root, &["rev-parse", "--git-dir"]).is_some();
         app.read_branch();
         app.load_branches();
@@ -1552,6 +1576,9 @@ impl App {
                 _ => SidebarTab::Files,
             };
         }
+        if let Some(ratio) = saved.split_ratio.filter(|v| v.is_finite()) {
+            self.split_ratio = ratio.clamp(SPLIT_MIN, SPLIT_MAX);
+        }
         if saved.dark_override.is_some() {
             self.dark_override = saved.dark_override;
         }
@@ -1575,15 +1602,34 @@ impl App {
                     .unwrap_or_default();
             }
         }
-        if restore_tabs && same_root && !saved.open_files.is_empty() {
+        let has_saved_session = saved
+            .session_saved
+            .unwrap_or(!saved.open_files.is_empty() || !saved.right_open_files.is_empty());
+        if restore_tabs && same_root && has_saved_session {
             let load_tab = |rel: &String| -> Option<Tab> {
                 let abs = self.root.join(rel);
                 let bytes = std::fs::read(&abs).ok()?;
                 let text = String::from_utf8(bytes).ok()?;
                 let kind = kind_for(rel);
-                let view = match kind {
+                let default_view = match kind {
                     DocKind::Markdown | DocKind::Mermaid => ViewMode::Split,
                     _ => ViewMode::Source,
+                };
+                let layout = saved.tab_layouts.iter().find(|l| &l.rel == rel);
+                let (view, diagram_style) = match layout {
+                    Some(layout) => {
+                        let view = match layout.view.as_str() {
+                            "source" => ViewMode::Source,
+                            "split" => ViewMode::Split,
+                            "preview" => ViewMode::Preview,
+                            _ => default_view,
+                        };
+                        let style = layout
+                            .diagram_style
+                            .min(crate::theme::DIAGRAM_PRESETS.len().saturating_sub(1));
+                        (view, style)
+                    }
+                    None => (default_view, 0),
                 };
                 let mtime = std::fs::metadata(&abs).ok().and_then(|m| m.modified().ok());
                 Some(Tab {
@@ -1592,29 +1638,40 @@ impl App {
                     saved: text,
                     kind,
                     view,
-                    diagram_style: 0,
+                    diagram_style,
                     mtime,
                     disk_conflict: false,
                     layout: CodeLayoutHandle::new(),
                 })
             };
             let restored: Vec<Tab> = saved.open_files.iter().filter_map(load_tab).collect();
-            if !restored.is_empty() {
-                self.tabs = restored;
-                self.active = saved
-                    .active_file
-                    .as_ref()
-                    .and_then(|a| self.tabs.iter().position(|t| &t.rel == a))
-                    .unwrap_or(0);
-                self.right = None;
-                self.active_group = GroupId::Left;
-                if !saved.right_open_files.is_empty() {
-                    let right_tabs: Vec<Tab> = saved
-                        .right_open_files
-                        .iter()
-                        .filter(|rel| !self.tabs.iter().any(|t| &t.rel == *rel))
-                        .filter_map(load_tab)
-                        .collect();
+            let right_tabs: Vec<Tab> = saved
+                .right_open_files
+                .iter()
+                .filter(|rel| !saved.open_files.iter().any(|left| left == *rel))
+                .filter_map(load_tab)
+                .collect();
+            if !restored.is_empty() || !right_tabs.is_empty() {
+                if restored.is_empty() {
+                    // Legacy/incomplete state with only right-group tabs: promote them.
+                    let right_active = saved
+                        .right_active_file
+                        .as_ref()
+                        .and_then(|a| right_tabs.iter().position(|t| &t.rel == a))
+                        .unwrap_or(0);
+                    self.tabs = right_tabs;
+                    self.active = right_active;
+                    self.right = None;
+                    self.active_group = GroupId::Left;
+                } else {
+                    self.tabs = restored;
+                    self.active = saved
+                        .active_file
+                        .as_ref()
+                        .and_then(|a| self.tabs.iter().position(|t| &t.rel == a))
+                        .unwrap_or(0);
+                    self.right = None;
+                    self.active_group = GroupId::Left;
                     if !right_tabs.is_empty() {
                         let right_active = saved
                             .right_active_file
@@ -1633,7 +1690,17 @@ impl App {
                     self.tree.select(&rel);
                 }
                 self.normalize_groups();
+            } else if saved.open_files.is_empty() && saved.right_open_files.is_empty() {
+                // Saved session intentionally has no open tabs (all closed).
+                self.tabs.clear();
+                self.right = None;
+                self.active = 0;
+                self.active_group = GroupId::Left;
+                self.show_changes = false;
+                self.show_history = false;
             }
+            // Otherwise every saved tab file disappeared on disk: leave the defaults loaded
+            // by App::load rather than presenting a misleading explicit empty session.
         }
         self.recompute_all_folds();
     }
@@ -1656,6 +1723,7 @@ impl App {
                 }
                 .to_string(),
             ),
+            split_ratio: Some(self.split_ratio),
             dark_override: self.dark_override,
             scroll_sync: Some(self.scroll_sync),
             word_wrap: Some(self.word_wrap),
@@ -1675,6 +1743,21 @@ impl App {
                 .to_string(),
             ),
             root: Some(self.root.to_string_lossy().into_owned()),
+            session_saved: Some(true),
+            tab_layouts: left
+                .iter()
+                .chain(right.iter())
+                .map(|tab| TabLayout {
+                    rel: tab.rel.clone(),
+                    view: match tab.view {
+                        ViewMode::Source => "source",
+                        ViewMode::Split => "split",
+                        ViewMode::Preview => "preview",
+                    }
+                    .to_string(),
+                    diagram_style: tab.diagram_style,
+                })
+                .collect(),
         }
     }
 
@@ -1725,6 +1808,7 @@ impl App {
 
     pub fn refresh_files(&mut self) {
         self.tree_drop_target = None;
+        self.tree_drop_copy = false;
         let expanded: Vec<String> = (0..self.tree.visible_len())
             .filter_map(|row| {
                 let id = self.tree.visible_id(row)?.to_string();
@@ -1733,7 +1817,8 @@ impl App {
             })
             .collect();
         self.files = list_files(&self.root);
-        self.tree = build_tree(&self.files);
+        self.folders = list_folders(&self.root);
+        self.tree = build_tree_with_dirs(&self.files, &self.folders);
         for id in expanded {
             if self.tree.get(&id).is_some_and(|n| n.dir) {
                 self.tree.set_expanded(&id, true);
@@ -2396,6 +2481,7 @@ impl App {
     pub fn toggle_changes(&mut self) {
         self.show_changes = !self.show_changes;
         if self.show_changes {
+            self.mark_settings_dirty();
             self.show_history = false;
             self.sidebar_open = true;
             self.sidebar_tab = SidebarTab::Changes;
@@ -2415,6 +2501,7 @@ impl App {
     /// Shows the working-tree diff for every changed file.
     pub fn show_changes_view(&mut self) {
         self.show_changes = true;
+        self.mark_settings_dirty();
         self.show_history = false;
         self.sidebar_open = true;
         self.sidebar_tab = SidebarTab::Changes;
@@ -2434,6 +2521,7 @@ impl App {
     /// show worktree vs index.
     pub fn open_change(&mut self, rel: &str, staged: bool) {
         self.show_changes = true;
+        self.mark_settings_dirty();
         self.show_history = false;
         self.sidebar_open = true;
         self.sidebar_tab = SidebarTab::Changes;
@@ -2722,6 +2810,24 @@ impl App {
 
     pub fn reset_sidebar_width(&mut self) {
         self.sidebar_w = SIDEBAR_DEFAULT;
+        self.mark_settings_dirty();
+    }
+
+    pub fn split_drag_begin(&mut self) {
+        self.split_drag_from = self.split_ratio;
+    }
+
+    pub fn split_drag_to(&mut self, dx: f32) {
+        if !dx.is_finite() {
+            return;
+        }
+        let width = (self.split_width.get() - 8.0).max(1.0);
+        self.split_ratio = (self.split_drag_from + dx / width).clamp(SPLIT_MIN, SPLIT_MAX);
+        self.mark_settings_dirty();
+    }
+
+    pub fn reset_split_ratio(&mut self) {
+        self.split_ratio = SPLIT_DEFAULT;
         self.mark_settings_dirty();
     }
 
@@ -4777,6 +4883,7 @@ impl App {
         if let Some(tab) = self.tabs.get_mut(self.active) {
             tab.view = view;
         }
+        self.mark_settings_dirty();
         self.reset_scroll_sync_in(g);
         self.sync_preview_anchors_in(g);
     }
@@ -4788,6 +4895,7 @@ impl App {
         if let Some(tab) = self.tabs.get_mut(self.active) {
             tab.diagram_style = style;
         }
+        self.mark_settings_dirty();
     }
 
     /// Exports a Mermaid tab in any group to `<name>.svg` beside it.
@@ -4871,6 +4979,7 @@ impl App {
     pub fn focus_search(&mut self, tx: &mut Tx) {
         self.sidebar_open = true;
         self.sidebar_tab = SidebarTab::Search;
+        self.mark_settings_dirty();
         self.search_query.focused = true;
         self.prompt = None;
         self.palette = None;
@@ -5360,6 +5469,7 @@ impl App {
         self.tree_menu = None;
         self.find = None;
         self.tree_drop_target = None;
+        self.tree_drop_copy = false;
         self.refresh_files();
         if was_expanded {
             self.tree.set_expanded(&new_rel, true);
@@ -5391,8 +5501,10 @@ impl App {
         }
         self.sidebar_open = true;
         self.sidebar_tab = SidebarTab::Files;
+        self.mark_settings_dirty();
         self.tree_menu = None;
         self.tree_drop_target = None;
+        self.tree_drop_copy = false;
         true
     }
 
@@ -5465,6 +5577,7 @@ impl App {
     /// Moves a dragged Explorer file/folder into `target_dir` (empty = workspace root).
     pub fn move_tree_entry(&mut self, src: &str, target_dir: &str, tx: &mut Tx) -> bool {
         self.tree_drop_target = None;
+        self.tree_drop_copy = false;
         if !self.can_move_tree_entry(src, target_dir) {
             let current_parent = src.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
             let dest = if target_dir.is_empty() {
@@ -5497,6 +5610,142 @@ impl App {
                 false
             }
         }
+    }
+
+    /// Whether a tree drag may copy `src` into `target_dir` (empty = workspace root).
+    /// Copying into the same folder duplicates; name collisions get a unique "copy" suffix.
+    pub fn can_copy_tree_entry(&self, src: &str, target_dir: &str) -> bool {
+        if src.is_empty() || self.tree.get(src).is_none() {
+            return false;
+        }
+        if src == target_dir
+            || (!target_dir.is_empty() && target_dir.starts_with(&format!("{src}/")))
+        {
+            return false;
+        }
+        if !target_dir.is_empty() {
+            let is_target_dir = self
+                .tree
+                .get(target_dir)
+                .map(|n| n.dir)
+                .unwrap_or_else(|| self.root.join(target_dir).is_dir());
+            if !is_target_dir {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn unique_copy_dest(&self, src: &str, target_dir: &str) -> String {
+        let base = file_name(src);
+        let src_parent = src.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        let is_dir = self
+            .tree
+            .get(src)
+            .map(|n| n.dir)
+            .unwrap_or_else(|| self.root.join(src).is_dir());
+        let join = |name: &str| {
+            if target_dir.is_empty() {
+                name.to_string()
+            } else {
+                format!("{target_dir}/{name}")
+            }
+        };
+        let wants_copy_name = src_parent == target_dir;
+        if !wants_copy_name {
+            let plain = join(base);
+            if !self.root.join(&plain).exists() && self.tree.get(&plain).is_none() {
+                return plain;
+            }
+        }
+        for n in 0..10_000usize {
+            let suffix = if n == 0 {
+                " copy".to_string()
+            } else {
+                format!(" copy {}", n + 1)
+            };
+            let candidate = if is_dir {
+                format!("{base}{suffix}")
+            } else if let Some((stem, ext)) = base.rsplit_once('.') {
+                if stem.is_empty() || ext.is_empty() {
+                    format!("{base}{suffix}")
+                } else {
+                    format!("{stem}{suffix}.{ext}")
+                }
+            } else {
+                format!("{base}{suffix}")
+            };
+            let dest = join(&candidate);
+            if !self.root.join(&dest).exists() && self.tree.get(&dest).is_none() {
+                return dest;
+            }
+        }
+        format!("{}{}", join(base), " copy")
+    }
+
+    fn copy_tree_entry_with_verb(
+        &mut self,
+        src: &str,
+        target_dir: &str,
+        verb: &str,
+        tx: &mut Tx,
+    ) -> bool {
+        self.tree_drop_target = None;
+        self.tree_drop_copy = false;
+        if !self.can_copy_tree_entry(src, target_dir) {
+            let dest = if target_dir.is_empty() {
+                file_name(src).to_string()
+            } else {
+                format!("{target_dir}/{}", file_name(src))
+            };
+            if src == target_dir
+                || (!target_dir.is_empty() && target_dir.starts_with(&format!("{src}/")))
+            {
+                self.set_status(format!("Cannot copy {src} inside itself"));
+            } else if !target_dir.is_empty() && !self.root.join(target_dir).is_dir() {
+                self.set_status(format!("{dest} is not a folder"));
+            } else {
+                self.set_status(format!("Cannot copy {src} here"));
+            }
+            return false;
+        }
+        let dest = self.unique_copy_dest(src, target_dir);
+        if let Err(e) = copy_workspace_entry(&self.root, src, &dest) {
+            self.set_status(e);
+            self.refresh_files();
+            return false;
+        }
+        let was_dir = self.root.join(&dest).is_dir();
+        self.tree_menu = None;
+        self.find = None;
+        self.refresh_files();
+        if !target_dir.is_empty() && self.tree.get(target_dir).is_some_and(|n| n.dir) {
+            self.tree.set_expanded(target_dir, true);
+        }
+        if was_dir {
+            self.tree.set_expanded(&dest, true);
+        }
+        self.tree.expand_to(&dest);
+        self.tree.select(&dest);
+        if !self.demo {
+            self.rebuild_changes();
+        }
+        self.mark_settings_dirty();
+        self.invalidate_workspace_symbols();
+        self.set_status(format!("{verb} {src} → {dest}"));
+        let _ = tx;
+        true
+    }
+
+    /// Copies a dragged Explorer file/folder into `target_dir` (empty = workspace root).
+    pub fn copy_tree_entry(&mut self, src: &str, target_dir: &str, tx: &mut Tx) -> bool {
+        self.copy_tree_entry_with_verb(src, target_dir, "Copied", tx)
+    }
+
+    /// Duplicates an Explorer file or folder beside itself with a unique "copy" suffix.
+    pub fn duplicate_tree_entry(&mut self, id: &str, tx: &mut Tx) -> bool {
+        let parent = id.rsplit_once('/').map(|(d, _)| d).unwrap_or("").to_string();
+        self.copy_tree_entry_with_verb(id, &parent, "Duplicated", tx)
     }
 
     pub fn cancel_prompt(&mut self, tx: &mut Tx) {
@@ -5587,6 +5836,7 @@ impl App {
                 }
                 self.prompt = None;
                 self.sidebar_tab = SidebarTab::Files;
+                self.mark_settings_dirty();
                 self.refresh_files();
                 if self.tabs.get(self.active).is_some() && !self.show_changes {
                     self.focus_editor(tx);
@@ -6055,9 +6305,22 @@ impl App {
         }
     }
 
-    fn apply_file_snapshot(&mut self, files: Vec<String>) {
+    fn apply_file_snapshot(&mut self, files: Vec<String>, folders: Vec<String>) {
+        let expanded: Vec<String> = (0..self.tree.visible_len())
+            .filter_map(|row| {
+                let id = self.tree.visible_id(row)?.to_string();
+                (self.tree.get(&id).is_some_and(|n| n.dir) && self.tree.is_expanded(&id))
+                    .then_some(id)
+            })
+            .collect();
         self.files = files;
-        self.tree = build_tree(&self.files);
+        self.folders = folders;
+        self.tree = build_tree_with_dirs(&self.files, &self.folders);
+        for id in expanded {
+            if self.tree.get(&id).is_some_and(|n| n.dir) {
+                self.tree.set_expanded(&id, true);
+            }
+        }
         if let Some(rel) = self.tabs.get(self.active).map(|t| t.rel.clone()) {
             if self.files.iter().any(|f| f == &rel) {
                 self.tree.expand_to(&rel);
@@ -6081,7 +6344,8 @@ impl App {
         let had_history = snapshot.history.is_some();
         let ok = result.is_ok();
         let refresh_allowed = ok || refresh_on_error;
-        let new_files = (refresh_allowed && refresh_workspace).then(|| snapshot.files.clone());
+        let new_files = (refresh_allowed && refresh_workspace)
+            .then(|| (snapshot.files.clone(), snapshot.folders.clone()));
         let old_todo = self.rebase_todo.clone();
         self.apply_git_snapshot(snapshot);
         if ok {
@@ -6099,8 +6363,8 @@ impl App {
                 }
             }
         }
-        if let Some(files) = new_files {
-            self.apply_file_snapshot(files);
+        if let Some((files, folders)) = new_files {
+            self.apply_file_snapshot(files, folders);
         }
         let reloaded = if refresh_allowed && reload_tabs {
             self.reload_clean_tabs()
@@ -9509,6 +9773,7 @@ fn capture_git_snapshot(root: &Path, include_history: bool) -> GitSnapshot {
             diff_unstaged: Vec::new(),
             history: include_history.then(Vec::new),
             files: Vec::new(),
+            folders: Vec::new(),
             merge_in_progress: false,
             git_operation: GitOperation::None,
             rebase_todo: None,
@@ -9529,6 +9794,7 @@ fn capture_git_snapshot(root: &Path, include_history: bool) -> GitSnapshot {
         diff_unstaged: set.unstaged_diffs,
         history: include_history.then(|| git_log(root)),
         files: list_files(root),
+        folders: list_folders(root),
         merge_in_progress: git_operation == GitOperation::Merge,
         git_operation,
         rebase_todo: rebase_todo_rel_at(root),
@@ -9998,19 +10264,172 @@ pub fn list_files(root: &Path) -> Vec<String> {
     v
 }
 
+/// Lists visible workspace folders, including empty ones, honouring `.gitignore` and the
+/// explorer's hidden/build-directory exclusions. Sorted, capped, and normalized with `/`.
+pub fn list_folders(root: &Path) -> Vec<String> {
+    if git(root, &["rev-parse", "--git-dir"]).is_some() {
+        let Some(out) = git(
+            root,
+            &["ls-files", "-z", "--others", "--directory", "--exclude-standard"],
+        ) else {
+            return Vec::new();
+        };
+        let mut dirs: Vec<String> = Vec::new();
+        // Git reports each untracked directory root (including empty ones); walk inside those
+        // roots so nested empty subdirectories are listed too without traversing ignored trees.
+        for entry in out.split('\0') {
+            let Some(rel) = entry.strip_suffix('/') else { continue };
+            if rel.is_empty() || !root.join(rel).is_dir() {
+                continue;
+            }
+            dirs.push(rel.to_string());
+            let mut stack = vec![root.join(rel)];
+            while let Some(dir) = stack.pop() {
+                let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+                for child in rd.flatten() {
+                    let name = child.file_name().to_string_lossy().into_owned();
+                    if name.starts_with('.') && name != ".github" {
+                        continue;
+                    }
+                    let Ok(ft) = child.file_type() else { continue };
+                    if !ft.is_dir() {
+                        continue;
+                    }
+                    if matches!(name.as_str(), "node_modules" | "target" | "dist" | "build" | "vendor" | "__pycache__") {
+                        continue;
+                    }
+                    let path = child.path();
+                    let Ok(rel) = path.strip_prefix(root) else { continue };
+                    dirs.push(rel.to_string_lossy().replace('\\', "/"));
+                    if dirs.len() >= MAX_FOLDERS {
+                        break;
+                    }
+                    stack.push(path);
+                }
+                if dirs.len() >= MAX_FOLDERS {
+                    break;
+                }
+            }
+            if dirs.len() >= MAX_FOLDERS {
+                break;
+            }
+        }
+        dirs.sort();
+        dirs.dedup();
+        dirs.truncate(MAX_FOLDERS);
+        return dirs;
+    }
+    let mut dirs = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    'walk: while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') && name != ".github" {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else { continue };
+            if !ft.is_dir() {
+                continue;
+            }
+            if matches!(name.as_str(), "node_modules" | "target" | "dist" | "build" | "vendor" | "__pycache__") {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(rel) = path.strip_prefix(root) else { continue };
+            dirs.push(rel.to_string_lossy().replace('\\', "/"));
+            if dirs.len() >= MAX_FOLDERS {
+                break 'walk;
+            }
+            stack.push(path);
+        }
+    }
+    dirs.sort();
+    dirs
+}
+
+#[allow(dead_code)]
 pub fn build_tree(files: &[String]) -> FileModel {
+    build_tree_with_dirs(files, &[])
+}
+
+pub fn build_tree_with_dirs(files: &[String], folders: &[String]) -> FileModel {
     let mut tree: FileModel = FileTree::new()
         .compact_folders(true)
         .dirs_first(true)
+        .dirs(folders.iter().map(String::as_str))
         .build(files.iter().map(|p| (p.as_str(), ())));
     // Open a common prefix of directories so a repo does not start as one closed folder.
     let prefixes = ["src", "docs", "lib", "app", "crates", "packages", "examples", "tests"];
     for p in prefixes {
-        if files.iter().any(|f| f.starts_with(&format!("{p}/"))) {
+        if files.iter().any(|f| f.starts_with(&format!("{p}/")))
+            || folders.iter().any(|d| d == p || d.starts_with(&format!("{p}/")))
+        {
             tree.set_expanded(p, true);
         }
     }
     tree
+}
+
+/// Option on macOS, Ctrl (or Alt) on other platforms, copies during an Explorer drag.
+pub fn drag_copy_modifier(mods: rune::Mods) -> bool {
+    if cfg!(target_os = "macos") {
+        mods.alt
+    } else {
+        mods.ctrl || mods.alt
+    }
+}
+
+/// Recursively copies a workspace path without following symlinks, cleaning up partial output
+/// if any nested entry fails.
+fn copy_workspace_entry(root: &Path, src_rel: &str, dest_rel: &str) -> Result<(), String> {
+    let src = root.join(src_rel);
+    let dest = root.join(dest_rel);
+    if src == dest {
+        return Err("Cannot copy a path onto itself".to_string());
+    }
+    if dest.exists() {
+        return Err(format!("{dest_rel} already exists"));
+    }
+    let result = copy_entry_inner(&src, &dest);
+    if result.is_err() {
+        let _ = if dest.is_dir() {
+            std::fs::remove_dir_all(&dest)
+        } else {
+            std::fs::remove_file(&dest)
+        };
+    }
+    result.map_err(|e| format!("Could not copy {src_rel} → {dest_rel}: {e}"))
+}
+
+fn copy_entry_inner(src: &Path, dest: &Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(src).map_err(|e| e.to_string())?;
+    if meta.file_type().is_symlink() {
+        return Err("symlinks are not copied".to_string());
+    }
+    if meta.is_dir() {
+        std::fs::create_dir(dest).map_err(|e| e.to_string())?;
+        let mut entries: Vec<_> = std::fs::read_dir(src)
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            if entry.file_name() == ".git" {
+                continue;
+            }
+            let ft = entry.file_type().map_err(|e| e.to_string())?;
+            if ft.is_symlink() {
+                return Err(format!("symlink {} is not copied", entry.file_name().to_string_lossy()));
+            }
+            copy_entry_inner(&entry.path(), &dest.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else if meta.is_file() {
+        std::fs::copy(src, dest).map(|_| ()).map_err(|e| e.to_string())
+    } else {
+        Err("special files are not copied".to_string())
+    }
 }
 
 fn status_sig(root: &Path) -> String {
@@ -11101,6 +11520,12 @@ pub fn run_palette_row(s: &mut App, row: PaletteRow, tx: &mut Tx) {
                     }
                 }
             }
+            "duplicate" => match s.target_path() {
+                Some(path) => {
+                    s.duplicate_tree_entry(&path, tx);
+                }
+                None => s.set_status("Select a file or folder to duplicate"),
+            },
             "delete" => match s.target_path() {
                 Some(path) => s.open_delete_prompt(path, tx),
                 None => s.set_status("Select a file or folder to delete"),
@@ -11197,6 +11622,7 @@ fn set_active_view(s: &mut App, view: ViewMode) {
     if let Some(tab) = s.tabs.get_mut(s.active) {
         tab.view = view;
     }
+    s.mark_settings_dirty();
 }
 
 // ---- global key handling ----
@@ -14873,6 +15299,264 @@ mod util {
         assert_eq!(app.git_operation, GitOperation::None);
         assert!(!app.tabs.iter().any(|t| t.rel == todo_rel), "todo tab closes after abort");
         let _ = std::fs::remove_dir_all(&wt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_folders_are_listed_filtered_and_respect_gitignore() {
+        let dir = temp_repo("emptydirs");
+        std::fs::create_dir_all(dir.join("empty/nested")).unwrap();
+        std::fs::create_dir_all(dir.join(".hidden")).unwrap();
+        std::fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
+        std::fs::write(dir.join("root.txt"), "root\n").unwrap();
+
+        // Non-git workspace: filesystem walk lists empty folders and skips hidden/build dirs.
+        let mut app = App::load(dir.clone(), Some("root.txt".to_string()));
+        assert!(app.folders.iter().any(|d| d == "empty"));
+        assert!(app.folders.iter().any(|d| d == "empty/nested"));
+        assert!(app.tree.get("empty/nested").is_some_and(|n| n.dir));
+        assert!(app.tree.get(".hidden").is_none());
+        assert!(app.tree.get("node_modules").is_none());
+        assert_eq!(app.files, vec!["root.txt".to_string()], "folders stay out of the file list");
+
+        // Tree filtering includes empty folders.
+        app.filter = TextEdit::new("nested");
+        app.apply_tree_filter();
+        assert!(app.tree.get("empty/nested").is_some(), "filter matches an empty folder");
+        app.filter = TextEdit::new("");
+        app.apply_tree_filter();
+
+        // Creating an empty folder refreshes and selects it in the tree.
+        let mut tx = Tx::default();
+        app.open_new_folder_prompt(None, &mut tx);
+        app.prompt.as_mut().unwrap().input.replace_text("assets/img");
+        app.submit_prompt(&mut tx);
+        assert!(dir.join("assets/img").is_dir());
+        assert!(app.folders.iter().any(|d| d == "assets/img"));
+        assert!(app.tree.get("assets/img").is_some_and(|n| n.dir));
+
+        // Git repository: tracked parents work, untracked empty dirs are found, ignored dirs are hidden.
+        run_in(&dir, &["init", "-q"]);
+        run_in(&dir, &["config", "user.email", "t@example.com"]);
+        run_in(&dir, &["config", "user.name", "T"]);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "pub fn x() {}\n").unwrap();
+        std::fs::write(dir.join(".gitignore"), "ignored/\n").unwrap();
+        run_in(&dir, &["add", ".gitignore", "src/lib.rs"]);
+        run_in(&dir, &["commit", "-q", "-m", "init"]);
+        std::fs::create_dir_all(dir.join("src/empty/deep")).unwrap();
+        std::fs::create_dir_all(dir.join("top/empty2")).unwrap();
+        std::fs::create_dir_all(dir.join("ignored/empty")).unwrap();
+        let app = App::load(dir.clone(), Some("src/lib.rs".to_string()));
+        assert!(app.folders.iter().any(|d| d == "src/empty"), "empty dir inside tracked folder: {:?}", app.folders);
+        assert!(app.folders.iter().any(|d| d == "src/empty/deep"), "nested empty dir: {:?}", app.folders);
+        assert!(app.folders.iter().any(|d| d == "top/empty2"), "untracked empty dir: {:?}", app.folders);
+        assert!(!app.folders.iter().any(|d| d.starts_with("ignored")), "ignored dirs are hidden: {:?}", app.folders);
+        assert!(app.tree.get("src/empty/deep").is_some_and(|n| n.dir));
+        assert!(app.tree.get("ignored").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_and_duplicate_entries_preserve_sources_and_auto_name_collisions() {
+        let dir = temp_repo("treecopy");
+        std::fs::create_dir_all(dir.join("src/sub")).unwrap();
+        std::fs::create_dir_all(dir.join("src/empty")).unwrap();
+        std::fs::create_dir_all(dir.join("dest")).unwrap();
+        std::fs::write(dir.join("src/a.txt"), "alpha\n").unwrap();
+        std::fs::write(dir.join("src/sub/b.txt"), "beta\n").unwrap();
+        std::fs::write(dir.join("dest/a.txt"), "existing\n").unwrap();
+        std::fs::write(dir.join("root.txt"), "root\n").unwrap();
+
+        let mut app = App::load(dir.clone(), Some("src/a.txt".to_string()));
+        let mut tx = Tx::default();
+        assert!(app.can_copy_tree_entry("src/a.txt", "dest"));
+        assert!(app.can_copy_tree_entry("src/a.txt", "src"), "same-parent copy is a duplicate");
+        assert!(app.can_copy_tree_entry("root.txt", ""));
+        assert!(!app.can_copy_tree_entry("src", "src"));
+        assert!(!app.can_copy_tree_entry("src", "src/empty"));
+        assert!(!app.can_copy_tree_entry("src/a.txt", "missing"));
+        assert!(!app.can_copy_tree_entry("missing.txt", "dest"));
+
+        // Duplicate files and folders beside themselves with collision-safe names.
+        assert!(app.duplicate_tree_entry("src/a.txt", &mut tx));
+        assert_eq!(std::fs::read_to_string(dir.join("src/a copy.txt")).unwrap(), "alpha\n");
+        assert!(app.duplicate_tree_entry("src/a.txt", &mut tx));
+        assert_eq!(std::fs::read_to_string(dir.join("src/a copy 2.txt")).unwrap(), "alpha\n");
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("Duplicated src/a.txt → src/a copy 2.txt")));
+        assert!(app.duplicate_tree_entry("src/sub", &mut tx));
+        assert_eq!(std::fs::read_to_string(dir.join("src/sub copy/b.txt")).unwrap(), "beta\n");
+        assert!(app.duplicate_tree_entry("src/empty", &mut tx));
+        assert!(dir.join("src/empty copy").is_dir());
+        assert!(dir.join("root.txt").is_file());
+        assert!(app.duplicate_tree_entry("root.txt", &mut tx));
+        assert_eq!(std::fs::read_to_string(dir.join("root copy.txt")).unwrap(), "root\n");
+
+        // Cross-folder copy never overwrites an existing target; it picks the next copy name.
+        assert!(app.copy_tree_entry("src/a.txt", "dest", &mut tx));
+        assert_eq!(std::fs::read_to_string(dir.join("dest/a.txt")).unwrap(), "existing\n");
+        assert_eq!(std::fs::read_to_string(dir.join("dest/a copy.txt")).unwrap(), "alpha\n");
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("Copied src/a.txt → dest/a copy.txt")));
+        assert!(app.tree.get("dest/a copy.txt").is_some());
+        assert!(app.tabs.iter().any(|t| t.rel == "src/a.txt"), "open tab stays on the source");
+
+        // Folder copy preserves nested files and empty directories, leaving the source intact.
+        assert!(app.copy_tree_entry("src/sub", "dest", &mut tx));
+        assert_eq!(std::fs::read_to_string(dir.join("dest/sub/b.txt")).unwrap(), "beta\n");
+        assert!(dir.join("src/sub/b.txt").is_file());
+        assert!(app.copy_tree_entry("src/empty", "dest", &mut tx));
+        assert!(dir.join("dest/empty").is_dir());
+
+        // Copies into self/descendants are rejected without creating anything.
+        let before: Vec<String> = app.folders.clone();
+        assert!(!app.copy_tree_entry("dest/sub", "dest/sub", &mut tx));
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("inside itself")));
+        assert!(!dir.join("dest/sub/sub").exists());
+        assert_eq!(app.folders, before);
+
+        // A symlink inside a copied folder fails the copy and cleans up the partial destination.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("b.txt", dir.join("src/sub/link.txt")).unwrap();
+            assert!(!app.copy_tree_entry("src/sub", "dest", &mut tx));
+            assert!(!dir.join("dest/sub copy").exists(), "partial copy removed");
+            assert!(!dir.join("dest/sub copy 2").exists());
+            assert!(dir.join("dest/sub").is_dir(), "existing earlier copy untouched");
+            assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("not copied")));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn full_layout_persists_split_ratio_tab_views_and_empty_sessions() {
+        let dir = temp_repo("layoutpersist");
+        std::fs::write(dir.join("a.md"), "# A\n").unwrap();
+        std::fs::write(dir.join("b.mmd"), "flowchart LR\n  A --> B\n").unwrap();
+        std::fs::write(dir.join("c.txt"), "plain\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.md".to_string()));
+        app.open_file("b.mmd");
+        app.open_file("c.txt");
+        app.toggle_split_editor();
+        app.split_ratio = 0.34;
+        app.split_width.set(900.0);
+        app.split_drag_begin();
+        app.split_drag_to(50.0);
+        let dragged = app.split_ratio;
+        assert!((dragged - (0.34 + 50.0 / 892.0)).abs() < 1e-4, "drag ratio: {dragged}");
+        app.split_ratio = 0.35;
+        // Custom per-tab views and diagram preset on tabs in both groups.
+        let g_left = GroupId::Left;
+        app.activate_tab_in(g_left, 0);
+        app.set_view_for_group(g_left, ViewMode::Preview);
+        let b_idx = app
+            .group_tabs(g_left)
+            .iter()
+            .position(|t| t.rel == "b.mmd")
+            .expect("b.mmd in left group");
+        app.activate_tab_in(g_left, b_idx);
+        app.set_diagram_style_for_group(g_left, 3);
+        app.set_view_for_group(g_left, ViewMode::Preview);
+        app.activate_tab_in(g_left, 0);
+        app.mark_settings_dirty();
+
+        let state_path = dir.join("state.conf");
+        app.enable_persistence(state_path.clone(), Settings::default(), false);
+        app.mark_settings_dirty();
+        app.flush_settings();
+        let saved = Settings::load(&state_path);
+        assert_eq!(saved.split_ratio, Some(0.35));
+        assert_eq!(saved.session_saved, Some(true));
+        assert_eq!(saved.open_files.len() + saved.right_open_files.len(), 3);
+        assert!(saved.tab_layouts.iter().any(|l| l.rel == "a.md" && l.view == "preview"));
+        assert!(saved.tab_layouts.iter().any(|l| l.rel == "b.mmd" && l.view == "preview" && l.diagram_style == 3));
+
+        let mut restored = App::load(dir.clone(), None);
+        restored.enable_persistence(state_path.clone(), saved, true);
+        assert!((restored.split_ratio - 0.35).abs() < 1e-5);
+        assert!(restored.right.is_some(), "split groups restored");
+        let a = restored.tabs.iter().chain(restored.right.iter().flat_map(|r| r.tabs.iter())).find(|t| t.rel == "a.md").unwrap();
+        assert_eq!(a.view, ViewMode::Preview);
+        let b = restored.tabs.iter().chain(restored.right.iter().flat_map(|r| r.tabs.iter())).find(|t| t.rel == "b.mmd").unwrap();
+        assert_eq!(b.diagram_style, 3);
+        assert_eq!(b.view, ViewMode::Preview);
+
+        // Invalid persisted ratios clamp; out-of-range diagram presets clamp to available presets.
+        let mut clamped = App::load(dir.clone(), None);
+        clamped.apply_settings(&Settings::parse("split_ratio=9\n"), false);
+        assert_eq!(clamped.split_ratio, SPLIT_MAX);
+        let mut styles = App::load(dir.clone(), None);
+        let saved_root = styles.root.to_string_lossy().into_owned();
+        let text = format!(
+            "root={saved_root}\nsession_saved=true\nopen_file=b.mmd\ntab_layout=b.mmd\tpreview\t999\n"
+        );
+        styles.apply_settings(&Settings::parse(&text), true);
+        assert_eq!(styles.tabs.len(), 1);
+        assert_eq!(styles.tabs[0].rel, "b.mmd");
+        assert_eq!(styles.tabs[0].diagram_style, crate::theme::DIAGRAM_PRESETS.len() - 1);
+
+        // Closing every tab persists an explicitly empty session instead of reopening README.
+        app.tabs.clear();
+        app.right = None;
+        app.active = 0;
+        app.active_group = GroupId::Left;
+        app.normalize_groups();
+        app.mark_settings_dirty();
+        app.flush_settings();
+        let empty_saved = Settings::load(&state_path);
+        assert!(empty_saved.open_files.is_empty() && empty_saved.right_open_files.is_empty());
+        assert_eq!(empty_saved.session_saved, Some(true));
+        let mut empty_restored = App::load(dir.clone(), None);
+        assert!(!empty_restored.tabs.is_empty(), "default load may auto-open a file");
+        empty_restored.enable_persistence(state_path.clone(), empty_saved, true);
+        assert!(empty_restored.tabs.is_empty(), "explicit empty session restores no tabs");
+        assert!(empty_restored.right.is_none());
+
+        // Legacy state without session_saved and no tabs keeps default loading behavior.
+        let mut legacy = App::load(dir.clone(), None);
+        let before = legacy.tabs.len();
+        let legacy_text = format!("root={}\n", legacy.root.to_string_lossy());
+        legacy.apply_settings(&Settings::parse(&legacy_text), true);
+        assert_eq!(legacy.tabs.len(), before, "legacy empty state keeps default tab");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn layout_and_sidebar_mutations_mark_settings_dirty() {
+        let dir = temp_repo("dirtylayout");
+        std::fs::write(dir.join("a.md"), "# A\n").unwrap();
+        std::fs::write(dir.join("b.mmd"), "flowchart LR\n  A --> B\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.md".to_string()));
+        app.open_file("b.mmd");
+        app.mark_settings_dirty();
+        app.flush_settings();
+        app.settings_dirty = false;
+        app.focus_search(&mut Tx::default());
+        assert!(app.settings_dirty, "focus_search persists sidebar tab");
+        app.settings_dirty = false;
+        app.set_view_for_group(GroupId::Left, ViewMode::Preview);
+        assert!(app.settings_dirty, "view mode persists");
+        app.settings_dirty = false;
+        app.set_diagram_style_for_group(GroupId::Left, 2);
+        assert!(app.settings_dirty, "diagram preset persists");
+        app.settings_dirty = false;
+        app.toggle_changes();
+        assert!(app.settings_dirty, "toggle changes persists sidebar");
+        app.settings_dirty = false;
+        app.show_changes_view();
+        assert!(app.settings_dirty, "show changes persists sidebar");
+        app.show_changes = false;
+        app.sidebar_tab = SidebarTab::Search;
+        app.settings_dirty = false;
+        assert!(app.begin_tree_rename("a.md"));
+        assert!(app.settings_dirty, "rename focuses Files and persists sidebar");
+        app.settings_dirty = false;
+        app.split_drag_begin();
+        app.split_width.set(1000.0);
+        app.split_drag_to(-50.0);
+        assert!(app.settings_dirty, "split drag persists ratio");
+        app.settings_dirty = false;
+        app.reset_split_ratio();
+        assert!(app.settings_dirty, "split reset persists ratio");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
