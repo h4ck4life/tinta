@@ -27,7 +27,7 @@ Pre-built downloads are on the [releases page](https://github.com/h4ck4life/tint
 
 - **Editor** — tabs, split groups, multi-cursor, undo/redo, folds, word wrap, minimap, auto-save, indentation and LF/CRLF conversion, session restore.
 - **Markdown** — GFM tables and task lists, Mermaid diagrams, local images, LaTeX math, split preview with two-way scroll sync.
-- **Code intelligence** — external LSP diagnostics, auto-completion (debounced while typing, plus `Ctrl+Space`), quick fixes, formatting, definitions, references, hover, rename, organize imports, source actions, signatures, and symbols. Heuristic fallback works without a server.
+- **Code intelligence** — external LSP diagnostics with inline underlines and problem-message hovers, auto-completion (debounced while typing, plus `Ctrl+Space`), quick fixes, formatting, definitions, references, hover, rename, organize imports, source actions, signatures, and symbols. Heuristic fallback works without a server.
 - **Search** — quick open, command palette, in-file find/replace, background workspace search with glob filters, live progress, cancel, and undoable Replace All.
 - **Git** — staging, diffs, history, blame, branches, fetch/pull/push, conflict resolution, and merge/rebase/cherry-pick/revert flows.
 - **Workspace** — gitignore-aware tree, inline rename, drag move/copy, Trash delete, recent files/folders in the palette and welcome view, system pickers, light/dark themes, and persisted multi-window layouts.
