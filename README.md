@@ -9,7 +9,9 @@ A lean, keyboard-first text editor built in Rust on [Rune](https://github.com/an
 **macOS (Homebrew):**
 
 ```sh
-brew install --cask h4ck4life/tinta/tinta
+brew tap h4ck4life/tinta
+brew trust h4ck4life/tinta
+brew install --cask tinta
 ```
 
 **Windows (Scoop):**
