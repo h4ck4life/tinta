@@ -6,6 +6,7 @@ set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="${1:-$ROOT/target/bundle}"
 APP="$OUT/Tinta.app"
+VERSION="${TINTA_VERSION:-0.1.0}"
 
 if [ -n "${TINTA_BUNDLE_BIN:-}" ]; then
   BIN="$TINTA_BUNDLE_BIN"
@@ -20,7 +21,7 @@ cp "$BIN" "$APP/Contents/MacOS/tinta"
 chmod +x "$APP/Contents/MacOS/tinta"
 cp "$ROOT/assets/icon.icns" "$APP/Contents/Resources/icon.icns"
 
-cat > "$APP/Contents/Info.plist" <<'PLIST'
+cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -33,7 +34,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleName</key><string>Tinta</string>
   <key>CFBundleDisplayName</key><string>Tinta</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>CFBundleVersion</key><string>1</string>
   <key>LSMinimumSystemVersion</key><string>12.0</string>
   <key>NSHighResolutionCapable</key><true/>

@@ -35,7 +35,7 @@ jobs:
             target/x86_64-apple-darwin/release/tinta
           chmod +x target/universal/tinta
           lipo -info target/universal/tinta
-          TINTA_BUNDLE_BIN="$PWD/target/universal/tinta" scripts/bundle-macos.sh "$PWD/dist/bundle"
+          TINTA_VERSION="${GITHUB_REF_NAME#v}" TINTA_BUNDLE_BIN="$PWD/target/universal/tinta" scripts/bundle-macos.sh "$PWD/dist/bundle"
           ditto -c -k --keepParent dist/bundle/Tinta.app dist/tinta-macos-universal.zip
           ls -lh dist/tinta-macos-universal.zip
       - uses: actions/upload-artifact@v4
