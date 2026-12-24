@@ -1062,10 +1062,47 @@ fn search_panel(s: &App, k: &Kit) -> El {
             if s.search_hits.len() == 1 { "" } else { "es" },
             s.search_files,
             if s.search_files == 1 { "" } else { "s" },
-            if s.search_truncated { " (first 200)" } else { "" }
+            if s.search_truncated {
+                format!(" (first {})", crate::app::SEARCH_MAX_HITS)
+            } else if s.search_files_truncated {
+                format!(" (first {} files)", crate::app::SEARCH_MAX_FILES)
+            } else {
+                String::new()
+            }
         )
     };
     let mut results = col().key("search-results").w_full().gap(2.0);
+    if s.search_ran
+        && !s.search_pending
+        && (s.search_truncated || s.search_files_truncated)
+    {
+        let mut note = String::new();
+        if s.search_truncated {
+            note.push_str(&format!(
+                "Showing the first {} matches.",
+                crate::app::SEARCH_MAX_HITS
+            ));
+        }
+        if s.search_files_truncated {
+            if !note.is_empty() {
+                note.push(' ');
+            }
+            note.push_str(&format!(
+                "Only the first {} matching files were scanned.",
+                crate::app::SEARCH_MAX_FILES
+            ));
+        }
+        note.push_str(" Narrow include/exclude filters to see more.");
+        results = results.child(
+            col()
+                .key("search-truncated")
+                .w_full()
+                .padding(6.0)
+                .radius(4.0)
+                .fill(k.c.layer_02)
+                .child(text(note).font(k.ty.small).color(k.c.warning.fg).wrap()),
+        );
+    }
     if !s.search_ran {
         results = results.child(
             col()

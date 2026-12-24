@@ -30,8 +30,8 @@ const WS_MAX_HITS: usize = 5000;
 const STATUS_TTL_SECS: f32 = 5.0;
 const SEARCH_DEBOUNCE: f64 = 0.09;
 const SEARCH_PROGRESS_EVERY: usize = 8;
-const SEARCH_MAX_FILES: usize = 3000;
-const SEARCH_MAX_HITS: usize = 200;
+pub const SEARCH_MAX_FILES: usize = 3000;
+pub const SEARCH_MAX_HITS: usize = 200;
 const SEARCH_MAX_FILE_BYTES: u64 = 512 * 1024;
 const SEARCH_WAKE: WakeKey = WakeKey::new(1);
 const AUTO_SAVE_DELAY: f64 = 1.0;
@@ -886,6 +886,7 @@ enum NavRequestKind {
     References,
     TypeDefinition,
     Implementation,
+    Declaration,
 }
 
 #[derive(Clone, Debug)]
@@ -1009,6 +1010,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "go-definition", label: "Go: Go to definition", shortcut: "F12" },
     CommandSpec { id: "go-type-definition", label: "Go: Go to type definition", shortcut: "" },
     CommandSpec { id: "go-implementation", label: "Go: Go to implementation", shortcut: "" },
+    CommandSpec { id: "go-declaration", label: "Go: Go to declaration", shortcut: "" },
     CommandSpec { id: "nav-back", label: "Go: Back", shortcut: if cfg!(target_os = "macos") { "⌃-" } else { "⌥←" } },
     CommandSpec { id: "nav-forward", label: "Go: Forward", shortcut: if cfg!(target_os = "macos") { "⌃⇧-" } else { "⌥→" } },
     CommandSpec { id: "find-references", label: "Go: Find all references", shortcut: "⇧F12" },
@@ -1198,6 +1200,8 @@ pub struct App {
     pub search_hits: Vec<SearchHit>,
     pub search_files: usize,
     pub search_truncated: bool,
+    /// True when the include/exclude-filtered file list exceeded `SEARCH_MAX_FILES`.
+    pub search_files_truncated: bool,
     pub search_ran: bool,
     pub search_match_case: bool,
     pub search_whole_word: bool,
@@ -1430,6 +1434,7 @@ impl App {
             search_hits: Vec::new(),
             search_files: 0,
             search_truncated: false,
+            search_files_truncated: false,
             search_ran: false,
             search_match_case: false,
             search_whole_word: false,
@@ -1871,6 +1876,7 @@ impl App {
             self.apply_settings(&saved, true);
         }
         self.synced_prefs = self.snapshot_prefs();
+        self.load_replace_journal();
         self.settings_dirty = false;
     }
 
@@ -5957,6 +5963,7 @@ impl App {
             NavRequestKind::Implementation => {
                 ("Finding implementation…", "Implementation request failed")
             }
+            NavRequestKind::Declaration => ("Finding declaration…", "Declaration request failed"),
         };
         let ok = if kind == NavRequestKind::References {
             self.lsp_references_token = self.lsp_references_token.wrapping_add(1);
@@ -5973,6 +5980,9 @@ impl App {
                 }
                 NavRequestKind::Implementation => {
                     self.lsp.request_implementation(&rel, &text, focus, token)
+                }
+                NavRequestKind::Declaration => {
+                    self.lsp.request_declaration(&rel, &text, focus, token)
                 }
                 _ => self.lsp.request_definition(&rel, &text, focus, token),
             };
@@ -6007,6 +6017,11 @@ impl App {
     /// Jumps to language-server implementations of the symbol at the caret.
     pub fn go_to_implementation_at_caret(&mut self, tx: &mut Tx) -> bool {
         self.request_navigation(NavRequestKind::Implementation, tx)
+    }
+
+    /// Jumps to the language-server declaration at the caret.
+    pub fn go_to_declaration_at_caret(&mut self, tx: &mut Tx) -> bool {
+        self.request_navigation(NavRequestKind::Declaration, tx)
     }
 
     fn location_preview(&self, rel: &str, line: usize) -> String {
@@ -6566,11 +6581,11 @@ impl App {
         }
     }
 
-    fn filtered_search_files(&self) -> Vec<String> {
-        search_filter_files(self.files.iter().cloned(), &self.search_include.text, &self.search_exclude.text)
-            .into_iter()
-            .take(SEARCH_MAX_FILES)
-            .collect()
+    fn filtered_search_files_capped(&self) -> (Vec<String>, bool) {
+        let filtered =
+            search_filter_files(self.files.iter().cloned(), &self.search_include.text, &self.search_exclude.text);
+        let truncated = filtered.len() > SEARCH_MAX_FILES;
+        (filtered.into_iter().take(SEARCH_MAX_FILES).collect(), truncated)
     }
 
     /// Moves the selected workspace-search result with wrap-around and reveals it.
@@ -6628,7 +6643,9 @@ impl App {
         self.search_selected = 0;
         self.search_files = 0;
         self.search_scanned = 0;
-        self.search_total = self.filtered_search_files().len();
+        let (filtered_files, files_truncated) = self.filtered_search_files_capped();
+        self.search_total = filtered_files.len();
+        self.search_files_truncated = files_truncated;
         self.search_truncated = false;
         self.search_error = None;
         let query = self.search_query.text.clone();
@@ -6723,7 +6740,8 @@ impl App {
         };
         let generation = self.search_gen;
         let root = self.root.clone();
-        let files = self.filtered_search_files();
+        let (files, files_truncated) = self.filtered_search_files_capped();
+        self.search_files_truncated = files_truncated;
         self.search_total = files.len();
         self.search_scanned = 0;
         let open: std::collections::BTreeMap<String, String> = self
@@ -6796,7 +6814,8 @@ impl App {
         self.search_selected = 0;
         self.search_files = 0;
         self.search_scanned = 0;
-        let files = self.filtered_search_files();
+        let (files, files_truncated) = self.filtered_search_files_capped();
+        self.search_files_truncated = files_truncated;
         self.search_total = files.len();
         self.search_truncated = false;
         self.search_error = None;
@@ -6832,6 +6851,45 @@ impl App {
         !self.workspace_redo_stack.is_empty()
     }
 
+    fn replace_journal_path(&self) -> Option<PathBuf> {
+        let path = self.persist_path.as_ref()?;
+        let root = self.root.to_string_lossy();
+        Some(crate::settings::replace_journal_path(path, &self.window_id, &root))
+    }
+
+    /// Persists the undo/redo stacks so workspace Replace All stays reversible across restarts.
+    fn save_replace_journal(&self) {
+        let Some(path) = self.replace_journal_path() else { return };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let encoded = encode_replace_stacks(&self.workspace_undo_stack, &self.workspace_redo_stack);
+        match encoded {
+            Some(bytes)
+                if !self.workspace_undo_stack.is_empty()
+                    || !self.workspace_redo_stack.is_empty() =>
+            {
+                let tmp = path.with_extension("journal.tmp");
+                if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+                    let _ = std::fs::write(&path, &bytes);
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
+            _ => {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+
+    fn load_replace_journal(&mut self) {
+        let Some(path) = self.replace_journal_path() else { return };
+        let Ok(bytes) = std::fs::read(&path) else { return };
+        if let Some((undo, redo)) = decode_replace_stacks(&bytes) {
+            self.workspace_undo_stack = undo;
+            self.workspace_redo_stack = redo;
+        }
+    }
+
     /// Replaces every current query match across the filtered workspace files. With a search
     /// waker wired the scan/writes for closed files run on a worker thread; open buffers are
     /// edited on the UI thread when the result arrives. Keeps an undo snapshot per call.
@@ -6852,7 +6910,8 @@ impl App {
             return 0;
         }
         let template = self.search_replace.text.clone();
-        let files: Vec<String> = self.filtered_search_files();
+        let (files, files_truncated) = self.filtered_search_files_capped();
+        self.search_files_truncated = files_truncated;
         let open: std::collections::BTreeMap<String, String> = self
             .tabs
             .iter()
@@ -6956,6 +7015,7 @@ impl App {
             self.workspace_undo_stack.remove(0);
         }
         self.workspace_redo_stack.clear();
+        self.save_replace_journal();
         for rel in changed_open.iter().chain(changed_disk.iter()) {
             self.lsp_sync_rel(rel);
         }
@@ -7055,8 +7115,6 @@ impl App {
                 } else {
                     skipped += entry.count;
                 }
-            } else if entry.was_open {
-                skipped += entry.count;
             } else {
                 let abs = self.root.join(&entry.rel);
                 match std::fs::read_to_string(&abs) {
@@ -7075,6 +7133,7 @@ impl App {
             if self.workspace_redo_stack.len() > 10 {
                 self.workspace_redo_stack.remove(0);
             }
+            self.save_replace_journal();
         }
         if occurrences == 0 {
             self.set_status("Workspace files changed since replace; nothing undone");
@@ -7164,8 +7223,6 @@ impl App {
                 } else {
                     skipped += entry.count;
                 }
-            } else if entry.was_open {
-                skipped += entry.count;
             } else {
                 let abs = self.root.join(&entry.rel);
                 match std::fs::read_to_string(&abs) {
@@ -7184,6 +7241,7 @@ impl App {
             if self.workspace_undo_stack.len() > 10 {
                 self.workspace_undo_stack.remove(0);
             }
+            self.save_replace_journal();
         }
         if occurrences == 0 {
             self.set_status("Workspace files changed since replace; nothing redone");
@@ -14486,6 +14544,118 @@ fn replace_all_matches(
     Ok(out)
 }
 
+const REPLACE_JOURNAL_MAGIC: &[u8] = b"TINTA-WREPLACE-1\n";
+const REPLACE_JOURNAL_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+fn push_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn push_u64(out: &mut Vec<u8>, v: u64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn push_str(out: &mut Vec<u8>, s: &str) {
+    push_u64(out, s.len() as u64);
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn encode_replace_stacks(
+    undo: &[WorkspaceReplaceUndo],
+    redo: &[WorkspaceReplaceUndo],
+) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    out.extend_from_slice(REPLACE_JOURNAL_MAGIC);
+    for stack in [undo, redo] {
+        if stack.len() > 100 {
+            return None;
+        }
+        push_u32(&mut out, stack.len() as u32);
+        for group in stack {
+            if group.entries.len() > 10_000 {
+                return None;
+            }
+            push_u32(&mut out, group.entries.len() as u32);
+            for entry in &group.entries {
+                push_str(&mut out, &entry.rel);
+                push_str(&mut out, &entry.before);
+                push_str(&mut out, &entry.after);
+                push_u32(&mut out, entry.count as u32);
+                out.push(u8::from(entry.was_open));
+                if out.len() > REPLACE_JOURNAL_MAX_BYTES {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+fn decode_replace_stacks(bytes: &[u8]) -> Option<(Vec<WorkspaceReplaceUndo>, Vec<WorkspaceReplaceUndo>)> {
+    if !bytes.starts_with(REPLACE_JOURNAL_MAGIC) || bytes.len() > REPLACE_JOURNAL_MAX_BYTES {
+        return None;
+    }
+    let mut pos = REPLACE_JOURNAL_MAGIC.len();
+    let read_u32 = |pos: &mut usize| -> Option<u32> {
+        let end = pos.checked_add(4)?;
+        let slice = bytes.get(*pos..end)?;
+        *pos = end;
+        Some(u32::from_le_bytes(slice.try_into().ok()?))
+    };
+    let read_u64 = |pos: &mut usize| -> Option<u64> {
+        let end = pos.checked_add(8)?;
+        let slice = bytes.get(*pos..end)?;
+        *pos = end;
+        Some(u64::from_le_bytes(slice.try_into().ok()?))
+    };
+    let read_str = |pos: &mut usize| -> Option<String> {
+        let len = read_u64(pos)?;
+        let len = usize::try_from(len).ok()?;
+        let end = pos.checked_add(len)?;
+        let slice = bytes.get(*pos..end)?;
+        *pos = end;
+        Some(String::from_utf8_lossy(slice).into_owned())
+    };
+    let read_stack = |pos: &mut usize| -> Option<Vec<WorkspaceReplaceUndo>> {
+        let groups = read_u32(pos)? as usize;
+        if groups > 100 {
+            return None;
+        }
+        let mut stack = Vec::with_capacity(groups);
+        for _ in 0..groups {
+            let entries = read_u32(pos)? as usize;
+            if entries > 10_000 {
+                return None;
+            }
+            let mut group = Vec::with_capacity(entries);
+            for _ in 0..entries {
+                let rel = read_str(pos)?;
+                let before = read_str(pos)?;
+                let after = read_str(pos)?;
+                let count = read_u32(pos)? as usize;
+                let open = *bytes.get(*pos)?;
+                *pos += 1;
+                if open > 1 || rel.is_empty() {
+                    return None;
+                }
+                group.push(WorkspaceReplaceEntry {
+                    rel,
+                    before,
+                    after,
+                    count,
+                    was_open: open == 1,
+                });
+            }
+            stack.push(WorkspaceReplaceUndo { entries: group });
+        }
+        Some(stack)
+    };
+    let undo = read_stack(&mut pos)?;
+    let redo = read_stack(&mut pos)?;
+    if pos != bytes.len() {
+        return None;
+    }
+    Some((undo, redo))
+}
+
 fn replacement_text_for_match(
     text: &str,
     query: &str,
@@ -15154,6 +15324,9 @@ pub fn run_palette_row(s: &mut App, row: PaletteRow, tx: &mut Tx) {
             }
             "go-implementation" => {
                 s.go_to_implementation_at_caret(tx);
+            }
+            "go-declaration" => {
+                s.go_to_declaration_at_caret(tx);
             }
             "nav-back" => {
                 s.navigate_back(tx);
@@ -20885,6 +21058,67 @@ mod util {
         assert_eq!(app.tabs[app.active].edit.text, "one-foo\nfoo two\n");
         assert_eq!(app.search_hits.len(), 0, "replaced hit no longer matches");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_replace_journal_survives_restart_and_handles_corruption() {
+        let dir = temp_repo("ws-replace-journal");
+        std::fs::write(dir.join("a.txt"), "foo foo\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "foo\n").unwrap();
+        let state = dir.join("state.conf");
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.enable_persistence(state.clone(), Settings::default(), false);
+        app.search_query = TextEdit::new("foo");
+        app.search_replace = TextEdit::new("bar");
+        let mut tx = Tx::default();
+        assert_eq!(app.replace_in_workspace(&mut tx), 3);
+        assert!(app.save_active(), "save open buffer so both files hold replaced text");
+        let journal = crate::settings::replace_journal_path(
+            &state,
+            "main",
+            &app.root.to_string_lossy(),
+        );
+        assert!(journal.is_file(), "replace journal written beside session file");
+
+        // Restarting restores the undo stack from the journal; undo/redo affect open + disk files.
+        let mut restored = App::load(dir.clone(), Some("a.txt".to_string()));
+        restored.enable_persistence(state.clone(), Settings::load(&state), false);
+        assert!(restored.can_undo_workspace_replace(), "undo stack restored after restart");
+        assert_eq!(restored.undo_workspace_replace(&mut tx), 3);
+        assert_eq!(restored.tabs[0].edit.text, "foo foo\n");
+        assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "foo\n");
+        assert!(restored.can_redo_workspace_replace(), "redo stack persisted by undo");
+        assert_eq!(restored.redo_workspace_replace(&mut tx), 3);
+        assert_eq!(restored.tabs[0].edit.text, "bar bar\n");
+        assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "bar\n");
+
+        // A corrupt journal is ignored without losing the ability to make new replacements.
+        std::fs::write(&journal, b"not a journal").unwrap();
+        let mut bad = App::load(dir.clone(), Some("a.txt".to_string()));
+        bad.enable_persistence(state.clone(), Settings::load(&state), false);
+        assert!(!bad.can_undo_workspace_replace());
+        assert!(!bad.can_redo_workspace_replace());
+        bad.search_query = TextEdit::new("bar");
+        bad.search_replace = TextEdit::new("baz");
+        assert_eq!(bad.replace_in_workspace(&mut tx), 3);
+        let good = std::fs::read(&journal).expect("new valid journal overwrites corrupt data");
+        assert!(decode_replace_stacks(&good).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn search_file_cap_reports_truncation_for_ux() {
+        let files: Vec<String> = (0..3005).map(|i| format!("f{i}.txt")).collect();
+        let mut app = App::skeleton(PathBuf::from("/tmp"), files.clone(), build_tree(&files));
+        let (capped, truncated) = app.filtered_search_files_capped();
+        assert_eq!(capped.len(), SEARCH_MAX_FILES);
+        assert!(truncated, "file cap reports truncation");
+        app.search_query = TextEdit::new("x");
+        app.search_include = TextEdit::new("f1*");
+        let (capped, truncated) = app.filtered_search_files_capped();
+        assert!(capped.len() < SEARCH_MAX_FILES);
+        assert!(!truncated, "narrow include filter clears truncation");
     }
 
 }

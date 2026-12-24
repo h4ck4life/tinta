@@ -2506,6 +2506,17 @@ impl LspManager {
         self.request_location_method("textDocument/implementation", rel, text, byte, token)
     }
 
+    /// Requests declaration location(s) at a byte offset.
+    pub fn request_declaration(
+        &mut self,
+        rel: &str,
+        text: &str,
+        byte: usize,
+        token: u64,
+    ) -> bool {
+        self.request_location_method("textDocument/declaration", rel, text, byte, token)
+    }
+
     /// Requests reference locations at a byte offset, including declarations.
     pub fn request_references(
         &mut self,

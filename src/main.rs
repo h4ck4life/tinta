@@ -3635,6 +3635,29 @@ mod tests {
     }
 
     #[test]
+    fn workspace_search_limit_banner_explains_truncation() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            scene_search(s);
+            s.search_truncated = true;
+            s.search_files_truncated = true;
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("search-truncated").is_some(), "truncation banner rendered");
+        let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+        assert!(texts.iter().any(|t| t.contains("Showing the first 200 matches.")), "hit cap explained: {texts:?}");
+        assert!(texts.iter().any(|t| t.contains("Only the first 3000 matching files were scanned.")));
+        assert!(texts.iter().any(|t| t.contains("Narrow include/exclude filters to see more.")));
+        rt.update(|s, _| {
+            s.search_truncated = false;
+            s.search_files_truncated = false;
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("search-truncated").is_none(), "banner hides without truncation");
+    }
+
+    #[test]
     fn workspace_search_finds_unsaved_text_and_respects_options() {
         let dir = std::env::temp_dir().join(format!("tinta-searchbuf-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -5354,7 +5377,7 @@ while True:
                 {"uri": main_uri, "range": {"start": {"line": 1, "character": 8}, "end": {"line": 1, "character": 16}}},
                 {"uri": base + "/lib.rs", "range": {"start": {"line": 0, "character": 7}, "end": {"line": 0, "character": 15}}}
             ]})
-    elif method in ("textDocument/typeDefinition", "textDocument/implementation"):
+    elif method in ("textDocument/typeDefinition", "textDocument/implementation", "textDocument/declaration"):
         base = main_uri.rsplit("/", 1)[0]
         send({"jsonrpc": "2.0", "id": mid, "result": {"uri": base + "/lib.rs", "range": {"start": {"line": 0, "character": 7}, "end": {"line": 0, "character": 15}}}})
     elif method == "shutdown":
@@ -5452,6 +5475,22 @@ while True:
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(app.active_tab().map(|t| t.rel.as_str()), Some("lib.rs"), "type definition opened lib.rs");
+        app.open_file("main.rs");
+        let old_pos = app.tabs[app.active].edit.text.find("old_name").unwrap();
+        app.tabs[app.active].edit.set_caret(old_pos + 2);
+        assert!(app::COMMANDS.iter().any(|c| c.id == "go-declaration"));
+        app.open_file("main.rs");
+        let old_pos = app.tabs[app.active].edit.text.find("old_name").unwrap();
+        app.tabs[app.active].edit.set_caret(old_pos + 2);
+        assert!(app.go_to_declaration_at_caret(&mut tx), "declaration request sent");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline
+            && app.active_tab().map(|t| t.rel.as_str()) != Some("lib.rs")
+        {
+            app::poll(&mut app, 0.016, &mut tx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(app.active_tab().map(|t| t.rel.as_str()), Some("lib.rs"), "declaration opened lib.rs");
         app.open_file("main.rs");
         let old_pos = app.tabs[app.active].edit.text.find("old_name").unwrap();
         app.tabs[app.active].edit.set_caret(old_pos + 2);

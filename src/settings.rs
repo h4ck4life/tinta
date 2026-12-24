@@ -558,7 +558,8 @@ pub fn unregister_window(state_path: &Path, window_id: &str) -> bool {
     let removed = registry.windows.remove(pos);
     let _ = registry.save(&path);
     let session = session_path(state_path, window_id, &removed.root);
-    let _ = std::fs::remove_file(session);
+    let _ = std::fs::remove_file(&session);
+    let _ = std::fs::remove_file(replace_journal_path(state_path, window_id, &removed.root));
     true
 }
 
@@ -627,6 +628,11 @@ pub fn session_path(state_path: &Path, window_id: &str, root: &str) -> PathBuf {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     dir.join("sessions").join(format!("window-{hash:016x}.conf"))
+}
+
+/// Per-window undo journal for workspace Replace All beside that window's session file.
+pub fn replace_journal_path(state_path: &Path, window_id: &str, root: &str) -> PathBuf {
+    session_path(state_path, window_id, root).with_extension("journal")
 }
 
 /// Per-user state path, overridable with `TINTA_CONFIG` (handy for tests and portable setups).
