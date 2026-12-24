@@ -900,6 +900,8 @@ pub struct CompletionItem {
     pub filter_text: Option<String>,
     /// LSP sortText used to preserve server relevance ordering.
     pub sort_text: Option<String>,
+    /// LSP textEdit replacement range, when the server sent one.
+    pub edit_range: Option<lsp::Range>,
 }
 
 #[derive(Clone, Debug)]
@@ -5826,6 +5828,7 @@ impl App {
                             insert_text,
                             filter_text: e.filter_text,
                             sort_text: e.sort_text,
+                            edit_range: e.edit_range,
                         }
                     })
                     .collect();
@@ -7074,19 +7077,19 @@ impl App {
         }
         let Some(item) = state.items.get(state.selected).cloned() else { return false };
         let Some(tab) = self.tabs.get_mut(self.active) else { return false };
-        let (start, end, prefix) = completion_context(&tab.edit.text, tab.edit.anchor, tab.edit.focus);
+        let (ctx_start, ctx_end, prefix) = completion_context(&tab.edit.text, tab.edit.anchor, tab.edit.focus);
         if prefix != state.prefix {
             return false;
         }
         let len = tab.edit.text.len();
-        let (start, end) = (start.min(len), end.min(len));
-        let line_start = tab.edit.text[..start].rfind('\n').map(|i| i + 1).unwrap_or(0);
-        let base_indent: String = tab.edit.text[line_start..start]
+        let (ctx_start, ctx_end) = (ctx_start.min(len), ctx_end.min(len));
+        let line_start = tab.edit.text[..ctx_start].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let base_indent: String = tab.edit.text[line_start..ctx_start]
             .chars()
             .take_while(|c| *c == ' ' || *c == '\t')
             .collect();
         let eol = if tab.edit.text.contains("\r\n") { "\r\n" } else { "\n" };
-        let (insert_text, placeholder, final_caret) = match &item.template {
+        let (mut insert_text, placeholder, final_caret) = match &item.template {
             Some(template) => {
                 let (rendered, placeholder, final_caret) = render_snippet(template, &base_indent, eol);
                 (rendered, placeholder, final_caret)
@@ -7097,6 +7100,34 @@ impl App {
                 None,
             ),
         };
+        // Range-less member completions from servers that return `.member` as plain insertText
+        // must not duplicate the dot the user already typed.
+        if item.edit_range.is_none()
+            && ctx_start > 0
+            && tab.edit.text[..ctx_start].ends_with('.')
+            && insert_text.starts_with('.')
+        {
+            insert_text = insert_text.trim_start_matches('.').to_string();
+        }
+        // Honour an LSP textEdit range while adapting to characters typed since the request.
+        // TypeScript member completions often replace the existing `.` with newText `.member`.
+        let (mut start, mut end) = (ctx_start, ctx_end);
+        if let Some(range) = &item.edit_range {
+            let (es, ee) = lsp::range_to_bytes(&tab.edit.text, range);
+            let es = es.min(len);
+            let ee = ee.min(len).max(es);
+            if es <= ctx_end && ee >= ctx_start {
+                if es < start
+                    && tab.edit.text.is_char_boundary(es)
+                    && insert_text.starts_with(&tab.edit.text[es..start])
+                {
+                    start = es;
+                }
+                if ee > end && tab.edit.text.is_char_boundary(ee) {
+                    end = ee;
+                }
+            }
+        }
         tab.edit.undo_group(|edit| {
             edit.set_selection(start, end);
             edit.insert(&insert_text);
@@ -11589,6 +11620,7 @@ pub fn completion_candidates(text: &str, rel: &str) -> Vec<CompletionItem> {
                 insert_text: None,
                 filter_text: None,
                 sort_text: None,
+                edit_range: None,
             });
         }
     }
@@ -11602,6 +11634,7 @@ pub fn completion_candidates(text: &str, rel: &str) -> Vec<CompletionItem> {
                 insert_text: None,
                 filter_text: None,
                 sort_text: None,
+                edit_range: None,
             });
         }
     }
@@ -11615,6 +11648,7 @@ pub fn completion_candidates(text: &str, rel: &str) -> Vec<CompletionItem> {
                 insert_text: None,
                 filter_text: None,
                 sort_text: None,
+                edit_range: None,
             });
         }
     }
@@ -11647,6 +11681,7 @@ pub fn completion_candidates(text: &str, rel: &str) -> Vec<CompletionItem> {
                     insert_text: None,
                     filter_text: None,
                     sort_text: None,
+                    edit_range: None,
                 });
             }
         }
@@ -11689,6 +11724,7 @@ fn completion_haystack(item: &CompletionItem) -> &str {
         .as_deref()
         .filter(|s| !s.is_empty())
         .unwrap_or(&item.label)
+        .trim_start_matches('.')
 }
 
 fn filter_completion_items(all: &[CompletionItem], prefix: &str) -> Vec<CompletionItem> {
@@ -20288,8 +20324,8 @@ mod tests {
     #[test]
     fn completion_supports_fuzzy_abbreviations_midword_replacement_and_blocks_literals() {
         let pool = vec![
-            CompletionItem { label: "parse_file_bytes".into(), detail: String::new(), kind: CompletionKind::Symbol, template: None, insert_text: None, filter_text: None, sort_text: None },
-            CompletionItem { label: "format".into(), detail: String::new(), kind: CompletionKind::Keyword, template: None, insert_text: None, filter_text: None, sort_text: None },
+            CompletionItem { label: "parse_file_bytes".into(), detail: String::new(), kind: CompletionKind::Symbol, template: None, insert_text: None, filter_text: None, sort_text: None, edit_range: None },
+            CompletionItem { label: "format".into(), detail: String::new(), kind: CompletionKind::Keyword, template: None, insert_text: None, filter_text: None, sort_text: None, edit_range: None },
         ];
         let filtered = filter_completion_items(&pool, "pfb");
         assert_eq!(filtered.first().map(|i| i.label.as_str()), Some("parse_file_bytes"));
@@ -23301,6 +23337,80 @@ mod util {
 
 
     #[test]
+    fn lsp_text_edit_range_prevents_double_dot_and_replaces_typed_prefix() {
+        let dir = temp_repo("completion-textedit");
+        let src = "const x = Math.\n";
+        std::fs::write(dir.join("a.ts"), src).unwrap();
+        let range = lsp::Range {
+            start: lsp::Position { line: 0, character: 14 },
+            end: lsp::Position { line: 0, character: 15 },
+        };
+        let item = CompletionItem {
+            label: "abs".into(),
+            detail: "(x: number): number".into(),
+            kind: CompletionKind::Lsp("method"),
+            template: None,
+            insert_text: Some(".abs".into()),
+            filter_text: Some(".abs".into()),
+            sort_text: Some("11".into()),
+            edit_range: Some(range),
+        };
+        assert_eq!(
+            filter_completion_items(&[item.clone()], "ab").len(),
+            1,
+            "leading-dot filterText still matches typed member prefix"
+        );
+        let mut app = App::load(dir.clone(), Some("a.ts".to_string()));
+        app.tabs[0].edit.set_caret(src.len() - 1);
+        app.completion = Some(CompletionState {
+            all: vec![item.clone()],
+            items: vec![item.clone()],
+            selected: 0,
+            start: src.len() - 1,
+            end: src.len() - 1,
+            prefix: String::new(),
+            group: GroupId::Left,
+        });
+        assert!(app.accept_completion());
+        assert_eq!(app.tabs[0].edit.text, "const x = Math.abs\n", "no duplicated dot after `Math.`");
+
+        // If the user typed more of the member while the list stayed open, the server's old
+        // dot-only range is widened to cover the typed suffix.
+        let typed = "const x = Math.ab\n";
+        app.tabs[0].edit.replace_text(typed.to_string());
+        app.tabs[0].edit.set_caret(typed.len() - 1);
+        app.completion = Some(CompletionState {
+            all: vec![item.clone()],
+            items: vec![item.clone()],
+            selected: 0,
+            start: 15,
+            end: 17,
+            prefix: "ab".into(),
+            group: GroupId::Left,
+        });
+        assert!(app.accept_completion());
+        assert_eq!(app.tabs[0].edit.text, "const x = Math.abs\n", "typed member prefix replaced once");
+
+        // Range-less `.member` insertText also avoids double dots.
+        let mut no_range = item.clone();
+        no_range.edit_range = None;
+        app.tabs[0].edit.replace_text("const x = Math.\n".to_string());
+        app.tabs[0].edit.set_caret(15);
+        app.completion = Some(CompletionState {
+            all: vec![no_range.clone()],
+            items: vec![no_range],
+            selected: 0,
+            start: 15,
+            end: 15,
+            prefix: String::new(),
+            group: GroupId::Left,
+        });
+        assert!(app.accept_completion());
+        assert_eq!(app.tabs[0].edit.text, "const x = Math.abs\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn completion_respects_lsp_filter_and_sort_text() {
         let item = |label: &str, filter: Option<&str>, sort: Option<&str>| CompletionItem {
             label: label.to_string(),
@@ -23310,6 +23420,7 @@ mod util {
             insert_text: None,
             filter_text: filter.map(str::to_string),
             sort_text: sort.map(str::to_string),
+            edit_range: None,
         };
         let all = vec![
             item("zebra", None, Some("b")),

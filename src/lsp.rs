@@ -73,6 +73,9 @@ pub struct CompletionEntry {
     pub is_snippet: bool,
     pub filter_text: Option<String>,
     pub sort_text: Option<String>,
+    /// LSP `textEdit.range`: the exact source range the insertion replaces (some servers include
+    /// a leading member-access dot in both the range and the new text).
+    pub edit_range: Option<Range>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1217,10 +1220,11 @@ fn parse_completion_item(value: &Json) -> Option<CompletionEntry> {
         .unwrap_or("")
         .to_string();
     let kind_label = completion_kind_label(value.get("kind").and_then(|v| v.as_i64()));
-    let text_edit_new = value
-        .get("textEdit")
-        .and_then(|te| te.get("newText"))
-        .and_then(|v| v.as_str());
+    let text_edit = value.get("textEdit");
+    let edit_range = text_edit
+        .and_then(|te| te.get("range"))
+        .and_then(parse_range);
+    let text_edit_new = text_edit.and_then(|te| te.get("newText")).and_then(|v| v.as_str());
     let insert_text = if let Some(text) = text_edit_new {
         text.to_string()
     } else if let Some(text) = value.get("insertText").and_then(|v| v.as_str()) {
@@ -1245,6 +1249,7 @@ fn parse_completion_item(value: &Json) -> Option<CompletionEntry> {
         is_snippet,
         filter_text,
         sort_text,
+        edit_range,
     })
 }
 
@@ -4994,4 +4999,22 @@ while True:
         manager.shutdown();
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn completion_entry_preserves_text_edit_range_and_filter_text() {
+        let json = parse_json(
+            r#"{"label":"abs","kind":2,"insertTextFormat":1,"filterText":".abs","sortText":"11","textEdit":{"range":{"start":{"line":0,"character":14},"end":{"line":0,"character":15}},"newText":".abs"}}"#,
+        )
+        .unwrap();
+        let entries = parse_completion_result(&Json::Array(vec![json]));
+        assert_eq!(entries.len(), 1);
+        let e = &entries[0];
+        assert_eq!(e.label, "abs");
+        assert_eq!(e.insert_text, ".abs");
+        assert_eq!(e.filter_text.as_deref(), Some(".abs"));
+        assert_eq!(e.sort_text.as_deref(), Some("11"));
+        let r = e.edit_range.expect("textEdit.range preserved");
+        assert_eq!((r.start.line, r.start.character, r.end.line, r.end.character), (0, 14, 0, 15));
+    }
+
 }
