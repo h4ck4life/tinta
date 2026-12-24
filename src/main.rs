@@ -4357,6 +4357,8 @@ mod tests {
 
     fn native_restore_scene(_: &mut App) {}
 
+    // Rune's headless `--snap`/`--tree` tooling is only compiled into debug builds.
+    #[cfg(debug_assertions)]
     #[test]
     fn native_restored_secondary_window_opens_and_captures_its_saved_tab() {
         let root = native_restore_fixture_root();
@@ -4416,6 +4418,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    // Rune's headless `--snap`/`--tree` tooling is only compiled into debug builds.
+    #[cfg(debug_assertions)]
     #[test]
     fn native_secondary_window_opens_and_captures_its_file_headlessly() {
         let root = native_window_fixture_root();
