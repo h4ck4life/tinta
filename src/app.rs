@@ -3874,9 +3874,14 @@ impl App {
     /// Refreshes find match offsets after the editor buffer changes (typing, paste, undo, redo)
     /// without moving the caret or stealing focus from the editor.
     pub fn sync_find_after_edit(&mut self) {
-        let Some(tab) = self.tabs.get(self.active) else { return };
-        let text = tab.edit.text.clone();
+        let text = self.tabs.get(self.active).map(|tab| tab.edit.text.clone());
         let Some(f) = self.find.as_mut() else { return };
+        let Some(text) = text else {
+            f.matches.clear();
+            f.error = None;
+            f.index = 0;
+            return;
+        };
         let old_index = f.index;
         match find_matches_with(&text, &f.query.text, f.opts()) {
             Ok(matches) => {
