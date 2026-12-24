@@ -3759,7 +3759,7 @@ fn shortcuts_overlay(_s: &App, k: &Kit) -> El {
                 ("⌘S / ⌘⇧S", "Save / save as"),
                 ("⌥⌘S", "Save all"),
                 ("⌘W / ⌘⇧T", "Close tab / reopen closed tab"),
-                ("⌘1 … ⌘9", "Switch to tab"),
+                ("⌘1 … ⌘9 / Ctrl+Tab", "Switch to tab / next or previous tab"),
             ],
         ),
         (
@@ -3769,6 +3769,7 @@ fn shortcuts_overlay(_s: &App, k: &Kit) -> El {
                 ("⌘⇧F", "Search in files"),
                 ("Ctrl+G", "Go to line (line or line:column)"),
                 ("⇧⌘O", "Go to symbol in file"),
+                ("F12 / ⇧F12", "Go to definition / find all references"),
                 ("Ctrl+Space", "Trigger completion popup"),
                 ("⌘I", "Show hover / type info"),
                 ("⌘.", "Quick fix at caret"),
@@ -3877,6 +3878,8 @@ fn palette_overlay(s: &App, k: &Kit) -> El {
         PaletteKind::PullMode => "Select pull strategy…",
         PaletteKind::Symbols => "Go to symbol in file…",
         PaletteKind::WorkspaceSymbols => "Go to symbol in workspace…",
+        PaletteKind::Locations => "Go to location…",
+        PaletteKind::OpenTabs => "Switch to open tab…",
         PaletteKind::QuickFixes => "Select a quick fix…",
     };
     let input = TextInput::new(&p.query)
@@ -3917,6 +3920,10 @@ fn palette_overlay(s: &App, k: &Kit) -> El {
             } else {
                 "No workspace symbols".to_string()
             }
+        } else if p.kind == PaletteKind::Locations {
+            "No locations".to_string()
+        } else if p.kind == PaletteKind::OpenTabs {
+            "No open tabs".to_string()
         } else if p.kind == PaletteKind::QuickFixes {
             "No quick fixes".to_string()
         } else {
@@ -3982,6 +3989,14 @@ fn palette_overlay(s: &App, k: &Kit) -> El {
             PaletteRow::WorkspaceSymbol { rel, symbol } => (
                 symbol.name.clone(),
                 format!("{} · {}:{}", symbol.kind.label(), rel, symbol.line + 1),
+            ),
+            PaletteRow::Location { rel, line, col, preview } => (
+                format!("{}:{}:{}", rel, line + 1, col + 1),
+                preview.clone(),
+            ),
+            PaletteRow::Tab { rel, current, .. } => (
+                if *current { format!("● {rel}") } else { rel.clone() },
+                if *current { "current".to_string() } else { String::new() },
             ),
             PaletteRow::QuickFix { title, preferred, .. } => (
                 if *preferred { format!("★ {title}") } else { title.clone() },
@@ -4866,6 +4881,10 @@ pub fn row_title(r: &PaletteRow) -> String {
         PaletteRow::PullMode { mode, .. } => mode.label().to_string(),
         PaletteRow::Symbol(sym) => sym.name.clone(),
         PaletteRow::WorkspaceSymbol { symbol, .. } => symbol.name.clone(),
+        PaletteRow::Location { rel, line, col, .. } => {
+            format!("{rel}:{}:{}", line + 1, col + 1)
+        }
+        PaletteRow::Tab { rel, .. } => rel.clone(),
         PaletteRow::QuickFix { title, .. } => title.clone(),
     }
 }

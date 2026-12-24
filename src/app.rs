@@ -670,6 +670,8 @@ pub enum PaletteKind {
     PullMode,
     Symbols,
     WorkspaceSymbols,
+    Locations,
+    OpenTabs,
     QuickFixes,
 }
 
@@ -792,6 +794,25 @@ struct FormatPending {
     text_hash: u64,
 }
 
+#[derive(Clone, Debug)]
+struct NavPending {
+    token: u64,
+    group: GroupId,
+    rel: String,
+    text_len: usize,
+    text_hash: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct NavLocation {
+    pub rel: String,
+    /// 0-based LSP line.
+    pub line: usize,
+    /// 0-based LSP UTF-16 character column.
+    pub col: usize,
+    pub preview: String,
+}
+
 /// In-app drag payload for moving or copying a file or folder in the Explorer tree. The
 /// workspace root keeps drags from one Tinta window from being accepted by another workspace's
 /// window.
@@ -823,6 +844,8 @@ pub enum PaletteRow {
     PullMode { mode: PullMode, current: bool },
     Symbol(DocumentSymbol),
     WorkspaceSymbol { rel: String, symbol: DocumentSymbol },
+    Location { rel: String, line: usize, col: usize, preview: String },
+    Tab { rel: String, index: usize, current: bool },
     QuickFix { index: usize, title: String, preferred: bool },
 }
 
@@ -877,6 +900,9 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "reopen-tab", label: "Reopen closed tab", shortcut: "⇧⌘T" },
     CommandSpec { id: "toggle-sidebar", label: "Toggle sidebar", shortcut: "⌘B" },
     CommandSpec { id: "toggle-split", label: "View: Toggle split editor", shortcut: "⌘\\" },
+    CommandSpec { id: "next-tab", label: "View: Next tab", shortcut: "Ctrl+Tab" },
+    CommandSpec { id: "prev-tab", label: "View: Previous tab", shortcut: "Ctrl+Shift+Tab" },
+    CommandSpec { id: "open-tabs", label: "View: Show open tabs…", shortcut: "" },
     CommandSpec { id: "move-tab-other-group", label: "View: Move tab to other group", shortcut: "" },
     CommandSpec { id: "focus-other-group", label: "View: Focus other editor group", shortcut: "" },
     CommandSpec { id: "changes", label: "Show working-tree changes", shortcut: "⌘⇧G" },
@@ -889,6 +915,8 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "add-next-occurrence", label: "Editor: Add next occurrence (multi-cursor)", shortcut: "⌘D" },
     CommandSpec { id: "add-caret-above", label: "Editor: Add caret above", shortcut: "⌥⌘↑" },
     CommandSpec { id: "add-caret-below", label: "Editor: Add caret below", shortcut: "⌥⌘↓" },
+    CommandSpec { id: "go-definition", label: "Go: Go to definition", shortcut: "F12" },
+    CommandSpec { id: "find-references", label: "Go: Find all references", shortcut: "⇧F12" },
     CommandSpec { id: "toggle-comment", label: "Editor: Toggle line comment", shortcut: "⌘/" },
     CommandSpec { id: "move-line-up", label: "Editor: Move line up", shortcut: "⌥↑" },
     CommandSpec { id: "move-line-down", label: "Editor: Move line down", shortcut: "⌥↓" },
@@ -1013,6 +1041,12 @@ pub struct App {
     lsp_rename_pending: Option<(u64, String, String, String)>,
     lsp_format_token: u64,
     lsp_format_pending: Option<FormatPending>,
+    lsp_definition_token: u64,
+    lsp_definition_pending: Option<NavPending>,
+    lsp_references_token: u64,
+    lsp_references_pending: Option<NavPending>,
+    /// Definition/reference candidates shown in the Locations palette.
+    pub locations: Vec<NavLocation>,
     pub commit_msg: TextEdit,
     /// When enabled, the next commit amends HEAD (`git commit --amend -m …`).
     pub commit_amend: bool,
@@ -1105,6 +1139,8 @@ pub struct App {
     pub closed_tabs: Vec<ClosedTab>,
     /// (original index, current index) while a tab is being dragged in the strip.
     tab_drag: Option<(usize, usize)>,
+    /// Active tab whose chip should be scrolled into view on the next poll.
+    reveal_tab: Option<(GroupId, usize)>,
     /// Optional settings file; enabled by the real entry point (tests opt in explicitly).
     pub persist_path: Option<PathBuf>,
     /// Persistent window identity: "main" or "secondary-N" (separate from Rune's transient key).
@@ -1199,6 +1235,11 @@ impl App {
             lsp_rename_pending: None,
             lsp_format_token: 0,
             lsp_format_pending: None,
+            lsp_definition_token: 0,
+            lsp_definition_pending: None,
+            lsp_references_token: 0,
+            lsp_references_pending: None,
+            locations: Vec::new(),
             commit_msg: TextEdit::new(""),
             commit_amend: false,
             font_size: FONT_DEFAULT,
@@ -1268,6 +1309,7 @@ impl App {
             shortcuts_open: false,
             closed_tabs: Vec::new(),
             tab_drag: None,
+            reveal_tab: None,
             persist_path: None,
             window_id: "main".to_string(),
             restore_queue: Vec::new(),
@@ -1423,7 +1465,7 @@ impl App {
         if self.active_group != g {
             self.swap_focus_storage(g);
             self.cancel_hover();
-            self.find = None;
+            self.sync_find_after_edit();
             self.tab_menu = None;
             self.completion = None;
             self.mark_settings_dirty();
@@ -2080,17 +2122,49 @@ impl App {
             self.cancel_hover();
             self.show_changes = false;
             self.show_history = false;
-            self.find = None;
             self.shortcuts_open = false;
             self.tab_menu = None;
             self.reset_scroll_sync();
             self.sync_active_folds();
+            self.sync_find_after_edit();
             if let Some(rel) = self.tabs.get(i).map(|t| t.rel.clone()) {
                 self.tree.expand_to(&rel);
                 self.tree.select(&rel);
             }
+            self.reveal_tab = Some((self.active_group, i));
             self.mark_settings_dirty();
         }
+    }
+
+    /// Cycles to the next/previous tab in the active group with wrap-around.
+    pub fn step_tab(&mut self, delta: i32) -> bool {
+        let n = self.group_tabs(self.active_group).len();
+        if n == 0 {
+            return false;
+        }
+        let cur = self.group_active(self.active_group) as isize;
+        let next = (cur + delta as isize).rem_euclid(n as isize) as usize;
+        self.activate_tab_in(self.active_group, next);
+        true
+    }
+
+    /// Opens a palette listing the active group's open tabs in strip order.
+    pub fn open_tabs_palette(&mut self, tx: &mut Tx) {
+        if self.group_tabs(self.active_group).is_empty() {
+            self.set_status("No open tabs");
+            return;
+        }
+        self.open_palette(PaletteKind::OpenTabs, tx);
+    }
+
+    fn poll_reveal_tab(&mut self, tx: &mut Tx) -> bool {
+        let Some((g, i)) = self.reveal_tab.take() else { return false };
+        let key = match g {
+            GroupId::Left => format!("tabs/tab-{i}"),
+            GroupId::Right => format!("tabs-1/tab-1-{i}"),
+        };
+        tx.scroll_into_view(key);
+        true
     }
 
     pub fn open_file(&mut self, rel: &str) {
@@ -2103,10 +2177,11 @@ impl App {
             self.active = i;
             self.show_changes = false;
             self.show_history = false;
-            self.find = None;
             self.tab_menu = None;
             self.reset_scroll_sync();
             self.sync_active_folds();
+            self.sync_find_after_edit();
+            self.reveal_tab = Some((self.active_group, i));
             let rel = rel.to_string();
             self.tree.expand_to(&rel);
             self.tree.select(&rel);
@@ -2158,10 +2233,11 @@ impl App {
         self.active = self.tabs.len() - 1;
         self.show_changes = false;
         self.show_history = false;
-        self.find = None;
         self.status = None;
         self.tab_menu = None;
         self.reset_scroll_sync();
+        self.sync_find_after_edit();
+        self.reveal_tab = Some((self.active_group, self.active));
         self.tree.expand_to(rel);
         self.tree.select(rel);
         self.sync_active_folds();
@@ -2261,9 +2337,7 @@ impl App {
         if self.closed_tabs.len() > 30 {
             self.closed_tabs.remove(0);
         }
-        if closing_active || only_tab {
-            self.find = None;
-        }
+        let _ = (closing_active, only_tab);
         if self.tabs.is_empty() {
             self.active = 0;
         } else if self.active > idx {
@@ -2275,8 +2349,12 @@ impl App {
         if let Some(rel) = self.tabs.get(self.active).map(|t| t.rel.clone()) {
             self.tree.select(&rel);
         }
+        if !self.tabs.is_empty() {
+            self.reveal_tab = Some((self.active_group, self.active));
+        }
         self.reset_scroll_sync();
         self.sync_active_folds();
+        self.sync_find_after_edit();
         self.mark_settings_dirty();
         self.lsp_close_if_unused(&closed_rel);
     }
@@ -2408,6 +2486,7 @@ impl App {
         self.show_changes = false;
         self.find = None;
         let rel = self.tabs[self.active].rel.clone();
+        self.reveal_tab = Some((self.active_group, self.active));
         self.tree.select(&rel);
         self.reset_scroll_sync();
         self.sync_active_folds();
@@ -3733,13 +3812,30 @@ impl App {
         if let Some(f) = &mut self.find {
             if show_replace {
                 f.show_replace = true;
+                f.replace.focused = true;
+                f.query.focused = false;
+                self.prompt = None;
+                self.palette = None;
+                tx.focus_when_shown("replace-input", true);
+            } else {
+                f.query.focused = true;
+                f.replace.focused = false;
+                let len = f.query.text.len();
+                f.query.set_selection(0, len);
+                self.prompt = None;
+                self.palette = None;
+                tx.focus_when_shown("find-input", true);
             }
-            self.prompt = None;
-            self.palette = None;
-            tx.focus_when_shown("find-input", true);
             return;
         }
-        let mut query = TextEdit::new("");
+        let selection = tab.edit.selected().to_string();
+        let seed = (!selection.is_empty()
+            && !selection.contains('\n')
+            && !selection.contains('\r')
+            && selection.chars().count() <= 200)
+            .then_some(selection)
+            .unwrap_or_default();
+        let mut query = TextEdit::new(seed);
         query.focused = true;
         self.find = Some(FindState::new(query, None, show_replace));
         self.prompt = None;
@@ -4602,6 +4698,52 @@ impl App {
                     Err(e) => self.set_status(format!("Rename failed: {e}")),
                 }
             }
+            lsp::Event::Definition { token, rel, result, .. } => {
+                let Some(pending) = self.lsp_definition_pending.clone() else { return };
+                if token != pending.token || token != self.lsp_definition_token {
+                    return;
+                }
+                self.lsp_definition_pending = None;
+                if pending.rel != rel {
+                    return;
+                }
+                let still_same = self.active_tab_in(pending.group).is_some_and(|tab| {
+                    tab.rel == pending.rel
+                        && tab.edit.text.len() == pending.text_len
+                        && text_fingerprint(&tab.edit.text) == pending.text_hash
+                });
+                if !still_same {
+                    self.set_status("Definition result discarded because the file changed");
+                    return;
+                }
+                match result {
+                    Ok(locs) => self.show_navigation_locations(locs, false, tx),
+                    Err(e) => self.set_status(format!("Definition failed: {e}")),
+                }
+            }
+            lsp::Event::References { token, rel, result, .. } => {
+                let Some(pending) = self.lsp_references_pending.clone() else { return };
+                if token != pending.token || token != self.lsp_references_token {
+                    return;
+                }
+                self.lsp_references_pending = None;
+                if pending.rel != rel {
+                    return;
+                }
+                let still_same = self.active_tab_in(pending.group).is_some_and(|tab| {
+                    tab.rel == pending.rel
+                        && tab.edit.text.len() == pending.text_len
+                        && text_fingerprint(&tab.edit.text) == pending.text_hash
+                });
+                if !still_same {
+                    self.set_status("References result discarded because the file changed");
+                    return;
+                }
+                match result {
+                    Ok(locs) => self.show_navigation_locations(locs, true, tx),
+                    Err(e) => self.set_status(format!("References failed: {e}")),
+                }
+            }
             lsp::Event::Formatting { token, rel, result, .. } => {
                 let Some(pending) = self.lsp_format_pending.clone() else { return };
                 if token != pending.token || token != self.lsp_format_token {
@@ -4679,6 +4821,10 @@ impl App {
                     self.lsp_rename_pending = None;
                 }
                 self.cancel_formatting();
+                self.lsp_definition_token = self.lsp_definition_token.wrapping_add(1);
+                self.lsp_definition_pending = None;
+                self.lsp_references_token = self.lsp_references_token.wrapping_add(1);
+                self.lsp_references_pending = None;
                 self.set_status(format!("Language server {command} unavailable for {language}"));
             }
             lsp::Event::ServerError { language, message } => {
@@ -5000,6 +5146,162 @@ impl App {
             self.set_status("No hover information");
             false
         }
+    }
+
+    fn request_navigation(&mut self, references: bool, tx: &mut Tx) -> bool {
+        if self.show_changes || self.show_history || self.prompt.is_some() || self.palette.is_some() {
+            return false;
+        }
+        let g = self.active_group;
+        let Some(tab) = self.active_tab_in(g) else { return false };
+        let rel = tab.rel.clone();
+        let focus = tab.edit.focus;
+        let Some(lang) = lsp::LspManager::language_for_rel(&rel) else {
+            self.set_status("No language server for this file");
+            return false;
+        };
+        if !self.lsp.is_ready(lang) {
+            self.set_status(format!("Language server for {lang} is not ready"));
+            return false;
+        }
+        let text = tab.edit.text.clone();
+        let pending = NavPending {
+            token: 0,
+            group: g,
+            rel: rel.clone(),
+            text_len: text.len(),
+            text_hash: text_fingerprint(&text),
+        };
+        let ok = if references {
+            self.lsp_references_token = self.lsp_references_token.wrapping_add(1);
+            let token = self.lsp_references_token;
+            let ok = self.lsp.request_references(&rel, &text, focus, token);
+            self.lsp_references_pending = ok.then_some(NavPending { token, ..pending });
+            ok
+        } else {
+            self.lsp_definition_token = self.lsp_definition_token.wrapping_add(1);
+            let token = self.lsp_definition_token;
+            let ok = self.lsp.request_definition(&rel, &text, focus, token);
+            self.lsp_definition_pending = ok.then_some(NavPending { token, ..pending });
+            ok
+        };
+        if ok {
+            self.set_status(if references {
+                "Finding references…"
+            } else {
+                "Finding definition…"
+            });
+            let _ = tx;
+            true
+        } else {
+            self.set_status(if references {
+                "References request failed"
+            } else {
+                "Definition request failed"
+            });
+            false
+        }
+    }
+
+    /// F12: jumps to the language-server definition at the caret.
+    pub fn go_to_definition_at_caret(&mut self, tx: &mut Tx) -> bool {
+        self.request_navigation(false, tx)
+    }
+
+    /// Shift+F12: lists and jumps to language-server references for the symbol at the caret.
+    pub fn find_references_at_caret(&mut self, tx: &mut Tx) -> bool {
+        self.request_navigation(true, tx)
+    }
+
+    fn location_preview(&self, rel: &str, line: usize) -> String {
+        let text = self
+            .tabs
+            .iter()
+            .chain(self.right.iter().flat_map(|r| r.tabs.iter()))
+            .find(|t| t.rel == rel)
+            .map(|t| t.edit.text.clone())
+            .or_else(|| std::fs::read_to_string(self.root.join(rel)).ok());
+        let Some(text) = text else { return String::new() };
+        let Some(raw) = text.lines().nth(line) else { return String::new() };
+        raw.trim().chars().take(100).collect()
+    }
+
+    fn show_navigation_locations(
+        &mut self,
+        mut locs: Vec<lsp::Location>,
+        references: bool,
+        tx: &mut Tx,
+    ) {
+        if locs.is_empty() {
+            self.set_status(if references {
+                "No references found"
+            } else {
+                "No definition found"
+            });
+            return;
+        }
+        locs.truncate(200);
+        if locs.len() == 1 {
+            let loc = &locs[0];
+            self.go_to_location(
+                &loc.rel,
+                loc.range.start.line as usize,
+                loc.range.start.character as usize,
+                tx,
+            );
+            return;
+        }
+        self.locations = locs
+            .iter()
+            .map(|loc| {
+                let line = loc.range.start.line as usize;
+                let col = loc.range.start.character as usize;
+                NavLocation {
+                    rel: loc.rel.clone(),
+                    line,
+                    col,
+                    preview: self.location_preview(&loc.rel, line),
+                }
+            })
+            .collect();
+        let count = self.locations.len();
+        self.open_palette(PaletteKind::Locations, tx);
+        self.set_status(format!(
+            "{count} {}",
+            if references { "references" } else { "definitions" }
+        ));
+    }
+
+    /// Opens a workspace-relative location and places the caret on its LSP position.
+    pub fn go_to_location(&mut self, rel: &str, line: usize, col: usize, tx: &mut Tx) -> bool {
+        if self.active_rel().as_deref() != Some(rel) {
+            self.open_file(rel);
+        }
+        let g = self.active_group;
+        if self.active_tab_in(g).map(|t| t.rel.as_str()) != Some(rel) {
+            if !self.status.as_ref().is_some_and(|(m, _)| m.contains("Could not open")) {
+                self.set_status(format!("Could not open {rel}"));
+            }
+            return false;
+        }
+        let line = line.min(u32::MAX as usize) as u32;
+        let col = col.min(u32::MAX as usize) as u32;
+        let line_usize = line as usize;
+        let Some(tab) = self.active_tab_in_mut(g) else { return false };
+        let byte = lsp::position_to_byte(
+            &tab.edit.text,
+            lsp::Position { line, character: col },
+        );
+        tab.edit.set_selection(byte, byte);
+        let anchor = SourceAnchor::at_line(line_usize.saturating_sub(2));
+        let key = g.scroll_key();
+        if tab.layout.scroll_to_anchor(tx, key, anchor).is_none() {
+            let line_height = (self.font_size * 1.55).round().max(1.0);
+            tx.scroll_to_instant(key, 0.0, (line_usize as f32 * line_height).max(0.0));
+        }
+        self.focus_editor(tx);
+        self.set_status(format!("{rel}:{}:{}", line_usize + 1, col + 1));
+        true
     }
 
     fn open_rename_symbol_input(&mut self, old: String, tx: &mut Tx) {
@@ -12517,6 +12819,52 @@ pub fn palette_rows(s: &App) -> Vec<PaletteRow> {
             scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.line.cmp(&b.1.line)));
             scored.into_iter().map(|(_, sym)| PaletteRow::Symbol(sym)).collect()
         }
+        PaletteKind::Locations => {
+            let qt = q.trim();
+            s.locations
+                .iter()
+                .enumerate()
+                .filter_map(|(index, loc)| {
+                    let hay = format!(
+                        "{}:{}:{} {}",
+                        loc.rel,
+                        loc.line + 1,
+                        loc.col + 1,
+                        loc.preview
+                    );
+                    if qt.is_empty() || fuzzy_score(qt, &hay).is_some() {
+                        Some(PaletteRow::Location {
+                            rel: loc.rel.clone(),
+                            line: loc.line,
+                            col: loc.col,
+                            preview: loc.preview.clone(),
+                        })
+                    } else {
+                        let _ = index;
+                        None
+                    }
+                })
+                .collect()
+        }
+        PaletteKind::OpenTabs => {
+            let qt = q.trim();
+            let active = s.group_active(s.active_group);
+            s.group_tabs(s.active_group)
+                .iter()
+                .enumerate()
+                .filter(|(_, tab)| {
+                    qt.is_empty()
+                        || qt
+                            .split_whitespace()
+                            .all(|tok| tab.rel.to_lowercase().contains(&tok.to_lowercase()))
+                })
+                .map(|(index, tab)| PaletteRow::Tab {
+                    rel: tab.rel.clone(),
+                    index,
+                    current: index == active,
+                })
+                .collect()
+        }
         PaletteKind::QuickFixes => {
             let qt = q.trim();
             s.quick_fixes
@@ -12665,6 +13013,15 @@ pub fn run_palette_row(s: &mut App, row: PaletteRow, tx: &mut Tx) {
         PaletteRow::WorkspaceSymbol { rel, symbol } => {
             s.go_to_workspace_symbol(rel, symbol, tx);
         }
+        PaletteRow::Location { rel, line, col, .. } => {
+            s.go_to_location(&rel, line, col, tx);
+        }
+        PaletteRow::Tab { index, .. } => {
+            s.activate_tab_in(s.active_group, index);
+            if s.tabs.get(s.active).is_some() {
+                s.focus_editor(tx);
+            }
+        }
         PaletteRow::QuickFix { index, .. } => {
             s.apply_quick_fix(index, tx);
         }
@@ -12769,6 +13126,21 @@ pub fn run_palette_row(s: &mut App, row: PaletteRow, tx: &mut Tx) {
             "reopen-tab" => s.reopen_closed_tab(tx),
             "toggle-sidebar" => s.toggle_sidebar(),
             "toggle-split" => s.toggle_split_editor(),
+            "next-tab" => {
+                s.step_tab(1);
+                if s.tabs.get(s.active).is_some() {
+                    s.focus_editor(tx);
+                }
+            }
+            "prev-tab" => {
+                s.step_tab(-1);
+                if s.tabs.get(s.active).is_some() {
+                    s.focus_editor(tx);
+                }
+            }
+            "open-tabs" => {
+                s.open_tabs_palette(tx);
+            }
             "move-tab-other-group" => s.move_active_to_other_group(),
             "focus-other-group" => s.focus_other_group(),
             "changes" => s.show_changes_view(),
@@ -12786,6 +13158,12 @@ pub fn run_palette_row(s: &mut App, row: PaletteRow, tx: &mut Tx) {
             }
             "add-caret-below" => {
                 s.add_caret_below();
+            }
+            "go-definition" => {
+                s.go_to_definition_at_caret(tx);
+            }
+            "find-references" => {
+                s.find_references_at_caret(tx);
             }
             "toggle-comment" => {
                 s.toggle_line_comment(tx);
@@ -12980,6 +13358,12 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.open_completion(tx);
         return true;
     }
+    if matches!(ev.key, Key::Tab) && ev.mods.ctrl && !ev.mods.alt {
+        if s.step_tab(if ev.mods.shift { -1 } else { 1 }) && s.tabs.get(s.active).is_some() {
+            s.focus_editor(tx);
+        }
+        return true;
+    }
     if ev.is_command('i') && !ev.mods.alt && !ev.mods.shift {
         s.show_hover_at_caret(tx);
         return true;
@@ -12990,6 +13374,14 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if matches!(ev.key, Key::Function(8)) && !ev.mods.cmd && !ev.mods.alt {
         s.jump_diagnostic(if ev.mods.shift { -1 } else { 1 }, tx);
+        return true;
+    }
+    if matches!(ev.key, Key::Function(12)) && !ev.mods.cmd && !ev.mods.alt {
+        if ev.mods.shift {
+            s.find_references_at_caret(tx);
+        } else {
+            s.go_to_definition_at_caret(tx);
+        }
         return true;
     }
     if ev.is_command('m') && ev.mods.shift && !ev.mods.alt {
@@ -13208,6 +13600,9 @@ pub fn poll(s: &mut App, dt: f64, tx: &mut Tx) -> bool {
     }
     if s.maybe_open_pending_rebase_todo(tx) {
         tx.instant();
+        changed = true;
+    }
+    if s.poll_reveal_tab(tx) {
         changed = true;
     }
     // Background workspace search + symbol indexing: deliver matching generations only.
@@ -13924,6 +14319,55 @@ mod tests {
         app.tabs[0].edit.set_caret(0);
         assert!(!app.add_caret_above());
         assert!(app.add_caret_below());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_seeds_selection_selects_on_reopen_and_persists_across_tabs() {
+        let dir = temp_repo("find-persist");
+        std::fs::write(dir.join("a.txt"), "alpha beta alpha\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "beta beta\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        let mut tx = Tx::default();
+
+        // Cmd+F seeds a single-line editor selection.
+        app.tabs[0].edit.set_selection(0, "alpha".len());
+        app.open_find(&mut tx);
+        let f = app.find.as_ref().expect("find open");
+        assert_eq!(f.query.text, "alpha");
+        assert!(!f.show_replace);
+        app.update_find(&mut tx);
+        assert_eq!(app.find.as_ref().unwrap().matches.len(), 2);
+
+        // Reopening selects the existing query so typing replaces it.
+        app.find.as_mut().unwrap().query.replace_text("beta");
+        app.update_find(&mut tx);
+        app.open_find(&mut tx);
+        let f = app.find.as_ref().unwrap();
+        assert_eq!(f.query.selected(), "beta");
+        assert!(f.query.focused);
+
+        // Switching tabs keeps the find query/options and re-syncs matches.
+        app.open_file("b.txt");
+        assert_eq!(app.find.as_ref().map(|f| f.query.text.as_str()), Some("beta"));
+        assert_eq!(app.find.as_ref().unwrap().matches.len(), 2, "matches on new tab");
+        app.activate_tab(0);
+        assert_eq!(app.find.as_ref().unwrap().matches.len(), 1, "matches on original tab");
+
+        // Cmd+Alt+F focuses and selects the replace field without losing the query.
+        app.open_replace(&mut tx);
+        let f = app.find.as_ref().unwrap();
+        assert!(f.show_replace);
+        assert!(f.replace.focused && !f.query.focused);
+
+        // Closing and reopening is seeded fresh from the current selection.
+        app.close_find(&mut tx);
+        let beta_at = app.tabs[0].edit.text.find("beta").unwrap();
+        app.tabs[0].edit.set_selection(beta_at, beta_at + "beta".len());
+        app.open_replace(&mut tx);
+        let f = app.find.as_ref().unwrap();
+        assert_eq!(f.query.text, "beta");
+        assert!(f.show_replace);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -4193,6 +4193,106 @@ mod tests {
     }
 
     #[test]
+    fn tab_switching_reveals_active_chip_and_open_tabs_palette() {
+        let dir = std::env::temp_dir().join(format!("tinta-tabs-nav-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut names = Vec::new();
+        for i in 0..12 {
+            let name = format!("long-file-name-{i:02}.txt");
+            std::fs::write(dir.join(&name), format!("file {i}\n")).unwrap();
+            names.push(name);
+        }
+        let mut app = App::load(dir.clone(), Some(names[0].clone()));
+        for name in &names[1..] {
+            app.open_file(name);
+        }
+        app.dark_override = Some(true);
+        app.sidebar_open = true;
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        let pump = |rt: &mut rune::Runtime<App>, frames: usize| {
+            for _ in 0..frames {
+                rt.update(|s, tx| {
+                    app::poll(s, 1.0 / 60.0, tx);
+                });
+                rt.frame(1.0 / 60.0);
+            }
+        };
+        rt.frame(0.0);
+        pump(&mut rt, 5);
+        assert_eq!(rt.state.tabs.get(rt.state.active).map(|t| t.rel.as_str()), Some(names[11].as_str()));
+        let scrolled = rt.scroll_offset_f64("tabs").map(|(x, _)| x).unwrap_or(0.0);
+        assert!(scrolled > 0.0, "active last tab chip is scrolled into view: {scrolled}");
+        let last_chip = rt
+            .elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some("tab-11"))
+            .map(|e| e.rect)
+            .expect("last tab chip rendered");
+        let strip = rt
+            .elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some("tabs"))
+            .map(|e| e.rect)
+            .expect("tab strip rendered");
+        assert!(
+            last_chip[0] >= strip[0] - 1.0 && last_chip[0] + last_chip[2] <= strip[0] + strip[2] + 1.0,
+            "last chip visible in strip: chip={last_chip:?} strip={strip:?}"
+        );
+
+        // Ctrl+Tab wraps to the first tab and scrolls back to the start.
+        rt.update(|s, tx| {
+            let ev = KeyEvent { key: Key::Tab, mods: Mods::CTRL };
+            assert!(app::on_key(s, &ev, tx));
+        });
+        pump(&mut rt, 5);
+        assert_eq!(rt.state.tabs.get(rt.state.active).map(|t| t.rel.as_str()), Some(names[0].as_str()));
+        let start_offset = rt.scroll_offset_f64("tabs").map(|(x, _)| x).unwrap_or(99.0);
+        assert!(start_offset < 1.0, "first tab chip is revealed: {start_offset}");
+
+        // Ctrl+Shift+Tab wraps back to the last tab.
+        rt.update(|s, tx| {
+            let ev = KeyEvent { key: Key::Tab, mods: Mods { shift: true, ..Mods::CTRL } };
+            assert!(app::on_key(s, &ev, tx));
+        });
+        pump(&mut rt, 5);
+        assert_eq!(rt.state.tabs.get(rt.state.active).map(|t| t.rel.as_str()), Some(names[11].as_str()));
+
+        // Open-tabs palette lists the active group's tabs and selects one.
+        rt.update(|s, tx| {
+            app::run_palette_row(
+                s,
+                app::PaletteRow::Command {
+                    id: "open-tabs",
+                    label: "View: Show open tabs…",
+                    shortcut: "",
+                },
+                tx,
+            );
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state
+                .palette
+                .as_ref()
+                .is_some_and(|p| p.kind == app::PaletteKind::OpenTabs)
+        );
+        let rows = app::palette_rows(&rt.state);
+        assert_eq!(rows.len(), names.len());
+        assert!(rows.iter().any(|r| ui::row_title(r) == names[5]));
+        let row = rows
+            .iter()
+            .find(|r| ui::row_title(r) == names[5])
+            .cloned()
+            .unwrap();
+        rt.update(|s, tx| app::run_palette_row(s, row, tx));
+        pump(&mut rt, 4);
+        assert_eq!(rt.state.tabs.get(rt.state.active).map(|t| t.rel.as_str()), Some(names[5].as_str()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn tab_strip_drag_reorders_tabs() {
         let mut rt = runtime();
         let before: Vec<String> = rt.state.tabs.iter().map(|t| t.rel.clone()).collect();
@@ -4728,6 +4828,195 @@ while True:
         assert!(joined.contains("Format document"), "format command visible: {joined:?}");
         assert!(joined.contains("⇧⌥⌘F"), "format shortcut visible: {joined:?}");
         assert!(joined.contains("Formatted src/main.rs"), "formatted status visible: {joined:?}");
+    }
+
+    #[test]
+    fn lsp_definition_references_navigation_palette_and_stale_discard() {
+        if std::process::Command::new("python3").arg("--version").output().is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("tinta-lsp-nav-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let main_src = "fn main() {\n    let old_name = 1;\n    println!(\"{old_name}\");\n}\n";
+        let lib_src = "pub fn old_name() -> i32 { 1 }\n";
+        std::fs::write(dir.join("main.rs"), main_src).unwrap();
+        std::fs::write(dir.join("lib.rs"), lib_src).unwrap();
+        let script = dir.join("fake_lsp_nav.py");
+        std::fs::write(
+            &script,
+            r#"import sys, json
+def read_msg():
+    headers = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        if line in (b"\r\n", b"\n"):
+            break
+        k, v = line.decode().split(":", 1)
+        headers[k.lower()] = v.strip()
+    n = int(headers.get("content-length", "0"))
+    return json.loads(sys.stdin.buffer.read(n))
+def send(obj):
+    b = json.dumps(obj).encode()
+    sys.stdout.buffer.write(b"Content-Length: " + str(len(b)).encode() + b"\r\n\r\n" + b)
+    sys.stdout.buffer.flush()
+main_uri = None
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method")
+    mid = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"capabilities": {"definitionProvider": True, "referencesProvider": True, "textDocumentSync": 1}}})
+    elif method == "textDocument/didOpen":
+        main_uri = params["textDocument"]["uri"]
+    elif method == "textDocument/definition":
+        line = params["position"]["line"]
+        if line == 0:
+            send({"jsonrpc": "2.0", "id": mid, "result": None})
+        else:
+            base = main_uri.rsplit("/", 1)[0]
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "uri": base + "/lib.rs",
+                "range": {"start": {"line": 0, "character": 7}, "end": {"line": 0, "character": 15}}
+            }})
+    elif method == "textDocument/references":
+        base = main_uri.rsplit("/", 1)[0]
+        refs = params.get("context", {})
+        if refs.get("includeDeclaration") is not True:
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "missing declaration"}})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "result": [
+                {"uri": main_uri, "range": {"start": {"line": 1, "character": 8}, "end": {"line": 1, "character": 16}}},
+                {"uri": base + "/lib.rs", "range": {"start": {"line": 0, "character": 7}, "end": {"line": 0, "character": 15}}}
+            ]})
+    elif method == "shutdown":
+        send({"jsonrpc": "2.0", "id": mid, "result": None})
+    elif method == "exit":
+        break
+"#,
+        )
+        .unwrap();
+        let mut app = App::load(dir.clone(), Some("main.rs".to_string()));
+        app.dark_override = Some(true);
+        let script_arg = script.to_string_lossy().into_owned();
+        app.set_lsp_server_override("rust", "python3", &[script_arg.as_str()]);
+        app.enable_lsp();
+        let mut tx = rune::Tx::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline && !app.lsp.is_ready("rust") {
+            app::poll(&mut app, 0.016, &mut tx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.lsp.is_ready("rust"), "fake navigation server initialized");
+        app::poll(&mut app, 0.016, &mut tx);
+
+        let old_pos = app.tabs[0].edit.text.find("old_name").unwrap();
+        app.tabs[0].edit.set_caret(old_pos + 2);
+        let f12 = KeyEvent { key: Key::Function(12), mods: Mods::default() };
+        assert!(app::on_key(&mut app, &f12, &mut tx), "F12 handled");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline
+            && app.active_tab().map(|t| t.rel.as_str()) != Some("lib.rs")
+        {
+            app::poll(&mut app, 0.016, &mut tx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(app.active_tab().map(|t| t.rel.as_str()), Some("lib.rs"), "definition opened lib.rs");
+        let byte = crate::lsp::position_to_byte(
+            &app.tabs[app.active].edit.text,
+            crate::lsp::Position { line: 0, character: 7 },
+        );
+        assert_eq!(app.tabs[app.active].edit.focus, byte, "caret lands on definition");
+        assert!(
+            app.status.as_ref().is_some_and(|(m, _)| m.contains("lib.rs:1:8")),
+            "definition status: {:?}",
+            app.status
+        );
+
+        // Shift+F12 opens a location palette for multiple references, then navigates.
+        app.open_file("main.rs");
+        let old_pos = app.tabs[app.active].edit.text.find("old_name").unwrap();
+        app.tabs[app.active].edit.set_caret(old_pos + 2);
+        let shift_f12 = KeyEvent {
+            key: Key::Function(12),
+            mods: Mods { shift: true, ..Mods::default() },
+        };
+        assert!(app::on_key(&mut app, &shift_f12, &mut tx), "Shift+F12 handled");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline
+            && !app
+                .palette
+                .as_ref()
+                .is_some_and(|p| p.kind == app::PaletteKind::Locations)
+        {
+            app::poll(&mut app, 0.016, &mut tx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            app.palette
+                .as_ref()
+                .is_some_and(|p| p.kind == app::PaletteKind::Locations),
+            "references open location palette"
+        );
+        let rows = app::palette_rows(&app);
+        assert_eq!(rows.len(), 2, "two references listed");
+        let lib_row = rows
+            .iter()
+            .find(|r| ui::row_title(r).starts_with("lib.rs:1:8"))
+            .cloned()
+            .expect("lib.rs reference row");
+        app::run_palette_row(&mut app, lib_row, &mut tx);
+        assert_eq!(app.active_tab().map(|t| t.rel.as_str()), Some("lib.rs"));
+        assert_eq!(app.tabs[app.active].edit.focus, byte);
+
+        // No definition reports a status and keeps the current tab.
+        app.open_file("main.rs");
+        app.tabs[app.active].edit.set_caret(0);
+        assert!(app.go_to_definition_at_caret(&mut tx));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline
+            && !app
+                .status
+                .as_ref()
+                .is_some_and(|(m, _)| m.contains("No definition found"))
+        {
+            app::poll(&mut app, 0.016, &mut tx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(app.active_tab().map(|t| t.rel.as_str()), Some("main.rs"));
+
+        // A response for a buffer edited before delivery is discarded.
+        let old_pos = app.tabs[app.active].edit.text.find("old_name").unwrap();
+        app.tabs[app.active].edit.set_caret(old_pos + 2);
+        assert!(app.go_to_definition_at_caret(&mut tx));
+        app.tabs[app.active].edit.replace_text("edited while navigating\n".to_string());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline
+            && !app
+                .status
+                .as_ref()
+                .is_some_and(|(m, _)| m.contains("discarded"))
+        {
+            app::poll(&mut app, 0.016, &mut tx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(app.active_tab().map(|t| t.rel.as_str()), Some("main.rs"), "stale result did not navigate");
+        assert!(
+            app.status.as_ref().is_some_and(|(m, _)| m.contains("discarded")),
+            "stale result feedback: {:?}",
+            app.status
+        );
+
+        // Non-code files report the missing language server.
+        app.tabs[app.active].rel = "README.md".to_string();
+        assert!(!app.go_to_definition_at_caret(&mut tx));
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("No language server")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -8,8 +8,8 @@ A lean, keyboard-first text editor built in Rust on [Rune](https://github.com/an
 
 - **Editor** — tabs, resizable split groups, per-tab source/split/preview modes and diagram presets, multi-window, multi-cursor, toggle line comment, move/copy/delete line, syntax highlighting, folding, word wrap, minimap with click/drag navigation and viewport tracking, auto-save, undo/redo, save/save-all, dirty-tab guards (including per-window close).
 - **Markdown** — GFM tables and task lists, Mermaid diagrams, local images, LaTeX math, and a split source/preview with two-way line-level scroll sync.
-- **Code intelligence** — external LSP diagnostics with wavy underlines and gutter markers, a Problems panel, type-aware completion, quick fixes, whole-document formatting, Markdown hover cards (mouse or `⌘I`), workspace-wide rename, signature help, and in-file/workspace symbols. Heuristic completion, snippets, symbols, and in-file rename work when no language server is installed.
-- **Search** — quick open (`⌘P`), command palette, in-file find/replace (regex, case, whole word), and background workspace search with live progress and cancel (`Esc` or Cancel).
+- **Code intelligence** — external LSP diagnostics with wavy underlines and gutter markers, a Problems panel, type-aware completion, quick fixes, whole-document formatting, go-to-definition (`F12`), find references (`⇧F12`), Markdown hover cards (mouse or `⌘I`), workspace-wide rename, signature help, and in-file/workspace symbols. Heuristic completion, snippets, symbols, and in-file rename work when no language server is installed.
+- **Search** — quick open (`⌘P`), command palette, in-file find/replace (seeded from selection, persists across tabs; regex, case, whole word), and background workspace search with live progress and cancel (`Esc` or Cancel).
 - **Git** — staged/unstaged lists, file/hunk/line staging, commit history with a graph rail and commit diffs, file blame, branch picker with remote-tracking branches, safe + force delete, merge/rebase/ff-only pull strategies, fetch/pull/push (with saved push options), conflict resolution, interactive rebase started onto any branch (pauses before the first commit and opens the editable todo), and Continue/Skip/Abort banners (with Skip confirmation) for merge, rebase, cherry-pick, and revert.
 - **Workspace** — gitignore-aware tree with empty folders, inline rename, drag-to-move and Option/Alt-drag (Ctrl on Windows/Linux) copy/duplicate with collision-safe names, Trash-backed delete, resizable sidebar, light/dark themes, adjustable font size, and persisted layout/settings.
 
@@ -43,6 +43,7 @@ open target/bundle/Tinta.app
 | `Ctrl+Space` | Completion |
 | `⌘I` | Show hover / type info |
 | `⌘.` | Quick fix at caret |
+| `F12` / `⇧F12` | Go to definition / find all references |
 | `⇧⌥⌘F` | Format document (language server) |
 | `⌘/` / `⌥↑↓` / `⇧⌥↑↓` / `⇧⌘K` | Toggle line comment / move, copy or delete line |
 | `F8` / `⇧F8` | Next / previous problem |
@@ -52,6 +53,7 @@ open target/bundle/Tinta.app
 | `Ctrl+G` | Go to line |
 | `⌘S` / `⇧⌘S` / `⌥⌘S` | Save / save as / save all |
 | `⌘W` / `⇧⌘T` | Close tab / reopen tab |
+| `⌘1…9` / `Ctrl+Tab` | Switch to tab / next or previous tab |
 | `⌘\` | Toggle split editor |
 | `⌘B` / `⇧⌘G` | Toggle sidebar / working-tree changes |
 | `⌘R` | Refresh workspace |
@@ -71,7 +73,7 @@ Scenes: `source`, `minimap`, `preview`, `guide`, `markdown-split`, `split`, `spl
 
 ## Limits
 
-- Language servers are external: Tinta auto-starts `rust-analyzer`, `clangd`, `pyright-langserver`, `typescript-language-server`, or `gopls` when present on `PATH`; without one, completion/symbols/rename fall back to heuristics, hover is unavailable, and formatting is skipped. Formatting requests 4-space indentation and needs a server that supports `textDocument/formatting`. No refactors beyond server quick fixes and rename. Snippets select the first placeholder; signatures are line-based.
+- Language servers are external: Tinta auto-starts `rust-analyzer`, `clangd`, `pyright-langserver`, `typescript-language-server`, or `gopls` when present on `PATH`; without one, completion/symbols/rename fall back to heuristics, hover is unavailable, and formatting is skipped. Formatting requests 4-space indentation and needs a server that supports `textDocument/formatting`. Go-to-definition and find-references need a ready server, list multiple results in the location palette, and ignore locations outside the workspace. No refactors beyond server quick fixes and rename. Snippets select the first placeholder; signatures are line-based.
 - Git push options are space-separated saved tokens applied to Push; servers that do not advertise push options reject the push. Interactive rebase start and todo editing require the merge backend (the legacy am backend has no todo). Line/hunk actions cover modified text files; blame reflects the saved file.
 - Workspace search scans up to 3,000 files and stops at 200 hits (cancellable while running). Explorer drag-and-drop moves or copies (Option/Alt, or Ctrl on Windows/Linux) with ` copy` collision naming; folder copy includes hidden contents but skips symlinks and nested `.git` directories; empty ignored folders stay hidden.
 - Main and secondary window layouts persist in per-window/workspace session files beside `state.conf` (tabs, split groups and ratio, per-tab view/diagram preset, sidebar, push options, explicitly empty sessions, and native window placement); switching workspaces restores each workspace's own tabs. Open secondary windows are recorded in `windows.conf` and restored on the next normal launch (up to 8; closing one individually removes it, explicit-file launches skip restore, and quitting preserves the registry). Geometry restores through Rune placement with minimized/zero-size guards; on Wayland window position is compositor-owned, and geometry callbacks are native-only (headless tests cover encoding/session wiring, not native screen placement). Global preferences belong to the main window; preference edits made only in a secondary window are not written back to main settings.

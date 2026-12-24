@@ -101,6 +101,12 @@ pub struct Hover {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Location {
+    pub rel: String,
+    pub range: Range,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RenameTarget {
     pub range: Range,
     pub placeholder: String,
@@ -171,6 +177,18 @@ pub enum Event {
         language: String,
         rel: String,
         result: Result<Vec<TextEdit>, String>,
+    },
+    Definition {
+        token: u64,
+        language: String,
+        rel: String,
+        result: Result<Vec<Location>, String>,
+    },
+    References {
+        token: u64,
+        language: String,
+        rel: String,
+        result: Result<Vec<Location>, String>,
     },
     ServerUnavailable {
         language: String,
@@ -1464,6 +1482,43 @@ fn parse_rename_result(root: &Path, result: &Json) -> Vec<FileEdits> {
     parse_workspace_edit(root, result)
 }
 
+fn parse_location_value(root: &Path, value: &Json) -> Option<Location> {
+    if !value.is_object() {
+        return None;
+    }
+    if let Some(uri) = value.get("targetUri").and_then(|v| v.as_str()) {
+        let rel = rel_from_uri(root, uri)?;
+        let range = value
+            .get("targetSelectionRange")
+            .or_else(|| value.get("targetRange"))
+            .and_then(parse_range)?;
+        return Some(Location { rel, range });
+    }
+    let uri = value.get("uri").and_then(|v| v.as_str())?;
+    let rel = rel_from_uri(root, uri)?;
+    let range = parse_range(value.get("range")?)?;
+    Some(Location { rel, range })
+}
+
+fn parse_locations_result(root: &Path, result: &Json) -> Vec<Location> {
+    let mut out = Vec::new();
+    let mut push = |loc: Location| {
+        if out.len() < 500 && !out.contains(&loc) {
+            out.push(loc);
+        }
+    };
+    if let Some(items) = result.as_array() {
+        for item in items {
+            if let Some(loc) = parse_location_value(root, item) {
+                push(loc);
+            }
+        }
+    } else if let Some(loc) = parse_location_value(root, result) {
+        push(loc);
+    }
+    out
+}
+
 fn json_error_message(value: &Json) -> String {
     if let Some(message) = value.get("message").and_then(|v| v.as_str()) {
         return message.to_string();
@@ -1604,6 +1659,16 @@ enum Pending {
         rel: String,
     },
     Formatting {
+        token: u64,
+        language: String,
+        rel: String,
+    },
+    Definition {
+        token: u64,
+        language: String,
+        rel: String,
+    },
+    References {
         token: u64,
         language: String,
         rel: String,
@@ -2365,6 +2430,93 @@ impl LspManager {
         true
     }
 
+    /// Requests the definition location(s) at a byte offset.
+    pub fn request_definition(
+        &mut self,
+        rel: &str,
+        text: &str,
+        byte: usize,
+        token: u64,
+    ) -> bool {
+        let language = match self.documents.get(rel) {
+            Some(doc) => doc.language.clone(),
+            None => match Self::language_for_rel(rel) {
+                Some(language) => language.to_string(),
+                None => return false,
+            },
+        };
+        if !self.is_ready(&language) {
+            return false;
+        }
+        let pos = byte_to_position(text, byte);
+        let uri = rel_to_uri(&self.root, rel);
+        let params = jobj(vec![
+            ("textDocument", jobj(vec![("uri", jstr(uri))])),
+            ("position", position_json(pos)),
+        ]);
+        let Some(server) = self.servers.get_mut(&language) else {
+            return false;
+        };
+        let id = server.alloc_id();
+        let request = make_request(id, "textDocument/definition", params);
+        if !send_json(&server.stdin, &request) {
+            return false;
+        }
+        server.pending.insert(
+            id,
+            Pending::Definition {
+                token,
+                language,
+                rel: rel.to_string(),
+            },
+        );
+        true
+    }
+
+    /// Requests reference locations at a byte offset, including declarations.
+    pub fn request_references(
+        &mut self,
+        rel: &str,
+        text: &str,
+        byte: usize,
+        token: u64,
+    ) -> bool {
+        let language = match self.documents.get(rel) {
+            Some(doc) => doc.language.clone(),
+            None => match Self::language_for_rel(rel) {
+                Some(language) => language.to_string(),
+                None => return false,
+            },
+        };
+        if !self.is_ready(&language) {
+            return false;
+        }
+        let pos = byte_to_position(text, byte);
+        let uri = rel_to_uri(&self.root, rel);
+        let params = jobj(vec![
+            ("textDocument", jobj(vec![("uri", jstr(uri))])),
+            ("position", position_json(pos)),
+            ("context", jobj(vec![("includeDeclaration", Json::Bool(true))])),
+        ]);
+        let Some(server) = self.servers.get_mut(&language) else {
+            return false;
+        };
+        let id = server.alloc_id();
+        let request = make_request(id, "textDocument/references", params);
+        if !send_json(&server.stdin, &request) {
+            return false;
+        }
+        server.pending.insert(
+            id,
+            Pending::References {
+                token,
+                language,
+                rel: rel.to_string(),
+            },
+        );
+        true
+    }
+
     pub fn poll(&mut self) -> Vec<Event> {
         let mut out: Vec<Event> = self.events.drain(..).collect();
         let mut exited: Vec<(String, String, String)> = Vec::new();
@@ -2637,6 +2789,44 @@ impl LspManager {
                         )),
                     };
                     out.push(Event::Formatting {
+                        token,
+                        language: pending_language,
+                        rel,
+                        result,
+                    });
+                }
+                Pending::Definition {
+                    token,
+                    language: pending_language,
+                    rel,
+                } => {
+                    let result = match error {
+                        Some(error) => Err(json_error_message(error)),
+                        None => Ok(parse_locations_result(
+                            &root,
+                            message.get("result").unwrap_or(&Json::Null),
+                        )),
+                    };
+                    out.push(Event::Definition {
+                        token,
+                        language: pending_language,
+                        rel,
+                        result,
+                    });
+                }
+                Pending::References {
+                    token,
+                    language: pending_language,
+                    rel,
+                } => {
+                    let result = match error {
+                        Some(error) => Err(json_error_message(error)),
+                        None => Ok(parse_locations_result(
+                            &root,
+                            message.get("result").unwrap_or(&Json::Null),
+                        )),
+                    };
+                    out.push(Event::References {
                         token,
                         language: pending_language,
                         rel,
@@ -3663,6 +3853,38 @@ while True:
         manager.shutdown();
         drop(manager);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parses_definition_and_reference_locations() {
+        let root = Path::new("/proj");
+        let parse = |input: &str| parse_locations_result(root, &parse_json(input).unwrap());
+        let one = parse(
+            r#"{"uri":"file:///proj/src/a.rs","range":{"start":{"line":2,"character":4},"end":{"line":2,"character":8}}}"#,
+        );
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].rel, "src/a.rs");
+        assert_eq!(one[0].range, range(2, 4, 2, 8));
+
+        let many = parse(
+            r#"[
+              {"uri":"file:///proj/src/a.rs","range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}}},
+              {"uri":"file:///other/out.rs","range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}}},
+              {"uri":"file:///proj/src/a.rs","range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}}},
+              {"uri":"file:///proj/src/b.rs","range":{"start":{"line":1,"character":2},"end":{"line":1,"character":5}}}
+            ]"#,
+        );
+        assert_eq!(many.len(), 2, "outside workspace and duplicate locations dropped");
+        assert_eq!(many[1].rel, "src/b.rs");
+
+        let links = parse(
+            r#"[{"targetUri":"file:///proj/src/lib.rs","targetRange":{"start":{"line":0,"character":0},"end":{"line":0,"character":5}},"targetSelectionRange":{"start":{"line":0,"character":3},"end":{"line":0,"character":8}}}]"#,
+        );
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].rel, "src/lib.rs");
+        assert_eq!(links[0].range, range(0, 3, 0, 8), "LocationLink uses selection range");
+        assert!(parse("null").is_empty());
+        assert!(parse("{}").is_empty());
     }
 
     #[test]
