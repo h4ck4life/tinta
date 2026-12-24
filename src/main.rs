@@ -2785,6 +2785,43 @@ mod tests {
     }
 
     #[test]
+    fn history_load_more_and_loading_states_render() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            scene_history(s);
+            s.history_has_more = true;
+            s.history_more_loading = false;
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("history-load-more").is_some(), "load-more row rendered");
+        let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+        assert!(texts.iter().any(|t| t.contains("Load more commits")), "load-more label: {texts:?}");
+        assert!(texts.iter().any(|t| t.contains("commits loaded")), "header shows loaded count");
+        rt.update(|s, _| {
+            s.history_more_loading = true;
+            s.history_patch_loading = true;
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+        assert!(texts.iter().any(|t| t.contains("Loading…")), "load-more loading label: {texts:?}");
+        assert!(rt.find("history-loading-diff").is_some(), "commit diff loading placeholder");
+        assert!(texts.iter().any(|t| t.contains("Loading commit diff…")));
+        rt.update(|s, _| {
+            s.history_patch_loading = false;
+            s.history_loading = true;
+            s.history_more_loading = false;
+            s.history.clear();
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("history-loading").is_some(), "history loading placeholder");
+        let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+        assert!(texts.iter().any(|t| t.contains("Loading commit history…")));
+    }
+
+    #[test]
     fn history_pane_clicking_commit_shows_files_and_diff() {
         let dir = std::env::temp_dir().join(format!("tinta-history-ui-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

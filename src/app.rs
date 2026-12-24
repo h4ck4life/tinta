@@ -560,6 +560,7 @@ struct GitSnapshot {
     diff_staged: Vec<FileDiff>,
     diff_unstaged: Vec<FileDiff>,
     history: Option<Vec<CommitInfo>>,
+    history_has_more: bool,
     files: Vec<String>,
     folders: Vec<String>,
     merge_in_progress: bool,
@@ -577,6 +578,44 @@ struct GitJobDone {
     commit_snapshot: Option<(String, bool)>,
     started_interactive_rebase: bool,
 }
+
+/// Snapshot of the fields the background poll compares to decide whether Git state changed.
+#[derive(Clone)]
+struct GitPollExpected {
+    is_git: bool,
+    sig: String,
+    branch: String,
+    operation: GitOperation,
+    todo: Option<String>,
+}
+
+struct HistoryPage {
+    commits: Vec<CommitInfo>,
+    has_more: bool,
+}
+
+/// Read-only Git work results delivered off the UI thread. Each carries its own generation (or
+/// state generation for polling) so stale responses are dropped before touching app state.
+enum GitInfoDone {
+    Poll {
+        state_gen: u64,
+        snapshot: Option<GitSnapshot>,
+    },
+    History {
+        generation: u64,
+        append: bool,
+        skip: usize,
+        result: Result<HistoryPage, String>,
+    },
+    Patch {
+        generation: u64,
+        hash: String,
+        result: Result<String, String>,
+    },
+}
+
+const HISTORY_PAGE_SIZE: usize = 50;
+const GIT_POLL_INTERVAL_SECS: f64 = 2.0;
 
 #[derive(Clone, Debug)]
 pub enum PromptKind {
@@ -1027,6 +1066,22 @@ pub struct App {
     pub history_diff: DiffState,
     pub history_file_selected: Option<usize>,
     pub history_error: Option<String>,
+    /// True while the first history page is loading in the background.
+    pub history_loading: bool,
+    /// True while an older page is loading in the background.
+    pub history_more_loading: bool,
+    /// Whether the repository has older commits beyond the loaded history.
+    pub history_has_more: bool,
+    history_gen: u64,
+    history_patch_gen: u64,
+    /// True while the selected commit's diff is loading in the background.
+    pub history_patch_loading: bool,
+    /// Read-only Git worker channel (polling, history pages, commit patches).
+    git_info_tx: std::sync::mpsc::Sender<GitInfoDone>,
+    git_info_rx: std::sync::mpsc::Receiver<GitInfoDone>,
+    git_state_gen: u64,
+    git_poll_in_flight: bool,
+    git_poll_acc: f64,
     /// Label of a running background Git mutation (blocks concurrent mutations).
     pub git_busy: Option<String>,
     /// Pending request for the host shell to open an independent editor window.
@@ -1204,6 +1259,7 @@ impl App {
     pub(crate) fn skeleton(root: PathBuf, files: Vec<String>, tree: FileModel) -> App {
         let (search_tx, search_rx) = std::sync::mpsc::channel();
         let (git_tx, git_rx) = std::sync::mpsc::channel();
+        let (git_info_tx, git_info_rx) = std::sync::mpsc::channel();
         let (ws_tx, ws_rx) = std::sync::mpsc::channel();
         let (blame_tx, blame_rx) = std::sync::mpsc::channel();
         let noop_waker: Waker = std::sync::Arc::new(|| {});
@@ -1247,6 +1303,17 @@ impl App {
             history_diff: DiffState::new(Vec::new()),
             history_file_selected: None,
             history_error: None,
+            history_loading: false,
+            history_more_loading: false,
+            history_has_more: false,
+            history_gen: 0,
+            history_patch_gen: 0,
+            history_patch_loading: false,
+            git_info_tx,
+            git_info_rx,
+            git_state_gen: 0,
+            git_poll_in_flight: false,
+            git_poll_acc: 0.0,
             git_busy: None,
             window_request: None,
             git_waker: None,
@@ -3174,13 +3241,115 @@ impl App {
     }
 
     pub fn load_history(&mut self) {
+        self.history_gen = self.history_gen.wrapping_add(1);
+        let generation = self.history_gen;
+        self.history_loading = false;
+        self.history_more_loading = false;
+        self.history_patch_gen = self.history_patch_gen.wrapping_add(1);
+        self.history_patch_loading = false;
+        if self.demo {
+            let selected_hash = self
+                .history_selected
+                .and_then(|i| self.history.get(i).map(|c| c.hash.clone()));
+            self.revalidate_history_selection(selected_hash);
+            return;
+        }
+        if !self.is_git {
+            self.history.clear();
+            self.history_has_more = false;
+            self.revalidate_history_selection(None);
+            return;
+        }
         let selected_hash = self
             .history_selected
             .and_then(|i| self.history.get(i).map(|c| c.hash.clone()));
-        if !self.demo {
-            self.history = if self.is_git { git_log(&self.root) } else { Vec::new() };
+        if let Some(waker) = self.git_waker.clone() {
+            self.history_loading = true;
+            self.history_error = None;
+            let root = self.root.clone();
+            let sender = self.git_info_tx.clone();
+            let spawned = std::thread::Builder::new()
+                .name("tinta-history".into())
+                .spawn(move || {
+                    let result = git_log_page(&root, 0, HISTORY_PAGE_SIZE);
+                    if sender
+                        .send(GitInfoDone::History {
+                            generation,
+                            append: false,
+                            skip: 0,
+                            result,
+                        })
+                        .is_ok()
+                    {
+                        waker();
+                    }
+                });
+            if spawned.is_ok() {
+                return;
+            }
+            self.history_loading = false;
+        }
+        match git_log_page(&self.root, 0, HISTORY_PAGE_SIZE) {
+            Ok(page) => {
+                self.history = page.commits;
+                self.history_has_more = page.has_more;
+                self.history_error = None;
+            }
+            Err(e) => {
+                self.history.clear();
+                self.history_has_more = false;
+                self.history_error = Some(e.clone());
+                self.set_status(format!("Could not load commit history: {e}"));
+            }
         }
         self.revalidate_history_selection(selected_hash);
+    }
+
+    /// Loads the next page of older commits, appending them to the history list.
+    pub fn load_more_history(&mut self) {
+        if self.demo
+            || !self.is_git
+            || !self.history_has_more
+            || self.history_loading
+            || self.history_more_loading
+        {
+            return;
+        }
+        self.history_gen = self.history_gen.wrapping_add(1);
+        let generation = self.history_gen;
+        let skip = self.history.len();
+        if let Some(waker) = self.git_waker.clone() {
+            self.history_more_loading = true;
+            let root = self.root.clone();
+            let sender = self.git_info_tx.clone();
+            let spawned = std::thread::Builder::new()
+                .name("tinta-history-more".into())
+                .spawn(move || {
+                    let result = git_log_page(&root, skip, HISTORY_PAGE_SIZE);
+                    if sender
+                        .send(GitInfoDone::History {
+                            generation,
+                            append: true,
+                            skip,
+                            result,
+                        })
+                        .is_ok()
+                    {
+                        waker();
+                    }
+                });
+            if spawned.is_ok() {
+                return;
+            }
+            self.history_more_loading = false;
+        }
+        match git_log_page(&self.root, skip, HISTORY_PAGE_SIZE) {
+            Ok(page) => {
+                self.history.extend(page.commits);
+                self.history_has_more = page.has_more;
+            }
+            Err(e) => self.set_status(format!("Could not load more commits: {e}")),
+        }
     }
 
     fn revalidate_history_selection(&mut self, selected_hash: Option<String>) {
@@ -3203,6 +3372,9 @@ impl App {
         self.history_selected = Some(idx);
         self.history_file_selected = None;
         self.history_error = None;
+        self.history_patch_gen = self.history_patch_gen.wrapping_add(1);
+        let generation = self.history_patch_gen;
+        self.history_patch_loading = false;
         if self.demo {
             let files = match idx {
                 0 => self.diff_staged.clone(),
@@ -3212,6 +3384,33 @@ impl App {
             self.history_diff = DiffState::new(files);
             self.history_diff.set_mode(self.diff_mode);
             return;
+        }
+        if let Some(waker) = self.git_waker.clone() {
+            self.history_patch_loading = true;
+            self.history_diff = DiffState::new(Vec::new());
+            let root = self.root.clone();
+            let sender = self.git_info_tx.clone();
+            let hash = commit.hash.clone();
+            let worker_hash = commit.hash.clone();
+            let spawned = std::thread::Builder::new()
+                .name("tinta-commit-diff".into())
+                .spawn(move || {
+                    let result = commit_patch(&root, &worker_hash);
+                    if sender
+                        .send(GitInfoDone::Patch {
+                            generation,
+                            hash,
+                            result,
+                        })
+                        .is_ok()
+                    {
+                        waker();
+                    }
+                });
+            if spawned.is_ok() {
+                return;
+            }
+            self.history_patch_loading = false;
         }
         match commit_patch(&self.root, &commit.hash) {
             Ok(patch) => {
@@ -7740,7 +7939,56 @@ impl App {
 
     // ---- git: working tree, staging, commits and branches ----
 
+    /// Refreshes Git state. With a runtime waker wired, the probe runs on a read-only worker
+    /// thread and the result is applied on a later poll; without one (tests/CLI helpers) it runs
+    /// synchronously.
     fn git_sig_update(&mut self) -> bool {
+        if self.git_busy.is_some() {
+            return false;
+        }
+        if self.git_waker.is_some() {
+            return self.start_git_poll();
+        }
+        self.git_sig_update_sync()
+    }
+
+    fn start_git_poll(&mut self) -> bool {
+        if self.git_busy.is_some() || self.git_poll_in_flight {
+            return false;
+        }
+        let Some(waker) = self.git_waker.clone() else {
+            return self.git_sig_update_sync();
+        };
+        self.git_poll_in_flight = true;
+        let state_gen = self.git_state_gen;
+        let expected = GitPollExpected {
+            is_git: self.is_git,
+            sig: self.git_sig.clone(),
+            branch: self.branch.clone(),
+            operation: self.git_operation,
+            todo: self.rebase_todo.clone(),
+        };
+        let root = self.root.clone();
+        let sender = self.git_info_tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("tinta-git-poll".into())
+            .spawn(move || {
+                let snapshot = run_git_poll(&root, &expected);
+                if sender
+                    .send(GitInfoDone::Poll { state_gen, snapshot })
+                    .is_ok()
+                {
+                    waker();
+                }
+            });
+        if spawned.is_err() {
+            self.git_poll_in_flight = false;
+            return self.git_sig_update_sync();
+        }
+        false
+    }
+
+    fn git_sig_update_sync(&mut self) -> bool {
         if self.git_busy.is_some() {
             return false;
         }
@@ -7769,6 +8017,7 @@ impl App {
         self.rebase_todo = todo_now;
         self.rebuild_changes_inner();
         self.load_branches();
+        self.git_state_gen = self.git_state_gen.wrapping_add(1);
         true
     }
 
@@ -7784,6 +8033,7 @@ impl App {
         self.merge_in_progress = self.git_operation == GitOperation::Merge;
         self.rebase_todo = rebase_todo_rel_at(&self.root);
         self.rebuild_changes_inner();
+        self.git_state_gen = self.git_state_gen.wrapping_add(1);
     }
 
     fn rebuild_changes_inner(&mut self) {
@@ -7819,11 +8069,13 @@ impl App {
             .and_then(|i| self.history.get(i).map(|c| c.hash.clone()));
         if let Some(history) = snapshot.history {
             self.history = history;
+            self.history_has_more = snapshot.history_has_more;
         }
         self.apply_change_filter();
         if history_updated && self.show_history && self.git_pane_tab == GitPaneTab::History {
             self.revalidate_history_selection(selected_hash);
         }
+        self.git_state_gen = self.git_state_gen.wrapping_add(1);
     }
 
     fn apply_file_snapshot(&mut self, files: Vec<String>, folders: Vec<String>) {
@@ -7927,6 +8179,108 @@ impl App {
         changed
     }
 
+    /// Applies read-only Git worker results (poll snapshots, history pages, commit patches) only
+    /// when their generation/state generation still matches the current UI state.
+    fn drain_git_info_results(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(done) = self.git_info_rx.try_recv() {
+            match done {
+                GitInfoDone::Poll { state_gen, snapshot } => {
+                    self.git_poll_in_flight = false;
+                    if state_gen != self.git_state_gen || self.git_busy.is_some() {
+                        continue;
+                    }
+                    if let Some(snapshot) = snapshot {
+                        self.apply_git_snapshot(snapshot);
+                        if self.show_history
+                            && self.git_pane_tab == GitPaneTab::History
+                            && !self.history_loading
+                        {
+                            self.load_history();
+                        }
+                        changed = true;
+                    }
+                }
+                GitInfoDone::History {
+                    generation,
+                    append,
+                    skip,
+                    result,
+                } => {
+                    if generation != self.history_gen {
+                        continue;
+                    }
+                    self.history_loading = false;
+                    self.history_more_loading = false;
+                    if append && skip != self.history.len() {
+                        continue;
+                    }
+                    match result {
+                        Ok(page) => {
+                            let selected_hash = self.history_selected.and_then(|i| {
+                                self.history.get(i).map(|c| c.hash.clone())
+                            });
+                            if append {
+                                self.history.extend(page.commits);
+                            } else {
+                                self.history = page.commits;
+                            }
+                            self.history_has_more = page.has_more;
+                            self.history_error = None;
+                            if !append {
+                                self.revalidate_history_selection(selected_hash);
+                            }
+                        }
+                        Err(e) => {
+                            if !append {
+                                self.history.clear();
+                                self.history_has_more = false;
+                                self.history_selected = None;
+                                self.history_file_selected = None;
+                                self.history_diff = DiffState::new(Vec::new());
+                            }
+                            self.history_error = Some(e.clone());
+                            self.set_status(format!("Could not load commit history: {e}"));
+                        }
+                    }
+                    changed = true;
+                }
+                GitInfoDone::Patch {
+                    generation,
+                    hash,
+                    result,
+                } => {
+                    if generation != self.history_patch_gen {
+                        continue;
+                    }
+                    self.history_patch_loading = false;
+                    let current_hash = self
+                        .history_selected
+                        .and_then(|i| self.history.get(i))
+                        .map(|c| c.hash.clone());
+                    if current_hash.as_deref() != Some(hash.as_str()) {
+                        continue;
+                    }
+                    match result {
+                        Ok(patch) => {
+                            self.history_diff = DiffState::new(rune_kit::diff::parse(&patch));
+                            self.history_diff.set_mode(self.diff_mode);
+                            self.history_error = None;
+                        }
+                        Err(e) => {
+                            self.history_diff = DiffState::new(Vec::new());
+                            self.history_error = Some(e.clone());
+                            let short: String = hash.chars().take(7).collect();
+                            self.set_status(format!("Could not load commit {short}: {e}"));
+                        }
+                    }
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
     /// Runs a mutating Git job on a worker when a waker is installed (real app/headless
     /// `AppSpec`), or synchronously for direct `App::load` tests. Returns `None` when queued.
     fn enqueue_or_run_git(&mut self, job: GitJob) -> Option<Result<String, String>> {
@@ -7941,6 +8295,7 @@ impl App {
         if let Some(waker) = self.git_waker.clone() {
             self.git_gen = self.git_gen.wrapping_add(1);
             let generation = self.git_gen;
+            self.git_state_gen = self.git_state_gen.wrapping_add(1);
             let root = self.root.clone();
             let sender = self.git_tx.clone();
             let worker_job = job.clone();
@@ -11189,8 +11544,12 @@ fn commit_patch(root: &Path, hash: &str) -> Result<String, String> {
     }
 }
 
-fn git_log(root: &Path) -> Vec<CommitInfo> {
+/// Loads one page of commits (newest first). Requests `limit + 1` rows to report whether older
+/// commits remain without a separate count query.
+fn git_log_page(root: &Path, skip: usize, limit: usize) -> Result<HistoryPage, String> {
     const FORMAT: &str = "%H%x00%h%x00%P%x00%an%x00%ad%x00%D%x00%s";
+    let fetch = limit.saturating_add(1).to_string();
+    let skip_arg = format!("--skip={skip}");
     let out = git_bytes(
         root,
         &[
@@ -11201,7 +11560,8 @@ fn git_log(root: &Path) -> Vec<CommitInfo> {
             "--decorate=short",
             "--date-order",
             "-n",
-            "100",
+            &fetch,
+            &skip_arg,
             "--date=short",
             &format!("--pretty=format:{FORMAT}"),
             "HEAD",
@@ -11216,7 +11576,7 @@ fn git_log(root: &Path) -> Vec<CommitInfo> {
     if fields.last().is_some_and(|f| f.is_empty()) {
         fields.pop();
     }
-    fields
+    let mut commits: Vec<CommitInfo> = fields
         .chunks_exact(7)
         .filter_map(|c| {
             let hash = c[0].trim().to_string();
@@ -11233,7 +11593,10 @@ fn git_log(root: &Path) -> Vec<CommitInfo> {
                 parents: c[2].split_whitespace().map(str::to_string).collect(),
             })
         })
-        .collect()
+        .collect();
+    let has_more = commits.len() > limit;
+    commits.truncate(limit);
+    Ok(HistoryPage { commits, has_more })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -11401,6 +11764,7 @@ fn capture_git_snapshot(root: &Path, include_history: bool) -> GitSnapshot {
             diff_staged: Vec::new(),
             diff_unstaged: Vec::new(),
             history: include_history.then(Vec::new),
+            history_has_more: false,
             files: Vec::new(),
             folders: Vec::new(),
             merge_in_progress: false,
@@ -11410,6 +11774,14 @@ fn capture_git_snapshot(root: &Path, include_history: bool) -> GitSnapshot {
     }
     let set = working_tree_changes(root);
     let git_operation = detect_git_operation(root);
+    let (history, history_has_more) = if include_history {
+        match git_log_page(root, 0, HISTORY_PAGE_SIZE) {
+            Ok(page) => (Some(page.commits), page.has_more),
+            Err(_) => (Some(Vec::new()), false),
+        }
+    } else {
+        (None, false)
+    };
     GitSnapshot {
         is_git: true,
         git_sig: status_sig(root),
@@ -11421,13 +11793,76 @@ fn capture_git_snapshot(root: &Path, include_history: bool) -> GitSnapshot {
         diff_all: set.all_diffs,
         diff_staged: set.staged_diffs,
         diff_unstaged: set.unstaged_diffs,
-        history: include_history.then(|| git_log(root)),
+        history,
+        history_has_more,
         files: list_files(root),
         folders: list_folders(root),
         merge_in_progress: git_operation == GitOperation::Merge,
         git_operation,
         rebase_todo: rebase_todo_rel_at(root),
     }
+}
+
+/// Background poll probe: returns a snapshot only when repository membership or the lightweight
+/// status/branch/operation signature differs from what the UI already shows.
+fn run_git_poll(root: &Path, expected: &GitPollExpected) -> Option<GitSnapshot> {
+    let is_git = git(root, &["rev-parse", "--git-dir"]).is_some();
+    if !is_git {
+        if !expected.is_git {
+            return None;
+        }
+        return Some(GitSnapshot {
+            is_git: false,
+            git_sig: String::new(),
+            branch: String::new(),
+            branches: Vec::new(),
+            staged: Vec::new(),
+            unstaged: Vec::new(),
+            conflicts: Vec::new(),
+            diff_all: Vec::new(),
+            diff_staged: Vec::new(),
+            diff_unstaged: Vec::new(),
+            history: None,
+            history_has_more: false,
+            files: Vec::new(),
+            folders: Vec::new(),
+            merge_in_progress: false,
+            git_operation: GitOperation::None,
+            rebase_todo: None,
+        });
+    }
+    let sig = status_sig(root);
+    let branch = read_branch_at(root);
+    let operation = detect_git_operation(root);
+    let todo = rebase_todo_rel_at(root);
+    if expected.is_git
+        && sig == expected.sig
+        && branch == expected.branch
+        && operation == expected.operation
+        && todo == expected.todo
+    {
+        return None;
+    }
+    let set = working_tree_changes(root);
+    Some(GitSnapshot {
+        is_git: true,
+        git_sig: sig,
+        branch,
+        branches: list_branches_at(root),
+        staged: set.staged,
+        unstaged: set.unstaged,
+        conflicts: set.conflicts,
+        diff_all: set.all_diffs,
+        diff_staged: set.staged_diffs,
+        diff_unstaged: set.unstaged_diffs,
+        history: None,
+        history_has_more: false,
+        files: Vec::new(),
+        folders: Vec::new(),
+        merge_in_progress: operation == GitOperation::Merge,
+        git_operation: operation,
+        rebase_todo: todo,
+    })
 }
 
 fn run_discard_hunk(root: &Path, rel: &str, hunks: &[usize]) -> Result<String, String> {
@@ -14521,6 +14956,11 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
 /// Called from the app poll with the seconds since the last poll.
 pub fn poll(s: &mut App, dt: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
+    s.git_poll_acc += dt.max(0.0);
+    if s.drain_git_info_results() {
+        tx.instant();
+        changed = true;
+    }
     if s.drain_lsp_events(tx) {
         tx.instant();
         changed = true;
@@ -14678,8 +15118,11 @@ pub fn poll(s: &mut App, dt: f64, tx: &mut Tx) -> bool {
         s.set_status(format!("{deleted} open file{} deleted on disk", if deleted == 1 { "" } else { "s" }));
         changed = true;
     }
-    if s.git_sig_update() {
-        changed = true;
+    if s.git_poll_acc >= GIT_POLL_INTERVAL_SECS {
+        s.git_poll_acc = 0.0;
+        if s.git_sig_update() {
+            changed = true;
+        }
     }
     changed
 }
@@ -19260,6 +19703,207 @@ mod util {
         assert_eq!(app.tabs[0].edit.text, "oof oof\nlet oof = 1;\n");
         assert_eq!(std::fs::read_to_string(dir.join("notes.md")).unwrap(), "oof outside\n");
         assert_eq!(std::fs::read_to_string(dir.join("src/b.rs")).unwrap(), "baz bar\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn empty_snapshot_for_test(branch: &str) -> GitSnapshot {
+        GitSnapshot {
+            is_git: true,
+            git_sig: "test".into(),
+            branch: branch.into(),
+            branches: Vec::new(),
+            staged: Vec::new(),
+            unstaged: Vec::new(),
+            conflicts: Vec::new(),
+            diff_all: Vec::new(),
+            diff_staged: Vec::new(),
+            diff_unstaged: Vec::new(),
+            history: None,
+            history_has_more: false,
+            files: Vec::new(),
+            folders: Vec::new(),
+            merge_in_progress: false,
+            git_operation: GitOperation::None,
+            rebase_todo: None,
+        }
+    }
+
+    #[test]
+    fn history_pages_and_load_more_append_without_duplicates() {
+        let dir = git_repo("history-pages", &[("a.txt", "initial\n")]);
+        for i in 0..55 {
+            run_in(&dir, &["commit", "-q", "--allow-empty", "-m", &format!("commit {i}")]);
+        }
+        let page1 = git_log_page(&dir, 0, 50).unwrap();
+        assert_eq!(page1.commits.len(), 50);
+        assert!(page1.has_more, "older commits remain after the first page");
+        assert_eq!(page1.commits[0].subject, "commit 54");
+        let page2 = git_log_page(&dir, 50, 50).unwrap();
+        assert_eq!(page2.commits.len(), 6);
+        assert!(!page2.has_more, "last page reports no more commits");
+        assert_eq!(page2.commits[0].subject, "commit 4");
+        assert_eq!(page2.commits[5].subject, "init");
+
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.show_history_view();
+        assert_eq!(app.history.len(), 50, "first page loaded");
+        assert!(app.history_has_more);
+        let first_hash = app.history[0].hash.clone();
+        app.load_more_history();
+        assert_eq!(app.history.len(), 56, "second page appended");
+        assert!(!app.history_has_more);
+        let mut hashes: Vec<&str> = app.history.iter().map(|c| c.hash.as_str()).collect();
+        hashes.sort();
+        hashes.dedup();
+        assert_eq!(hashes.len(), 56, "no duplicate commits after pagination");
+        assert_eq!(app.history[0].hash, first_hash);
+        app.load_more_history();
+        assert_eq!(app.history.len(), 56);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_git_poll_detects_external_changes_and_drops_stale_results() {
+        let dir = git_repo("async-poll", &[("a.txt", "one\n")]);
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        let wakes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wakes2 = wakes.clone();
+        app.set_git_waker(std::sync::Arc::new(move || {
+            wakes2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        assert!(!app.git_sig_update(), "async poll reports no immediate change");
+        assert!(app.git_poll_in_flight);
+        let mut tx = Tx::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.git_poll_in_flight && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            poll(&mut app, 0.016, &mut tx);
+        }
+        assert!(!app.git_poll_in_flight, "worker poll completed");
+        assert!(app.unstaged.is_empty());
+        assert!(wakes.load(std::sync::atomic::Ordering::SeqCst) >= 1, "poll worker wakes runtime");
+
+        std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+        assert!(!app.git_sig_update());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !app.unstaged.iter().any(|e| e.rel == "a.txt") && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            poll(&mut app, 0.016, &mut tx);
+        }
+        assert!(app.unstaged.iter().any(|e| e.rel == "a.txt"), "external edit picked up off-thread");
+        assert!(!app.git_poll_in_flight);
+
+        let before_branch = app.branch.clone();
+        app.git_info_tx
+            .send(GitInfoDone::Poll {
+                state_gen: app.git_state_gen.wrapping_sub(1),
+                snapshot: Some(empty_snapshot_for_test("stale-branch")),
+            })
+            .unwrap();
+        assert!(!app.drain_git_info_results());
+        assert_eq!(app.branch, before_branch, "stale poll snapshot dropped");
+        assert!(!app.git_poll_in_flight, "in-flight flag clears even for stale poll results");
+        app.git_busy = Some("test job".into());
+        app.git_info_tx
+            .send(GitInfoDone::Poll {
+                state_gen: app.git_state_gen,
+                snapshot: Some(empty_snapshot_for_test("busy-branch")),
+            })
+            .unwrap();
+        assert!(!app.drain_git_info_results());
+        assert_eq!(app.branch, before_branch, "poll result ignored while git busy");
+        app.git_busy = None;
+        app.git_info_tx
+            .send(GitInfoDone::Poll {
+                state_gen: app.git_state_gen,
+                snapshot: Some(empty_snapshot_for_test("fresh-branch")),
+            })
+            .unwrap();
+        assert!(app.drain_git_info_results());
+        assert_eq!(app.branch, "fresh-branch", "matching poll result applied");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_history_pagination_and_commit_diffs_guard_stale_results() {
+        let dir = git_repo("async-history", &[("a.txt", "v0\n")]);
+        for i in 0..53 {
+            run_in(&dir, &["commit", "-q", "--allow-empty", "-m", &format!("empty {i}")]);
+        }
+        std::fs::write(dir.join("a.txt"), "last-a\n").unwrap();
+        run_in(&dir, &["add", "a.txt"]);
+        run_in(&dir, &["commit", "-q", "-m", "change a"]);
+        std::fs::write(dir.join("b.txt"), "last-b\n").unwrap();
+        run_in(&dir, &["add", "b.txt"]);
+        run_in(&dir, &["commit", "-q", "-m", "add b"]);
+
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        let wakes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wakes2 = wakes.clone();
+        app.set_git_waker(std::sync::Arc::new(move || {
+            wakes2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        let mut tx = Tx::default();
+        let pump_until = |app: &mut App, tx: &mut Tx, cond: &dyn Fn(&App) -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            while !cond(app) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                poll(app, 0.016, tx);
+            }
+            assert!(cond(app), "condition not reached before timeout");
+        };
+        app.show_history_view();
+        assert!(app.history_loading, "history request dispatched asynchronously");
+        assert!(app.history.is_empty(), "history populates only after worker result");
+        pump_until(&mut app, &mut tx, &|a| !a.history_loading && !a.history_patch_loading);
+        assert_eq!(app.history.len(), 50, "first async page loaded");
+        assert!(app.history_has_more);
+        assert_eq!(app.history_selected, Some(0));
+        assert!(app.history_error.is_none());
+        assert!(app.history_diff.files().iter().any(|f| f.path() == "b.txt"));
+        assert!(!app.history_diff.files().iter().any(|f| f.path() == "a.txt"));
+
+        app.load_more_history();
+        assert!(app.history_more_loading, "second page dispatched asynchronously");
+        pump_until(&mut app, &mut tx, &|a| !a.history_more_loading);
+        assert_eq!(app.history.len(), 56);
+        assert!(!app.history_has_more);
+        assert_eq!(app.history_selected, Some(0));
+        assert!(app.history_error.is_none());
+
+        app.select_history_commit(1);
+        app.select_history_commit(0);
+        assert!(app.history_patch_loading);
+        pump_until(&mut app, &mut tx, &|a| !a.history_patch_loading);
+        assert_eq!(app.history_selected, Some(0));
+        assert!(app.history_diff.files().iter().any(|f| f.path() == "b.txt"));
+        assert!(!app.history_diff.files().iter().any(|f| f.path() == "a.txt"), "stale patch dropped");
+        app.select_history_commit(1);
+        pump_until(&mut app, &mut tx, &|a| !a.history_patch_loading);
+        assert_eq!(app.history_selected, Some(1));
+        assert!(app.history_diff.files().iter().any(|f| f.path() == "a.txt"));
+
+        let len_before = app.history.len();
+        app.git_info_tx
+            .send(GitInfoDone::History {
+                generation: app.history_gen.wrapping_sub(1),
+                append: false,
+                skip: 0,
+                result: Ok(HistoryPage { commits: Vec::new(), has_more: false }),
+            })
+            .unwrap();
+        assert!(!app.drain_git_info_results());
+        assert_eq!(app.history.len(), len_before, "stale history page ignored");
+        let files_before = app.history_diff.files().len();
+        app.git_info_tx
+            .send(GitInfoDone::Patch {
+                generation: app.history_patch_gen.wrapping_sub(1),
+                hash: app.history[1].hash.clone(),
+                result: Ok(String::new()),
+            })
+            .unwrap();
+        assert!(!app.drain_git_info_results());
+        assert_eq!(app.history_diff.files().len(), files_before, "stale patch ignored");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

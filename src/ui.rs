@@ -2942,8 +2942,12 @@ fn history_header(s: &App, k: &Kit) -> El {
     let tab = s.git_pane_tab;
     let (title, summary) = match tab {
         GitPaneTab::History => {
-            let summary = if s.history.is_empty() {
+            let summary = if s.history_loading {
+                "loading…".to_string()
+            } else if s.history.is_empty() {
                 "no commits yet".to_string()
+            } else if s.history_has_more {
+                format!("{} commits loaded", s.history.len())
             } else {
                 format!("{} commit{}", s.history.len(), if s.history.len() == 1 { "" } else { "s" })
             };
@@ -3013,6 +3017,33 @@ fn history_body(s: &App, k: &Kit) -> El {
             );
     }
     if s.history.is_empty() {
+        if s.history_loading {
+            return col()
+                .key("history-loading")
+                .w_full()
+                .grow(1.0)
+                .center()
+                .gap(8.0)
+                .child(text("Loading commit history…").font(k.ty.ui_medium).color(k.c.text_base));
+        }
+        if let Some(err) = &s.history_error {
+            return col()
+                .key("history-error")
+                .w_full()
+                .grow(1.0)
+                .center()
+                .gap(8.0)
+                .padding(24.0)
+                .child(text("Could not load commit history").font(k.ty.ui_medium).color(k.c.text_base))
+                .child(text(err.clone()).font(k.ty.small).color(k.c.danger.fg).wrap())
+                .child(
+                    Button::new("Retry")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut App, _tx: &mut Tx| s.load_history())
+                        .build(k),
+                );
+        }
         return col()
             .key("history-empty")
             .w_full()
@@ -3083,6 +3114,22 @@ fn history_body(s: &App, k: &Kit) -> El {
             row_el = row_el.child(text("merge").font(k.ty.small).color(k.c.text_faint).max_lines(1));
         }
         list = list.child(row_el);
+    }
+    if s.history_has_more || s.history_more_loading {
+        list = list.child(
+            row()
+                .key("history-load-more")
+                .w_full()
+                .py(8.0)
+                .center()
+                .child(
+                    Button::new(if s.history_more_loading { "Loading…" } else { "Load more commits" })
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut App, _tx: &mut Tx| s.load_more_history())
+                        .build(k),
+                ),
+        );
     }
     let list_col = col()
         .key("history-list")
@@ -3358,6 +3405,18 @@ fn history_detail(s: &App, k: &Kit) -> El {
                 .build(k),
         );
     let detail = detail.child(head).child(el().w_full().h(1.0).fill(k.c.border_weak));
+    if s.history_patch_loading {
+        return detail.child(
+            col()
+                .key("history-loading-diff")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .center()
+                .gap(6.0)
+                .child(text("Loading commit diff…").font(k.ty.ui_medium).color(k.c.text_base)),
+        );
+    }
     if let Some(err) = &s.history_error {
         return detail.child(
             col()
