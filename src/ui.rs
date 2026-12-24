@@ -2,10 +2,11 @@
 //! mutates the app in a queued callback.
 
 use rune::{
-    Color, Cursor, Cx, Drag, El, Key, KeyEvent, Phase, ScrollPos, ScrollSpec, TextStyle, Tx, col, el, row,
-    text,
+    Color, Cursor, Cx, Drag, El, Key, KeyEvent, Phase, ScrollPos, ScrollSpec, TextStyle, Tx, col, el, icon,
+    row, text,
 };
 use rune_kit::diff::{DiffMode, DiffView, FileStatus};
+use rune_kit::code_editor::{GutterMarker, MarkerTone};
 use rune_kit::{
     Button, ButtonVariant, CodeEditor, ControlSize, FileNode, FoldRange, Kit, Markdown, MarkdownStyle,
     ScrollBar, SegmentedControl, TextInput, Tree, TreeItem, context_menu, MenuItem,
@@ -16,6 +17,7 @@ use crate::app::{
     PromptKind, SidebarTab, Tab, ViewMode, file_name, kind_for, language_for, palette_key, palette_rows,
     parse_conflict_blocks, view_from_index, view_index,
 };
+use crate::lsp::{self, Diagnostic, Severity};
 use crate::theme::{DIAGRAM_PRESETS, diagram_style};
 
 pub fn view(s: &App, cx: &mut Cx<App>) -> El {
@@ -328,6 +330,7 @@ fn sidebar(s: &App, k: &Kit, width: f32) -> El {
             SidebarTab::Files => files_panel(s, k),
             SidebarTab::Search => search_panel(s, k),
             SidebarTab::Changes => scm_panel(s, k),
+            SidebarTab::Problems => problems_panel(s, k),
         })
 }
 
@@ -342,8 +345,8 @@ fn side_tab(
     let mut r = row()
         .key(key)
         .h(28.0)
-        .px(8.0)
-        .gap(5.0)
+        .px(4.0)
+        .gap(3.0)
         .items_center()
         .radius(6.0)
         .fill(if active { k.c.layer_03 } else { Color::TRANSPARENT })
@@ -359,7 +362,7 @@ fn side_tab(
             r = r.child(
                 row()
                     .h(16.0)
-                    .px(5.0)
+                    .px(4.0)
                     .radius(8.0)
                     .center()
                     .fill(k.c.warning.bg)
@@ -372,13 +375,14 @@ fn side_tab(
 
 fn sidebar_switcher(s: &App, k: &Kit) -> El {
     let n = s.change_count();
+    let problems = s.total_problems();
     row()
         .key("sidebar-switcher")
         .w_full()
-        .gap(2.0)
+        .gap(1.0)
         .items_center()
         .child(side_tab(
-            "Explorer",
+            "Files",
             "side-tab-files",
             s.sidebar_tab == SidebarTab::Files,
             None,
@@ -404,17 +408,15 @@ fn sidebar_switcher(s: &App, k: &Kit) -> El {
             k,
             |s: &mut App, _tx: &mut Tx| s.set_sidebar_tab(SidebarTab::Changes),
         ))
+        .child(side_tab(
+            "Problems",
+            "side-tab-problems",
+            s.sidebar_tab == SidebarTab::Problems,
+            Some(problems),
+            k,
+            |s: &mut App, _tx: &mut Tx| s.set_sidebar_tab(SidebarTab::Problems),
+        ))
         .child(row().grow(1.0))
-        .child(
-            row()
-                .key("refresh-all")
-                .size(24.0, 24.0)
-                .radius(6.0)
-                .center()
-                .hover_fill(k.c.layer_03)
-                .on_press(|s: &mut App| s.refresh_all())
-                .child(text("↻").font(TextStyle::new(13.0, 500.0)).color(k.c.text_muted)),
-        )
 }
 
 fn files_panel(s: &App, k: &Kit) -> El {
@@ -497,9 +499,258 @@ fn files_panel(s: &App, k: &Kit) -> El {
                     .build(k),
             )
             .child(row().grow(1.0))
-            .child(text(format!("{} files", s.files.len())).font(k.ty.small).color(k.c.text_faint)),
+            .child(text(format!("{} files", s.files.len())).font(k.ty.small).color(k.c.text_faint))
+            .child(
+                row()
+                    .key("refresh-all")
+                    .size(22.0, 22.0)
+                    .radius(5.0)
+                    .center()
+                    .hover_fill(k.c.layer_03)
+                    .on_press(|s: &mut App| s.refresh_all())
+                    .child(text("↻").font(TextStyle::new(12.0, 500.0)).color(k.c.text_muted)),
+            ),
     );
     panel
+}
+
+fn problems_panel(s: &App, k: &Kit) -> El {
+    let (errors, warnings, infos) = s.diagnostic_counts();
+    let summary = if s.total_problems() == 0 {
+        "No problems detected".to_string()
+    } else {
+        let mut parts = Vec::new();
+        if errors > 0 {
+            parts.push(format!("{errors} error{}", if errors == 1 { "" } else { "s" }));
+        }
+        if warnings > 0 {
+            parts.push(format!("{warnings} warning{}", if warnings == 1 { "" } else { "s" }));
+        }
+        if infos > 0 {
+            parts.push(format!("{infos} info"));
+        }
+        parts.join(" · ")
+    };
+    let lang_hint = s.active_tab().and_then(|tab| {
+        let lang = match tab.kind {
+            DocKind::Markdown => Some("markdown"),
+            DocKind::Mermaid => None,
+            _ => lsp::LspManager::language_for_rel(&tab.rel),
+        }?;
+        let status = if s.lsp.is_ready(lang) {
+            "ready".to_string()
+        } else if let Some(err) = s.lsp_unavailable.get(lang) {
+            format!("unavailable ({err})")
+        } else if s.lsp_enabled() {
+            "starting…".to_string()
+        } else {
+            return None;
+        };
+        Some(format!("LSP {}: {status}", lang))
+    });
+    let mut list = col().key("problems-list").w_full().gap(2.0);
+    if s.diagnostics.is_empty() {
+        let detail = lang_hint.clone().unwrap_or_else(|| {
+            "Language servers for Rust, C/C++, Python, TypeScript/JavaScript and Go publish diagnostics here when installed."
+                .to_string()
+        });
+        list = list.child(
+            col()
+                .key("problems-empty")
+                .w_full()
+                .padding(8.0)
+                .gap(4.0)
+                .child(text("No problems detected").font(k.ty.ui_medium).color(k.c.text_base))
+                .child(text(detail).font(k.ty.small).color(k.c.text_muted).wrap()),
+        );
+    } else {
+        for (rel, diags) in &s.diagnostics {
+            if diags.is_empty() {
+                continue;
+            }
+            let dir = dir_of(rel);
+            let mut header = row().w_full().h(26.0).px(4.0).gap(6.0).items_center().child(
+                text(file_name(rel))
+                    .font(k.ty.ui_medium)
+                    .color(k.c.text_base)
+                    .max_lines(1),
+            );
+            if !dir.is_empty() {
+                header = header.child(text(dir).font(k.ty.small).color(k.c.text_faint).max_lines(1));
+            }
+            list = list.child(header);
+            for (i, d) in diags.iter().enumerate() {
+                let (glyph, color) = severity_glyph(d.severity, k);
+                let message = d.message.lines().next().unwrap_or("").to_string();
+                let meta = match (&d.source, &d.code) {
+                    (src, Some(code)) if !src.is_empty() => format!("{src} {code}"),
+                    (_src, Some(code)) => code.clone(),
+                    (src, None) if !src.is_empty() => src.clone(),
+                    _ => String::new(),
+                };
+                let rel_click = rel.clone();
+                list = list.child(
+                    row()
+                        .key(format!("problem-{rel}-{i}"))
+                        .w_full()
+                        .min_h(26.0)
+                        .px(6.0)
+                        .py(3.0)
+                        .gap(7.0)
+                        .items_center()
+                        .radius(4.0)
+                        .hover_fill(k.c.hover)
+                        .help(format!("{}: {}", d.severity.label(), d.message))
+                        .on_press(move |s: &mut App, tx: &mut Tx| {
+                            s.open_problem(&rel_click, i, tx);
+                        })
+                        .child(icon(glyph, 14.0).color(color))
+                        .child(
+                            text(message)
+                                .font(k.ty.small)
+                                .color(k.c.text_base)
+                                .max_lines(1)
+                                .grow(1.0),
+                        )
+                        .child(
+                            text(format!("{}:{}", d.range.start.line + 1, d.range.start.character + 1))
+                                .font(k.ty.small)
+                                .color(k.c.text_faint),
+                        ),
+                );
+                if !meta.is_empty() {
+                    list = list.child(
+                        text(format!("      {}", meta)).font(k.ty.small).color(k.c.text_faint).px(6.0),
+                    );
+                }
+            }
+        }
+    }
+    let mut panel = col()
+        .key("problems-panel")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(6.0)
+        .child(
+            row()
+                .w_full()
+                .px(4.0)
+                .gap(6.0)
+                .items_center()
+                .child(text(summary).font(k.ty.ui_medium).color(k.c.text_base).grow(1.0))
+                .child(
+                    Button::new("Next")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .help("Go to next problem (F8)")
+                        .on_press(|s: &mut App, tx: &mut Tx| {
+                            s.jump_diagnostic(1, tx);
+                        })
+                        .build(k),
+                ),
+        )
+        .child(el().w_full().h(1.0).fill(k.c.border_weak))
+        .child(
+            col()
+                .key("problems-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(list)
+                .scroll_bar(k),
+        );
+    if let Some(hint) = lang_hint {
+        panel = panel
+            .child(el().w_full().h(1.0).fill(k.c.border_weak))
+            .child(text(hint).font(k.ty.small).color(k.c.text_faint).max_lines(1));
+    }
+    panel
+}
+
+fn severity_glyph(severity: Severity, k: &Kit) -> (&'static rune::Icon, Color) {
+    match severity {
+        Severity::Error => (&rune_kit::glyphs::CIRCLE_X, k.c.danger.fg),
+        Severity::Warning => (&rune_kit::glyphs::WARNING, k.c.warning.fg),
+        Severity::Information | Severity::Hint => (&rune_kit::glyphs::INFO, k.c.info.fg),
+    }
+}
+
+fn diagnostic_decorations(diags: &[Diagnostic], text: &str, k: &Kit) -> Vec<rune::TextDecoration> {
+    let mut out = Vec::with_capacity(diags.len());
+    for d in diags {
+        let (a, b) = lsp::range_to_bytes(text, &d.range);
+        let (a, b) = if b > a {
+            (a, b)
+        } else {
+            let line = d.range.start.line as usize;
+            let mut line_idx = 0usize;
+            let mut start = 0usize;
+            let mut range = None;
+            for (i, byte) in text.bytes().enumerate() {
+                if byte == b'\n' {
+                    if line_idx == line {
+                        range = Some((start, i));
+                        break;
+                    }
+                    line_idx += 1;
+                    start = i + 1;
+                }
+            }
+            if range.is_none() && line_idx == line {
+                range = Some((start, text.len()));
+            }
+            match range {
+                Some((a, b)) if b > a => (a, b),
+                _ => continue,
+            }
+        };
+        let color = match d.severity {
+            Severity::Error => k.c.danger.fg,
+            Severity::Warning => k.c.warning.fg,
+            Severity::Information => k.c.info.fg,
+            Severity::Hint => k.c.text_faint,
+        };
+        out.push(
+            rune::TextDecoration::underline(a..b)
+                .wavy()
+                .color(color)
+                .thickness(1.3),
+        );
+    }
+    out
+}
+
+fn diagnostic_markers(diags: &[Diagnostic], k: &Kit) -> Vec<GutterMarker> {
+    let mut by_line: std::collections::BTreeMap<usize, &Diagnostic> = std::collections::BTreeMap::new();
+    for d in diags {
+        let line = d.range.start.line as usize;
+        by_line
+            .entry(line)
+            .and_modify(|cur| {
+                if d.severity.rank() < cur.severity.rank() {
+                    *cur = d;
+                }
+            })
+            .or_insert(d);
+    }
+    by_line
+        .into_iter()
+        .map(|(line, d)| {
+            let (glyph, tone) = match d.severity {
+                Severity::Error => (&rune_kit::glyphs::CIRCLE_X, MarkerTone::Danger),
+                Severity::Warning => (&rune_kit::glyphs::WARNING, MarkerTone::Warning),
+                Severity::Information | Severity::Hint => (&rune_kit::glyphs::INFO, MarkerTone::Info),
+            };
+            let _ = k;
+            GutterMarker::new(format!("diag-{line}"), line, glyph)
+                .tone(tone)
+                .priority(10 - d.severity.rank() as i32)
+                .label(format!("{}: {}", d.severity.label(), d.message))
+                .help(format!("{}: {}", d.severity.label(), d.message))
+        })
+        .collect()
 }
 
 fn dir_of(rel: &str) -> &str {
@@ -1617,29 +1868,30 @@ fn tab_body(s: &App, g: GroupId, tab: &Tab, k: &Kit, dark: bool, editor_h: f32) 
         Vec::new()
     };
     let folds = s.folds.get(&tab.rel).cloned().unwrap_or_default();
+    let diags: &[Diagnostic] = s.diagnostics.get(&tab.rel).map(Vec::as_slice).unwrap_or(&[]);
     match tab.kind {
         DocKind::Markdown => match tab.view {
-            ViewMode::Source => editor_pane(g, tab, k, editor_h, s.font_size, wrap, &folds, highlights),
+            ViewMode::Source => editor_pane(g, tab, k, editor_h, s.font_size, wrap, &folds, highlights, diags),
             ViewMode::Split => split_panes(
                 g,
-                editor_pane(g, tab, k, editor_h, s.font_size, wrap, &folds, highlights),
+                editor_pane(g, tab, k, editor_h, s.font_size, wrap, &folds, highlights, diags),
                 markdown_preview(s, g, tab, k, true, scale),
                 k,
             ),
             ViewMode::Preview => markdown_preview(s, g, tab, k, false, scale),
         },
         DocKind::Mermaid => match tab.view {
-            ViewMode::Source => editor_pane(g, tab, k, editor_h, s.font_size, wrap, &folds, highlights),
+            ViewMode::Source => editor_pane(g, tab, k, editor_h, s.font_size, wrap, &folds, highlights, diags),
             ViewMode::Split => split_panes(
                 g,
-                editor_pane(g, tab, k, editor_h, s.font_size, wrap, &folds, highlights),
+                editor_pane(g, tab, k, editor_h, s.font_size, wrap, &folds, highlights, diags),
                 diagram_pane(s, g, tab, k, dark),
                 k,
             ),
             ViewMode::Preview => diagram_pane(s, g, tab, k, dark),
         },
         DocKind::Code | DocKind::Text => {
-            editor_pane(g, tab, k, editor_h, s.font_size, wrap, &folds, highlights)
+            editor_pane(g, tab, k, editor_h, s.font_size, wrap, &folds, highlights, diags)
         }
     }
 }
@@ -1670,12 +1922,16 @@ fn editor_pane(
     wrap: bool,
     folds: &[FoldRange],
     highlights: Vec<rune::TextHighlight>,
+    diags: &[Diagnostic],
 ) -> El {
     let lang = match tab.kind {
         DocKind::Markdown => Some("markdown".to_string()),
         DocKind::Mermaid => None,
         _ => language_for(&tab.rel).map(str::to_string),
     };
+    let decorations = diagnostic_decorations(diags, &tab.edit.text, k);
+    let markers = diagnostic_markers(diags, k);
+    let marker_lanes = if markers.is_empty() { 0 } else { 1 };
     // A concrete height lets CodeEditor own its vertical scroll viewport (with scroll bars); the
     // height follows the window, so resizing the window keeps the editor scrollable.
     let editor = CodeEditor::new(&tab.edit)
@@ -1700,6 +1956,9 @@ fn editor_pane(
         .highlight_active_line(true)
         .highlight_matching_brackets(true)
         .text_highlights(highlights)
+        .text_decorations(decorations)
+        .markers(markers)
+        .gutter_marker_lanes(marker_lanes)
         .folds(folds)
         .on_fold_toggle(move |s: &mut App, start_line, _tx: &mut Tx| {
             s.toggle_fold_in(g, start_line)
@@ -1715,6 +1974,7 @@ fn editor_pane(
             }
             s.note_edit(tx);
             s.sync_folds_in(g);
+            s.lsp_document_changed(g);
         })
         .on_focus_change(move |s: &mut App, focused, _tx: &mut Tx| {
             if s.active_group == g {
@@ -2577,6 +2837,34 @@ fn status_bar(s: &App, k: &Kit) -> El {
             s.show_changes_view();
         }));
     }
+    let (errs, warns, infos) = s.diagnostic_counts();
+    if errs + warns + infos > 0 {
+        let color = if errs > 0 {
+            k.c.danger.fg
+        } else if warns > 0 {
+            k.c.warning.fg
+        } else {
+            k.c.info.fg
+        };
+        let mut parts = Vec::new();
+        if errs > 0 {
+            parts.push(format!("× {errs}"));
+        }
+        if warns > 0 {
+            parts.push(format!("▲ {warns}"));
+        }
+        if infos > 0 {
+            parts.push(format!("i {infos}"));
+        }
+        let label = parts.join("  ");
+        left = left.child(status_pill(
+            "status-problems",
+            label,
+            color,
+            k,
+            |s: &mut App, tx: &mut Tx| s.open_problems(tx),
+        ));
+    }
     if let Some(busy) = &s.git_busy {
         left = left.child(text(format!("Git: {busy}…")).font(k.ty.small).color(k.c.text_accent).max_lines(1));
     } else if let Some((msg, _)) = &s.status {
@@ -2622,6 +2910,22 @@ fn status_bar(s: &App, k: &Kit) -> El {
                 .child(text("Spaces: 4").font(k.ty.small).color(k.c.text_faint))
                 .child(text(lang).font(k.ty.small).color(k.c.text_muted))
                 .child(text("UTF-8").font(k.ty.small).color(k.c.text_faint));
+            if tab.kind == DocKind::Code {
+                if let Some(lsp_lang) = lsp::LspManager::language_for_rel(&tab.rel) {
+                    let (label, color) = if s.lsp.is_ready(lsp_lang) {
+                        (format!("LSP {lsp_lang}"), k.c.text_accent)
+                    } else if s.lsp_unavailable.contains_key(lsp_lang) {
+                        ("LSP off".to_string(), k.c.text_faint)
+                    } else if s.lsp_enabled() {
+                        ("LSP …".to_string(), k.c.text_faint)
+                    } else {
+                        (String::new(), k.c.text_faint)
+                    };
+                    if !label.is_empty() {
+                        right = right.child(text(label).font(k.ty.small).color(color).max_lines(1));
+                    }
+                }
+            }
         }
     }
     let font_label = if (s.font_size.fract()).abs() < 0.01 {
@@ -2682,6 +2986,9 @@ fn shortcuts_overlay(_s: &App, k: &Kit) -> El {
                 ("Ctrl+G", "Go to line (line or line:column)"),
                 ("⇧⌘O", "Go to symbol in file"),
                 ("Ctrl+Space", "Trigger completion popup"),
+                ("⌘.", "Quick fix at caret"),
+                ("F8 / ⇧F8", "Next / previous problem"),
+                ("⇧⌘M", "Show Problems"),
                 ("↵ / ⇧↵", "Next / previous match"),
                 ("⌘⇧E", "Focus file explorer"),
                 ("Esc", "Close dialog, find bar or diff filter"),
@@ -2783,6 +3090,7 @@ fn palette_overlay(s: &App, k: &Kit) -> El {
         PaletteKind::PullMode => "Select pull strategy…",
         PaletteKind::Symbols => "Go to symbol in file…",
         PaletteKind::WorkspaceSymbols => "Go to symbol in workspace…",
+        PaletteKind::QuickFixes => "Select a quick fix…",
     };
     let input = TextInput::new(&p.query)
         .placeholder(placeholder)
@@ -2819,6 +3127,8 @@ fn palette_overlay(s: &App, k: &Kit) -> El {
             } else {
                 "No workspace symbols".to_string()
             }
+        } else if p.kind == PaletteKind::QuickFixes {
+            "No quick fixes".to_string()
         } else {
             "No matches".to_string()
         };
@@ -2882,6 +3192,10 @@ fn palette_overlay(s: &App, k: &Kit) -> El {
             PaletteRow::WorkspaceSymbol { rel, symbol } => (
                 symbol.name.clone(),
                 format!("{} · {}:{}", symbol.kind.label(), rel, symbol.line + 1),
+            ),
+            PaletteRow::QuickFix { title, preferred, .. } => (
+                if *preferred { format!("★ {title}") } else { title.clone() },
+                if *preferred { "preferred".to_string() } else { "quick fix".to_string() },
             ),
         };
         let click_item = item.clone();
@@ -3612,6 +3926,7 @@ pub fn row_title(r: &PaletteRow) -> String {
         PaletteRow::PullMode { mode, .. } => mode.label().to_string(),
         PaletteRow::Symbol(sym) => sym.name.clone(),
         PaletteRow::WorkspaceSymbol { symbol, .. } => symbol.name.clone(),
+        PaletteRow::QuickFix { title, .. } => title.clone(),
     }
 }
 

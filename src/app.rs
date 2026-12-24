@@ -2,7 +2,7 @@
 //! diffs built from text pairs, tab management, fuzzy file ranking and the command palette.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -15,6 +15,7 @@ use rune_kit::code_editor::{toggle_fold as toggle_fold_range, FoldRange};
 use rune_kit::diff::{DiffMode, DiffState, FileDiff, LineKind, LineRef, Side};
 use rune_kit::{CodeLayoutHandle, FileNode, FileTree, SourceAnchor, TreeModel};
 
+use crate::lsp::{self, LspManager};
 use crate::settings::Settings;
 
 pub type FileModel = TreeModel<FileNode<()>>;
@@ -354,6 +355,7 @@ pub enum SidebarTab {
     Files,
     Search,
     Changes,
+    Problems,
 }
 
 #[derive(Clone, Debug)]
@@ -582,6 +584,7 @@ pub enum PaletteKind {
     PullMode,
     Symbols,
     WorkspaceSymbols,
+    QuickFixes,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -636,6 +639,7 @@ pub enum CompletionKind {
     Snippet,
     Keyword,
     Word,
+    Lsp(&'static str),
 }
 
 impl CompletionKind {
@@ -645,6 +649,7 @@ impl CompletionKind {
             CompletionKind::Snippet => "snippet",
             CompletionKind::Keyword => "keyword",
             CompletionKind::Word => "word",
+            CompletionKind::Lsp(label) => label,
         }
     }
 }
@@ -656,6 +661,8 @@ pub struct CompletionItem {
     pub kind: CompletionKind,
     /// Snippet template for `CompletionKind::Snippet`; normal items insert `label`.
     pub template: Option<String>,
+    /// Plain insertion text when it differs from `label` (for example LSP `insertText`).
+    pub insert_text: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -692,6 +699,7 @@ pub enum PaletteRow {
     PullMode { mode: PullMode, current: bool },
     Symbol(DocumentSymbol),
     WorkspaceSymbol { rel: String, symbol: DocumentSymbol },
+    QuickFix { index: usize, title: String, preferred: bool },
 }
 
 pub struct CommandSpec {
@@ -718,6 +726,10 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "go-to-symbol", label: "Go to symbol in file…", shortcut: "⇧⌘O" },
     CommandSpec { id: "workspace-symbol", label: "Go to symbol in workspace…", shortcut: "⌘T" },
     CommandSpec { id: "trigger-completion", label: "Editor: Trigger completion", shortcut: "Ctrl+Space" },
+    CommandSpec { id: "quick-fix", label: "Editor: Quick Fix…", shortcut: "⌘." },
+    CommandSpec { id: "next-problem", label: "View: Go to next problem", shortcut: "F8" },
+    CommandSpec { id: "previous-problem", label: "View: Go to previous problem", shortcut: "⇧F8" },
+    CommandSpec { id: "show-problems", label: "View: Show Problems", shortcut: "⇧⌘M" },
     CommandSpec { id: "rename-symbol", label: "Editor: Rename symbol…", shortcut: "F2" },
     CommandSpec { id: "search", label: "Search in files", shortcut: "⇧⌘F" },
     CommandSpec { id: "focus-explorer", label: "Focus file explorer", shortcut: "⇧⌘E" },
@@ -818,6 +830,18 @@ pub struct App {
     pub conflicts: Vec<ChangedEntry>,
     pub merge_in_progress: bool,
     pub git_operation: GitOperation,
+    /// Diagnostics keyed by workspace-relative path; supplied by external language servers.
+    pub diagnostics: BTreeMap<String, Vec<lsp::Diagnostic>>,
+    /// Language servers that could not be started, keyed by LSP language id.
+    pub lsp_unavailable: HashMap<String, String>,
+    /// External language-server manager (auto-starts servers for installed language tooling).
+    pub lsp: LspManager,
+    lsp_completion_token: u64,
+    lsp_completion_pending: Option<(u64, GroupId)>,
+    /// Code actions returned for the current quick-fix request.
+    pub quick_fixes: Vec<lsp::CodeAction>,
+    lsp_quickfix_token: u64,
+    lsp_quickfix_pending: Option<(u64, GroupId, String)>,
     pub commit_msg: TextEdit,
     /// When enabled, the next commit amends HEAD (`git commit --amend -m …`).
     pub commit_amend: bool,
@@ -905,6 +929,8 @@ impl App {
         let (git_tx, git_rx) = std::sync::mpsc::channel();
         let (ws_tx, ws_rx) = std::sync::mpsc::channel();
         let noop_waker: Waker = std::sync::Arc::new(|| {});
+        let mut lsp = LspManager::new(root.clone());
+        lsp.set_enabled(false);
         App {
             project_name: root
                 .file_name()
@@ -949,6 +975,14 @@ impl App {
             conflicts: Vec::new(),
             merge_in_progress: false,
             git_operation: GitOperation::None,
+            diagnostics: BTreeMap::new(),
+            lsp_unavailable: HashMap::new(),
+            lsp,
+            lsp_completion_token: 0,
+            lsp_completion_pending: None,
+            quick_fixes: Vec::new(),
+            lsp_quickfix_token: 0,
+            lsp_quickfix_pending: None,
             commit_msg: TextEdit::new(""),
             commit_amend: false,
             font_size: FONT_DEFAULT,
@@ -1358,6 +1392,7 @@ impl App {
             self.sidebar_tab = match tab.as_str() {
                 "search" => SidebarTab::Search,
                 "changes" => SidebarTab::Changes,
+                "problems" => SidebarTab::Problems,
                 _ => SidebarTab::Files,
             };
         }
@@ -1454,6 +1489,7 @@ impl App {
                     SidebarTab::Files => "files",
                     SidebarTab::Search => "search",
                     SidebarTab::Changes => "changes",
+                    SidebarTab::Problems => "problems",
                 }
                 .to_string(),
             ),
@@ -1540,6 +1576,7 @@ impl App {
     /// Dirty tabs are never overwritten; they are flagged as conflicting with disk instead.
     pub fn reload_clean_tabs(&mut self) -> usize {
         let mut reloaded = 0usize;
+        let mut reloaded_rels: Vec<String> = Vec::new();
         let root = self.root.clone();
         let tabs = self
             .tabs
@@ -1563,6 +1600,7 @@ impl App {
                         tab.edit.replace_text(text.clone());
                         tab.saved = text;
                         reloaded += 1;
+                        reloaded_rels.push(tab.rel.clone());
                     }
                 }
             }
@@ -1570,6 +1608,9 @@ impl App {
         if reloaded > 0 {
             self.recompute_all_folds();
             self.signature_cache = None;
+            for rel in &reloaded_rels {
+                self.lsp_sync_rel(rel);
+            }
         }
         reloaded
     }
@@ -1692,6 +1733,10 @@ impl App {
         self.tree.select(rel);
         self.sync_active_folds();
         self.mark_settings_dirty();
+        if self.lsp.is_enabled() {
+            let text = self.tabs.last().map(|t| t.edit.text.clone()).unwrap_or_default();
+            self.lsp.open_document(rel, &text);
+        }
     }
 
     pub fn request_close_tab_in(&mut self, g: GroupId, idx: usize, tx: &mut Tx) {
@@ -1730,6 +1775,7 @@ impl App {
         let closing_active = idx == self.active;
         let only_tab = self.tabs.len() == 1;
         let removed = self.tabs.remove(idx);
+        let closed_rel = removed.rel.clone();
         self.closed_tabs.push(ClosedTab {
             rel: removed.rel,
             text: removed.edit.text.clone(),
@@ -1758,6 +1804,7 @@ impl App {
         self.reset_scroll_sync();
         self.sync_active_folds();
         self.mark_settings_dirty();
+        self.lsp_close_if_unused(&closed_rel);
     }
 
     pub fn tab_drag_begin_in(&mut self, g: GroupId, index: usize) {
@@ -1908,6 +1955,7 @@ impl App {
         }
         match self.write_tab(self.active) {
             Ok(rel) => {
+                self.lsp_save_rel(&rel);
                 self.set_status(format!("Saved {rel}"));
                 let _ = self.git_sig_update();
                 true
@@ -1929,15 +1977,22 @@ impl App {
             .filter(|t| t.dirty());
         let mut saved = 0usize;
         let mut first_err = None;
+        let mut saved_rels = Vec::new();
         for tab in tabs {
             match write_tab_to_disk(&root, tab) {
-                Ok(_) => saved += 1,
+                Ok(_) => {
+                    saved += 1;
+                    saved_rels.push(tab.rel.clone());
+                }
                 Err(e) => {
                     if first_err.is_none() {
                         first_err = Some(e);
                     }
                 }
             }
+        }
+        for rel in &saved_rels {
+            self.lsp_save_rel(rel);
         }
         if saved == 0 && first_err.is_none() {
             self.set_status("No unsaved files");
@@ -1983,6 +2038,7 @@ impl App {
         let mut saved = 0usize;
         let mut skipped = 0usize;
         let mut first_err = None;
+        let mut saved_rels = Vec::new();
         {
             let tabs = self
                 .tabs
@@ -2011,7 +2067,10 @@ impl App {
                     continue;
                 }
                 match write_tab_to_disk(&root, tab) {
-                    Ok(_) => saved += 1,
+                    Ok(_) => {
+                        saved += 1;
+                        saved_rels.push(tab.rel.clone());
+                    }
                     Err(e) => {
                         if first_err.is_none() {
                             first_err = Some(e);
@@ -2019,6 +2078,9 @@ impl App {
                     }
                 }
             }
+        }
+        for rel in &saved_rels {
+            self.lsp_save_rel(rel);
         }
         let mut changed = false;
         if saved > 0 {
@@ -3134,6 +3196,484 @@ impl App {
         self.open_prompt(Prompt { kind: PromptKind::GoToLine, input, error: None }, tx);
     }
 
+    // ---- language server integration (diagnostics, completion, quick fixes) ----
+
+    /// Wires the run-loop waker into the language-server manager.
+    pub fn set_lsp_waker(&mut self, waker: Waker) {
+        self.lsp.set_waker(waker);
+    }
+
+    /// Enables auto-starting installed language servers and opens every currently open tab.
+    pub fn enable_lsp(&mut self) {
+        self.lsp.set_enabled(true);
+        let mut seen = HashSet::new();
+        let docs: Vec<(String, String)> = self
+            .tabs
+            .iter()
+            .chain(self.right.iter().flat_map(|r| r.tabs.iter()))
+            .filter(|t| seen.insert(t.rel.clone()))
+            .map(|t| (t.rel.clone(), t.edit.text.clone()))
+            .collect();
+        for (rel, text) in docs {
+            self.lsp.open_document(&rel, &text);
+        }
+    }
+
+    pub fn lsp_enabled(&self) -> bool {
+        self.lsp.is_enabled()
+    }
+
+    #[allow(dead_code)] // used by tests and explicit language-server configuration
+    pub fn set_lsp_server_override(&mut self, language: &str, program: &str, args: &[&str]) {
+        self.lsp.set_server_override(
+            language,
+            program.to_string(),
+            args.iter().map(|s| s.to_string()).collect(),
+        );
+    }
+
+    /// Sends the focused group's buffer to its language server if enabled.
+    pub fn lsp_document_changed(&mut self, g: GroupId) {
+        if self.lsp_completion_pending.is_some() {
+            self.lsp_completion_token = self.lsp_completion_token.wrapping_add(1);
+            self.lsp_completion_pending = None;
+        }
+        if self.lsp_quickfix_pending.is_some() {
+            self.lsp_quickfix_token = self.lsp_quickfix_token.wrapping_add(1);
+            self.lsp_quickfix_pending = None;
+        }
+        if self.show_changes || self.show_history || self.demo || !self.lsp.is_enabled() {
+            return;
+        }
+        let (idx, tabs) = if g == self.active_group {
+            (self.active, &self.tabs)
+        } else {
+            match &self.right {
+                Some(r) => (r.active, &r.tabs),
+                None => return,
+            }
+        };
+        let Some(tab) = tabs.get(idx.min(tabs.len().saturating_sub(1))) else { return };
+        if lsp::LspManager::language_for_rel(&tab.rel).is_none() {
+            return;
+        }
+        self.lsp.change_document(&tab.rel, &tab.edit.text);
+    }
+
+    fn lsp_save_rel(&mut self, rel: &str) {
+        if !self.lsp.is_enabled() {
+            return;
+        }
+        let text = self
+            .tabs
+            .iter()
+            .chain(self.right.iter().flat_map(|r| r.tabs.iter()))
+            .find(|t| t.rel == rel)
+            .map(|t| t.edit.text.clone());
+        if let Some(text) = text {
+            self.lsp.save_document(rel, Some(&text));
+        }
+    }
+
+    fn lsp_close_if_unused(&mut self, rel: &str) {
+        let still_open = self
+            .tabs
+            .iter()
+            .chain(self.right.iter().flat_map(|r| r.tabs.iter()))
+            .any(|t| t.rel == rel);
+        if !still_open {
+            self.lsp.close_document(rel);
+        }
+    }
+
+    fn lsp_sync_rel(&mut self, rel: &str) {
+        if !self.lsp.is_enabled() {
+            return;
+        }
+        let text = self
+            .tabs
+            .iter()
+            .chain(self.right.iter().flat_map(|r| r.tabs.iter()))
+            .find(|t| t.rel == rel)
+            .map(|t| t.edit.text.clone());
+        if let Some(text) = text {
+            self.lsp.change_document(rel, &text);
+        }
+    }
+
+    /// Total errors, warnings and information/hint diagnostics across the workspace.
+    pub fn diagnostic_counts(&self) -> (usize, usize, usize) {
+        let mut errors = 0;
+        let mut warnings = 0;
+        let mut infos = 0;
+        for d in self.diagnostics.values().flatten() {
+            match d.severity {
+                lsp::Severity::Error => errors += 1,
+                lsp::Severity::Warning => warnings += 1,
+                lsp::Severity::Information | lsp::Severity::Hint => infos += 1,
+            }
+        }
+        (errors, warnings, infos)
+    }
+
+    pub fn total_problems(&self) -> usize {
+        let (e, w, i) = self.diagnostic_counts();
+        e + w + i
+    }
+
+    pub fn open_problems(&mut self, tx: &mut Tx) {
+        self.sidebar_open = true;
+        self.sidebar_tab = SidebarTab::Problems;
+        self.mark_settings_dirty();
+        let _ = tx;
+    }
+
+    fn go_to_diagnostic(&mut self, rel: &str, range: lsp::Range, tx: &mut Tx) -> bool {
+        self.open_file(rel);
+        let g = self.active_group;
+        let line_height = (self.font_size * 1.55).round().max(1.0);
+        let Some(tab) = self.active_tab_in_mut(g) else { return false };
+        let (a, b) = lsp::range_to_bytes(&tab.edit.text, &range);
+        tab.edit.set_selection(a, b);
+        let line = range.start.line as usize;
+        let anchor = SourceAnchor::at_line(line.saturating_sub(2));
+        let key = g.scroll_key();
+        if tab.layout.scroll_to_anchor(tx, key, anchor).is_none() {
+            tx.scroll_to_instant(key, 0.0, (line as f32 * line_height).max(0.0));
+        }
+        self.focus_editor(tx);
+        true
+    }
+
+    /// Opens a diagnostic from the Problems panel and moves the caret to it.
+    pub fn open_problem(&mut self, rel: &str, index: usize, tx: &mut Tx) -> bool {
+        let Some(d) = self.diagnostics.get(rel).and_then(|v| v.get(index)).cloned() else {
+            return false;
+        };
+        if !self.go_to_diagnostic(rel, d.range, tx) {
+            return false;
+        }
+        self.set_status(format!("{}: {}", d.severity.label(), d.message));
+        true
+    }
+
+    /// Moves to the next (or previous) diagnostic in workspace order, wrapping around.
+    pub fn jump_diagnostic(&mut self, direction: isize, tx: &mut Tx) -> bool {
+        let mut list: Vec<(String, lsp::Diagnostic)> = Vec::new();
+        for (rel, ds) in &self.diagnostics {
+            for d in ds {
+                list.push((rel.clone(), d.clone()));
+            }
+        }
+        if list.is_empty() {
+            self.set_status("No problems");
+            return false;
+        }
+        list.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then(a.1.range.start.line.cmp(&b.1.range.start.line))
+                .then(a.1.range.start.character.cmp(&b.1.range.start.character))
+                .then(a.1.severity.rank().cmp(&b.1.severity.rank()))
+        });
+        let current = self
+            .active_tab()
+            .map(|t| (t.rel.clone(), lsp::byte_to_position(&t.edit.text, t.edit.focus)));
+        let key = current.map(|(r, p)| (r, p.line, p.character));
+        let target = if direction >= 0 {
+            let pos = key.as_ref().and_then(|k| {
+                list.iter().position(|(r, d)| {
+                    (r.as_str(), d.range.start.line, d.range.start.character) > (k.0.as_str(), k.1, k.2)
+                })
+            });
+            pos.unwrap_or(0)
+        } else {
+            let pos = key.as_ref().and_then(|k| {
+                list.iter().rposition(|(r, d)| {
+                    (r.as_str(), d.range.start.line, d.range.start.character) < (k.0.as_str(), k.1, k.2)
+                })
+            });
+            pos.unwrap_or(list.len() - 1)
+        };
+        let (rel, d) = list[target].clone();
+        if !self.go_to_diagnostic(&rel, d.range, tx) {
+            return false;
+        }
+        self.set_status(format!("{}: {}", d.severity.label(), d.message));
+        true
+    }
+
+    /// Requests language-server code actions at the caret/selection and opens the quick-fix palette.
+    pub fn request_quick_fix(&mut self, tx: &mut Tx) -> bool {
+        if self.show_changes
+            || self.show_history
+            || self.prompt.is_some()
+            || self.palette.is_some()
+            || self.completion.is_some()
+        {
+            return false;
+        }
+        let Some(tab) = self.active_tab() else { return false };
+        let rel = tab.rel.clone();
+        let Some(lang) = lsp::LspManager::language_for_rel(&rel) else {
+            self.set_status("No language server for this file");
+            return false;
+        };
+        if !self.lsp.is_ready(lang) {
+            self.set_status(format!("Language server for {lang} is not ready"));
+            return false;
+        }
+        let (a, b) = tab.edit.range();
+        let focus = tab.edit.focus;
+        let range = if a == b { (focus, focus) } else { (a, b) };
+        let line = tab.edit.line_of_byte(focus);
+        let text = tab.edit.text.clone();
+        let diags: Vec<lsp::Diagnostic> = self
+            .diagnostics
+            .get(&rel)
+            .map(|ds| {
+                ds.iter()
+                    .filter(|d| d.range.start.line as usize <= line && line <= d.range.end.line as usize)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.lsp_quickfix_token = self.lsp_quickfix_token.wrapping_add(1);
+        let token = self.lsp_quickfix_token;
+        let g = self.active_group;
+        if self.lsp.request_code_actions(&rel, &text, range, &diags, token) {
+            self.lsp_quickfix_pending = Some((token, g, rel));
+            self.set_status("Finding quick fixes…");
+            let _ = tx;
+            true
+        } else {
+            self.set_status("No quick fixes available");
+            false
+        }
+    }
+
+    fn apply_workspace_edits(&mut self, edits: &[lsp::FileEdits]) -> Result<usize, String> {
+        let mut changed_files = 0usize;
+        let mut changed_rels: Vec<String> = Vec::new();
+        let mut disk_changed = false;
+        for fe in edits {
+            if let Some((g, i)) = self.find_tab(&fe.rel) {
+                let normalized = {
+                    let Some(tab) = self.tab_in(g, i) else { continue };
+                    lsp::normalize_edits_for_text(&fe.edits, &tab.edit.text)
+                };
+                if normalized.is_empty() {
+                    continue;
+                }
+                if let Some(tab) = self.tab_mut_in(g, i) {
+                    let min_start = normalized.last().map(|(r, _)| r.start).unwrap_or(0);
+                    tab.edit.undo_group(|edit| {
+                        for (range, new_text) in &normalized {
+                            edit.set_selection(range.start, range.end);
+                            edit.insert(new_text);
+                        }
+                        edit.set_caret(min_start.min(edit.text.len()));
+                    });
+                }
+                changed_rels.push(fe.rel.clone());
+                changed_files += 1;
+            } else {
+                let abs = self.root.join(&fe.rel);
+                let text = std::fs::read_to_string(&abs)
+                    .map_err(|e| format!("Could not read {}: {e}", fe.rel))?;
+                let normalized = lsp::normalize_edits_for_text(&fe.edits, &text);
+                if normalized.is_empty() {
+                    continue;
+                }
+                let mut new_text = text;
+                for (range, new_text_part) in &normalized {
+                    new_text.replace_range(range.clone(), new_text_part);
+                }
+                std::fs::write(&abs, new_text)
+                    .map_err(|e| format!("Could not write {}: {e}", fe.rel))?;
+                disk_changed = true;
+                changed_files += 1;
+            }
+        }
+        for rel in &changed_rels {
+            self.lsp_sync_rel(rel);
+        }
+        if !changed_rels.is_empty() {
+            self.signature_cache = None;
+            self.recompute_all_folds();
+            self.sync_active_folds();
+        }
+        if disk_changed {
+            self.refresh_files();
+            if !self.demo {
+                self.rebuild_changes();
+            }
+        }
+        Ok(changed_files)
+    }
+
+    /// Applies a quick fix from the last code-action response to open buffers or workspace files.
+    pub fn apply_quick_fix(&mut self, index: usize, tx: &mut Tx) -> bool {
+        let Some(action) = self.quick_fixes.get(index).cloned() else { return false };
+        if action.edits.is_empty() {
+            self.set_status("Quick fix has no workspace edits");
+            return false;
+        }
+        match self.apply_workspace_edits(&action.edits) {
+            Ok(n) if n > 0 => {
+                self.set_status(format!("Applied quick fix: {}", action.title));
+                if !self.show_changes && self.active_tab().is_some() {
+                    self.focus_editor(tx);
+                }
+                true
+            }
+            Ok(_) => {
+                self.set_status("Quick fix made no changes");
+                false
+            }
+            Err(e) => {
+                self.set_status(e);
+                false
+            }
+        }
+    }
+
+    fn handle_lsp_event(&mut self, ev: lsp::Event, tx: &mut Tx) {
+        match ev {
+            lsp::Event::Initialized { language } => {
+                self.lsp_unavailable.remove(&language);
+            }
+            lsp::Event::Diagnostics { rel, diagnostics, .. } => {
+                if diagnostics.is_empty() {
+                    self.diagnostics.remove(&rel);
+                } else {
+                    self.diagnostics.insert(rel, diagnostics);
+                }
+            }
+            lsp::Event::Completion { token, rel, entries, .. } => {
+                let Some((_, g)) = self.lsp_completion_pending else { return };
+                if token != self.lsp_completion_token {
+                    return;
+                }
+                self.lsp_completion_pending = None;
+                let Some(tab) = self.active_tab_in(g) else { return };
+                if tab.rel != rel {
+                    return;
+                }
+                let (start, end, prefix) = completion_context(&tab.edit.text, tab.edit.anchor, tab.edit.focus);
+                let mut all: Vec<CompletionItem> = entries
+                    .into_iter()
+                    .map(|e| {
+                        let snippet = e.is_snippet;
+                        let template = if snippet { Some(e.insert_text.clone()) } else { None };
+                        let insert_text = if !snippet && e.insert_text != e.label {
+                            Some(e.insert_text)
+                        } else {
+                            None
+                        };
+                        CompletionItem {
+                            label: e.label,
+                            detail: e.detail,
+                            kind: CompletionKind::Lsp(e.kind_label),
+                            template,
+                            insert_text,
+                        }
+                    })
+                    .collect();
+                if all.len() < 220 {
+                    let local = completion_candidates(&tab.edit.text, &tab.rel);
+                    let mut seen: HashSet<String> = all.iter().map(|i| i.label.clone()).collect();
+                    for item in local {
+                        if all.len() >= 220 {
+                            break;
+                        }
+                        if seen.insert(item.label.clone()) {
+                            all.push(item);
+                        }
+                    }
+                }
+                let items = visible_completion_items(&all, &prefix);
+                if items.is_empty() {
+                    self.set_status("No completions");
+                } else {
+                    self.completion = Some(CompletionState {
+                        all,
+                        items,
+                        selected: 0,
+                        start,
+                        end,
+                        prefix,
+                        group: g,
+                    });
+                    self.signature = None;
+                }
+            }
+            lsp::Event::CompletionFailed { token, rel, message, .. } => {
+                let Some((_, g)) = self.lsp_completion_pending else { return };
+                if token != self.lsp_completion_token {
+                    return;
+                }
+                self.lsp_completion_pending = None;
+                if self.open_local_completion_in(g) {
+                    self.set_status(format!("Completion fallback: {message}"));
+                } else {
+                    self.set_status(format!("Completion failed for {rel}: {message}"));
+                }
+            }
+            lsp::Event::CodeActions { token, rel, actions, .. } => {
+                let Some((_, g, pending_rel)) = self.lsp_quickfix_pending.clone() else { return };
+                if token != self.lsp_quickfix_token {
+                    return;
+                }
+                self.lsp_quickfix_pending = None;
+                if pending_rel != rel || self.active_tab_in(g).map(|t| t.rel.as_str()) != Some(rel.as_str()) {
+                    return;
+                }
+                let actions: Vec<lsp::CodeAction> =
+                    actions.into_iter().filter(|a| !a.edits.is_empty()).collect();
+                if actions.is_empty() {
+                    self.set_status("No quick fixes available");
+                } else {
+                    self.quick_fixes = actions;
+                    self.open_palette(PaletteKind::QuickFixes, tx);
+                }
+            }
+            lsp::Event::CodeActionsFailed { token, rel, message, .. } => {
+                let Some(_) = self.lsp_quickfix_pending else { return };
+                if token != self.lsp_quickfix_token {
+                    return;
+                }
+                self.lsp_quickfix_pending = None;
+                self.set_status(format!("Quick fixes failed for {rel}: {message}"));
+            }
+            lsp::Event::ServerUnavailable { language, command, message } => {
+                self.lsp_unavailable.insert(language.clone(), format!("{command}: {message}"));
+                if self.lsp_completion_pending.is_some() {
+                    self.lsp_completion_token = self.lsp_completion_token.wrapping_add(1);
+                    self.lsp_completion_pending = None;
+                }
+                if self.lsp_quickfix_pending.is_some() {
+                    self.lsp_quickfix_token = self.lsp_quickfix_token.wrapping_add(1);
+                    self.lsp_quickfix_pending = None;
+                }
+                self.set_status(format!("Language server {command} unavailable for {language}"));
+            }
+            lsp::Event::ServerError { language, message } => {
+                self.set_status(format!("Language server {language}: {message}"));
+            }
+        }
+    }
+
+    fn drain_lsp_events(&mut self, tx: &mut Tx) -> bool {
+        let events = self.lsp.poll();
+        if events.is_empty() {
+            return false;
+        }
+        for ev in events {
+            self.handle_lsp_event(ev, tx);
+        }
+        true
+    }
+
     // ---- lean code intelligence: symbols, completion, rename ----
 
     /// Opens the in-file symbol palette using heuristic document symbols for the active tab.
@@ -3379,26 +3919,16 @@ impl App {
             }
             edit.set_caret(new_caret);
         });
+        self.lsp_document_changed(self.active_group);
         Ok(hits.len())
     }
 
-    /// Recomputes completion candidates and prefix for the focused editor at its current caret.
-    /// Returns false when there is no prefix/candidate to show.
-    pub fn open_completion(&mut self, tx: &mut Tx) -> bool {
-        if self.show_changes || self.show_history || self.prompt.is_some() || self.palette.is_some() {
-            return false;
-        }
-        let g = self.active_group;
+    fn open_local_completion_in(&mut self, g: GroupId) -> bool {
         let Some(tab) = self.active_tab_in(g) else { return false };
-        if is_in_masked_region(&tab.edit.text, &tab.rel, tab.edit.focus) {
-            self.set_status("No completions inside strings or comments");
-            return false;
-        }
         let (start, end, prefix) = completion_context(&tab.edit.text, tab.edit.anchor, tab.edit.focus);
         let all = completion_candidates(&tab.edit.text, &tab.rel);
         let items = visible_completion_items(&all, &prefix);
         if items.is_empty() {
-            self.set_status("No completions");
             return false;
         }
         self.completion = Some(CompletionState {
@@ -3411,8 +3941,43 @@ impl App {
             group: g,
         });
         self.signature = None;
-        let _ = tx;
         true
+    }
+
+    /// Recomputes completion candidates and prefix for the focused editor at its current caret.
+    /// Uses a ready language server for type-aware items and falls back to local heuristics.
+    /// Returns false when there is no prefix/candidate to show.
+    pub fn open_completion(&mut self, tx: &mut Tx) -> bool {
+        if self.show_changes || self.show_history || self.prompt.is_some() || self.palette.is_some() {
+            return false;
+        }
+        let g = self.active_group;
+        let Some(tab) = self.active_tab_in(g) else { return false };
+        if is_in_masked_region(&tab.edit.text, &tab.rel, tab.edit.focus) {
+            self.set_status("No completions inside strings or comments");
+            return false;
+        }
+        let rel = tab.rel.clone();
+        let focus = tab.edit.focus;
+        if let Some(lang) = lsp::LspManager::language_for_rel(&rel) {
+            if self.lsp.is_ready(lang) {
+                let text = tab.edit.text.clone();
+                self.lsp_completion_token = self.lsp_completion_token.wrapping_add(1);
+                let token = self.lsp_completion_token;
+                if self.lsp.request_completion(&rel, &text, focus, token) {
+                    self.lsp_completion_pending = Some((token, g));
+                    self.completion = None;
+                    self.signature = None;
+                    return true;
+                }
+            }
+        }
+        if self.open_local_completion_in(g) {
+            return true;
+        }
+        self.set_status("No completions");
+        let _ = tx;
+        false
     }
 
     /// Re-filters the open completion list after typing; dismisses it once the caret leaves the
@@ -3484,7 +4049,11 @@ impl App {
                 let (rendered, placeholder, final_caret) = render_snippet(template, &base_indent, eol);
                 (rendered, placeholder, final_caret)
             }
-            None => (item.label.clone(), None, None),
+            None => (
+                item.insert_text.clone().unwrap_or_else(|| item.label.clone()),
+                None,
+                None,
+            ),
         };
         tab.edit.undo_group(|edit| {
             edit.set_selection(start, end);
@@ -3498,6 +4067,7 @@ impl App {
         self.signature_cache = None;
         self.sync_find_after_edit();
         self.sync_active_folds();
+        self.lsp_document_changed(self.active_group);
         true
     }
 
@@ -4104,6 +4674,20 @@ impl App {
                     return;
                 }
                 let prefix = format!("{path}/");
+                let renamed: Vec<(String, String)> = self
+                    .tabs
+                    .iter()
+                    .chain(self.right.iter().flat_map(|r| r.tabs.iter()))
+                    .filter_map(|tab| {
+                        if tab.rel == path {
+                            Some((tab.rel.clone(), new_rel.clone()))
+                        } else {
+                            tab.rel.strip_prefix(&prefix).map(|rest| {
+                                (tab.rel.clone(), format!("{new_rel}/{rest}"))
+                            })
+                        }
+                    })
+                    .collect();
                 for tab in self
                     .tabs
                     .iter_mut()
@@ -4113,6 +4697,19 @@ impl App {
                         tab.rel = new_rel.clone();
                     } else if let Some(rest) = tab.rel.strip_prefix(&prefix) {
                         tab.rel = format!("{new_rel}/{rest}");
+                    }
+                }
+                for (old, new) in &renamed {
+                    self.lsp.close_document(old);
+                    self.diagnostics.remove(old);
+                    let text = self
+                        .tabs
+                        .iter()
+                        .chain(self.right.iter().flat_map(|r| r.tabs.iter()))
+                        .find(|t| &t.rel == new)
+                        .map(|t| t.edit.text.clone());
+                    if let Some(text) = text {
+                        self.lsp.open_document(new, &text);
                     }
                 }
                 self.prompt = None;
@@ -4149,9 +4746,20 @@ impl App {
                 let active_removed = self
                     .active_rel()
                     .is_some_and(|rel| rel == path || rel.starts_with(&prefix));
+                let removed_rels: Vec<String> = self
+                    .tabs
+                    .iter()
+                    .chain(self.right.iter().flat_map(|r| r.tabs.iter()))
+                    .filter(|t| t.rel == path || t.rel.starts_with(&prefix))
+                    .map(|t| t.rel.clone())
+                    .collect();
                 remove_matching_tabs(&mut self.tabs, &mut self.active, &path, &prefix);
                 if let Some(r) = &mut self.right {
                     remove_matching_tabs(&mut r.tabs, &mut r.active, &path, &prefix);
+                }
+                for rel in &removed_rels {
+                    self.lsp.close_document(rel);
+                    self.diagnostics.remove(rel);
                 }
                 if active_removed {
                     self.find = None;
@@ -6154,6 +6762,7 @@ pub fn completion_candidates(text: &str, rel: &str) -> Vec<CompletionItem> {
                 detail: sym.kind.label().to_string(),
                 kind: CompletionKind::Symbol,
                 template: None,
+                insert_text: None,
             });
         }
     }
@@ -6164,6 +6773,7 @@ pub fn completion_candidates(text: &str, rel: &str) -> Vec<CompletionItem> {
                 detail: String::new(),
                 kind: CompletionKind::Snippet,
                 template: Some(template.to_string()),
+                insert_text: None,
             });
         }
     }
@@ -6174,6 +6784,7 @@ pub fn completion_candidates(text: &str, rel: &str) -> Vec<CompletionItem> {
                 detail: lang.to_string(),
                 kind: CompletionKind::Keyword,
                 template: None,
+                insert_text: None,
             });
         }
     }
@@ -6203,6 +6814,7 @@ pub fn completion_candidates(text: &str, rel: &str) -> Vec<CompletionItem> {
                     detail: format!("word ×{count}"),
                     kind: CompletionKind::Word,
                     template: None,
+                    insert_text: None,
                 });
             }
         }
@@ -6259,12 +6871,14 @@ fn filter_completion_items(all: &[CompletionItem], prefix: &str) -> Vec<Completi
             CompletionKind::Snippet => 1,
             CompletionKind::Keyword => 2,
             CompletionKind::Word => 3,
+            CompletionKind::Lsp(_) => 0,
         };
         let kb = match b.1.kind {
             CompletionKind::Symbol => 0,
             CompletionKind::Snippet => 1,
             CompletionKind::Keyword => 2,
             CompletionKind::Word => 3,
+            CompletionKind::Lsp(_) => 0,
         };
         sa.cmp(&sb)
             .then(ka.cmp(&kb))
@@ -8893,6 +9507,30 @@ pub fn palette_rows(s: &App) -> Vec<PaletteRow> {
             scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.line.cmp(&b.1.line)));
             scored.into_iter().map(|(_, sym)| PaletteRow::Symbol(sym)).collect()
         }
+        PaletteKind::QuickFixes => {
+            let qt = q.trim();
+            s.quick_fixes
+                .iter()
+                .enumerate()
+                .filter_map(|(index, action)| {
+                    if qt.is_empty()
+                        || fuzzy_score(qt, &action.title).is_some()
+                        || action
+                            .kind
+                            .as_deref()
+                            .is_some_and(|k| k.to_lowercase().contains(&qt.to_lowercase()))
+                    {
+                        Some(PaletteRow::QuickFix {
+                            index,
+                            title: action.title.clone(),
+                            preferred: action.preferred,
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        }
         PaletteKind::WorkspaceSymbols => {
             let qt = q.trim();
             if qt.is_empty() {
@@ -9017,6 +9655,9 @@ pub fn run_palette_row(s: &mut App, row: PaletteRow, tx: &mut Tx) {
         PaletteRow::WorkspaceSymbol { rel, symbol } => {
             s.go_to_workspace_symbol(rel, symbol, tx);
         }
+        PaletteRow::QuickFix { index, .. } => {
+            s.apply_quick_fix(index, tx);
+        }
         PaletteRow::Branch { name, remote, .. } => match palette_kind {
             Some(PaletteKind::RenameBranch) => s.open_rename_branch_prompt(name, tx),
             Some(PaletteKind::DeleteBranch) => s.open_delete_branch_prompt(name, tx),
@@ -9047,6 +9688,16 @@ pub fn run_palette_row(s: &mut App, row: PaletteRow, tx: &mut Tx) {
                     s.focus_editor(tx);
                 }
             }
+            "quick-fix" => {
+                s.request_quick_fix(tx);
+            }
+            "next-problem" => {
+                s.jump_diagnostic(1, tx);
+            }
+            "previous-problem" => {
+                s.jump_diagnostic(-1, tx);
+            }
+            "show-problems" => s.open_problems(tx),
             "rename-symbol" => s.open_rename_symbol_prompt(tx),
             "search" => s.focus_search(tx),
             "focus-explorer" => {
@@ -9238,6 +9889,18 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.open_completion(tx);
         return true;
     }
+    if ev.is_command('.') && !ev.mods.alt && !ev.mods.shift {
+        s.request_quick_fix(tx);
+        return true;
+    }
+    if matches!(ev.key, Key::Function(8)) && !ev.mods.cmd && !ev.mods.alt {
+        s.jump_diagnostic(if ev.mods.shift { -1 } else { 1 }, tx);
+        return true;
+    }
+    if ev.is_command('m') && ev.mods.shift && !ev.mods.alt {
+        s.open_problems(tx);
+        return true;
+    }
     // Find/replace family. Test replace before find because it carries the Alt modifier.
     if ev.is_command('f') {
         if ev.mods.shift {
@@ -9402,6 +10065,10 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
 /// Called from the app poll with the seconds since the last poll.
 pub fn poll(s: &mut App, dt: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
+    if s.drain_lsp_events(tx) {
+        tx.instant();
+        changed = true;
+    }
     if s.drain_git_results() {
         tx.instant();
         changed = true;
@@ -11776,8 +12443,8 @@ mod tests {
     #[test]
     fn completion_supports_fuzzy_abbreviations_midword_replacement_and_blocks_literals() {
         let pool = vec![
-            CompletionItem { label: "parse_file_bytes".into(), detail: String::new(), kind: CompletionKind::Symbol, template: None },
-            CompletionItem { label: "format".into(), detail: String::new(), kind: CompletionKind::Keyword, template: None },
+            CompletionItem { label: "parse_file_bytes".into(), detail: String::new(), kind: CompletionKind::Symbol, template: None, insert_text: None },
+            CompletionItem { label: "format".into(), detail: String::new(), kind: CompletionKind::Keyword, template: None, insert_text: None },
         ];
         let filtered = filter_completion_items(&pool, "pfb");
         assert_eq!(filtered.first().map(|i| i.label.as_str()), Some("parse_file_bytes"));

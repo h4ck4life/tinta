@@ -17,6 +17,7 @@
 
 mod app;
 mod demo;
+mod lsp;
 mod settings;
 mod theme;
 mod ui;
@@ -86,6 +87,8 @@ fn editor_spec(init: fn() -> App) -> AppSpec<App> {
             ("scm", scene_scm),
             ("conflict", scene_conflict),
             ("rebase-conflict", scene_rebase_conflict),
+            ("problems", scene_problems),
+            ("quick-fix", scene_quick_fix),
             ("python", scene_python),
             ("typescript", scene_typescript),
             ("bigfont", scene_bigfont),
@@ -601,6 +604,118 @@ fn scene_rebase_conflict(s: &mut App) {
     }
 }
 
+fn inject_demo_diagnostics(s: &mut App) {
+    use crate::lsp::{Diagnostic, Position, Range, Severity};
+    let mut set = |rel: &str, d: Diagnostic| {
+        s.diagnostics.entry(rel.to_string()).or_default().push(d);
+    };
+    set(
+        "src/main.rs",
+        Diagnostic {
+            range: Range {
+                start: Position { line: 4, character: 14 },
+                end: Position { line: 4, character: 33 },
+            },
+            severity: Severity::Error,
+            message: "mismatched types: expected `PathBuf`, found `&str`".into(),
+            source: "rustc".into(),
+            code: Some("E0308".into()),
+        },
+    );
+    set(
+        "src/main.rs",
+        Diagnostic {
+            range: Range {
+                start: Position { line: 5, character: 8 },
+                end: Position { line: 5, character: 12 },
+            },
+            severity: Severity::Warning,
+            message: "unused variable: `root`".into(),
+            source: "rustc".into(),
+            code: Some("unused_variables".into()),
+        },
+    );
+    set(
+        "scripts/demo.py",
+        Diagnostic {
+            range: Range {
+                start: Position { line: 10, character: 4 },
+                end: Position { line: 10, character: 18 },
+            },
+            severity: Severity::Warning,
+            message: "Variable `title` is not accessed".into(),
+            source: "Pyright".into(),
+            code: None,
+        },
+    );
+}
+
+fn inject_demo_quick_fixes(s: &mut App) {
+    use crate::lsp::{CodeAction, FileEdits, Range, Position, TextEdit};
+    let range = Range {
+        start: Position { line: 4, character: 14 },
+        end: Position { line: 4, character: 33 },
+    };
+    s.quick_fixes = vec![
+        CodeAction {
+            title: "Wrap with PathBuf::from(…)".into(),
+            kind: Some("quickfix".into()),
+            preferred: true,
+            edits: vec![FileEdits {
+                rel: "src/main.rs".into(),
+                edits: vec![TextEdit {
+                    range,
+                    new_text: "PathBuf::from(\".\")".into(),
+                }],
+            }],
+        },
+        CodeAction {
+            title: "Use `PathBuf::new()`".into(),
+            kind: Some("quickfix".into()),
+            preferred: false,
+            edits: vec![FileEdits {
+                rel: "src/main.rs".into(),
+                edits: vec![TextEdit {
+                    range,
+                    new_text: "PathBuf::new()".into(),
+                }],
+            }],
+        },
+    ];
+}
+
+fn scene_problems(s: &mut App) {
+    s.show_changes = false;
+    s.show_history = false;
+    s.find = None;
+    s.palette = None;
+    s.prompt = None;
+    s.sidebar_open = true;
+    s.sidebar_tab = app::SidebarTab::Problems;
+    inject_demo_diagnostics(s);
+    if let Some(i) = s.tabs.iter().position(|t| t.rel == "src/main.rs") {
+        s.activate_tab(i);
+        if let Some(t) = s.tabs.get_mut(i) {
+            t.view = app::ViewMode::Source;
+            let len = t.edit.text.len();
+            t.edit.set_caret(len.min(119));
+            t.edit.focused = true;
+        }
+    }
+}
+
+fn scene_quick_fix(s: &mut App) {
+    scene_problems(s);
+    inject_demo_quick_fixes(s);
+    let mut query = TextEdit::new("");
+    query.focused = true;
+    s.palette = Some(app::Palette {
+        kind: app::PaletteKind::QuickFixes,
+        query,
+        sel: 0,
+    });
+}
+
 fn open_demo_tab(s: &mut App, rel: &str) {
     s.show_changes = false;
     if let Some(i) = s.tabs.iter().position(|t| t.rel == rel) {
@@ -642,7 +757,11 @@ fn scene_light_diff(s: &mut App) {
 fn setup(s: &mut App, waker: rune::Waker) {
     s.set_search_waker(waker.clone());
     s.set_media_waker(waker.clone());
+    s.set_lsp_waker(waker.clone());
     s.set_git_waker(waker);
+    if !s.demo {
+        s.enable_lsp();
+    }
 }
 
 fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -2937,6 +3056,169 @@ mod tests {
         assert_eq!(app.branch, "feat/polish");
         assert!(app.branches.iter().any(|b| b.name == "feat/polish" && b.current));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn lsp_diagnostics_completion_quick_fix_and_problems_ui() {
+        let dir = std::env::temp_dir().join(format!("tinta-lsp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = "fn main() {\n    let x: i32 = \"bad\";\n    x\n}\n";
+        std::fs::write(dir.join("main.rs"), source).unwrap();
+        let script = dir.join("fake_lsp.py");
+        std::fs::write(
+            &script,
+            r#"import sys, json
+def read_msg():
+    headers = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        if line in (b"\r\n", b"\n"):
+            break
+        k, v = line.decode().split(":", 1)
+        headers[k.lower()] = v.strip()
+    n = int(headers.get("content-length", "0"))
+    return json.loads(sys.stdin.buffer.read(n))
+def send(obj):
+    b = json.dumps(obj).encode()
+    sys.stdout.buffer.write(b"Content-Length: " + str(len(b)).encode() + b"\r\n\r\n" + b)
+    sys.stdout.buffer.flush()
+uri = None
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method")
+    mid = msg.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"capabilities": {"completionProvider": {}, "codeActionProvider": True, "textDocumentSync": 1}}})
+    elif method == "textDocument/didOpen":
+        uri = msg["params"]["textDocument"]["uri"]
+        send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "diagnostics": [
+            {"range": {"start": {"line": 1, "character": 17}, "end": {"line": 1, "character": 22}}, "severity": 1, "source": "fake-lsp", "code": "E001", "message": "expected i32, found string"},
+            {"range": {"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 5}}, "severity": 2, "source": "fake-lsp", "message": "unused binding"}
+        ]}})
+    elif method == "textDocument/completion":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"isIncomplete": False, "items": [
+            {"label": "typed_fn", "kind": 3, "detail": "fn(i32) -> String", "insertText": "typed_fn($1)", "insertTextFormat": 2, "sortText": "0"},
+            {"label": "typed_value", "kind": 6, "detail": "i32", "insertText": "typed_value", "sortText": "1"}
+        ]}})
+    elif method == "textDocument/codeAction":
+        send({"jsonrpc": "2.0", "id": mid, "result": [{"title": "Replace string with 42", "kind": "quickfix", "isPreferred": True, "edit": {"changes": {uri: [{"range": {"start": {"line": 1, "character": 17}, "end": {"line": 1, "character": 22}}, "newText": "42"}]}}}]})
+    elif method == "shutdown":
+        send({"jsonrpc": "2.0", "id": mid, "result": None})
+    elif method == "exit":
+        break
+"#,
+        )
+        .unwrap();
+        let mut app = App::load(dir.clone(), Some("main.rs".to_string()));
+        app.dark_override = Some(true);
+        let script_arg = script.to_string_lossy().into_owned();
+        app.set_lsp_server_override("rust", "python3", &[script_arg.as_str()]);
+        app.enable_lsp();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            let mut tx = rune::Tx::default();
+            app::poll(&mut app, 0.016, &mut tx);
+            if app.lsp.is_ready("rust") && app.total_problems() == 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.lsp.is_ready("rust"), "fake language server initialized");
+        assert_eq!(app.diagnostic_counts(), (1, 1, 0));
+        let diags = app.diagnostics.get("main.rs").expect("diagnostics for main.rs");
+        assert_eq!(diags[0].severity, lsp::Severity::Error);
+        assert_eq!(diags[0].message, "expected i32, found string");
+        assert_eq!(diags[1].severity, lsp::Severity::Warning);
+
+        // F8 navigates to the first problem and selects its range.
+        let mut tx = rune::Tx::default();
+        assert!(app.jump_diagnostic(1, &mut tx));
+        assert_eq!(app.tabs[0].edit.line_of_byte(app.tabs[0].edit.focus), 1);
+        assert_eq!(app.tabs[0].edit.selected(), "\"bad\"");
+
+        // Type-aware completion: LSP items feed the existing popup and snippet insertion.
+        let line_end = app.tabs[0].edit.line_range(1).end;
+        app.tabs[0].edit.set_caret(line_end);
+        assert!(app.open_completion(&mut tx));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline && app.completion.is_none() {
+            app::poll(&mut app, 0.016, &mut tx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let state = app.completion.as_ref().expect("LSP completion popup");
+        let typed = state.items.iter().find(|i| i.label == "typed_fn").expect("typed_fn item");
+        assert_eq!(typed.detail, "fn(i32) -> String");
+        assert_eq!(typed.kind, app::CompletionKind::Lsp("fn"));
+        let idx = state.items.iter().position(|i| i.label == "typed_fn").unwrap();
+        assert!(app.accept_completion_at(idx));
+        assert!(app.tabs[0].edit.text.contains("typed_fn()"), "snippet expanded: {:?}", app.tabs[0].edit.text);
+
+        // Quick-fix request opens the palette and applying it edits the buffer as one undo step.
+        let bad = app.tabs[0].edit.text.find("\"bad\"").unwrap();
+        app.tabs[0].edit.set_caret(bad);
+        assert!(app.request_quick_fix(&mut tx));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline
+            && app.palette.as_ref().map(|p| p.kind) != Some(app::PaletteKind::QuickFixes)
+        {
+            app::poll(&mut app, 0.016, &mut tx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(app.palette.as_ref().map(|p| p.kind), Some(app::PaletteKind::QuickFixes));
+        assert_eq!(app.quick_fixes.len(), 1);
+        assert!(app.quick_fixes[0].preferred);
+        assert_eq!(app.quick_fixes[0].title, "Replace string with 42");
+        app::run_palette_selection(&mut app, &mut tx);
+        assert!(app.palette.is_none());
+        assert!(app.tabs[0].edit.text.contains("let x: i32 = 42;"), "edit applied: {:?}", app.tabs[0].edit.text);
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("Applied quick fix")));
+
+        // Problems panel and status pill render from the diagnostics map.
+        app.sidebar_open = true;
+        app.sidebar_tab = app::SidebarTab::Problems;
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 860.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("side-tab-problems").is_some(), "Problems tab rendered");
+        assert!(rt.find("problems-panel").is_some(), "Problems panel rendered");
+        assert!(rt.find("problem-main.rs-0").is_some(), "first diagnostic row rendered");
+        assert!(rt.find("problem-main.rs-1").is_some(), "second diagnostic row rendered");
+        assert!(rt.find("status-problems").is_some(), "status problem pill rendered");
+        let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+        assert!(texts.iter().any(|t| t.contains("expected i32, found string")), "message shown: {texts:?}");
+        assert!(texts.iter().any(|t| t.contains("1 error") && t.contains("1 warning")), "summary: {texts:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn problems_and_quick_fix_scenes_render_headlessly() {
+        let mut rt = runtime();
+        rt.update(|s, _| scene_problems(s));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("problems-panel").is_some(), "Problems panel rendered");
+        assert!(rt.find("problem-src/main.rs-0").is_some(), "error row rendered");
+        assert!(rt.find("status-problems").is_some(), "status problem pill rendered");
+        let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+        assert!(texts.iter().any(|t| t.contains("mismatched types")), "diagnostic message rendered: {texts:?}");
+        assert!(texts.iter().any(|t| t.contains("1 error") && t.contains("2 warnings")), "summary rendered: {texts:?}");
+
+        let mut rt = runtime();
+        rt.update(|s, _| scene_quick_fix(s));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("palette-card").is_some(), "quick-fix palette rendered");
+        assert!(rt.find("palette-row-0").is_some(), "first quick fix rendered");
+        let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+        assert!(texts.iter().any(|t| t.contains("Wrap with PathBuf")), "quick fix title rendered: {texts:?}");
+        assert!(texts.iter().any(|t| t == "preferred"), "preferred marker rendered: {texts:?}");
     }
 
     #[test]
