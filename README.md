@@ -71,14 +71,6 @@ cargo check --release
 TINTA_DEMO=1 cargo run -- --snap /tmp/tinta.png --scene markdown-split --size 1180x760
 ```
 
-## Release
-
-```sh
-scripts/release.sh 0.1.4
-```
-
-Pushing the `vX.Y.Z` tag runs GitHub Actions to build the universal macOS app and Windows x64/ARM64 zips, publish the release, and update the Homebrew cask and Scoop manifest.
-
 ## Limits
 
 - Language features need an external server on `PATH` (`rust-analyzer`, `clangd`, `pyright-langserver`, `typescript-language-server`, `gopls`, `jdtls`, or `kotlin-language-server`). Override any server with `TINTA_LSP_RUST`, `TINTA_LSP_CLANGD`, `TINTA_LSP_PYTHON`, `TINTA_LSP_TYPESCRIPT`, `TINTA_LSP_GO`, `TINTA_LSP_JAVA`, or `TINTA_LSP_KOTLIN`. Without one, completion/symbols/rename fall back to heuristics; hover, formatting, and definitions require a server.
