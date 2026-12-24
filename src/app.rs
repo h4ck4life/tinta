@@ -7,6 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime};
 
 use regex::{Regex, RegexBuilder};
@@ -476,6 +477,7 @@ enum GitJob {
     Fetch,
     Pull(PullMode),
     Push(Vec<String>),
+    StartInteractiveRebase(String),
 }
 
 impl GitJob {
@@ -504,6 +506,7 @@ impl GitJob {
             GitJob::Push(options) => {
                 if options.is_empty() { "Push".to_string() } else { "Push with options".to_string() }
             }
+            GitJob::StartInteractiveRebase(upstream) => format!("Interactive rebase onto {upstream}"),
         }
     }
 
@@ -514,6 +517,7 @@ impl GitJob {
                 | GitJob::CheckoutRemote(_)
                 | GitJob::CreateBranch(_)
                 | GitJob::Pull(_)
+                | GitJob::StartInteractiveRebase(_)
                 | GitJob::ContinueOperation(_)
                 | GitJob::AbortOperation(_)
                 | GitJob::SkipOperation(_)
@@ -527,6 +531,7 @@ impl GitJob {
                 | GitJob::CheckoutRemote(_)
                 | GitJob::CreateBranch(_)
                 | GitJob::Pull(_)
+                | GitJob::StartInteractiveRebase(_)
                 | GitJob::ContinueOperation(_)
                 | GitJob::AbortOperation(_)
                 | GitJob::SkipOperation(_)
@@ -570,6 +575,7 @@ struct GitJobDone {
     reload_tabs: bool,
     refresh_on_error: bool,
     commit_snapshot: Option<(String, bool)>,
+    started_interactive_rebase: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -657,6 +663,7 @@ pub enum PaletteKind {
     Files,
     Commands,
     Branches,
+    RebaseInteractive,
     RenameBranch,
     DeleteBranch,
     PullMode,
@@ -885,6 +892,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "unfold-all", label: "View: Unfold all", shortcut: "" },
     CommandSpec { id: "toggle-theme", label: "Toggle light / dark theme", shortcut: "" },
     CommandSpec { id: "git-checkout", label: "Git: Checkout branch…", shortcut: "" },
+    CommandSpec { id: "git-rebase-interactive", label: "Git: Rebase (interactive)…", shortcut: "" },
     CommandSpec { id: "git-new-branch", label: "Git: Create branch…", shortcut: "" },
     CommandSpec { id: "git-rename-branch", label: "Git: Rename branch…", shortcut: "" },
     CommandSpec { id: "git-delete-branch", label: "Git: Delete branch…", shortcut: "" },
@@ -943,6 +951,8 @@ pub struct App {
     pub blame: Option<BlameState>,
     /// Workspace-relative path to an interactive rebase todo list when one is active.
     pub rebase_todo: Option<String>,
+    /// Set when an interactive rebase stopped at its initial break and should open its todo.
+    open_rebase_todo_pending: bool,
     blame_gen: u64,
     blame_tx: std::sync::mpsc::Sender<BlameOutcome>,
     blame_rx: std::sync::mpsc::Receiver<BlameOutcome>,
@@ -1138,6 +1148,7 @@ impl App {
             git_pane_tab: GitPaneTab::History,
             blame: None,
             rebase_todo: None,
+            open_rebase_todo_pending: false,
             blame_gen: 0,
             blame_tx,
             blame_rx,
@@ -6701,6 +6712,7 @@ impl App {
             reload_tabs,
             refresh_on_error,
             commit_snapshot,
+            started_interactive_rebase,
             ..
         } = done;
         let had_history = snapshot.history.is_some();
@@ -6715,6 +6727,12 @@ impl App {
                 if self.rebase_todo.as_deref() != Some(old_todo.as_str()) {
                     self.discard_clean_tab(&old_todo);
                 }
+            }
+            if started_interactive_rebase
+                && self.git_operation == GitOperation::Rebase
+                && self.rebase_todo.is_some()
+            {
+                self.open_rebase_todo_pending = true;
             }
         }
         if ok {
@@ -6771,6 +6789,7 @@ impl App {
         }
         let label = job.label();
         let include_history = self.show_history && self.git_pane_tab == GitPaneTab::History;
+        let started_interactive_rebase = matches!(job, GitJob::StartInteractiveRebase(_));
         if let Some(waker) = self.git_waker.clone() {
             self.git_gen = self.git_gen.wrapping_add(1);
             let generation = self.git_gen;
@@ -6794,6 +6813,7 @@ impl App {
                         reload_tabs: worker_job.reload_tabs(),
                         refresh_on_error: matches!(worker_job, GitJob::ContinueOperation(_) | GitJob::SkipOperation(_)),
                         commit_snapshot: worker_job.commit_snapshot(),
+                        started_interactive_rebase,
                     };
                     if sender.send(done).is_ok() {
                         waker();
@@ -6815,6 +6835,7 @@ impl App {
             reload_tabs: job.reload_tabs(),
             refresh_on_error: matches!(job, GitJob::ContinueOperation(_) | GitJob::SkipOperation(_)),
             commit_snapshot: job.commit_snapshot(),
+            started_interactive_rebase,
         };
         self.finish_git_done(done);
         Some(result)
@@ -6906,6 +6927,17 @@ impl App {
 
     pub fn open_branches_palette(&mut self, tx: &mut Tx) {
         self.open_branch_palette(PaletteKind::Branches, tx);
+    }
+
+    pub fn open_rebase_palette(&mut self, tx: &mut Tx) {
+        if self.git_operation.in_progress() {
+            self.set_status(format!(
+                "Finish or abort the current {} before starting an interactive rebase",
+                self.git_operation.label()
+            ));
+            return;
+        }
+        self.open_branch_palette(PaletteKind::RebaseInteractive, tx);
     }
 
     fn open_branch_palette(&mut self, kind: PaletteKind, tx: &mut Tx) {
@@ -7248,6 +7280,55 @@ impl App {
             None | Some(Ok(_)) => true,
             Some(Err(_)) => false,
         }
+    }
+
+    /// Starts an interactive rebase of the current branch onto `upstream` and pauses before the
+    /// first commit so the generated todo can be edited and saved in Tinta.
+    pub fn start_interactive_rebase(&mut self, upstream: &str) -> bool {
+        if let Some(busy) = self.git_busy.clone() {
+            self.set_status(format!("Git busy: {busy}"));
+            return false;
+        }
+        if !self.is_git {
+            self.set_status("This folder is not a git repository");
+            return false;
+        }
+        if self.git_operation.in_progress() {
+            self.set_status(format!(
+                "Finish or abort the current {} before starting an interactive rebase",
+                self.git_operation.label()
+            ));
+            return false;
+        }
+        let upstream = upstream.trim();
+        if upstream.is_empty() || upstream.starts_with('-') {
+            self.set_status("Choose an upstream branch to rebase onto");
+            return false;
+        }
+        if upstream == self.branch {
+            self.set_status(format!("Cannot rebase {upstream} onto itself"));
+            return false;
+        }
+        if self.any_tab_dirty() {
+            self.set_status("Save or discard unsaved edits before starting an interactive rebase");
+            return false;
+        }
+        match self.enqueue_or_run_git(GitJob::StartInteractiveRebase(upstream.to_string())) {
+            None | Some(Ok(_)) => true,
+            Some(Err(_)) => false,
+        }
+    }
+
+    /// Opens the todo list after an interactive rebase start stops at its initial break.
+    fn maybe_open_pending_rebase_todo(&mut self, tx: &mut Tx) -> bool {
+        if !self.open_rebase_todo_pending {
+            return false;
+        }
+        self.open_rebase_todo_pending = false;
+        if self.git_operation == GitOperation::Rebase && self.rebase_todo.is_some() {
+            return self.open_rebase_todo(tx);
+        }
+        false
     }
 
     /// Opens the active rebase todo list in the editor for editing, reordering, or dropping commits.
@@ -10427,6 +10508,7 @@ fn run_git_job(root: &Path, job: &GitJob) -> Result<String, String> {
                 .map(|_| format!("Force deleted branch {name}"))
                 .map_err(|e| format!("Could not force-delete branch {name}: {e}"))
         }
+        GitJob::StartInteractiveRebase(upstream) => git_start_interactive_rebase(root, upstream),
         GitJob::ContinueOperation(op) => {
             let conflicts = unmerged_paths_count(root);
             if conflicts > 0 {
@@ -11011,6 +11093,68 @@ fn detect_git_operation(root: &Path) -> GitOperation {
         return GitOperation::Merge;
     }
     GitOperation::None
+}
+
+fn git_start_interactive_rebase(root: &Path, upstream: &str) -> Result<String, String> {
+    let upstream = upstream.trim();
+    if upstream.is_empty() || upstream.starts_with('-') {
+        return Err("Invalid upstream branch".to_string());
+    }
+    if detect_git_operation(root) != GitOperation::None {
+        return Err("Finish or abort the current Git operation first".to_string());
+    }
+    if git(root, &["rev-parse", "--verify", "--quiet", &format!("{upstream}^{{commit}}")]).is_none() {
+        return Err(format!("Unknown branch or commit {upstream}"));
+    }
+    let ahead = git(root, &["rev-list", "--count", &format!("{upstream}..HEAD")])
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    if ahead == 0 {
+        return Err(format!("No commits to rebase onto {upstream}"));
+    }
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let script = std::env::temp_dir().join(format!(
+        "tinta-rebase-editor-{}-{}.sh",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let script_body = "#!/bin/sh\nf=\"$1\"\nprintf 'break\\n' | cat - \"$f\" > \"$f.tinta-tmp\" && mv \"$f.tinta-tmp\" \"$f\"\n";
+    std::fs::write(&script, script_body)
+        .map_err(|e| format!("Could not prepare rebase editor: {e}"))?;
+    let escaped = script
+        .to_string_lossy()
+        .replace('\\', "/")
+        .replace('\'', "'\\''");
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rebase", "-i", upstream])
+        .env("GIT_SEQUENCE_EDITOR", format!("sh '{escaped}'"))
+        .env("GIT_EDITOR", "true")
+        .env("VISUAL", "true")
+        .env("EDITOR", "true")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .env_remove("GIT_PREFIX")
+        .stdin(Stdio::null())
+        .output();
+    let _ = std::fs::remove_file(&script);
+    let out = out.map_err(|e| format!("could not run git: {e}"))?;
+    if out.status.success() {
+        Ok(format!("Interactive rebase started onto {upstream}"))
+    } else {
+        let msg = first_stderr_line(&out.stderr);
+        Err(if msg.is_empty() {
+            "Interactive rebase failed".to_string()
+        } else {
+            format!("Interactive rebase failed: {msg}")
+        })
+    }
 }
 
 fn git_run_no_editor(root: &Path, args: &[&str]) -> Result<String, String> {
@@ -11751,13 +11895,17 @@ pub fn palette_rows(s: &App) -> Vec<PaletteRow> {
                 .map(|c| PaletteRow::Command { id: c.id, label: c.label, shortcut: c.shortcut })
                 .collect()
         }
-        PaletteKind::Branches | PaletteKind::RenameBranch | PaletteKind::DeleteBranch => {
+        PaletteKind::Branches
+        | PaletteKind::RebaseInteractive
+        | PaletteKind::RenameBranch
+        | PaletteKind::DeleteBranch => {
             let qt = q.trim().to_lowercase();
             s.branches
                 .iter()
                 .filter(|b| match p.kind {
                     PaletteKind::DeleteBranch => !b.current && !b.remote,
                     PaletteKind::RenameBranch => !b.remote,
+                    PaletteKind::RebaseInteractive => !b.current,
                     _ => true,
                 })
                 .filter(|b| {
@@ -11952,6 +12100,11 @@ pub fn run_palette_row(s: &mut App, row: PaletteRow, tx: &mut Tx) {
         PaletteRow::Branch { name, remote, .. } => match palette_kind {
             Some(PaletteKind::RenameBranch) => s.open_rename_branch_prompt(name, tx),
             Some(PaletteKind::DeleteBranch) => s.open_delete_branch_prompt(name, tx),
+            Some(PaletteKind::RebaseInteractive) => {
+                if s.start_interactive_rebase(&name) {
+                    s.maybe_open_pending_rebase_todo(tx);
+                }
+            }
             _ => {
                 s.checkout_branch_target(&name, remote);
                 if s.tabs.get(s.active).is_some() {
@@ -12070,6 +12223,7 @@ pub fn run_palette_row(s: &mut App, row: PaletteRow, tx: &mut Tx) {
                 s.toggle_theme(dark_now);
             }
             "git-checkout" => s.open_branches_palette(tx),
+            "git-rebase-interactive" => s.open_rebase_palette(tx),
             "git-new-branch" => s.open_new_branch_prompt(tx),
             "git-rename-branch" => s.open_rename_branch_palette(tx),
             "git-delete-branch" => s.open_delete_branch_palette(tx),
@@ -12444,6 +12598,10 @@ pub fn poll(s: &mut App, dt: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     if s.drain_git_results() {
+        tx.instant();
+        changed = true;
+    }
+    if s.maybe_open_pending_rebase_todo(tx) {
         tx.instant();
         changed = true;
     }
@@ -15681,6 +15839,195 @@ mod util {
         assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "three\n");
         assert_eq!(run_in(&dir, &["log", "-1", "--format=%s"]).trim(), "three");
         assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("Skipped revert commit")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interactive_rebase_start_ui_pauses_opens_todo_and_applies_edits() {
+        let dir = git_repo("ops-rebase-start", &[("base.txt", "base\n")]);
+        let base = run_in(&dir, &["rev-parse", "--abbrev-ref", "HEAD"]).trim().to_string();
+        run_in(&dir, &["checkout", "-q", "-b", "feature"]);
+        std::fs::write(dir.join("one.txt"), "one\n").unwrap();
+        run_in(&dir, &["add", "."]);
+        run_in(&dir, &["commit", "-q", "-m", "one"]);
+        std::fs::write(dir.join("two.txt"), "two\n").unwrap();
+        run_in(&dir, &["add", "."]);
+        run_in(&dir, &["commit", "-q", "-m", "two"]);
+        let mut app = App::load(dir.clone(), None);
+        app.rebuild_changes();
+        assert_eq!(app.branch, "feature");
+        let mut tx = Tx::default();
+
+        assert!(
+            COMMANDS
+                .iter()
+                .any(|c| c.id == "git-rebase-interactive" && c.label.contains("Rebase (interactive)")),
+            "command palette exposes start action"
+        );
+        app.open_rebase_palette(&mut tx);
+        assert_eq!(
+            app.palette.as_ref().map(|p| p.kind),
+            Some(PaletteKind::RebaseInteractive)
+        );
+        let rows = palette_rows(&app);
+        assert!(
+            rows.iter().any(|r| matches!(r, PaletteRow::Branch { name, .. } if name == &base)),
+            "upstream branches listed: {rows:?}"
+        );
+        assert!(
+            !rows.iter().any(|r| matches!(r, PaletteRow::Branch { name, .. } if name == "feature")),
+            "current branch excluded as upstream"
+        );
+
+        run_palette_row(
+            &mut app,
+            PaletteRow::Branch { name: base.clone(), current: false, remote: false },
+            &mut tx,
+        );
+        assert_eq!(app.git_operation, GitOperation::Rebase, "rebase paused at break");
+        let todo_rel = app.rebase_todo.clone().expect("todo path discovered");
+        assert_eq!(todo_rel, ".git/rebase-merge/git-rebase-todo");
+        assert_eq!(
+            app.active_rel().as_deref(),
+            Some(todo_rel.as_str()),
+            "todo opens automatically in the editor"
+        );
+        assert!(
+            app.status
+                .as_ref()
+                .is_some_and(|(m, _)| m.contains("Edit the rebase todo")),
+            "todo guidance status: {:?}",
+            app.status
+        );
+        let todo_text = app.tabs[app.active].edit.text.clone();
+        assert!(todo_text.contains("pick ") && todo_text.contains("one") && todo_text.contains("two"));
+        assert!(!todo_text.contains("break"), "initial break is consumed: {todo_text}");
+        assert!(app.conflicts.is_empty(), "paused before applying commits");
+
+        // Drop the "one" commit line in the todo, save, and continue.
+        let edited: String = todo_text
+            .lines()
+            .filter(|line| !line.split_whitespace().any(|tok| tok == "one"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        app.tabs[app.active].edit.replace_text(edited);
+        assert!(app.save_active());
+        assert!(app.continue_git_operation(), "continue after todo edit: {:?}", app.status);
+        assert_eq!(app.git_operation, GitOperation::None);
+        assert!(app.rebase_todo.is_none());
+        assert!(
+            !app.tabs.iter().any(|t| t.rel == todo_rel),
+            "clean todo tab closes when the rebase finishes"
+        );
+        let subjects = run_in(&dir, &["log", "--format=%s"]);
+        let subjects: Vec<&str> = subjects.lines().take(3).collect();
+        assert_eq!(subjects, vec!["two", "init"], "dropped commit omitted: {subjects:?}");
+        assert_eq!(std::fs::read_to_string(dir.join("two.txt")).unwrap(), "two\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interactive_rebase_start_async_opens_todo_after_poll() {
+        let dir = git_repo("ops-rebase-start-async", &[("a.txt", "base\n")]);
+        let base = run_in(&dir, &["rev-parse", "--abbrev-ref", "HEAD"]).trim().to_string();
+        run_in(&dir, &["checkout", "-q", "-b", "feature"]);
+        std::fs::write(dir.join("a.txt"), "feature\n").unwrap();
+        run_in(&dir, &["add", "."]);
+        run_in(&dir, &["commit", "-q", "-m", "feature"]);
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.rebuild_changes();
+        let wakes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wakes2 = wakes.clone();
+        app.set_git_waker(std::sync::Arc::new(move || {
+            wakes2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        let mut tx = Tx::default();
+        app.open_rebase_palette(&mut tx);
+        run_palette_row(
+            &mut app,
+            PaletteRow::Branch { name: base, current: false, remote: false },
+            &mut tx,
+        );
+        assert!(app.git_busy.is_some(), "rebase start runs on worker");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.git_busy.is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            poll(&mut app, 0.016, &mut tx);
+        }
+        assert!(app.git_busy.is_none(), "async start finishes and pauses");
+        assert_eq!(app.git_operation, GitOperation::Rebase);
+        let todo_rel = app.rebase_todo.clone().expect("todo path");
+        assert_eq!(
+            app.active_rel().as_deref(),
+            Some(todo_rel.as_str()),
+            "poll opens todo after async start"
+        );
+        assert!(
+            app.status
+                .as_ref()
+                .is_some_and(|(m, _)| m.contains("Edit the rebase todo")),
+            "status after poll: {:?}",
+            app.status
+        );
+        assert!(wakes.load(std::sync::atomic::Ordering::SeqCst) >= 1, "worker wakes runtime");
+        assert!(app.abort_git_operation(), "abort paused rebase: {:?}", app.status);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.git_busy.is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            poll(&mut app, 0.016, &mut tx);
+        }
+        assert_eq!(app.git_operation, GitOperation::None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interactive_rebase_start_guards_dirty_tabs_operations_and_refs() {
+        let dir = git_repo("ops-rebase-start-guards", &[("a.txt", "base\n")]);
+        let base = run_in(&dir, &["rev-parse", "--abbrev-ref", "HEAD"]).trim().to_string();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.rebuild_changes();
+        let mut tx = Tx::default();
+
+        assert!(!app.start_interactive_rebase(&base), "same branch rejected");
+        assert!(
+            app.status.as_ref().is_some_and(|(m, _)| m.contains("onto itself")),
+            "self status: {:?}",
+            app.status
+        );
+        assert!(!app.start_interactive_rebase("does-not-exist"));
+        assert!(app.git_operation == GitOperation::None, "failed start leaves no operation");
+        assert!(!app.start_interactive_rebase("-i"));
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("Choose an upstream")));
+
+        // Dirty editor buffers block starting because rebasing rewrites the checkout.
+        app.tabs[app.active].edit.replace_text("dirty\n".to_string());
+        assert!(!app.start_interactive_rebase("HEAD~1"));
+        assert!(
+            app.status.as_ref().is_some_and(|(m, _)| m.contains("unsaved edits")),
+            "dirty guard status: {:?}",
+            app.status
+        );
+        app.tabs[app.active].edit.replace_text("base\n".to_string());
+
+        // Operation-in-progress guard blocks opening the start palette.
+        app.git_operation = GitOperation::Rebase;
+        app.open_rebase_palette(&mut tx);
+        assert!(app.palette.is_none());
+        assert!(
+            app.status.as_ref().is_some_and(|(m, _)| m.contains("Finish or abort")),
+            "operation guard status: {:?}",
+            app.status
+        );
+        app.git_operation = GitOperation::None;
+
+        // Zero commits ahead is reported instead of starting a no-op rebase.
+        run_in(&dir, &["branch", "same-head"]);
+        assert!(!app.start_interactive_rebase("same-head"));
+        assert!(
+            app.status.as_ref().is_some_and(|(m, _)| m.contains("No commits to rebase")),
+            "no-op status: {:?}",
+            app.status
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

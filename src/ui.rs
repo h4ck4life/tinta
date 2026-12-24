@@ -3841,6 +3841,7 @@ fn palette_overlay(s: &App, k: &Kit) -> El {
         PaletteKind::Files => "Jump to file…",
         PaletteKind::Commands => "Run a command…",
         PaletteKind::Branches => "Checkout branch…",
+        PaletteKind::RebaseInteractive => "Rebase current branch onto…",
         PaletteKind::RenameBranch => "Rename branch…",
         PaletteKind::DeleteBranch => "Delete branch…",
         PaletteKind::PullMode => "Select pull strategy…",
@@ -3868,7 +3869,10 @@ fn palette_overlay(s: &App, k: &Kit) -> El {
     if rows.is_empty() {
         let empty_label = if matches!(
             p.kind,
-            PaletteKind::Branches | PaletteKind::RenameBranch | PaletteKind::DeleteBranch
+            PaletteKind::Branches
+                | PaletteKind::RebaseInteractive
+                | PaletteKind::RenameBranch
+                | PaletteKind::DeleteBranch
         ) {
             "No branches".to_string()
         } else if p.kind == PaletteKind::Symbols {
