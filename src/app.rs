@@ -22111,4 +22111,23 @@ mod util {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
+    #[test]
+    fn open_file_rejects_binary_and_oversized_files_without_changing_tabs() {
+        let dir = temp_repo("open-limits");
+        std::fs::write(dir.join("ok.txt"), "fine\n").unwrap();
+        std::fs::write(dir.join("bin.dat"), [0xff_u8, 0xfe, 0x00]).unwrap();
+        std::fs::write(dir.join("huge.txt"), vec![b'a'; 8 * 1024 * 1024 + 1]).unwrap();
+        let mut app = App::load(dir.clone(), Some("ok.txt".to_string()));
+        assert_eq!(app.tabs.len(), 1);
+        app.open_file("bin.dat");
+        assert_eq!(app.tabs.len(), 1, "binary file not opened");
+        assert!(matches!(&app.status, Some((m, _)) if m.contains("not UTF-8")));
+        app.open_file("huge.txt");
+        assert_eq!(app.tabs.len(), 1, "oversized file not opened");
+        assert!(matches!(&app.status, Some((m, _)) if m.contains("too large")));
+        assert_eq!(app.tabs[0].rel, "ok.txt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }
