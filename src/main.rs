@@ -85,6 +85,7 @@ fn editor_spec(init: fn() -> App) -> AppSpec<App> {
             ("pull-mode", scene_pull_mode),
             ("scm", scene_scm),
             ("conflict", scene_conflict),
+            ("rebase-conflict", scene_rebase_conflict),
             ("python", scene_python),
             ("typescript", scene_typescript),
             ("bigfont", scene_bigfont),
@@ -526,6 +527,50 @@ fn scene_conflict(s: &mut App) {
     s.sidebar_tab = app::SidebarTab::Changes;
     let rel = "src/merge_demo.rs";
     let body = "fn merge_demo() {\n<<<<<<< HEAD\n    println!(\"ours\");\n=======\n    println!(\"theirs\");\n>>>>>>> feature\n}\n";
+    s.git_operation = app::GitOperation::Merge;
+    s.merge_in_progress = true;
+    if !s.conflicts.iter().any(|e| e.rel == rel) {
+        s.conflicts.push(app::ChangedEntry {
+            rel: rel.to_string(),
+            status: '!',
+            added: 0,
+            deleted: 0,
+            binary: false,
+        });
+    }
+    if let Some(i) = s.tabs.iter().position(|t| t.rel == rel) {
+        s.activate_tab(i);
+    } else {
+        s.tabs.push(app::Tab {
+            rel: rel.to_string(),
+            edit: TextEdit::new(body),
+            saved: body.to_string(),
+            kind: app::DocKind::Code,
+            view: app::ViewMode::Source,
+            diagram_style: 0,
+            mtime: None,
+            disk_conflict: false,
+            layout: rune_kit::CodeLayoutHandle::new(),
+        });
+        s.active = s.tabs.len() - 1;
+        s.show_changes = false;
+        s.show_history = false;
+        s.reset_scroll_sync();
+    }
+}
+
+fn scene_rebase_conflict(s: &mut App) {
+    s.show_changes = false;
+    s.show_history = false;
+    s.find = None;
+    s.palette = None;
+    s.prompt = None;
+    s.sidebar_open = true;
+    s.sidebar_tab = app::SidebarTab::Changes;
+    s.git_operation = app::GitOperation::Rebase;
+    s.merge_in_progress = false;
+    let rel = "src/rebase_demo.rs";
+    let body = "fn rebase_demo() {\n<<<<<<< HEAD\n    println!(\"upstream\");\n=======\n    println!(\"local commit\");\n>>>>>>> feature-change\n}\n";
     if !s.conflicts.iter().any(|e| e.rel == rel) {
         s.conflicts.push(app::ChangedEntry {
             rel: rel.to_string(),
@@ -1889,6 +1934,124 @@ mod tests {
             "line 1\nOURS\nTHEIRS\nline 3\n"
         );
         assert!(rt.state.conflicts.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scm_ui_rebase_cherry_pick_banner_continue_and_abort() {
+        let make_cherry_conflict = |tag: &str| {
+            let dir = std::env::temp_dir().join(format!("tinta-ops-ui-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let run = |args: &[&str]| {
+                let out = std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().expect("git runs");
+                assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            };
+            run(&["init", "-q"]);
+            run(&["config", "user.email", "t@example.com"]);
+            run(&["config", "user.name", "T"]);
+            std::fs::write(dir.join("a.txt"), "base\n").unwrap();
+            run(&["add", "."]);
+            run(&["commit", "-q", "-m", "base"]);
+            let base_branch = String::from_utf8_lossy(
+                &std::process::Command::new("git").arg("-C").arg(&dir).args(["rev-parse", "--abbrev-ref", "HEAD"]).output().unwrap().stdout,
+            )
+            .trim()
+            .to_string();
+            run(&["checkout", "-q", "-b", "side"]);
+            std::fs::write(dir.join("a.txt"), "side\n").unwrap();
+            run(&["add", "."]);
+            run(&["commit", "-q", "-m", "side change"]);
+            let side = String::from_utf8_lossy(
+                &std::process::Command::new("git").arg("-C").arg(&dir).args(["rev-parse", "HEAD"]).output().unwrap().stdout,
+            )
+            .trim()
+            .to_string();
+            run(&["checkout", "-q", &base_branch]);
+            std::fs::write(dir.join("a.txt"), "main\n").unwrap();
+            run(&["add", "."]);
+            run(&["commit", "-q", "-m", "main change"]);
+            let out = std::process::Command::new("git").arg("-C").arg(&dir).args(["cherry-pick", &side]).output().unwrap();
+            assert!(!out.status.success(), "cherry-pick conflicts");
+            dir
+        };
+
+        // Cherry-pick banner: Continue disabled until conflicts are resolved, then finishes.
+        let dir = make_cherry_conflict("continue");
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.dark_override = Some(true);
+        app.sidebar_open = true;
+        app.sidebar_tab = app::SidebarTab::Changes;
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("git-operation").is_some(), "operation banner rendered");
+        assert!(rt.find("git-continue").is_some() && rt.find("git-abort").is_some());
+        let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+        assert!(texts.iter().any(|t| t == "Cherry-pick"), "banner title: {texts:?}");
+        // Clicking Continue while conflicts remain is rejected without aborting the operation.
+        rt.update(|s, _| {
+            s.continue_git_operation();
+        });
+        assert_eq!(rt.state.git_operation, app::GitOperation::CherryPick);
+        let (rx, ry) = rt.find("conflict-theirs-0").expect("conflict resolution button");
+        rt.pointer_down(rx, ry);
+        rt.pointer_up(rx, ry);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.conflicts.is_empty());
+        assert_eq!(rt.state.git_operation, app::GitOperation::CherryPick);
+        let (cx, cy) = rt.find("git-continue").expect("Continue button");
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.git_operation, app::GitOperation::None);
+        assert!(rt.find("git-operation").is_none());
+        let log = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["log", "-1", "--format=%s"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&log.stdout).trim(), "side change");
+        assert!(rt.state.status.as_ref().is_some_and(|(m, _)| m.contains("Cherry-pick continued")));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Abort button cancels the operation and leaves HEAD/worktree intact.
+        let dir = make_cherry_conflict("abort");
+        let before = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        let before = String::from_utf8_lossy(&before.stdout).trim().to_string();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.dark_override = Some(true);
+        app.sidebar_open = true;
+        app.sidebar_tab = app::SidebarTab::Changes;
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let (ax, ay) = rt.find("git-abort").expect("Abort button");
+        rt.pointer_down(ax, ay);
+        rt.pointer_up(ax, ay);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.git_operation, app::GitOperation::None);
+        assert!(rt.state.conflicts.is_empty());
+        assert!(rt.find("git-operation").is_none());
+        let after = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&after.stdout).trim(), before);
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "main\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

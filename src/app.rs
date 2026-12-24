@@ -315,6 +315,41 @@ impl PullMode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitOperation {
+    None,
+    Merge,
+    Rebase,
+    CherryPick,
+    Revert,
+}
+
+impl GitOperation {
+    pub fn in_progress(self) -> bool {
+        !matches!(self, GitOperation::None)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            GitOperation::None => "operation",
+            GitOperation::Merge => "merge",
+            GitOperation::Rebase => "rebase",
+            GitOperation::CherryPick => "cherry-pick",
+            GitOperation::Revert => "revert",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            GitOperation::None => "No Git operation",
+            GitOperation::Merge => "Merge in progress",
+            GitOperation::Rebase => "Rebase in progress",
+            GitOperation::CherryPick => "Cherry-pick in progress",
+            GitOperation::Revert => "Revert in progress",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SidebarTab {
     Files,
     Search,
@@ -365,6 +400,8 @@ enum GitJob {
     RenameBranch { old: String, new: String },
     DeleteBranch(String),
     ForceDeleteBranch(String),
+    ContinueOperation(GitOperation),
+    AbortOperation(GitOperation),
     Fetch,
     Pull(PullMode),
     Push,
@@ -388,6 +425,8 @@ impl GitJob {
             GitJob::RenameBranch { old, new } => format!("Rename {old} → {new}"),
             GitJob::DeleteBranch(name) => format!("Delete branch {name}"),
             GitJob::ForceDeleteBranch(name) => format!("Force delete branch {name}"),
+            GitJob::ContinueOperation(op) => format!("Continue {}", op.label()),
+            GitJob::AbortOperation(op) => format!("Abort {}", op.label()),
             GitJob::Fetch => "Fetch".to_string(),
             GitJob::Pull(mode) => format!("Pull ({})", mode.label()),
             GitJob::Push => "Push".to_string(),
@@ -397,7 +436,12 @@ impl GitJob {
     fn refresh_workspace(&self) -> bool {
         matches!(
             self,
-            GitJob::Checkout(_) | GitJob::CheckoutRemote(_) | GitJob::CreateBranch(_) | GitJob::Pull(_)
+            GitJob::Checkout(_)
+                | GitJob::CheckoutRemote(_)
+                | GitJob::CreateBranch(_)
+                | GitJob::Pull(_)
+                | GitJob::ContinueOperation(_)
+                | GitJob::AbortOperation(_)
         )
     }
 
@@ -408,6 +452,8 @@ impl GitJob {
                 | GitJob::CheckoutRemote(_)
                 | GitJob::CreateBranch(_)
                 | GitJob::Pull(_)
+                | GitJob::ContinueOperation(_)
+                | GitJob::AbortOperation(_)
                 | GitJob::Discard(_)
                 | GitJob::ResolveConflict { .. }
         ) || matches!(self, GitJob::ApplyPatch { flags, .. } if flags.contains(&"--reverse") && !flags.contains(&"--cached"))
@@ -435,6 +481,7 @@ struct GitSnapshot {
     history: Option<Vec<CommitInfo>>,
     files: Vec<String>,
     merge_in_progress: bool,
+    git_operation: GitOperation,
 }
 
 struct GitJobDone {
@@ -443,6 +490,7 @@ struct GitJobDone {
     snapshot: GitSnapshot,
     refresh_workspace: bool,
     reload_tabs: bool,
+    refresh_on_error: bool,
     commit_snapshot: Option<(String, bool)>,
 }
 
@@ -707,6 +755,8 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "git-fetch", label: "Git: Fetch from remote", shortcut: "" },
     CommandSpec { id: "git-pull", label: "Git: Pull", shortcut: "" },
     CommandSpec { id: "git-pull-mode", label: "Git: Set pull strategy…", shortcut: "" },
+    CommandSpec { id: "git-continue", label: "Git: Continue operation", shortcut: "" },
+    CommandSpec { id: "git-abort", label: "Git: Abort operation", shortcut: "" },
     CommandSpec { id: "git-push", label: "Git: Push", shortcut: "" },
     CommandSpec { id: "git-history", label: "Git: Show commit history", shortcut: "" },
     CommandSpec { id: "git-stage-all", label: "Git: Stage all changes", shortcut: "" },
@@ -767,6 +817,7 @@ pub struct App {
     pub unstaged: Vec<ChangedEntry>,
     pub conflicts: Vec<ChangedEntry>,
     pub merge_in_progress: bool,
+    pub git_operation: GitOperation,
     pub commit_msg: TextEdit,
     /// When enabled, the next commit amends HEAD (`git commit --amend -m …`).
     pub commit_amend: bool,
@@ -897,6 +948,7 @@ impl App {
             unstaged: Vec::new(),
             conflicts: Vec::new(),
             merge_in_progress: false,
+            git_operation: GitOperation::None,
             commit_msg: TextEdit::new(""),
             commit_amend: false,
             font_size: FONT_DEFAULT,
@@ -4374,11 +4426,14 @@ impl App {
         let branch_now = git(&self.root, &["rev-parse", "--abbrev-ref", "HEAD"])
             .map(|s| s.trim().trim_end_matches('\n').to_string())
             .unwrap_or_default();
-        if sig == self.git_sig && branch_now == self.branch {
+        let op_now = detect_git_operation(&self.root);
+        if sig == self.git_sig && branch_now == self.branch && op_now == self.git_operation {
             return false;
         }
         self.git_sig = sig;
         self.branch = branch_now;
+        self.git_operation = op_now;
+        self.merge_in_progress = op_now == GitOperation::Merge;
         self.rebuild_changes_inner();
         self.load_branches();
         true
@@ -4392,7 +4447,8 @@ impl App {
         self.is_git = git(&self.root, &["rev-parse", "--git-dir"]).is_some();
         self.git_sig = status_sig(&self.root);
         self.read_branch();
-        self.merge_in_progress = merge_in_progress(&self.root);
+        self.git_operation = detect_git_operation(&self.root);
+        self.merge_in_progress = self.git_operation == GitOperation::Merge;
         self.rebuild_changes_inner();
     }
 
@@ -4401,7 +4457,8 @@ impl App {
         self.staged = set.staged;
         self.unstaged = set.unstaged;
         self.conflicts = set.conflicts;
-        self.merge_in_progress = merge_in_progress(&self.root);
+        self.git_operation = detect_git_operation(&self.root);
+        self.merge_in_progress = self.git_operation == GitOperation::Merge;
         self.diff_all = set.all_diffs;
         self.diff_staged = set.staged_diffs;
         self.diff_unstaged = set.unstaged_diffs;
@@ -4417,6 +4474,7 @@ impl App {
         self.unstaged = snapshot.unstaged;
         self.conflicts = snapshot.conflicts;
         self.merge_in_progress = snapshot.merge_in_progress;
+        self.git_operation = snapshot.git_operation;
         self.diff_all = snapshot.diff_all;
         self.diff_staged = snapshot.diff_staged;
         self.diff_unstaged = snapshot.diff_unstaged;
@@ -4452,12 +4510,14 @@ impl App {
             snapshot,
             refresh_workspace,
             reload_tabs,
+            refresh_on_error,
             commit_snapshot,
             ..
         } = done;
         let had_history = snapshot.history.is_some();
         let ok = result.is_ok();
-        let new_files = (ok && refresh_workspace).then(|| snapshot.files.clone());
+        let refresh_allowed = ok || refresh_on_error;
+        let new_files = (refresh_allowed && refresh_workspace).then(|| snapshot.files.clone());
         self.apply_git_snapshot(snapshot);
         if ok {
             if let Some((submitted, amend)) = commit_snapshot {
@@ -4466,17 +4526,19 @@ impl App {
                     self.commit_amend = false;
                 }
             }
-            if let Some(files) = new_files {
-                self.apply_file_snapshot(files);
-            }
         }
+        if let Some(files) = new_files {
+            self.apply_file_snapshot(files);
+        }
+        let reloaded = if refresh_allowed && reload_tabs {
+            self.reload_clean_tabs()
+        } else {
+            0
+        };
         match result {
             Ok(mut msg) => {
-                if ok && reload_tabs {
-                    let reloaded = self.reload_clean_tabs();
-                    if reloaded > 0 {
-                        msg.push_str(&format!(" · reloaded {reloaded} file(s)"));
-                    }
+                if reloaded > 0 {
+                    msg.push_str(&format!(" · reloaded {reloaded} file(s)"));
                 }
                 if self.show_history && !had_history {
                     self.load_history();
@@ -4530,6 +4592,7 @@ impl App {
                         snapshot,
                         refresh_workspace: worker_job.refresh_workspace(),
                         reload_tabs: worker_job.reload_tabs(),
+                        refresh_on_error: matches!(worker_job, GitJob::ContinueOperation(_)),
                         commit_snapshot: worker_job.commit_snapshot(),
                     };
                     if sender.send(done).is_ok() {
@@ -4550,6 +4613,7 @@ impl App {
             snapshot,
             refresh_workspace: job.refresh_workspace(),
             reload_tabs: job.reload_tabs(),
+            refresh_on_error: matches!(job, GitJob::ContinueOperation(_)),
             commit_snapshot: job.commit_snapshot(),
         };
         self.finish_git_done(done);
@@ -4577,6 +4641,10 @@ impl App {
             self.set_status(format!("Git busy: {busy}"));
             return;
         }
+        if self.git_operation.in_progress() {
+            self.set_status(format!("Cannot amend during {}", self.git_operation.label()));
+            return;
+        }
         self.commit_amend = !self.commit_amend;
         if self.commit_amend {
             if let Some(head) = git(&self.root, &["log", "-1", "--pretty=%s"]) {
@@ -4599,6 +4667,16 @@ impl App {
                 "Resolve {} conflict{} before committing",
                 self.conflicts.len(),
                 if self.conflicts.len() == 1 { "" } else { "s" }
+            ));
+            return false;
+        }
+        if matches!(
+            self.git_operation,
+            GitOperation::Rebase | GitOperation::CherryPick | GitOperation::Revert
+        ) {
+            self.set_status(format!(
+                "{} — use Continue or Abort",
+                self.git_operation.title()
             ));
             return false;
         }
@@ -4833,6 +4911,57 @@ impl App {
         match self.enqueue_or_run_git(GitJob::Push) {
             None => true,
             Some(Ok(_)) => true,
+            Some(Err(_)) => false,
+        }
+    }
+
+    pub fn continue_git_operation(&mut self) -> bool {
+        if let Some(busy) = self.git_busy.clone() {
+            self.set_status(format!("Git busy: {busy}"));
+            return false;
+        }
+        let op = self.git_operation;
+        if !op.in_progress() {
+            self.set_status("No Git operation in progress");
+            return false;
+        }
+        if op == GitOperation::Merge {
+            self.set_status("Commit to finish the merge");
+            return false;
+        }
+        if !self.conflicts.is_empty() {
+            self.set_status(format!(
+                "Resolve {} conflict{} before continuing",
+                self.conflicts.len(),
+                if self.conflicts.len() == 1 { "" } else { "s" }
+            ));
+            return false;
+        }
+        match self.enqueue_or_run_git(GitJob::ContinueOperation(op)) {
+            None | Some(Ok(_)) => true,
+            Some(Err(_)) => false,
+        }
+    }
+
+    pub fn abort_git_operation(&mut self) -> bool {
+        if let Some(busy) = self.git_busy.clone() {
+            self.set_status(format!("Git busy: {busy}"));
+            return false;
+        }
+        let op = self.git_operation;
+        if !op.in_progress() {
+            self.set_status("No Git operation in progress");
+            return false;
+        }
+        if self.any_tab_dirty() {
+            self.set_status(format!(
+                "Save or discard unsaved edits before aborting the {}",
+                op.label()
+            ));
+            return false;
+        }
+        match self.enqueue_or_run_git(GitJob::AbortOperation(op)) {
+            None | Some(Ok(_)) => true,
             Some(Err(_)) => false,
         }
     }
@@ -7534,6 +7663,7 @@ fn capture_git_snapshot(root: &Path, include_history: bool) -> GitSnapshot {
             history: include_history.then(Vec::new),
             files: Vec::new(),
             merge_in_progress: false,
+            git_operation: GitOperation::None,
         };
     }
     let set = working_tree_changes(root);
@@ -7550,7 +7680,8 @@ fn capture_git_snapshot(root: &Path, include_history: bool) -> GitSnapshot {
         diff_unstaged: set.unstaged_diffs,
         history: include_history.then(|| git_log(root)),
         files: list_files(root),
-        merge_in_progress: merge_in_progress(root),
+        merge_in_progress: detect_git_operation(root) == GitOperation::Merge,
+        git_operation: detect_git_operation(root),
     }
 }
 
@@ -7622,8 +7753,20 @@ fn run_discard(root: &Path, request: &DiscardRequest) -> Result<String, String> 
         DiscardRequest::Hunk { rel, hunks } => run_discard_hunk(root, rel, hunks),
         DiscardRequest::Lines { rel, lines } => run_discard_lines(root, rel, lines),
         DiscardRequest::All => {
-            if merge_in_progress(root) {
-                let _ = git_run(root, &["merge", "--abort"]);
+            match detect_git_operation(root) {
+                GitOperation::Merge => {
+                    let _ = git_run(root, &["merge", "--abort"]);
+                }
+                GitOperation::Rebase => {
+                    let _ = git_run(root, &["rebase", "--abort"]);
+                }
+                GitOperation::CherryPick => {
+                    let _ = git_run(root, &["cherry-pick", "--abort"]);
+                }
+                GitOperation::Revert => {
+                    let _ = git_run(root, &["revert", "--abort"]);
+                }
+                GitOperation::None => {}
             }
             let entries = parse_status(&status_sig(root));
             let head = git(root, &["rev-parse", "--verify", "-q", "HEAD"]).is_some();
@@ -7721,6 +7864,13 @@ fn run_git_job(root: &Path, job: &GitJob) -> Result<String, String> {
                     if conflicts == 1 { "" } else { "s" }
                 ));
             }
+            let op = detect_git_operation(root);
+            if matches!(
+                op,
+                GitOperation::Rebase | GitOperation::CherryPick | GitOperation::Revert
+            ) {
+                return Err(format!("{} — use Continue or Abort", op.title()));
+            }
             let mut args: Vec<&str> = vec!["commit"];
             if *amend {
                 args.push("--amend");
@@ -7798,6 +7948,52 @@ fn run_git_job(root: &Path, job: &GitJob) -> Result<String, String> {
             git_run(root, &["branch", "-D", "--", name])
                 .map(|_| format!("Force deleted branch {name}"))
                 .map_err(|e| format!("Could not force-delete branch {name}: {e}"))
+        }
+        GitJob::ContinueOperation(op) => {
+            let conflicts = unmerged_paths_count(root);
+            if conflicts > 0 {
+                return Err(format!(
+                    "Resolve {conflicts} conflict{} before continuing",
+                    if conflicts == 1 { "" } else { "s" }
+                ));
+            }
+            let result = match op {
+                GitOperation::Rebase => git_run_no_editor(root, &["rebase", "--continue"])
+                    .map(|_| "Rebase continued".to_string())
+                    .map_err(|e| format!("Rebase continue failed: {e}")),
+                GitOperation::CherryPick => git_run_no_editor(root, &["cherry-pick", "--continue"])
+                    .map(|_| "Cherry-pick continued".to_string())
+                    .map_err(|e| format!("Cherry-pick continue failed: {e}")),
+                GitOperation::Revert => git_run_no_editor(root, &["revert", "--continue"])
+                    .map(|_| "Revert continued".to_string())
+                    .map_err(|e| format!("Revert continue failed: {e}")),
+                GitOperation::Merge | GitOperation::None => {
+                    return Err("Nothing to continue; commit to finish a merge".to_string())
+                }
+            };
+            if let Err(err) = result {
+                let conflicts = unmerged_paths_count(root);
+                if conflicts > 0 {
+                    return Err(format!(
+                        "Continue stopped with {conflicts} conflict{} — resolve and continue again",
+                        if conflicts == 1 { "" } else { "s" }
+                    ));
+                }
+                return Err(err);
+            }
+            result
+        }
+        GitJob::AbortOperation(op) => {
+            let args: &[&str] = match op {
+                GitOperation::Merge => &["merge", "--abort"],
+                GitOperation::Rebase => &["rebase", "--abort"],
+                GitOperation::CherryPick => &["cherry-pick", "--abort"],
+                GitOperation::Revert => &["revert", "--abort"],
+                GitOperation::None => return Err("No Git operation in progress".to_string()),
+            };
+            git_run(root, args)
+                .map(|_| format!("Aborted {}", op.label()))
+                .map_err(|e| format!("Abort {} failed: {e}", op.label()))
         }
         GitJob::Fetch => {
             let remotes_raw = git(root, &["remote"]).unwrap_or_default();
@@ -7939,8 +8135,66 @@ fn status_sig(root: &Path) -> String {
     git(root, &["status", "--porcelain=v1", "-z", "--untracked-files=all"]).unwrap_or_default()
 }
 
-fn merge_in_progress(root: &Path) -> bool {
-    git(root, &["rev-parse", "--verify", "-q", "MERGE_HEAD"]).is_some()
+fn git_path_exists(root: &Path, name: &str) -> bool {
+    let Some(out) = git(root, &["rev-parse", "--git-path", name]) else { return false };
+    let raw = out.trim();
+    if raw.is_empty() {
+        return false;
+    }
+    let path = PathBuf::from(raw);
+    if path.is_absolute() {
+        path.exists()
+    } else {
+        root.join(path).exists()
+    }
+}
+
+fn detect_git_operation(root: &Path) -> GitOperation {
+    if git_path_exists(root, "rebase-merge") {
+        return GitOperation::Rebase;
+    }
+    if git_path_exists(root, "rebase-apply")
+        && !git_path_exists(root, "rebase-apply/applying")
+    {
+        return GitOperation::Rebase;
+    }
+    if git(root, &["rev-parse", "--verify", "-q", "CHERRY_PICK_HEAD"]).is_some() {
+        return GitOperation::CherryPick;
+    }
+    if git(root, &["rev-parse", "--verify", "-q", "REVERT_HEAD"]).is_some() {
+        return GitOperation::Revert;
+    }
+    if git(root, &["rev-parse", "--verify", "-q", "MERGE_HEAD"]).is_some() {
+        return GitOperation::Merge;
+    }
+    GitOperation::None
+}
+
+fn git_run_no_editor(root: &Path, args: &[&str]) -> Result<String, String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .env("GIT_EDITOR", "true")
+        .env("GIT_SEQUENCE_EDITOR", "true")
+        .env("VISUAL", "true")
+        .env("EDITOR", "true")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .env_remove("GIT_PREFIX")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("could not run git: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(first_stderr_line(&out.stderr))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -8860,6 +9114,12 @@ pub fn run_palette_row(s: &mut App, row: PaletteRow, tx: &mut Tx) {
                 s.pull_remote();
             }
             "git-pull-mode" => s.open_pull_mode_palette(tx),
+            "git-continue" => {
+                s.continue_git_operation();
+            }
+            "git-abort" => {
+                s.abort_git_operation();
+            }
             "git-push" => {
                 s.push_remote();
             }
@@ -10728,6 +10988,147 @@ mod tests {
         assert!(!app.branches.iter().any(|b| b.name == "force-me"), "force delete removes unmerged branch");
         assert!(git(&dir, &["show-ref", "--verify", "refs/heads/force-me"]).is_none());
         assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("Force deleted branch force-me")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rebase_conflict_continue_abort_and_guards() {
+        let make_conflicted_rebase = |tag: &str| {
+            let dir = git_repo(tag, &[("a.txt", "base\n")]);
+            let base_branch = run_in(&dir, &["rev-parse", "--abbrev-ref", "HEAD"]).trim().to_string();
+            run_in(&dir, &["checkout", "-q", "-b", "feature"]);
+            std::fs::write(dir.join("a.txt"), "feature\n").unwrap();
+            run_in(&dir, &["add", "."]);
+            run_in(&dir, &["commit", "-q", "-m", "feature change"]);
+            let feature_head = run_in(&dir, &["rev-parse", "HEAD"]).trim().to_string();
+            run_in(&dir, &["checkout", "-q", &base_branch]);
+            std::fs::write(dir.join("a.txt"), "main\n").unwrap();
+            run_in(&dir, &["add", "."]);
+            run_in(&dir, &["commit", "-q", "-m", "main change"]);
+            run_in(&dir, &["checkout", "-q", "feature"]);
+            let out = Command::new("git").arg("-C").arg(&dir).args(["rebase", "main"]).output().unwrap();
+            assert!(!out.status.success(), "rebase must conflict");
+            (dir, feature_head)
+        };
+
+        // Continue after resolving the conflict.
+        let (dir, _) = make_conflicted_rebase("ops-rebase-continue");
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.rebuild_changes();
+        assert_eq!(app.git_operation, GitOperation::Rebase);
+        assert!(!app.merge_in_progress);
+        assert_eq!(app.conflicts.len(), 1);
+        assert!(!app.continue_git_operation(), "unresolved conflicts block continue");
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("Resolve 1 conflict")));
+        app.resolve_conflict("a.txt", ConflictChoice::Theirs).unwrap();
+        assert!(app.conflicts.is_empty());
+        assert_eq!(app.git_operation, GitOperation::Rebase, "rebase stays active after resolving");
+        app.commit_msg = TextEdit::new("during rebase");
+        assert!(!app.commit_staged(), "commit box does not bypass Continue during rebase");
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("Rebase in progress")));
+        assert!(app.continue_git_operation(), "continue succeeds after resolution: {:?}", app.status);
+        assert_eq!(app.git_operation, GitOperation::None);
+        assert!(app.conflicts.is_empty());
+        assert_eq!(run_in(&dir, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(), "feature");
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "feature\n");
+        assert_eq!(run_in(&dir, &["log", "--format=%s"]).lines().next(), Some("feature change"));
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("Rebase continued")));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Abort restores the original branch head and clears the operation.
+        let (dir, feature_head) = make_conflicted_rebase("ops-rebase-abort");
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.rebuild_changes();
+        assert_eq!(app.git_operation, GitOperation::Rebase);
+        app.tabs[0].edit.replace_text("unsaved local edit\n".to_string());
+        assert!(!app.abort_git_operation(), "dirty open tab blocks abort");
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("Save or discard unsaved edits")));
+        let saved = app.tabs[0].saved.clone();
+        app.tabs[0].edit.replace_text(saved);
+        assert!(app.abort_git_operation(), "abort rebase: {:?}", app.status);
+        assert_eq!(app.git_operation, GitOperation::None);
+        assert!(app.conflicts.is_empty());
+        assert_eq!(run_in(&dir, &["rev-parse", "HEAD"]).trim(), feature_head);
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "feature\n");
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("Aborted rebase")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cherry_pick_and_revert_conflicts_continue_and_abort() {
+        let make_conflicted_cherry_pick = |tag: &str| {
+            let dir = git_repo(tag, &[("a.txt", "base\n")]);
+            let base_branch = run_in(&dir, &["rev-parse", "--abbrev-ref", "HEAD"]).trim().to_string();
+            run_in(&dir, &["checkout", "-q", "-b", "side"]);
+            std::fs::write(dir.join("a.txt"), "side\n").unwrap();
+            run_in(&dir, &["add", "."]);
+            run_in(&dir, &["commit", "-q", "-m", "side change"]);
+            let side = run_in(&dir, &["rev-parse", "HEAD"]).trim().to_string();
+            run_in(&dir, &["checkout", "-q", &base_branch]);
+            std::fs::write(dir.join("a.txt"), "main\n").unwrap();
+            run_in(&dir, &["add", "."]);
+            run_in(&dir, &["commit", "-q", "-m", "main change"]);
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["cherry-pick", &side])
+                .output()
+                .unwrap();
+            assert!(!out.status.success(), "cherry-pick must conflict");
+            dir
+        };
+
+        let dir = make_conflicted_cherry_pick("ops-cherry-continue");
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.rebuild_changes();
+        assert_eq!(app.git_operation, GitOperation::CherryPick);
+        assert_eq!(app.conflicts.len(), 1);
+        assert!(!app.continue_git_operation());
+        app.resolve_conflict("a.txt", ConflictChoice::Theirs).unwrap();
+        assert!(app.continue_git_operation(), "continue cherry-pick: {:?}", app.status);
+        assert_eq!(app.git_operation, GitOperation::None);
+        assert_eq!(run_in(&dir, &["log", "-1", "--format=%s"]).trim(), "side change");
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "side\n");
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("Cherry-pick continued")));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dir = make_conflicted_cherry_pick("ops-cherry-abort");
+        let before = run_in(&dir, &["rev-parse", "HEAD"]).trim().to_string();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.rebuild_changes();
+        assert_eq!(app.git_operation, GitOperation::CherryPick);
+        assert!(app.abort_git_operation(), "abort cherry-pick: {:?}", app.status);
+        assert_eq!(app.git_operation, GitOperation::None);
+        assert!(app.conflicts.is_empty());
+        assert_eq!(run_in(&dir, &["rev-parse", "HEAD"]).trim(), before);
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "main\n");
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("Aborted cherry-pick")));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Revert conflict detection + abort (third commit touches the same line).
+        let dir = git_repo("ops-revert", &[("a.txt", "base\n")]);
+        std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+        run_in(&dir, &["add", "."]);
+        run_in(&dir, &["commit", "-q", "-m", "two"]);
+        let two = run_in(&dir, &["rev-parse", "HEAD"]).trim().to_string();
+        std::fs::write(dir.join("a.txt"), "three\n").unwrap();
+        run_in(&dir, &["add", "."]);
+        run_in(&dir, &["commit", "-q", "-m", "three"]);
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["revert", "--no-edit", &two])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "revert must conflict");
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.rebuild_changes();
+        assert_eq!(app.git_operation, GitOperation::Revert);
+        assert!(app.abort_git_operation(), "abort revert: {:?}", app.status);
+        assert_eq!(app.git_operation, GitOperation::None);
+        assert!(app.conflicts.is_empty());
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "three\n");
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("Aborted revert")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

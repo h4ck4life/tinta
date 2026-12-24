@@ -12,8 +12,8 @@ use rune_kit::{
 };
 
 use crate::app::{
-    App, ChangedEntry, ConflictChoice, DocKind, FindState, GroupId, PaletteKind, PaletteRow, PromptKind,
-    SidebarTab, Tab, ViewMode, file_name, kind_for, language_for, palette_key, palette_rows,
+    App, ChangedEntry, ConflictChoice, DocKind, FindState, GitOperation, GroupId, PaletteKind, PaletteRow,
+    PromptKind, SidebarTab, Tab, ViewMode, file_name, kind_for, language_for, palette_key, palette_rows,
     parse_conflict_blocks, view_from_index, view_index,
 };
 use crate::theme::{DIAGRAM_PRESETS, diagram_style};
@@ -718,9 +718,13 @@ fn scm_panel(s: &App, k: &Kit) -> El {
             s.commit_staged();
         })
         .build(k);
+    let can_finish_merge = s.git_operation == GitOperation::Merge;
     let can_commit = s.conflicts.is_empty()
+        && matches!(s.git_operation, GitOperation::None | GitOperation::Merge)
         && !s.commit_msg.text.trim().is_empty()
-        && (!s.staged.is_empty() || s.commit_amend || s.merge_in_progress);
+        && (!s.staged.is_empty()
+            || (s.commit_amend && !s.git_operation.in_progress())
+            || can_finish_merge);
     let commit_btn = Button::new(if s.commit_amend { "Amend" } else { "Commit" })
         .variant(if can_commit { ButtonVariant::Submit } else { ButtonVariant::Outline })
         .control_size(ControlSize::Small)
@@ -735,7 +739,7 @@ fn scm_panel(s: &App, k: &Kit) -> El {
         Button::new("Amend")
             .variant(if s.commit_amend { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
             .control_size(ControlSize::Small)
-            .disabled(git_busy)
+            .disabled(git_busy || s.git_operation.in_progress())
             .pressed(s.commit_amend)
             .help("Amend the last commit instead of creating a new one")
             .on_press(|s: &mut App| s.toggle_commit_amend())
@@ -769,8 +773,13 @@ fn scm_panel(s: &App, k: &Kit) -> El {
     // Change lists.
     let mut list = col().key("scm-list-content").w_full().gap(2.0);
     if s.staged.is_empty() && s.unstaged.is_empty() && s.conflicts.is_empty() {
-        let (title, detail) = if s.merge_in_progress {
+        let (title, detail) = if s.git_operation == GitOperation::Merge {
             ("Merge in progress", "All conflicts are resolved. Commit to finish the merge.")
+        } else if s.git_operation.in_progress() {
+            (
+                s.git_operation.title(),
+                "No conflicts remain. Press Continue to finish or Abort.",
+            )
         } else {
             ("Working tree clean", "No changes against HEAD.")
         };
@@ -791,7 +800,12 @@ fn scm_panel(s: &App, k: &Kit) -> El {
                 .w_full()
                 .gap(2.0)
                 .child(scm_section_header(
-                    "MERGE CHANGES",
+                    match s.git_operation {
+                        GitOperation::Rebase | GitOperation::CherryPick | GitOperation::Revert => {
+                            "CONFLICTS"
+                        }
+                        _ => "MERGE CHANGES",
+                    },
                     s.conflicts.len(),
                     None,
                     k,
@@ -852,16 +866,82 @@ fn scm_panel(s: &App, k: &Kit) -> El {
         .child(list)
         .scroll_bar(k);
 
-    col()
+    let mut panel = col()
         .key("scm-panel")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .gap(6.0)
-        .child(toolbar)
+        .child(toolbar);
+    if let Some(banner) = git_operation_banner(s, k) {
+        panel = panel.child(banner);
+    }
+    panel
         .child(commit_block)
         .child(el().w_full().h(1.0).fill(k.c.border_weak))
         .child(lists)
+}
+
+fn git_operation_banner(s: &App, k: &Kit) -> Option<El> {
+    let op = s.git_operation;
+    if !op.in_progress() {
+        return None;
+    }
+    let busy = s.git_busy.is_some();
+    let can_continue = !busy && s.conflicts.is_empty();
+    let mut bar = row()
+        .key("git-operation")
+        .w_full()
+        .gap(6.0)
+        .items_center()
+        .px(6.0)
+        .py(4.0)
+        .radius(5.0)
+        .fill(k.c.layer_02)
+        .child(el().w(3.0).h(16.0).radius(1.5).fill(k.c.text_accent))
+        .child(
+            text(match op {
+                GitOperation::Merge => "Merge",
+                GitOperation::Rebase => "Rebase",
+                GitOperation::CherryPick => "Cherry-pick",
+                GitOperation::Revert => "Revert",
+                GitOperation::None => "Git",
+            })
+            .font(k.ty.small)
+            .color(k.c.text_base)
+            .max_lines(1)
+            .grow(1.0),
+        );
+    if op != GitOperation::Merge {
+        let help = if s.conflicts.is_empty() {
+            format!("Continue the in-progress {}", op.label())
+        } else {
+            "Resolve all conflicts before continuing".to_string()
+        };
+        bar = bar.child(row().key("git-continue").child(
+            Button::new("Continue")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .disabled(!can_continue)
+                .help(help)
+                .on_press(|s: &mut App, _tx: &mut Tx| {
+                    s.continue_git_operation();
+                })
+                .build(k),
+        ));
+    }
+    bar = bar.child(row().key("git-abort").child(
+        Button::new("Abort")
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .disabled(busy)
+            .help(format!("Abort the in-progress {}", op.label()))
+            .on_press(|s: &mut App, _tx: &mut Tx| {
+                s.abort_git_operation();
+            })
+            .build(k),
+    ));
+    Some(bar)
 }
 
 fn scm_tool_button(
@@ -1192,12 +1272,18 @@ fn conflict_bar(s: &App, tab: &Tab, k: &Kit) -> El {
     };
     let dirty = tab.dirty();
     let blocked = dirty || s.git_busy.is_some() || parse_error.is_some();
+    let prefix = match s.git_operation {
+        GitOperation::Rebase => "Rebase conflict",
+        GitOperation::CherryPick => "Cherry-pick conflict",
+        GitOperation::Revert => "Revert conflict",
+        _ => "Merge conflict",
+    };
     let mut summary = if let Some(err) = &parse_error {
-        format!("Merge conflict — malformed markers: {err}")
+        format!("{prefix} — malformed markers: {err}")
     } else if blocks == 0 {
-        "Merge conflict — no markers (Ours/Theirs use Git stages)".to_string()
+        format!("{prefix} — no markers (Ours/Theirs use Git stages)")
     } else {
-        format!("Merge conflict · {blocks} block{}", if blocks == 1 { "" } else { "s" })
+        format!("{prefix} · {blocks} block{}", if blocks == 1 { "" } else { "s" })
     };
     if dirty {
         summary.push_str(" · save or discard edits before resolving");
@@ -2419,8 +2505,13 @@ fn changes_body(s: &App, k: &Kit) -> El {
                 )
                 .child(rows);
         }
-        let (title, detail) = if s.merge_in_progress {
+        let (title, detail) = if s.git_operation == GitOperation::Merge {
             ("Merge in progress", "All conflicts are resolved. Commit to finish the merge.")
+        } else if s.git_operation.in_progress() {
+            (
+                s.git_operation.title(),
+                "No conflicts remain. Press Continue to finish or Abort.",
+            )
         } else {
             ("Working tree clean", "Edit a file or save a new one, then press Refresh (or ⌘R).")
         };
@@ -2475,8 +2566,8 @@ fn status_bar(s: &App, k: &Kit) -> El {
             |s: &mut App, tx: &mut Tx| s.open_branches_palette(tx),
         ));
         let n = s.change_count();
-        let (label, color) = if n == 0 && s.merge_in_progress {
-            ("merge".to_string(), k.c.text_accent)
+        let (label, color) = if n == 0 && s.git_operation.in_progress() {
+            (s.git_operation.label().to_string(), k.c.text_accent)
         } else if n == 0 {
             ("✓ clean".to_string(), k.c.text_faint)
         } else {

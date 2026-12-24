@@ -10,7 +10,7 @@ A lean, keyboard-first text editor built in Rust on [Rune](https://github.com/an
 - **Markdown** — GFM tables and task lists, Mermaid diagrams, local images, LaTeX math, and a split source/preview with two-way line-level scroll sync.
 - **Code intelligence** — completion with language snippets and placeholder selection, signature help, in-file and workspace symbols, and active-file symbol rename.
 - **Search** — quick open (`⌘P`), command palette, in-file find/replace (regex, case, whole word), and background workspace search.
-- **Git** — staged/unstaged lists, file/hunk/line staging, history with commit diffs, branch picker with remote-tracking branches, safe + force delete, merge/rebase/ff-only pull strategies, fetch/pull/push, and merge-conflict resolution.
+- **Git** — staged/unstaged lists, file/hunk/line staging, history with commit diffs, branch picker with remote-tracking branches, safe + force delete, merge/rebase/ff-only pull strategies, fetch/pull/push, conflict resolution, and Continue/Abort banners for merge, rebase, cherry-pick, and revert.
 - **Workspace** — gitignore-aware tree, resizable sidebar, light/dark themes, adjustable font size, and persisted settings.
 
 ## Screenshots
@@ -61,12 +61,12 @@ cargo check --release
 TINTA_DEMO=1 cargo run -- --snap /tmp/tinta.png --scene markdown-split --size 1180x760
 ```
 
-Scenes: `source`, `preview`, `guide`, `markdown-split`, `split`, `completion`, `symbols`, `workspace-symbols`, `snippets`, `signature`, `diagram`, `diagram-paper`, `diff`, `diff-split`, `diff-one`, `find`, `replace`, `goto`, `shortcuts`, `history`, `search`, `newfile`, `delete`, `palette`, `commands`, `branches`, `pull-mode`, `scm`, `conflict`, `python`, `typescript`, `bigfont`, `bigpreview`, `light`, `light-diff`.
+Scenes: `source`, `preview`, `guide`, `markdown-split`, `split`, `completion`, `symbols`, `workspace-symbols`, `snippets`, `signature`, `diagram`, `diagram-paper`, `diff`, `diff-split`, `diff-one`, `find`, `replace`, `goto`, `shortcuts`, `history`, `search`, `newfile`, `delete`, `palette`, `commands`, `branches`, `pull-mode`, `scm`, `conflict`, `rebase-conflict`, `python`, `typescript`, `bigfont`, `bigpreview`, `light`, `light-diff`.
 
 ## Limits
 
 - Code intelligence is heuristic: no LSP, type-aware completion, diagnostics, cross-file rename, or minimap. Snippets select the first placeholder; signatures are line-based.
-- Git has no blame, commit graph, push options, or rebase/cherry-pick continuation UI. Line/hunk actions cover modified text files.
+- Git has no blame, commit graph, push options, or rebase skip/edit UI. Line/hunk actions cover modified text files.
 - Workspace search is not cancellable, delete is permanent (no Trash), and the tree has no inline rename or drag-and-drop.
 - Window/layout persistence is partial; native secondary windows use Rune's `open_window` and request handling is tested headlessly.
 - macOS arm64 is the primary interactive target; CI builds Windows and Intel macOS.
