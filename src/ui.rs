@@ -1101,9 +1101,16 @@ fn scm_panel(s: &App, k: &Kit) -> El {
                 s.pull_remote();
             })
         })
-        .child(scm_tool_button("scm-push", "Push", "Push current branch", k, git_busy, |s, _| {
-            s.push_remote();
-        }))
+        .child({
+            let push_help = if s.push_options.trim().is_empty() {
+                "Push current branch".to_string()
+            } else {
+                format!("Push current branch with options: {}", s.push_options)
+            };
+            scm_tool_button("scm-push", "Push", &push_help, k, git_busy, |s, _| {
+                s.push_remote();
+            })
+        })
         .child(scm_tool_button("scm-history", "History", "Show commit history", k, git_busy, |s, _| {
             s.show_history_view();
         }));
@@ -1177,7 +1184,7 @@ fn scm_panel(s: &App, k: &Kit) -> El {
         } else if s.git_operation.in_progress() {
             (
                 s.git_operation.title(),
-                "No conflicts remain. Press Continue to finish or Abort.",
+                "No conflicts remain. Continue, Skip, or Abort.",
             )
         } else {
             ("Working tree clean", "No changes against HEAD.")
@@ -1288,15 +1295,10 @@ fn git_operation_banner(s: &App, k: &Kit) -> Option<El> {
     }
     let busy = s.git_busy.is_some();
     let can_continue = !busy && s.conflicts.is_empty();
-    let mut bar = row()
-        .key("git-operation")
+    let mut top = row()
         .w_full()
         .gap(6.0)
         .items_center()
-        .px(6.0)
-        .py(4.0)
-        .radius(5.0)
-        .fill(k.c.layer_02)
         .child(el().w(3.0).h(16.0).radius(1.5).fill(k.c.text_accent))
         .child(
             text(match op {
@@ -1311,13 +1313,27 @@ fn git_operation_banner(s: &App, k: &Kit) -> Option<El> {
             .max_lines(1)
             .grow(1.0),
         );
+    if op == GitOperation::Rebase && s.rebase_todo.is_some() {
+        top = top.child(row().key("git-edit-todo").child(
+            Button::new("Edit Todo")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .disabled(busy)
+                .help("Open the rebase todo list; save it, then Continue or Abort")
+                .on_press(|s: &mut App, tx: &mut Tx| {
+                    s.open_rebase_todo(tx);
+                })
+                .build(k),
+        ));
+    }
+    let mut actions = row().w_full().gap(4.0).items_center();
     if op != GitOperation::Merge {
         let help = if s.conflicts.is_empty() {
             format!("Continue the in-progress {}", op.label())
         } else {
             "Resolve all conflicts before continuing".to_string()
         };
-        bar = bar.child(row().key("git-continue").child(
+        actions = actions.child(row().key("git-continue").child(
             Button::new("Continue")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
@@ -1329,18 +1345,44 @@ fn git_operation_banner(s: &App, k: &Kit) -> Option<El> {
                 .build(k),
         ));
     }
-    bar = bar.child(row().key("git-abort").child(
-        Button::new("Abort")
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Small)
-            .disabled(busy)
-            .help(format!("Abort the in-progress {}", op.label()))
-            .on_press(|s: &mut App, _tx: &mut Tx| {
-                s.abort_git_operation();
-            })
-            .build(k),
-    ));
-    Some(bar)
+    if matches!(op, GitOperation::Rebase | GitOperation::CherryPick | GitOperation::Revert) {
+        actions = actions.child(row().key("git-skip").child(
+            Button::new("Skip")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .disabled(busy)
+                .help(format!("Skip the current {} commit…", op.label()))
+                .on_press(|s: &mut App, tx: &mut Tx| {
+                    s.request_skip_git_operation(tx);
+                })
+                .build(k),
+        ));
+    }
+    actions = actions
+        .child(row().grow(1.0))
+        .child(row().key("git-abort").child(
+            Button::new("Abort")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .disabled(busy)
+                .help(format!("Abort the in-progress {}", op.label()))
+                .on_press(|s: &mut App, _tx: &mut Tx| {
+                    s.abort_git_operation();
+                })
+                .build(k),
+        ));
+    Some(
+        col()
+            .key("git-operation")
+            .w_full()
+            .gap(4.0)
+            .px(6.0)
+            .py(4.0)
+            .radius(5.0)
+            .fill(k.c.layer_02)
+            .child(top)
+            .child(actions),
+    )
 }
 
 fn scm_tool_button(
@@ -3949,6 +3991,7 @@ fn prompt_overlay(s: &App, k: &Kit) -> El {
             | PromptKind::DeleteBranch { .. }
             | PromptKind::ForceDeleteBranch { .. }
             | PromptKind::Discard { .. }
+            | PromptKind::SkipOperation
     );
     let card = match &p.kind {
         PromptKind::ForceDeleteBranch { name } => {
@@ -4157,6 +4200,64 @@ fn prompt_overlay(s: &App, k: &Kit) -> El {
                     .child(confirm),
             )
         }
+        PromptKind::SkipOperation => {
+            let op = s.git_operation;
+            let (title, body, confirm_label) = match op {
+                GitOperation::Rebase => (
+                    "Skip the current rebase commit?".to_string(),
+                    "Runs `git rebase --skip`. This commit's changes and any conflict resolution for it are discarded, and the remaining todo commits continue. This cannot be undone.".to_string(),
+                    "Skip commit",
+                ),
+                GitOperation::CherryPick => (
+                    "Skip the current cherry-pick commit?".to_string(),
+                    "Runs `git cherry-pick --skip`. The current commit is not applied and the cherry-pick sequence continues. This cannot be undone.".to_string(),
+                    "Skip commit",
+                ),
+                GitOperation::Revert => (
+                    "Skip the current revert commit?".to_string(),
+                    "Runs `git revert --skip`. This revert is not applied and the revert sequence continues. This cannot be undone.".to_string(),
+                    "Skip commit",
+                ),
+                GitOperation::Merge | GitOperation::None => (
+                    "Skip current commit?".to_string(),
+                    "No skippable Git operation is in progress.".to_string(),
+                    "Skip commit",
+                ),
+            };
+            let confirm = row().key("prompt-confirm").child(
+                Button::new(confirm_label)
+                    .variant(ButtonVariant::Danger)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut App, tx: &mut Tx| s.submit_prompt(tx))
+                    .build(k),
+            );
+            let mut card = col()
+                .key("prompt-card")
+                .focusable(true)
+                .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| s.prompt_key(ev, tx))
+                .w(560.0)
+                .padding(16.0)
+                .gap(10.0)
+                .radius(12.0)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_strong)
+                .on_press(|_: &mut App| {})
+                .child(text(title).font(k.ty.ui_medium).color(k.c.text_base))
+                .child(text(body).font(k.ty.ui).color(k.c.text_muted).wrap());
+            if let Some(err) = &p.error {
+                card = card.child(text(err.clone()).font(k.ty.small).color(k.c.danger.fg));
+            }
+            card.child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .items_center()
+                    .child(text("↵ skip commit · esc cancel").font(k.ty.small).color(k.c.text_faint))
+                    .child(row().grow(1.0))
+                    .child(cancel_btn(k))
+                    .child(confirm),
+            )
+        }
         PromptKind::Quit => {
             let dirty: Vec<String> = s.dirty_rels();
             let discard = row().key("prompt-discard").child(
@@ -4310,6 +4411,12 @@ fn prompt_overlay(s: &App, k: &Kit) -> El {
                     "Rename",
                     "new-branch-name",
                 ),
+                PromptKind::PushOptions => (
+                    "Push with options",
+                    "Space-separated Git push options without -o (for example ci.skip merge_request.create). Leave empty for a normal push.",
+                    "Push",
+                    "ci.skip",
+                ),
                 PromptKind::RenameSymbol { old } => (
                     "Rename symbol",
                     if s.rename_lsp.is_some() {
@@ -4327,6 +4434,7 @@ fn prompt_overlay(s: &App, k: &Kit) -> El {
                 | PromptKind::ForceDeleteBranch { .. }
                 | PromptKind::Discard { .. }
                 | PromptKind::CloseTab { .. }
+                | PromptKind::SkipOperation
                 | PromptKind::Quit => unreachable!(),
             };
             let input = TextInput::new(&p.input)
@@ -4360,7 +4468,7 @@ fn prompt_overlay(s: &App, k: &Kit) -> El {
                 .border(1.0, k.c.border_strong)
                 .on_press(|_: &mut App| {})
                 .child(text(title).font(k.ty.ui_medium).color(k.c.text_base))
-                .child(text(hint).font(k.ty.small).color(k.c.text_muted))
+                .child(text(hint).font(k.ty.small).color(k.c.text_muted).wrap())
                 .child(el().key("prompt-input").w_full().child(input));
             if let Some(err) = &p.error {
                 card = card.child(text(err.clone()).font(k.ty.small).color(k.c.danger.fg));

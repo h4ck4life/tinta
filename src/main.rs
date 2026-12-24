@@ -88,9 +88,11 @@ fn editor_spec(init: fn() -> App) -> AppSpec<App> {
             ("commands", scene_commands),
             ("branches", scene_branches),
             ("pull-mode", scene_pull_mode),
+            ("push-options", scene_push_options),
             ("scm", scene_scm),
             ("conflict", scene_conflict),
             ("rebase-conflict", scene_rebase_conflict),
+            ("rebase-todo", scene_rebase_todo),
             ("problems", scene_problems),
             ("quick-fix", scene_quick_fix),
             ("hover", scene_hover),
@@ -637,6 +639,7 @@ fn scene_rebase_conflict(s: &mut App) {
     s.sidebar_tab = app::SidebarTab::Changes;
     s.git_operation = app::GitOperation::Rebase;
     s.merge_in_progress = false;
+    s.rebase_todo = Some(".git/rebase-merge/git-rebase-todo".to_string());
     let rel = "src/rebase_demo.rs";
     let body = "fn rebase_demo() {\n<<<<<<< HEAD\n    println!(\"upstream\");\n=======\n    println!(\"local commit\");\n>>>>>>> feature-change\n}\n";
     if !s.conflicts.iter().any(|e| e.rel == rel) {
@@ -667,6 +670,42 @@ fn scene_rebase_conflict(s: &mut App) {
         s.show_history = false;
         s.reset_scroll_sync();
     }
+}
+
+fn scene_rebase_todo(s: &mut App) {
+    scene_rebase_conflict(s);
+    let rel = ".git/rebase-merge/git-rebase-todo".to_string();
+    s.rebase_todo = Some(rel.clone());
+    let body = "# Rebase todo\npick 4d2c1ab Add Markdown scroll sync\npick 9a8b7c6 Polish Problems panel\npick 1f2e3d4 Add Git blame view\n";
+    s.tabs.push(app::Tab {
+        rel,
+        edit: TextEdit::new(body),
+        saved: body.to_string(),
+        kind: app::DocKind::Code,
+        view: app::ViewMode::Source,
+        diagram_style: 0,
+        mtime: None,
+        disk_conflict: false,
+        layout: rune_kit::CodeLayoutHandle::new(),
+    });
+    s.active = s.tabs.len() - 1;
+    s.show_changes = false;
+    s.show_history = false;
+    s.reset_scroll_sync();
+}
+
+fn scene_push_options(s: &mut App) {
+    scene_scm(s);
+    s.push_options = "ci.skip merge_request.create".to_string();
+    let mut input = TextEdit::new(s.push_options.clone());
+    input.focused = true;
+    let len = input.text.len();
+    input.set_selection(0, len);
+    s.prompt = Some(app::Prompt {
+        kind: app::PromptKind::PushOptions,
+        input,
+        error: None,
+    });
 }
 
 fn inject_demo_diagnostics(s: &mut App) {
@@ -2419,6 +2458,208 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&after.stdout).trim(), before);
         assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "main\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scm_ui_rebase_skip_confirm_and_edit_todo() {
+        let dir = std::env::temp_dir().join(format!("tinta-ops-ui-skip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().expect("git runs");
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "t@example.com"]);
+        run(&["config", "user.name", "T"]);
+        std::fs::write(dir.join("a.txt"), "base\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "base\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "base"]);
+        let base_branch = String::from_utf8_lossy(
+            &std::process::Command::new("git").arg("-C").arg(&dir).args(["rev-parse", "--abbrev-ref", "HEAD"]).output().unwrap().stdout,
+        )
+        .trim()
+        .to_string();
+        run(&["checkout", "-q", "-b", "feature"]);
+        std::fs::write(dir.join("a.txt"), "feature-a\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "feat a"]);
+        std::fs::write(dir.join("b.txt"), "feature-b\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "feat b"]);
+        run(&["checkout", "-q", &base_branch]);
+        std::fs::write(dir.join("a.txt"), "main-a\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "main-b\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "main change"]);
+        run(&["checkout", "-q", "feature"]);
+        let out = std::process::Command::new("git").arg("-C").arg(&dir).args(["rebase", "main"]).output().unwrap();
+        assert!(!out.status.success(), "rebase conflicts");
+
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.dark_override = Some(true);
+        app.sidebar_open = true;
+        app.sidebar_tab = app::SidebarTab::Changes;
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("git-operation").is_some());
+        assert!(rt.find("git-continue").is_some() && rt.find("git-abort").is_some());
+        assert!(rt.find("git-skip").is_some(), "Skip button rendered for rebase");
+        assert!(rt.find("git-edit-todo").is_some(), "Edit Todo button rendered");
+
+        // Edit Todo opens the todo file in the editor.
+        let (ex, ey) = rt.find("git-edit-todo").expect("Edit Todo button");
+        rt.pointer_down(ex, ey);
+        rt.pointer_up(ex, ey);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let todo_rel = rt.state.rebase_todo.clone().expect("todo path");
+        assert_eq!(rt.state.tabs.get(rt.state.active).map(|t| t.rel.as_str()), Some(todo_rel.as_str()));
+        assert!(rt.find("editor").is_some());
+        let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+        assert!(texts.iter().any(|t| t.contains("pick ")), "todo content rendered: {texts:?}");
+
+        // Skip asks for confirmation; Cancel leaves the operation untouched.
+        let (sx, sy) = rt.find("git-skip").expect("Skip button");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(matches!(rt.state.prompt.as_ref().map(|p| &p.kind), Some(app::PromptKind::SkipOperation)));
+        assert!(rt.find("prompt-card").is_some());
+        let (kx, ky) = rt.find("prompt-cancel").expect("Cancel button");
+        rt.pointer_down(kx, ky);
+        rt.pointer_up(kx, ky);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.prompt.is_none());
+        assert_eq!(rt.state.git_operation, app::GitOperation::Rebase);
+        assert_eq!(rt.state.conflicts.len(), 1);
+
+        // Confirming Skip stops at the next conflict and refreshes the banner/conflict list.
+        let (sx, sy) = rt.find("git-skip").expect("Skip button");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let (cx, cy) = rt.find("prompt-confirm").expect("Skip confirm button");
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.prompt.is_none(), "confirmation closes");
+        assert_eq!(rt.state.git_operation, app::GitOperation::Rebase);
+        assert_eq!(rt.state.conflicts.len(), 1);
+        assert_eq!(rt.state.conflicts[0].rel, "b.txt");
+        assert!(rt.find("git-skip").is_some());
+        assert!(rt.state.status.as_ref().is_some_and(|(m, _)| m.contains("Skip stopped with 1 conflict")));
+
+        // Skipping again finishes the rebase, closes the todo tab, and hides the banner.
+        let (sx, sy) = rt.find("git-skip").expect("Skip button");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let (cx, cy) = rt.find("prompt-confirm").expect("Skip confirm button");
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.git_operation, app::GitOperation::None);
+        assert!(rt.state.conflicts.is_empty());
+        assert!(rt.find("git-operation").is_none(), "banner disappears after finishing");
+        assert!(!rt.state.tabs.iter().any(|t| t.rel == todo_rel), "todo tab closed");
+        assert!(rt.state.status.as_ref().is_some_and(|(m, _)| m.contains("Skipped rebase commit")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scm_ui_push_options_prompt_validates_and_applies() {
+        let dir = std::env::temp_dir().join(format!("tinta-ui-pushopts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().expect("git runs");
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "t@example.com"]);
+        run(&["config", "user.name", "T"]);
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "one"]);
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.dark_override = Some(true);
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, tx| s.open_push_options_prompt(tx));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("prompt-card").is_some());
+        assert!(rt.find("prompt-input").is_some());
+        let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+        assert!(texts.iter().any(|t| t == "Push with options"), "prompt title: {texts:?}");
+        assert!(texts.iter().any(|t| t.contains("Space-separated")), "prompt hint shown");
+
+        // Invalid leading -o stays in the prompt with an inline error.
+        rt.update(|s, _| {
+            s.prompt.as_mut().expect("prompt open").input.replace_text("-o ci.skip");
+        });
+        rt.frame(1.0 / 60.0);
+        let (bx, by) = rt.find("prompt-submit").expect("Push button");
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.prompt.is_some(), "invalid options keep the prompt open");
+        assert!(rt.state.prompt.as_ref().and_then(|p| p.error.as_deref()).is_some_and(|e| e.contains("without -o")));
+        let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+        assert!(texts.iter().any(|t| t.contains("without -o")), "inline error rendered: {texts:?}");
+
+        // Valid options are saved and the push is attempted.
+        rt.update(|s, _| {
+            s.prompt.as_mut().expect("prompt open").input.replace_text("ci.skip merge_request.target=main");
+        });
+        rt.frame(1.0 / 60.0);
+        let (bx, by) = rt.find("prompt-submit").expect("Push button");
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.prompt.is_none(), "valid options close the prompt");
+        assert_eq!(rt.state.push_options, "ci.skip merge_request.target=main");
+        assert!(
+            rt.state.status.as_ref().is_some_and(|(m, _)| m.contains("Push failed")),
+            "missing remote surfaces in status: {:?}",
+            rt.state.status
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rebase_todo_and_push_options_scenes_render_headlessly() {
+        let mut rt = runtime();
+        rt.update(|s, _| scene_rebase_todo(s));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("git-edit-todo").is_some(), "Edit Todo action rendered");
+        assert!(rt.find("git-skip").is_some(), "Skip action rendered");
+        assert!(rt.state.tabs.get(rt.state.active).map(|t| t.rel.as_str()) == Some(".git/rebase-merge/git-rebase-todo"));
+        let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+        assert!(texts.iter().any(|t| t.contains("pick ")), "todo content rendered");
+
+        let mut rt = runtime();
+        rt.update(|s, _| scene_push_options(s));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("prompt-card").is_some());
+        let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+        assert!(texts.iter().any(|t| t == "Push with options"));
+        assert!(texts.iter().any(|t| t.contains("ci.skip merge_request.create")), "saved options prefilled: {texts:?}");
     }
 
     #[test]

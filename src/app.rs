@@ -467,9 +467,10 @@ enum GitJob {
     ForceDeleteBranch(String),
     ContinueOperation(GitOperation),
     AbortOperation(GitOperation),
+    SkipOperation(GitOperation),
     Fetch,
     Pull(PullMode),
-    Push,
+    Push(Vec<String>),
 }
 
 impl GitJob {
@@ -492,9 +493,12 @@ impl GitJob {
             GitJob::ForceDeleteBranch(name) => format!("Force delete branch {name}"),
             GitJob::ContinueOperation(op) => format!("Continue {}", op.label()),
             GitJob::AbortOperation(op) => format!("Abort {}", op.label()),
+            GitJob::SkipOperation(op) => format!("Skip {}", op.label()),
             GitJob::Fetch => "Fetch".to_string(),
             GitJob::Pull(mode) => format!("Pull ({})", mode.label()),
-            GitJob::Push => "Push".to_string(),
+            GitJob::Push(options) => {
+                if options.is_empty() { "Push".to_string() } else { "Push with options".to_string() }
+            }
         }
     }
 
@@ -507,6 +511,7 @@ impl GitJob {
                 | GitJob::Pull(_)
                 | GitJob::ContinueOperation(_)
                 | GitJob::AbortOperation(_)
+                | GitJob::SkipOperation(_)
         )
     }
 
@@ -519,6 +524,7 @@ impl GitJob {
                 | GitJob::Pull(_)
                 | GitJob::ContinueOperation(_)
                 | GitJob::AbortOperation(_)
+                | GitJob::SkipOperation(_)
                 | GitJob::Discard(_)
                 | GitJob::ResolveConflict { .. }
         ) || matches!(self, GitJob::ApplyPatch { flags, .. } if flags.contains(&"--reverse") && !flags.contains(&"--cached"))
@@ -547,6 +553,7 @@ struct GitSnapshot {
     files: Vec<String>,
     merge_in_progress: bool,
     git_operation: GitOperation,
+    rebase_todo: Option<String>,
 }
 
 struct GitJobDone {
@@ -574,6 +581,8 @@ pub enum PromptKind {
     GoToLine,
     NewBranch,
     CloseTab { index: usize },
+    PushOptions,
+    SkipOperation,
     Quit,
 }
 
@@ -859,8 +868,11 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "git-pull", label: "Git: Pull", shortcut: "" },
     CommandSpec { id: "git-pull-mode", label: "Git: Set pull strategy…", shortcut: "" },
     CommandSpec { id: "git-continue", label: "Git: Continue operation", shortcut: "" },
+    CommandSpec { id: "git-skip", label: "Git: Skip current operation commit…", shortcut: "" },
+    CommandSpec { id: "git-edit-todo", label: "Git: Edit rebase todo", shortcut: "" },
     CommandSpec { id: "git-abort", label: "Git: Abort operation", shortcut: "" },
     CommandSpec { id: "git-push", label: "Git: Push", shortcut: "" },
+    CommandSpec { id: "git-push-options", label: "Git: Push with options…", shortcut: "" },
     CommandSpec { id: "git-history", label: "Git: Show commit history", shortcut: "" },
     CommandSpec { id: "git-blame", label: "Git: Show file blame", shortcut: "" },
     CommandSpec { id: "git-stage-all", label: "Git: Stage all changes", shortcut: "" },
@@ -898,6 +910,8 @@ pub struct App {
     pub show_history: bool,
     pub git_pane_tab: GitPaneTab,
     pub blame: Option<BlameState>,
+    /// Workspace-relative path to an interactive rebase todo list when one is active.
+    pub rebase_todo: Option<String>,
     blame_gen: u64,
     blame_tx: std::sync::mpsc::Sender<BlameOutcome>,
     blame_rx: std::sync::mpsc::Receiver<BlameOutcome>,
@@ -1014,6 +1028,8 @@ pub struct App {
     /// Save edited buffers automatically after a short idle delay (persisted preference).
     pub auto_save: bool,
     pub pull_mode: PullMode,
+    /// Persisted space-separated Git push options (without `-o`), applied by Push.
+    pub push_options: String,
     auto_save_due: Option<f64>,
     auto_save_paused: bool,
     /// Fold ranges per workspace-relative file, preserving collapsed state across edits.
@@ -1073,6 +1089,7 @@ impl App {
             show_history: false,
             git_pane_tab: GitPaneTab::History,
             blame: None,
+            rebase_todo: None,
             blame_gen: 0,
             blame_tx,
             blame_rx,
@@ -1168,6 +1185,7 @@ impl App {
             word_wrap: false,
             auto_save: false,
             pull_mode: PullMode::FfOnly,
+            push_options: String::new(),
             auto_save_due: None,
             auto_save_paused: false,
             folds: std::collections::BTreeMap::new(),
@@ -1550,6 +1568,13 @@ impl App {
             self.pull_mode = mode;
         }
         let same_root = saved.root.as_deref() == Some(self.root.to_string_lossy().as_ref());
+        if same_root {
+            if let Some(options) = &saved.push_options {
+                self.push_options = normalize_push_options(options)
+                    .map(|v| v.join(" "))
+                    .unwrap_or_default();
+            }
+        }
         if restore_tabs && same_root && !saved.open_files.is_empty() {
             let load_tab = |rel: &String| -> Option<Tab> {
                 let abs = self.root.join(rel);
@@ -1636,6 +1661,7 @@ impl App {
             word_wrap: Some(self.word_wrap),
             auto_save: Some(self.auto_save),
             pull_mode: Some(self.pull_mode.key().to_string()),
+            push_options: Some(self.push_options.clone()),
             open_files: left.iter().map(|t| t.rel.clone()).collect(),
             active_file: left_active.map(|t| t.rel.clone()),
             right_open_files: right.iter().map(|t| t.rel.clone()).collect(),
@@ -1921,6 +1947,43 @@ impl App {
     }
 
     /// Force-closes a tab without prompting (callers must handle unsaved changes first).
+    /// Removes a clean tab by path from either group without adding it to the reopen stack.
+    /// Used to drop the rebase todo tab once Git finishes or aborts the rebase.
+    fn discard_clean_tab(&mut self, rel: &str) {
+        let mut removed = false;
+        if let Some(i) = self.tabs.iter().position(|t| t.rel == rel && !t.dirty()) {
+            self.tabs.remove(i);
+            if self.tabs.is_empty() {
+                self.active = 0;
+            } else if self.active > i {
+                self.active -= 1;
+            } else if self.active >= self.tabs.len() {
+                self.active = self.tabs.len() - 1;
+            }
+            removed = true;
+        }
+        if let Some(r) = &mut self.right {
+            if let Some(i) = r.tabs.iter().position(|t| t.rel == rel && !t.dirty()) {
+                r.tabs.remove(i);
+                if r.tabs.is_empty() {
+                    r.active = 0;
+                } else if r.active > i {
+                    r.active -= 1;
+                } else if r.active >= r.tabs.len() {
+                    r.active = r.tabs.len() - 1;
+                }
+                removed = true;
+            }
+        }
+        if removed {
+            self.normalize_groups();
+            self.reset_scroll_sync();
+            self.sync_active_folds();
+            self.mark_settings_dirty();
+            self.lsp_close_if_unused(rel);
+        }
+    }
+
     pub fn close_tab(&mut self, idx: usize) {
         if idx >= self.tabs.len() {
             return;
@@ -5099,6 +5162,7 @@ impl App {
                 | PromptKind::DeleteBranch { .. }
                 | PromptKind::ForceDeleteBranch { .. }
                 | PromptKind::CloseTab { .. }
+                | PromptKind::SkipOperation
                 | PromptKind::Quit
         );
         self.prompt = Some(prompt);
@@ -5847,6 +5911,31 @@ impl App {
                     Err(e) => self.prompt_error(e),
                 }
             }
+            PromptKind::SkipOperation => {
+                self.prompt = None;
+                let _ = self.skip_git_operation();
+                if !self.show_changes && self.tabs.get(self.active).is_some() {
+                    self.focus_editor(tx);
+                } else {
+                    tx.blur();
+                }
+            }
+            PromptKind::PushOptions => {
+                let options = match normalize_push_options(&input_text) {
+                    Ok(options) => options,
+                    Err(e) => {
+                        self.prompt_error(e);
+                        return;
+                    }
+                };
+                self.push_options = options.join(" ");
+                self.mark_settings_dirty();
+                self.prompt = None;
+                if !self.show_changes && !self.show_history && self.tabs.get(self.active).is_some() {
+                    self.focus_editor(tx);
+                }
+                self.push_remote();
+            }
             PromptKind::Quit => {
                 if !self.save_all() {
                     let msg = self
@@ -5894,13 +5983,19 @@ impl App {
             .map(|s| s.trim().trim_end_matches('\n').to_string())
             .unwrap_or_default();
         let op_now = detect_git_operation(&self.root);
-        if sig == self.git_sig && branch_now == self.branch && op_now == self.git_operation {
+        let todo_now = rebase_todo_rel_at(&self.root);
+        if sig == self.git_sig
+            && branch_now == self.branch
+            && op_now == self.git_operation
+            && todo_now == self.rebase_todo
+        {
             return false;
         }
         self.git_sig = sig;
         self.branch = branch_now;
         self.git_operation = op_now;
         self.merge_in_progress = op_now == GitOperation::Merge;
+        self.rebase_todo = todo_now;
         self.rebuild_changes_inner();
         self.load_branches();
         true
@@ -5916,6 +6011,7 @@ impl App {
         self.read_branch();
         self.git_operation = detect_git_operation(&self.root);
         self.merge_in_progress = self.git_operation == GitOperation::Merge;
+        self.rebase_todo = rebase_todo_rel_at(&self.root);
         self.rebuild_changes_inner();
     }
 
@@ -5942,6 +6038,7 @@ impl App {
         self.conflicts = snapshot.conflicts;
         self.merge_in_progress = snapshot.merge_in_progress;
         self.git_operation = snapshot.git_operation;
+        self.rebase_todo = snapshot.rebase_todo;
         self.diff_all = snapshot.diff_all;
         self.diff_staged = snapshot.diff_staged;
         self.diff_unstaged = snapshot.diff_unstaged;
@@ -5985,7 +6082,15 @@ impl App {
         let ok = result.is_ok();
         let refresh_allowed = ok || refresh_on_error;
         let new_files = (refresh_allowed && refresh_workspace).then(|| snapshot.files.clone());
+        let old_todo = self.rebase_todo.clone();
         self.apply_git_snapshot(snapshot);
+        if ok {
+            if let Some(old_todo) = old_todo {
+                if self.rebase_todo.as_deref() != Some(old_todo.as_str()) {
+                    self.discard_clean_tab(&old_todo);
+                }
+            }
+        }
         if ok {
             if let Some((submitted, amend)) = commit_snapshot {
                 if self.commit_msg.text.trim() == submitted && self.commit_amend == amend {
@@ -6061,7 +6166,7 @@ impl App {
                         snapshot,
                         refresh_workspace: worker_job.refresh_workspace(),
                         reload_tabs: worker_job.reload_tabs(),
-                        refresh_on_error: matches!(worker_job, GitJob::ContinueOperation(_)),
+                        refresh_on_error: matches!(worker_job, GitJob::ContinueOperation(_) | GitJob::SkipOperation(_)),
                         commit_snapshot: worker_job.commit_snapshot(),
                     };
                     if sender.send(done).is_ok() {
@@ -6082,7 +6187,7 @@ impl App {
             snapshot,
             refresh_workspace: job.refresh_workspace(),
             reload_tabs: job.reload_tabs(),
-            refresh_on_error: matches!(job, GitJob::ContinueOperation(_)),
+            refresh_on_error: matches!(job, GitJob::ContinueOperation(_) | GitJob::SkipOperation(_)),
             commit_snapshot: job.commit_snapshot(),
         };
         self.finish_git_done(done);
@@ -6376,8 +6481,30 @@ impl App {
         }
     }
 
+    fn push_options_list(&self) -> Vec<String> {
+        normalize_push_options(&self.push_options).unwrap_or_default()
+    }
+
+    /// Opens the one-line prompt for editing persisted Git push options, then pushes.
+    pub fn open_push_options_prompt(&mut self, tx: &mut Tx) {
+        if !self.is_git {
+            self.set_status("This folder is not a git repository");
+            return;
+        }
+        if let Some(busy) = self.git_busy.clone() {
+            self.set_status(format!("Git busy: {busy}"));
+            return;
+        }
+        let mut input = TextEdit::new(self.push_options.clone());
+        input.focused = true;
+        let len = input.text.len();
+        input.set_selection(0, len);
+        self.open_prompt(Prompt { kind: PromptKind::PushOptions, input, error: None }, tx);
+    }
+
     pub fn push_remote(&mut self) -> bool {
-        match self.enqueue_or_run_git(GitJob::Push) {
+        let options = self.push_options_list();
+        match self.enqueue_or_run_git(GitJob::Push(options)) {
             None => true,
             Some(Ok(_)) => true,
             Some(Err(_)) => false,
@@ -6406,6 +6533,19 @@ impl App {
             ));
             return false;
         }
+        if op == GitOperation::Rebase {
+            if let Some(todo) = &self.rebase_todo {
+                let todo_dirty = self
+                    .tabs
+                    .iter()
+                    .chain(self.right.iter().flat_map(|r| r.tabs.iter()))
+                    .any(|t| &t.rel == todo && t.dirty());
+                if todo_dirty {
+                    self.set_status("Save or discard changes in the rebase todo before continuing");
+                    return false;
+                }
+            }
+        }
         match self.enqueue_or_run_git(GitJob::ContinueOperation(op)) {
             None | Some(Ok(_)) => true,
             Some(Err(_)) => false,
@@ -6433,6 +6573,86 @@ impl App {
             None | Some(Ok(_)) => true,
             Some(Err(_)) => false,
         }
+    }
+
+    /// Opens a confirmation prompt before skipping the current operation commit.
+    pub fn request_skip_git_operation(&mut self, tx: &mut Tx) {
+        if let Some(busy) = self.git_busy.clone() {
+            self.set_status(format!("Git busy: {busy}"));
+            return;
+        }
+        let op = self.git_operation;
+        if !matches!(op, GitOperation::Rebase | GitOperation::CherryPick | GitOperation::Revert) {
+            self.set_status("Skip is only available during rebase, cherry-pick, or revert");
+            return;
+        }
+        if self.any_tab_dirty() {
+            self.set_status(format!(
+                "Save or discard unsaved edits before skipping the {} commit",
+                op.label()
+            ));
+            return;
+        }
+        self.open_prompt(
+            Prompt { kind: PromptKind::SkipOperation, input: TextEdit::new(""), error: None },
+            tx,
+        );
+    }
+
+    /// Skips the current commit/patch of an in-progress rebase, cherry-pick, or revert.
+    /// Allowed while conflicts remain; refuses when any open tab has unsaved edits.
+    pub fn skip_git_operation(&mut self) -> bool {
+        if let Some(busy) = self.git_busy.clone() {
+            self.set_status(format!("Git busy: {busy}"));
+            return false;
+        }
+        let op = self.git_operation;
+        if !matches!(op, GitOperation::Rebase | GitOperation::CherryPick | GitOperation::Revert) {
+            self.set_status("Skip is only available during rebase, cherry-pick, or revert");
+            return false;
+        }
+        if self.any_tab_dirty() {
+            self.set_status(format!(
+                "Save or discard unsaved edits before skipping the {} commit",
+                op.label()
+            ));
+            return false;
+        }
+        match self.enqueue_or_run_git(GitJob::SkipOperation(op)) {
+            None | Some(Ok(_)) => true,
+            Some(Err(_)) => false,
+        }
+    }
+
+    /// Opens the active rebase todo list in the editor for editing, reordering, or dropping commits.
+    pub fn open_rebase_todo(&mut self, tx: &mut Tx) -> bool {
+        if let Some(busy) = self.git_busy.clone() {
+            self.set_status(format!("Git busy: {busy}"));
+            return false;
+        }
+        if self.git_operation != GitOperation::Rebase {
+            self.set_status("Only a rebase in progress has an editable todo list");
+            return false;
+        }
+        let Some(rel) = self.rebase_todo.clone() else {
+            self.set_status("No rebase todo list is available for this backend");
+            return false;
+        };
+        self.show_history = false;
+        self.show_changes = false;
+        self.find = None;
+        self.palette = None;
+        self.prompt = None;
+        self.open_file(&rel);
+        if self.active_tab().map(|t| t.rel.as_str()) != Some(rel.as_str()) {
+            if !self.status.as_ref().is_some_and(|(m, _)| m.contains("Could not open")) {
+                self.set_status(format!("Could not open rebase todo {rel}"));
+            }
+            return false;
+        }
+        self.focus_editor(tx);
+        self.set_status("Edit the rebase todo, save (⌘S), then Continue or Abort");
+        true
     }
 
     // ---- discard changes and hunk-level stage / unstage / discard ----
@@ -9291,9 +9511,11 @@ fn capture_git_snapshot(root: &Path, include_history: bool) -> GitSnapshot {
             files: Vec::new(),
             merge_in_progress: false,
             git_operation: GitOperation::None,
+            rebase_todo: None,
         };
     }
     let set = working_tree_changes(root);
+    let git_operation = detect_git_operation(root);
     GitSnapshot {
         is_git: true,
         git_sig: status_sig(root),
@@ -9307,8 +9529,9 @@ fn capture_git_snapshot(root: &Path, include_history: bool) -> GitSnapshot {
         diff_unstaged: set.unstaged_diffs,
         history: include_history.then(|| git_log(root)),
         files: list_files(root),
-        merge_in_progress: detect_git_operation(root) == GitOperation::Merge,
-        git_operation: detect_git_operation(root),
+        merge_in_progress: git_operation == GitOperation::Merge,
+        git_operation,
+        rebase_todo: rebase_todo_rel_at(root),
     }
 }
 
@@ -9610,6 +9833,28 @@ fn run_git_job(root: &Path, job: &GitJob) -> Result<String, String> {
             }
             result
         }
+        GitJob::SkipOperation(op) => {
+            let args: &[&str] = match op {
+                GitOperation::Rebase => &["rebase", "--skip"],
+                GitOperation::CherryPick => &["cherry-pick", "--skip"],
+                GitOperation::Revert => &["revert", "--skip"],
+                GitOperation::Merge | GitOperation::None => {
+                    return Err("Nothing to skip for this Git operation".to_string())
+                }
+            };
+            let result = git_run_no_editor(root, args).map(|_| format!("Skipped {} commit", op.label()));
+            if let Err(err) = result {
+                let conflicts = unmerged_paths_count(root);
+                if conflicts > 0 {
+                    return Err(format!(
+                        "Skip stopped with {conflicts} conflict{} — resolve and continue or skip again",
+                        if conflicts == 1 { "" } else { "s" }
+                    ));
+                }
+                return Err(err);
+            }
+            result
+        }
         GitJob::AbortOperation(op) => {
             let args: &[&str] = match op {
                 GitOperation::Merge => &["merge", "--abort"],
@@ -9666,14 +9911,19 @@ fn run_git_job(root: &Path, job: &GitJob) -> Result<String, String> {
                 .map(|_| summary.to_string())
                 .map_err(|e| format!("Pull failed: {e}"))
         }
-        GitJob::Push => {
+        GitJob::Push(options) => {
             let has_upstream = git(
                 root,
                 &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
             )
             .is_some();
+            let mut args: Vec<String> = vec!["push".into(), "--no-follow-tags".into()];
+            for option in options {
+                args.push(format!("--push-option={option}"));
+            }
             if has_upstream {
-                git_network(root, &["push", "--no-follow-tags"])
+                let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                git_network(root, &refs)
                     .map(|_| "Pushed changes".to_string())
                     .map_err(|e| format!("Push failed: {e}"))
             } else {
@@ -9686,8 +9936,13 @@ fn run_git_job(root: &Path, job: &GitJob) -> Result<String, String> {
                 if branch.is_empty() || branch == "HEAD" {
                     return Err("Push failed: detached HEAD".to_string());
                 }
-                git_network(root, &["push", "--no-follow-tags", "--set-upstream", remote, &branch])
-                    .map(|_| format!("Pushed to {remote}/{branch}"))
+                let branch_label = branch.clone();
+                args.push("--set-upstream".into());
+                args.push(remote.to_string());
+                args.push(branch);
+                let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                git_network(root, &refs)
+                    .map(|_| format!("Pushed to {remote}/{branch_label}"))
                     .map_err(|e| format!("Push failed: {e}"))
             }
         }
@@ -9774,6 +10029,50 @@ fn git_path_exists(root: &Path, name: &str) -> bool {
     } else {
         root.join(path).exists()
     }
+}
+
+fn rebase_todo_rel_at(root: &Path) -> Option<String> {
+    let out = git(root, &["rev-parse", "--git-path", "rebase-merge/git-rebase-todo"])?;
+    let raw = out.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(raw);
+    let abs = if path.is_absolute() { path } else { root.join(path) };
+    let abs = std::fs::canonicalize(abs).ok()?;
+    if !abs.is_file() {
+        return None;
+    }
+    let root_canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let rel = relative_path(&root_canon, &abs);
+    Some(rel.to_string_lossy().replace('\\', "/"))
+}
+
+/// Relative path from `from` to `to` (both absolute); falls back to `to` across Windows drives.
+fn relative_path(from: &Path, to: &Path) -> PathBuf {
+    if let Ok(rel) = to.strip_prefix(from) {
+        return rel.to_path_buf();
+    }
+    let from_parts: Vec<_> = from.components().collect();
+    let to_parts: Vec<_> = to.components().collect();
+    let mut common = 0usize;
+    while common < from_parts.len()
+        && common < to_parts.len()
+        && from_parts[common] == to_parts[common]
+    {
+        common += 1;
+    }
+    if common == 0 {
+        return to.to_path_buf();
+    }
+    let mut out = PathBuf::new();
+    for _ in common..from_parts.len() {
+        out.push("..");
+    }
+    for part in &to_parts[common..] {
+        out.push(part.as_os_str());
+    }
+    out
 }
 
 fn detect_git_operation(root: &Path) -> GitOperation {
@@ -10395,6 +10694,27 @@ pub fn normalize_branch(input: &str) -> Result<String, String> {
     Ok(name.to_string())
 }
 
+/// Parses space-separated Git push options supplied without `-o` / `--push-option`.
+pub fn normalize_push_options(input: &str) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in input.split_whitespace() {
+        if raw.starts_with('-') {
+            return Err("Enter push options without -o, for example ci.skip".into());
+        }
+        if raw.chars().any(|c| c.is_control()) {
+            return Err("Push options cannot contain control characters".into());
+        }
+        if raw.len() > 512 {
+            return Err("Push option is too long (max 512 characters)".into());
+        }
+        out.push(raw.to_string());
+        if out.len() > 32 {
+            return Err("Too many push options (max 32)".into());
+        }
+    }
+    Ok(out)
+}
+
 /// Validates a workspace-relative path for creating/renaming files and folders.
 /// Rejects absolute paths, `..`, `.git`, and trailing `/` on file names.
 pub fn normalize_rel(input: &str, allow_dir: bool) -> Result<String, String> {
@@ -10836,11 +11156,20 @@ pub fn run_palette_row(s: &mut App, row: PaletteRow, tx: &mut Tx) {
             "git-continue" => {
                 s.continue_git_operation();
             }
+            "git-skip" => {
+                s.request_skip_git_operation(tx);
+            }
+            "git-edit-todo" => {
+                s.open_rebase_todo(tx);
+            }
             "git-abort" => {
                 s.abort_git_operation();
             }
             "git-push" => {
                 s.push_remote();
+            }
+            "git-push-options" => {
+                s.open_push_options_prompt(tx);
             }
             "git-history" => s.show_history_view(),
             "git-blame" => s.show_blame_view(),
@@ -10923,6 +11252,7 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 | PromptKind::DeleteBranch { .. }
                 | PromptKind::ForceDeleteBranch { .. }
                 | PromptKind::CloseTab { .. }
+                | PromptKind::SkipOperation
                 | PromptKind::Quit
         ) && matches!(ev.key, Key::Enter | Key::Escape)
         {
@@ -14134,4 +14464,416 @@ mod util {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn push_options_validate_persist_per_root_and_feed_the_prompt() {
+        assert_eq!(
+            normalize_push_options("  ci.skip  merge_request.target=main ").unwrap(),
+            vec!["ci.skip".to_string(), "merge_request.target=main".to_string()]
+        );
+        assert_eq!(
+            normalize_push_options("ci.skip ci.skip").unwrap(),
+            vec!["ci.skip".to_string(), "ci.skip".to_string()],
+            "order and duplicates are preserved"
+        );
+        assert!(normalize_push_options("").unwrap().is_empty());
+        assert!(normalize_push_options("-o ci.skip").unwrap_err().contains("without -o"));
+        assert!(normalize_push_options("bad\u{7}option").is_err());
+        assert!(normalize_push_options(&"x".repeat(513)).is_err());
+        let too_many = (0..33).map(|i| format!("opt{i}")).collect::<Vec<_>>().join(" ");
+        assert!(normalize_push_options(&too_many).is_err());
+
+        let base = temp_repo("pushopts");
+        let dir = git_repo("pushopts-repo", &[("a.txt", "one\n")]);
+        let state = base.join("state.conf");
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        let mut tx = Tx::default();
+        app.open_push_options_prompt(&mut tx);
+        assert!(matches!(app.prompt.as_ref().map(|p| &p.kind), Some(PromptKind::PushOptions)));
+        app.prompt.as_mut().unwrap().input.replace_text("  ci.skip  merge_request.target=main ");
+        app.submit_prompt(&mut tx);
+        assert!(app.prompt.is_none(), "valid options close the prompt");
+        assert_eq!(app.push_options, "ci.skip merge_request.target=main");
+        assert!(
+            app.status.as_ref().is_some_and(|(m, _)| m.contains("Push failed")),
+            "the synchronous test path reports the missing remote after saving options"
+        );
+        app.enable_persistence(state.clone(), app.snapshot_settings(), false);
+        app.mark_settings_dirty();
+        app.flush_settings();
+        assert_eq!(
+            Settings::load(&state).push_options.as_deref(),
+            Some("ci.skip merge_request.target=main")
+        );
+        let mut restored = App::load(dir.clone(), None);
+        restored.enable_persistence(state.clone(), Settings::load(&state), false);
+        assert_eq!(restored.push_options, "ci.skip merge_request.target=main");
+
+        // Options are scoped to the workspace recorded in the state file.
+        let other = git_repo("pushopts-other", &[("b.txt", "one\n")]);
+        let mut other_app = App::load(other.clone(), None);
+        let mut foreign = Settings::load(&state);
+        foreign.push_options = Some("foreign.option".into());
+        other_app.apply_settings(&foreign, false);
+        assert_eq!(other_app.push_options, "", "different root does not inherit push options");
+
+        // Invalid input keeps the prompt open with an inline error.
+        app.open_push_options_prompt(&mut tx);
+        app.prompt.as_mut().unwrap().input.replace_text("-o ci.skip");
+        app.submit_prompt(&mut tx);
+        assert!(app.prompt.is_some());
+        assert!(
+            app.prompt.as_ref().and_then(|p| p.error.as_deref()).is_some_and(|e| e.contains("without -o")),
+            "inline validation error shown"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn push_options_reach_the_remote_and_unsupported_servers_reject_the_push() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = temp_repo("pushopts-remote");
+        let bare = base.join("remote.git");
+        run_in(&base, &["init", "--bare", "-q", "remote.git"]);
+        run_in(&bare, &["config", "receive.advertisePushOptions", "true"]);
+        let log = bare.join("push-options.log");
+        let hook = bare.join("hooks/pre-receive");
+        let quoted_log = log.to_string_lossy().replace('\'', "'\\''");
+        let script = format!(
+            "#!/bin/sh\n{{\n  echo \"count=$GIT_PUSH_OPTION_COUNT\"\n  i=0\n  while [ \"$i\" -lt \"$GIT_PUSH_OPTION_COUNT\" ]; do\n    eval \"v=\\$GIT_PUSH_OPTION_$i\"\n    echo \"opt[$i]=$v\"\n    i=$((i+1))\n  done\n}} >> '{quoted_log}'\n"
+        );
+        std::fs::write(&hook, script).unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let a = base.join("a");
+        init_repo_at(&a);
+        std::fs::write(a.join("a.txt"), "one\n").unwrap();
+        run_in(&a, &["add", "."]);
+        run_in(&a, &["commit", "-q", "-m", "one"]);
+        run_in(&a, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        let mut app = App::load(a.clone(), Some("a.txt".to_string()));
+
+        app.push_options = "ci.skip merge_request.target=main".into();
+        assert!(app.push_remote(), "first push with options: {:?}", app.status);
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains("count=2"), "two options delivered: {text}");
+        assert!(text.contains("opt[0]=ci.skip"), "order preserved: {text}");
+        assert!(text.contains("opt[1]=merge_request.target=main"), "value with = preserved: {text}");
+
+        // Upstream push path also delivers options; values may contain additional `=`.
+        std::fs::write(a.join("b.txt"), "two\n").unwrap();
+        app.stage_file("b.txt");
+        app.commit_msg = TextEdit::new("two");
+        assert!(app.commit_staged());
+        std::fs::remove_file(&log).unwrap();
+        app.push_options = "ci.variable=KEY=VALUE".into();
+        assert!(app.push_remote(), "upstream push with options: {:?}", app.status);
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains("count=1") && text.contains("opt[0]=ci.variable=KEY=VALUE"), "{text}");
+
+        // Plain push keeps sending no options.
+        std::fs::write(a.join("c.txt"), "three\n").unwrap();
+        app.stage_file("c.txt");
+        app.commit_msg = TextEdit::new("three");
+        assert!(app.commit_staged());
+        std::fs::remove_file(&log).unwrap();
+        app.push_options.clear();
+        assert!(app.push_remote(), "plain push: {:?}", app.status);
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains("count=0"), "no options sent by plain push: {text}");
+
+        // A server that does not advertise push options rejects the whole push.
+        run_in(&bare, &["config", "receive.advertisePushOptions", "false"]);
+        std::fs::write(a.join("d.txt"), "four\n").unwrap();
+        app.stage_file("d.txt");
+        app.commit_msg = TextEdit::new("four");
+        assert!(app.commit_staged());
+        let local_head = run_in(&a, &["rev-parse", "HEAD"]).trim().to_string();
+        let remote_before = run_in(&bare, &["rev-parse", "refs/heads/main"]).trim().to_string();
+        app.push_options = "ci.skip".into();
+        assert!(!app.push_remote(), "unsupported push options fail");
+        assert!(
+            app.status.as_ref().is_some_and(|(m, _)| m.contains("does not support push options")),
+            "clear server error: {:?}",
+            app.status
+        );
+        assert_eq!(run_in(&bare, &["rev-parse", "refs/heads/main"]).trim(), remote_before);
+        assert_eq!(run_in(&a, &["rev-parse", "HEAD"]).trim(), local_head);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rebase_skip_confirm_discards_conflicts_and_refreshes_the_next_conflict() {
+        let make_two_conflicts = |tag: &str| {
+            let dir = git_repo(tag, &[("a.txt", "base\n"), ("b.txt", "base\n")]);
+            let base_branch = run_in(&dir, &["rev-parse", "--abbrev-ref", "HEAD"]).trim().to_string();
+            run_in(&dir, &["checkout", "-q", "-b", "feature"]);
+            std::fs::write(dir.join("a.txt"), "feature-a\n").unwrap();
+            run_in(&dir, &["add", "."]);
+            run_in(&dir, &["commit", "-q", "-m", "feat a"]);
+            std::fs::write(dir.join("b.txt"), "feature-b\n").unwrap();
+            run_in(&dir, &["add", "."]);
+            run_in(&dir, &["commit", "-q", "-m", "feat b"]);
+            run_in(&dir, &["checkout", "-q", &base_branch]);
+            std::fs::write(dir.join("a.txt"), "main-a\n").unwrap();
+            std::fs::write(dir.join("b.txt"), "main-b\n").unwrap();
+            run_in(&dir, &["add", "."]);
+            run_in(&dir, &["commit", "-q", "-m", "main change"]);
+            run_in(&dir, &["checkout", "-q", "feature"]);
+            let out = Command::new("git").arg("-C").arg(&dir).args(["rebase", "main"]).output().unwrap();
+            assert!(!out.status.success(), "rebase must conflict");
+            dir
+        };
+
+        // Guards outside an operation.
+        let plain = git_repo("ops-skip-guard", &[("a.txt", "base\n")]);
+        let mut plain_app = App::load(plain.clone(), Some("a.txt".to_string()));
+        assert!(!plain_app.skip_git_operation());
+        assert!(plain_app.status.as_ref().is_some_and(|(m, _)| m.contains("Skip is only available")));
+        let mut tx = Tx::default();
+        plain_app.request_skip_git_operation(&mut tx);
+        assert!(plain_app.prompt.is_none(), "no confirmation without a skippable operation");
+        let _ = std::fs::remove_dir_all(&plain);
+
+        let dir = make_two_conflicts("ops-rebase-skip");
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.rebuild_changes();
+        assert_eq!(app.git_operation, GitOperation::Rebase);
+        assert_eq!(app.conflicts.len(), 1);
+        assert_eq!(app.conflicts[0].rel, "a.txt");
+
+        // Dirty open tabs are protected; Skip then opens a confirmation prompt.
+        app.tabs[0].edit.replace_text("unsaved\n".to_string());
+        assert!(!app.skip_git_operation());
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("Save or discard unsaved edits")));
+        let saved = app.tabs[0].saved.clone();
+        app.tabs[0].edit.replace_text(saved);
+        app.request_skip_git_operation(&mut tx);
+        assert!(matches!(app.prompt.as_ref().map(|p| &p.kind), Some(PromptKind::SkipOperation)));
+        app.submit_prompt(&mut tx);
+        assert!(app.prompt.is_none(), "confirmation closes after the skip attempt");
+        assert_eq!(app.git_operation, GitOperation::Rebase, "second commit still conflicts");
+        assert_eq!(app.conflicts.len(), 1);
+        assert_eq!(app.conflicts[0].rel, "b.txt", "snapshot refreshed to the next conflict");
+        assert!(
+            app.status.as_ref().is_some_and(|(m, _)| m.contains("Skip stopped with 1 conflict")),
+            "conflict feedback: {:?}",
+            app.status
+        );
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "main-a\n");
+        assert_eq!(run_in(&dir, &["log", "--format=%s"]).lines().next(), Some("main change"));
+
+        // Skipping again while conflicts remain finishes the rebase and drops the commit.
+        assert!(app.skip_git_operation(), "skip with unresolved conflicts: {:?}", app.status);
+        assert_eq!(app.git_operation, GitOperation::None);
+        assert!(app.conflicts.is_empty());
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "main-a\n");
+        assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "main-b\n");
+        assert_eq!(run_in(&dir, &["log", "--format=%s"]).lines().next(), Some("main change"));
+        assert!(!run_in(&dir, &["log", "--format=%s"]).lines().any(|s| s.starts_with("feat ")));
+        assert_eq!(run_in(&dir, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(), "feature");
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("Skipped rebase commit")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cherry_pick_and_revert_skip_cancel_the_current_commit() {
+        let dir = git_repo("ops-skip-cherry", &[("a.txt", "base\n")]);
+        let base_branch = run_in(&dir, &["rev-parse", "--abbrev-ref", "HEAD"]).trim().to_string();
+        run_in(&dir, &["checkout", "-q", "-b", "side"]);
+        std::fs::write(dir.join("a.txt"), "side\n").unwrap();
+        run_in(&dir, &["add", "."]);
+        run_in(&dir, &["commit", "-q", "-m", "side change"]);
+        let side = run_in(&dir, &["rev-parse", "HEAD"]).trim().to_string();
+        run_in(&dir, &["checkout", "-q", &base_branch]);
+        std::fs::write(dir.join("a.txt"), "main\n").unwrap();
+        run_in(&dir, &["add", "."]);
+        run_in(&dir, &["commit", "-q", "-m", "main change"]);
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["cherry-pick", &side])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.rebuild_changes();
+        assert_eq!(app.git_operation, GitOperation::CherryPick);
+        assert!(app.skip_git_operation(), "skip cherry-pick: {:?}", app.status);
+        assert_eq!(app.git_operation, GitOperation::None);
+        assert!(app.conflicts.is_empty());
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "main\n");
+        assert_eq!(run_in(&dir, &["log", "--format=%s"]).lines().next(), Some("main change"));
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("Skipped cherry-pick commit")));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dir = git_repo("ops-skip-revert", &[("a.txt", "base\n")]);
+        std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+        run_in(&dir, &["add", "."]);
+        run_in(&dir, &["commit", "-q", "-m", "two"]);
+        let two = run_in(&dir, &["rev-parse", "HEAD"]).trim().to_string();
+        std::fs::write(dir.join("a.txt"), "three\n").unwrap();
+        run_in(&dir, &["add", "."]);
+        run_in(&dir, &["commit", "-q", "-m", "three"]);
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["revert", "--no-edit", &two])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.rebuild_changes();
+        assert_eq!(app.git_operation, GitOperation::Revert);
+        assert!(app.skip_git_operation(), "skip revert: {:?}", app.status);
+        assert_eq!(app.git_operation, GitOperation::None);
+        assert!(app.conflicts.is_empty());
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "three\n");
+        assert_eq!(run_in(&dir, &["log", "-1", "--format=%s"]).trim(), "three");
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("Skipped revert commit")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rebase_todo_can_be_edited_in_the_editor_and_applied_on_continue() {
+        let make_interactive_conflict = |tag: &str| {
+            let dir = git_repo(tag, &[("a.txt", "base\n")]);
+            let base_branch = run_in(&dir, &["rev-parse", "--abbrev-ref", "HEAD"]).trim().to_string();
+            run_in(&dir, &["checkout", "-q", "-b", "feature"]);
+            std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+            run_in(&dir, &["add", "."]);
+            run_in(&dir, &["commit", "-q", "-m", "one"]);
+            std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+            run_in(&dir, &["add", "."]);
+            run_in(&dir, &["commit", "-q", "-m", "two"]);
+            run_in(&dir, &["checkout", "-q", &base_branch]);
+            std::fs::write(dir.join("a.txt"), "main\n").unwrap();
+            run_in(&dir, &["add", "."]);
+            run_in(&dir, &["commit", "-q", "-m", "main"]);
+            run_in(&dir, &["checkout", "-q", "feature"]);
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["rebase", "-i", "main"])
+                .env("GIT_SEQUENCE_EDITOR", "true")
+                .output()
+                .unwrap();
+            assert!(!out.status.success(), "interactive rebase must conflict");
+            dir
+        };
+
+        // Edit the todo to drop the remaining commit, then resolve and continue.
+        let dir = make_interactive_conflict("ops-todo-drop");
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.rebuild_changes();
+        assert_eq!(app.git_operation, GitOperation::Rebase);
+        let todo_rel = app.rebase_todo.clone().expect("rebase todo path detected");
+        assert_eq!(todo_rel, ".git/rebase-merge/git-rebase-todo");
+        let mut tx = Tx::default();
+        assert!(app.open_rebase_todo(&mut tx), "todo opens in editor: {:?}", app.status);
+        assert_eq!(app.active_rel().as_deref(), Some(todo_rel.as_str()));
+        let todo_text = app.tabs[app.active].edit.text.clone();
+        assert!(todo_text.contains("pick "), "todo lists remaining commits: {todo_text}");
+        let file_before = std::fs::read_to_string(dir.join(&todo_rel)).unwrap();
+        assert!(!file_before.contains("drop "));
+        let edited = todo_text.replacen("pick ", "drop ", 1);
+        app.tabs[app.active].edit.replace_text(edited);
+        app.resolve_conflict("a.txt", ConflictChoice::Theirs).unwrap();
+        app.rebuild_changes();
+        assert_eq!(app.git_operation, GitOperation::Rebase);
+        assert!(!app.continue_git_operation(), "unsaved todo edits block Continue");
+        assert!(
+            app.status.as_ref().is_some_and(|(m, _)| m.contains("Save or discard changes in the rebase todo")),
+            "dirty todo feedback: {:?}",
+            app.status
+        );
+        assert!(app.save_active());
+        let file_after = std::fs::read_to_string(dir.join(&todo_rel)).unwrap();
+        assert!(file_after.contains("drop "), "edited todo saved to disk: {file_after}");
+        assert!(app.continue_git_operation(), "continue applies edited todo: {:?}", app.status);
+        assert_eq!(app.git_operation, GitOperation::None);
+        assert!(app.rebase_todo.is_none());
+        assert!(app.conflicts.is_empty());
+        let subjects = run_in(&dir, &["log", "--format=%s"]);
+        let subjects: Vec<&str> = subjects.lines().take(3).collect();
+        assert_eq!(subjects, vec!["one", "main", "init"], "dropped commit omitted: {subjects:?}");
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "one\n");
+        assert!(!app.tabs.iter().any(|t| t.rel == todo_rel), "clean todo tab closes when rebase finishes");
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("Rebase continued")));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Invalid todo syntax fails Continue without losing the operation or the edited todo.
+        let dir = make_interactive_conflict("ops-todo-invalid");
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.rebuild_changes();
+        let todo_rel = app.rebase_todo.clone().expect("rebase todo path detected");
+        assert!(app.open_rebase_todo(&mut tx));
+        let original = app.tabs[app.active].edit.text.clone();
+        app.tabs[app.active].edit.replace_text("bogus-command deadbeef\n".to_string());
+        assert!(app.save_active());
+        app.resolve_conflict("a.txt", ConflictChoice::Theirs).unwrap();
+        assert!(!app.continue_git_operation(), "invalid todo must fail Continue");
+        assert_eq!(app.git_operation, GitOperation::Rebase, "rebase remains active after failure");
+        assert!(
+            app.status.as_ref().is_some_and(|(m, _)| m.contains("Rebase continue failed")),
+            "git validation error surfaced: {:?}",
+            app.status
+        );
+        assert!(app.tabs.iter().any(|t| t.rel == todo_rel), "todo tab stays open for correction");
+        let idx = app.tabs.iter().position(|t| t.rel == todo_rel).unwrap();
+        app.activate_tab(idx);
+        app.tabs[idx].edit.replace_text(original);
+        assert!(app.save_active());
+        assert!(app.continue_git_operation(), "fixed todo continues: {:?}", app.status);
+        assert_eq!(app.git_operation, GitOperation::None);
+        assert!(!app.tabs.iter().any(|t| t.rel == todo_rel));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rebase_todo_supports_linked_worktrees_and_noninteractive_rebases() {
+        let dir = git_repo("ops-todo-worktree", &[("a.txt", "base\n")]);
+        let base_branch = run_in(&dir, &["rev-parse", "--abbrev-ref", "HEAD"]).trim().to_string();
+        run_in(&dir, &["checkout", "-q", "-b", "feature"]);
+        std::fs::write(dir.join("a.txt"), "feature\n").unwrap();
+        run_in(&dir, &["add", "."]);
+        run_in(&dir, &["commit", "-q", "-m", "feature change"]);
+        run_in(&dir, &["checkout", "-q", &base_branch]);
+        std::fs::write(dir.join("a.txt"), "main\n").unwrap();
+        run_in(&dir, &["add", "."]);
+        run_in(&dir, &["commit", "-q", "-m", "main change"]);
+        let wt = dir.parent().unwrap().join(format!(
+            "{}-wt-{}",
+            dir.file_name().unwrap().to_string_lossy(),
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&wt);
+        run_in(&dir, &["worktree", "add", "-q", wt.to_str().unwrap(), "feature"]);
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&wt)
+            .args(["rebase", &base_branch])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "non-interactive rebase must conflict");
+        let mut app = App::load(wt.clone(), Some("a.txt".to_string()));
+        app.rebuild_changes();
+        assert_eq!(app.git_operation, GitOperation::Rebase);
+        let todo_rel = app.rebase_todo.clone().expect("worktree todo path detected");
+        assert!(todo_rel.contains("rebase-merge/git-rebase-todo"), "todo path: {todo_rel}");
+        let mut tx = Tx::default();
+        assert!(app.open_rebase_todo(&mut tx), "worktree todo opens: {:?}", app.status);
+        assert_eq!(app.active_rel().as_deref(), Some(todo_rel.as_str()));
+        let disk_todo = std::fs::read_to_string(wt.join(&todo_rel)).unwrap();
+        assert_eq!(app.tabs[app.active].edit.text, disk_todo, "editor shows the worktree todo");
+        assert!(app.abort_git_operation(), "abort worktree rebase: {:?}", app.status);
+        assert_eq!(app.git_operation, GitOperation::None);
+        assert!(!app.tabs.iter().any(|t| t.rel == todo_rel), "todo tab closes after abort");
+        let _ = std::fs::remove_dir_all(&wt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

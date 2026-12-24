@@ -17,6 +17,8 @@ pub struct Settings {
     pub auto_save: Option<bool>,
     /// Git pull strategy: "ff-only", "merge" or "rebase".
     pub pull_mode: Option<String>,
+    /// Space-separated Git push options (stored without `-o`).
+    pub push_options: Option<String>,
     /// Workspace-relative files that were open in the left group, in tab order.
     pub open_files: Vec<String>,
     /// Workspace-relative path of the active left tab.
@@ -50,6 +52,7 @@ impl Settings {
                 "word_wrap" => s.word_wrap = parse_bool(&val),
                 "auto_save" => s.auto_save = parse_bool(&val),
                 "pull_mode" => s.pull_mode = (!val.is_empty()).then_some(val),
+                "push_options" => s.push_options = (!val.is_empty()).then_some(val),
                 "root" => s.root = (!val.is_empty()).then_some(val),
                 "active_file" => s.active_file = (!val.is_empty()).then_some(val),
                 "right_active_file" => s.right_active_file = (!val.is_empty()).then_some(val),
@@ -100,6 +103,9 @@ impl Settings {
         }
         if let Some(v) = &self.pull_mode {
             out.push_str(&format!("pull_mode={}\n", escape(v)));
+        }
+        if let Some(v) = &self.push_options {
+            out.push_str(&format!("push_options={}\n", escape(v)));
         }
         if let Some(v) = &self.root {
             out.push_str(&format!("root={}\n", escape(v)));
@@ -218,6 +224,7 @@ mod tests {
             word_wrap: Some(true),
             auto_save: Some(true),
             pull_mode: Some("rebase".into()),
+            push_options: Some("ci.skip merge_request.create".into()),
             open_files: vec!["src/main.rs".into(), "docs/a b=c\\d\n.md".into()],
             active_file: Some("src/main.rs".into()),
             right_open_files: vec!["web/app.ts".into()],
