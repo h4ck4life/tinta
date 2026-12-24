@@ -28,6 +28,7 @@ pub struct Settings {
     pub dark_override: Option<bool>,
     pub scroll_sync: Option<bool>,
     pub word_wrap: Option<bool>,
+    pub minimap: Option<bool>,
     pub auto_save: Option<bool>,
     /// Git pull strategy: "ff-only", "merge" or "rebase".
     pub pull_mode: Option<String>,
@@ -71,6 +72,7 @@ impl Settings {
                 "dark_override" => s.dark_override = parse_bool(&val),
                 "scroll_sync" => s.scroll_sync = parse_bool(&val),
                 "word_wrap" => s.word_wrap = parse_bool(&val),
+                "minimap" => s.minimap = parse_bool(&val),
                 "auto_save" => s.auto_save = parse_bool(&val),
                 "pull_mode" => s.pull_mode = (!val.is_empty()).then_some(val),
                 "push_options" => s.push_options = (!val.is_empty()).then_some(val),
@@ -139,6 +141,9 @@ impl Settings {
         }
         if let Some(v) = self.word_wrap {
             out.push_str(&format!("word_wrap={v}\n"));
+        }
+        if let Some(v) = self.minimap {
+            out.push_str(&format!("minimap={v}\n"));
         }
         if let Some(v) = self.auto_save {
             out.push_str(&format!("auto_save={v}\n"));
@@ -484,6 +489,7 @@ mod tests {
             dark_override: Some(true),
             scroll_sync: Some(false),
             word_wrap: Some(true),
+            minimap: Some(false),
             auto_save: Some(true),
             pull_mode: Some("rebase".into()),
             push_options: Some("ci.skip merge_request.create".into()),

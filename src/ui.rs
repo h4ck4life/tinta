@@ -2,8 +2,8 @@
 //! mutates the app in a queued callback.
 
 use rune::{
-    Color, Cursor, Cx, Drag, DragPayload, El, Key, KeyEvent, Phase, ScrollPos, ScrollSpec, TextStyle, Tx, col, el,
-    icon, row, text,
+    Color, Cursor, Cx, Drag, DragPayload, El, Key, KeyEvent, Phase, ScrollPos, ScrollSpec, Shape, TextStyle, Tx,
+    canvas, col, el, icon, row, text,
 };
 use rune_kit::diff::{DiffMode, DiffView, FileStatus};
 use rune_kit::code_editor::{GutterMarker, MarkerTone};
@@ -2166,27 +2166,27 @@ fn tab_body(s: &App, g: GroupId, tab: &Tab, k: &Kit, dark: bool, editor_h: f32) 
     let diags: &[Diagnostic] = s.diagnostics.get(&tab.rel).map(Vec::as_slice).unwrap_or(&[]);
     match tab.kind {
         DocKind::Markdown => match tab.view {
-            ViewMode::Source => editor_pane(g, tab, k, editor_h, s.font_size, wrap, &folds, highlights, diags),
+            ViewMode::Source => editor_pane(g, tab, k, editor_h, s.font_size, wrap, &folds, highlights, diags, s.minimap),
             ViewMode::Split => split_panes(
                 g,
-                editor_pane(g, tab, k, editor_h, s.font_size, wrap, &folds, highlights, diags),
+                editor_pane(g, tab, k, editor_h, s.font_size, wrap, &folds, highlights, diags, s.minimap),
                 markdown_preview(s, g, tab, k, true, scale),
                 k,
             ),
             ViewMode::Preview => markdown_preview(s, g, tab, k, false, scale),
         },
         DocKind::Mermaid => match tab.view {
-            ViewMode::Source => editor_pane(g, tab, k, editor_h, s.font_size, wrap, &folds, highlights, diags),
+            ViewMode::Source => editor_pane(g, tab, k, editor_h, s.font_size, wrap, &folds, highlights, diags, s.minimap),
             ViewMode::Split => split_panes(
                 g,
-                editor_pane(g, tab, k, editor_h, s.font_size, wrap, &folds, highlights, diags),
+                editor_pane(g, tab, k, editor_h, s.font_size, wrap, &folds, highlights, diags, s.minimap),
                 diagram_pane(s, g, tab, k, dark),
                 k,
             ),
             ViewMode::Preview => diagram_pane(s, g, tab, k, dark),
         },
         DocKind::Code | DocKind::Text => {
-            editor_pane(g, tab, k, editor_h, s.font_size, wrap, &folds, highlights, diags)
+            editor_pane(g, tab, k, editor_h, s.font_size, wrap, &folds, highlights, diags, s.minimap)
         }
     }
 }
@@ -2218,6 +2218,7 @@ fn editor_pane(
     folds: &[FoldRange],
     highlights: Vec<rune::TextHighlight>,
     diags: &[Diagnostic],
+    minimap: bool,
 ) -> El {
     let lang = match tab.kind {
         DocKind::Markdown => Some("markdown".to_string()),
@@ -2362,16 +2363,220 @@ fn editor_pane(
             false
         })
         .build(k);
-    col()
-        .key(format!("editor-pane{}", g.suffix()))
+    let editor_col = col()
+        .key(format!("editor-area{}", g.suffix()))
         .on_layout(move |s: &mut App, rect: [f32; 4]| {
             s.editor_rects[g.index()] = rect;
         })
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
-        .fill(k.c.bg_base)
-        .child(editor)
+        .h(height)
+        .child(editor);
+    let mut pane = col()
+        .key(format!("editor-pane{}", g.suffix()))
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .fill(k.c.bg_base);
+    if minimap {
+        pane = pane.child(
+            row()
+                .w_full()
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0)
+                .child(editor_col)
+                .child(el().w(1.0).h_full().fill(k.c.border_weak))
+                .child(minimap_column(tab, g, k, height)),
+        );
+    } else {
+        pane = pane.child(editor_col);
+    }
+    pane
+}
+
+const MINIMAP_WIDTH: f32 = 68.0;
+
+fn minimap_column(tab: &Tab, g: GroupId, k: &Kit, height: f32) -> El {
+    let width = MINIMAP_WIDTH;
+    let shape = minimap_shape(tab, k, width, height);
+    let thumb = minimap_thumb_rect(tab, height);
+    let mut panel = col()
+        .key(format!("minimap{}", g.suffix()))
+        .w(width)
+        .h(height)
+        .min_h(0.0)
+        .fill(k.c.layer_01)
+        .cursor(Cursor::Pointer)
+        .hit()
+        .preserve_focus_on_press(true)
+        .on_drag(move |s: &mut App, d: &mut Drag, tx: &mut Tx| match d.phase {
+            Phase::Down | Phase::Move => {
+                let frac = ((d.y - 8.0) / (d.h - 16.0).max(1.0)).clamp(0.0, 1.0);
+                s.scroll_editor_from_minimap(g, frac, d.h, tx);
+            }
+            Phase::Up => {}
+        })
+        .on_wheel(move |_s: &mut App, _ev, tx: &mut Tx| {
+            tx.forward_wheel_to(g.scroll_key());
+            true
+        })
+        .child(
+            canvas(shape)
+                .key(format!("minimap-canvas{}", g.suffix()))
+                .w_full()
+                .h_full(),
+        );
+    if let Some((top, h)) = thumb {
+        panel = panel.child(
+            el()
+                .key(format!("minimap-thumb{}", g.suffix()))
+                .absolute(0.0, top)
+                .w_full()
+                .h(h)
+                .radius(2.0)
+                .fill(k.c.text_accent.alpha(0.16))
+                .border(1.0, k.c.text_accent.alpha(0.45))
+                .inert(),
+        );
+    }
+    panel.a11y_hidden()
+}
+
+fn minimap_thumb_rect(tab: &Tab, height: f32) -> Option<(f32, f32)> {
+    let snapshot = tab.layout.snapshot()?;
+    let pad_y = 8.0f32;
+    let track_h = (height - pad_y * 2.0).max(8.0);
+    let total = snapshot.total_height().max(1.0);
+    let content_h = total + 16.0;
+    let scale = (track_h / content_h).min(0.16).max(0.001);
+    let scroll_y = tab.layout.scroll_offset()[1].clamp(0.0, (content_h - height).max(0.0));
+    let content_px = content_h * scale;
+    let vp_h = (height * scale).min(content_px).clamp(8.0, track_h);
+    let vp_top = (pad_y + scroll_y * scale).clamp(pad_y, (height - pad_y - vp_h).max(pad_y));
+    Some((vp_top, vp_h))
+}
+
+fn minimap_shape(tab: &Tab, k: &Kit, width: f32, height: f32) -> Shape {
+    let mut shape = Shape::with_capacity(320);
+    if width <= 0.0 || height <= 0.0 {
+        return shape;
+    }
+    let pad_y = 8.0;
+    let track_h = (height - pad_y * 2.0).max(8.0);
+    let Some(snapshot) = tab.layout.snapshot() else {
+        return shape;
+    };
+    let total = snapshot.total_height().max(1.0);
+    let content_h = total + 16.0;
+    let scale = (track_h / content_h).min(0.16).max(0.001);
+
+    let visible = snapshot.visible_lines();
+    if visible.is_empty() {
+        return shape;
+    }
+    let text = tab.edit.text.as_str();
+    let step = (visible.len() / 4000).max(1);
+    let mut infos: Vec<(f32, f32, usize, usize, Color)> = Vec::new();
+    let mut max_chars = 20usize;
+    for line in visible.iter().step_by(step) {
+        let start = line.byte_start.min(text.len());
+        let end = text[start..]
+            .find('\n')
+            .map(|off| start + off)
+            .unwrap_or(text.len());
+        let content = &text[start..end];
+        let trimmed = content.trim_end();
+        if trimmed.trim().is_empty() {
+            continue;
+        }
+        let indent = content.chars().take_while(|c| c.is_whitespace()).count();
+        let chars = trimmed.chars().count();
+        max_chars = max_chars.max(chars.min(160));
+        infos.push((
+            line.y,
+            line.height.max(1.0),
+            indent,
+            chars,
+            minimap_line_color(trimmed, k),
+        ));
+    }
+    if infos.is_empty() {
+        return shape;
+    }
+    let avail = (width - 12.0).max(4.0);
+    let max_chars = max_chars.max(1) as f32;
+    let draw_bar = |shape: Shape, indent: usize, chars: usize, color: Color, y: f32, h: f32| {
+        let x_off = (indent as f32 / max_chars * avail * 0.55).min(avail * 0.45);
+        let w = ((chars as f32 / max_chars) * avail * 0.86)
+            .clamp(1.5, (avail - x_off).max(1.5));
+        shape.rect([6.0 + x_off, y, w, h], color)
+    };
+    if infos.len() <= 300 {
+        for (y, h, indent, chars, color) in infos {
+            let py = pad_y + y * scale;
+            let ph = (h * scale).max(1.0);
+            if py < height {
+                shape = draw_bar(shape, indent, chars, color, py, ph.min(height - py));
+            }
+        }
+    } else {
+        // Large documents: aggregate into a fixed number of vertical buckets so the canvas
+        // shape stays small and bounded per frame.
+        let buckets = 240usize;
+        let mut agg: Vec<Option<(usize, usize, Color)>> = vec![None; buckets];
+        for (y, _h, indent, chars, color) in infos {
+            let bucket = ((y / total) * buckets as f32).floor() as usize;
+            let bucket = bucket.min(buckets - 1);
+            match &mut agg[bucket] {
+                Some((bi, bc, bcolor)) if *bc >= chars => {
+                    let _ = (bi, bcolor);
+                }
+                Some((bi, bc, bcolor)) => {
+                    *bi = indent;
+                    *bc = chars;
+                    *bcolor = color;
+                }
+                slot => *slot = Some((indent, chars, color)),
+            }
+        }
+        let row_h = track_h / buckets as f32;
+        for (i, entry) in agg.into_iter().enumerate() {
+            if let Some((indent, chars, color)) = entry {
+                let y = pad_y + i as f32 * row_h;
+                shape = draw_bar(shape, indent, chars, color, y, row_h.clamp(1.2, 2.2));
+            }
+        }
+    }
+    shape
+}
+
+fn minimap_line_color(line: &str, k: &Kit) -> Color {
+    let t = line.trim_start();
+    if t.starts_with("//")
+        || t.starts_with("/*")
+        || t.starts_with('*')
+        || t.starts_with("<!--")
+        || (t.starts_with('#') && !t.starts_with("#!"))
+    {
+        k.c.success.fg.alpha(0.55)
+    } else if t.starts_with('"') || t.starts_with('\'') || t.contains('"') {
+        k.c.warning.fg.alpha(0.55)
+    } else if [
+        "fn ", "pub ", "let ", "const ", "static ", "struct ", "enum ", "impl ", "trait ",
+        "class ", "def ", "import ", "from ", "use ", "function ", "interface ", "type ",
+        "return ", "if ", "else ", "for ", "while ", "match ", "async ", "await ",
+    ]
+    .iter()
+    .any(|kw| t.starts_with(kw))
+    {
+        k.c.text_accent.alpha(0.8)
+    } else if t.starts_with('-') || t.starts_with("* ") || t.starts_with("> ") {
+        k.c.text_muted.alpha(0.7)
+    } else {
+        k.c.text_muted.alpha(0.55)
+    }
 }
 
 fn markdown_preview(s: &App, g: GroupId, tab: &Tab, k: &Kit, split: bool, scale: f32) -> El {

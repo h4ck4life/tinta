@@ -64,6 +64,7 @@ fn editor_spec(init: fn() -> App) -> AppSpec<App> {
         min_size: Some((900.0, 560.0)),
         scenes: &[
             ("source", scene_source),
+            ("minimap", scene_minimap),
             ("preview", scene_preview),
             ("guide", scene_guide),
             ("diagram", scene_diagram),
@@ -318,6 +319,31 @@ fn scene_source(s: &mut App) {
         s.active = i;
         s.tabs[i].view = app::ViewMode::Source;
     }
+}
+
+fn scene_minimap(s: &mut App) {
+    s.show_changes = false;
+    s.show_history = false;
+    s.find = None;
+    s.palette = None;
+    s.sidebar_open = true;
+    s.sidebar_tab = app::SidebarTab::Files;
+    s.minimap = true;
+    if let Some(i) = s.tabs.iter().position(|t| t.rel == "README.md") {
+        s.activate_tab(i);
+        s.tabs[i].view = app::ViewMode::Source;
+        let mid = s.tabs[i]
+            .edit
+            .text
+            .lines()
+            .take(26)
+            .map(|l| l.len() + 1)
+            .sum::<usize>()
+            .min(s.tabs[i].edit.text.len());
+        s.tabs[i].edit.set_caret(mid);
+        s.reset_scroll_sync();
+    }
+    s.set_status("Minimap: click or drag to navigate, wheel to scroll");
 }
 
 fn scene_preview(s: &mut App) {
@@ -1218,6 +1244,252 @@ mod tests {
             md_offset.is_some_and(|(_, y)| y > 0.0),
             "wheel scrolls the Markdown preview: {md_offset:?}"
         );
+    }
+
+    fn minimap_rect(rt: &rune::Runtime<App>, key: &str) -> [f32; 4] {
+        rt.elements()
+            .iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+            .map(|e| e.rect)
+            .unwrap_or_else(|| {
+                let keys: Vec<_> = rt.elements().iter().filter_map(|e| e.key.clone()).collect();
+                panic!("missing {key}; keys: {keys:?}")
+            })
+    }
+
+    #[test]
+    fn editor_minimap_tracks_scroll_click_drag_wheel_and_toggle() {
+        let dir = std::env::temp_dir().join(format!("tinta-minimap-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut body = String::new();
+        for i in 0..240 {
+            if i % 7 == 0 {
+                body.push_str(&format!("// comment line {i}\n"));
+            } else if i % 11 == 0 {
+                body.push_str(&format!("fn helper_{i}() {{ let value = \"text {i}\"; }}\n"));
+            } else {
+                body.push_str(&format!("let value_{i} = compute({i});\n"));
+            }
+        }
+        std::fs::write(dir.join("long.rs"), &body).unwrap();
+        let mut app = App::load(dir.clone(), Some("long.rs".to_string()));
+        app.dark_override = Some(true);
+        app.minimap = true;
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        let pump = |rt: &mut rune::Runtime<App>, frames: usize| {
+            for _ in 0..frames {
+                rt.update(|s, tx| {
+                    app::poll(s, 1.0 / 60.0, tx);
+                });
+                rt.frame(1.0 / 60.0);
+            }
+        };
+        rt.frame(0.0);
+        pump(&mut rt, 4);
+        assert!(rt.find("minimap").is_some(), "minimap element rendered");
+        assert!(rt.find("minimap-canvas").is_some(), "minimap density canvas rendered");
+        let thumb0 = minimap_rect(&rt, "minimap-thumb");
+        let mini = minimap_rect(&rt, "minimap");
+        let editor = minimap_rect(&rt, "editor");
+        assert!(mini[0] >= editor[0] + editor[2] - 1.0, "minimap sits beside editor: {editor:?} {mini:?}");
+        assert!((mini[2] - 68.0).abs() < 1.0, "fixed minimap width: {mini:?}");
+        assert!(mini[3] > 500.0, "minimap spans the editor height: {mini:?}");
+        assert!(rt.state.editor_rects[0][2] < editor[2] + 2.0, "editor_rects excludes minimap width");
+
+        // Wheel over the editor scrolls; poll detects the offset and moves the minimap thumb.
+        let (ex, ey) = rt.find("editor").expect("editor");
+        rt.wheel(ex, ey, -300.0);
+        pump(&mut rt, 30);
+        let wheeled = rt.scroll_offset_f64("scroll").map(|(_, y)| y).unwrap_or(0.0);
+        assert!(wheeled > 0.0, "wheel scrolled editor: {wheeled}");
+        let anchor_after_wheel = rt.state.tabs[0].layout.read_anchor().unwrap().line;
+        assert!(anchor_after_wheel > 0, "anchor advanced: {anchor_after_wheel}");
+        let thumb1 = minimap_rect(&rt, "minimap-thumb");
+        assert!(thumb1[1] > thumb0[1] + 1.0, "viewport thumb follows editor scroll: {thumb0:?} -> {thumb1:?}");
+        rt.update(|s, tx| s.focus_editor(tx));
+        pump(&mut rt, 2);
+        let focused_before = rt
+            .elements()
+            .iter()
+            .find(|e| e.focused)
+            .map(|e| e.path.clone())
+            .expect("editor input focused");
+
+        // Click on the minimap lower down jumps the viewport with the click point centred.
+        let cx = mini[0] + mini[2] * 0.5;
+        let cy = mini[1] + 8.0 + (mini[3] - 16.0) * 0.78;
+        rt.pointer_move(cx, cy);
+        rt.pointer_down(cx, cy);
+        pump(&mut rt, 1);
+        rt.pointer_up(cx, cy);
+        pump(&mut rt, 2);
+        let clicked = rt.scroll_offset_f64("scroll").map(|(_, y)| y).unwrap_or(0.0);
+        assert!(clicked > 600.0, "minimap click jumps far down: {clicked}");
+        let anchor_after_click = rt.state.tabs[0].layout.read_anchor().unwrap().line;
+        assert!(anchor_after_click > 95, "anchor jumped: {anchor_after_click}");
+        let thumb2 = minimap_rect(&rt, "minimap-thumb");
+        assert!(thumb2[1] > thumb1[1] + 20.0, "thumb jumped down: {thumb1:?} -> {thumb2:?}");
+        let focused_after = rt
+            .elements()
+            .iter()
+            .find(|e| e.focused)
+            .map(|e| e.path.clone());
+        assert_eq!(focused_after.as_deref(), Some(focused_before.as_str()), "minimap press preserves editor focus");
+        let before_typing = rt.state.tabs[0].edit.text.len();
+        rt.key(KeyEvent { key: Key::Text("x".into()), mods: Default::default() });
+        pump(&mut rt, 2);
+        assert_eq!(rt.state.tabs[0].edit.text.len(), before_typing + 1, "typing continues in editor after minimap click");
+
+        // Dragging the minimap scrubs smoothly toward the bottom.
+        rt.pointer_move(cx, mini[1] + 8.0 + (mini[3] - 16.0) * 0.45);
+        rt.pointer_down(cx, mini[1] + 8.0 + (mini[3] - 16.0) * 0.45);
+        pump(&mut rt, 1);
+        rt.pointer_move(cx, mini[1] + 8.0 + (mini[3] - 16.0) * 0.72);
+        pump(&mut rt, 1);
+        rt.pointer_move(cx, mini[1] + 8.0 + (mini[3] - 16.0) * 0.95);
+        pump(&mut rt, 1);
+        rt.pointer_up(cx, mini[1] + 8.0 + (mini[3] - 16.0) * 0.95);
+        pump(&mut rt, 2);
+        let dragged = rt.scroll_offset_f64("scroll").map(|(_, y)| y).unwrap_or(0.0);
+        assert!(dragged > clicked, "minimap drag moved further: {clicked} -> {dragged}");
+        let anchor_after_drag = rt.state.tabs[0].layout.read_anchor().unwrap().line;
+        assert!(anchor_after_drag > anchor_after_click, "drag advanced anchor: {anchor_after_click} -> {anchor_after_drag}");
+        let thumb3 = minimap_rect(&rt, "minimap-thumb");
+        assert!(thumb3[1] > thumb2[1], "thumb followed drag: {thumb2:?} -> {thumb3:?}");
+
+        // Clicking near the top returns near the start; wheel over the minimap forwards to editor.
+        rt.pointer_move(cx, mini[1] + 9.0);
+        rt.pointer_down(cx, mini[1] + 9.0);
+        pump(&mut rt, 1);
+        rt.pointer_up(cx, mini[1] + 9.0);
+        pump(&mut rt, 2);
+        let top_offset = rt.scroll_offset_f64("scroll").map(|(_, y)| y).unwrap_or(99.0);
+        assert!(top_offset < 12.0, "minimap top jumps near start: {top_offset}");
+        rt.wheel_event(rune::WheelEvent::new(0.0, -240.0).at(cx, mini[1] + mini[3] * 0.5));
+        pump(&mut rt, 20);
+        let forwarded = rt.scroll_offset_f64("scroll").map(|(_, y)| y).unwrap_or(0.0);
+        assert!(forwarded > 0.0, "wheel over minimap forwards to editor: {forwarded}");
+
+        // Toggling the command hides the minimap and widens the editor; toggling back restores it.
+        rt.update(|s, tx| {
+            app::run_palette_row(
+                s,
+                app::PaletteRow::Command {
+                    id: "toggle-minimap",
+                    label: "View: Toggle minimap",
+                    shortcut: "",
+                },
+                tx,
+            );
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.minimap);
+        assert!(rt.find("minimap").is_none(), "minimap hidden");
+        let editor_wide = minimap_rect(&rt, "editor");
+        assert!(editor_wide[2] > editor[2] + 50.0, "editor takes minimap width when hidden: {editor:?} -> {editor_wide:?}");
+        rt.update(|s, _| s.toggle_minimap());
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("minimap").is_some(), "minimap shown again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_editor_groups_have_independent_minimaps() {
+        let dir = std::env::temp_dir().join(format!("tinta-minimap-split-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let body: String = (0..220).map(|i| format!("line {i:03} of content\n")).collect();
+        std::fs::write(dir.join("left.txt"), &body).unwrap();
+        std::fs::write(dir.join("right.txt"), &body).unwrap();
+        let mut app = App::load(dir.clone(), Some("left.txt".to_string()));
+        app.open_file("right.txt");
+        app.toggle_split_editor();
+        app.dark_override = Some(true);
+        app.minimap = true;
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("minimap").is_some() && rt.find("minimap-1").is_some(), "one minimap per group");
+        assert!(rt.find("minimap-thumb").is_some() && rt.find("minimap-thumb-1").is_some());
+        let right_mini = minimap_rect(&rt, "minimap-1");
+        let cx = right_mini[0] + right_mini[2] * 0.5;
+        let cy = right_mini[1] + 8.0 + (right_mini[3] - 16.0) * 0.7;
+        rt.pointer_move(cx, cy);
+        rt.pointer_down(cx, cy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(cx, cy);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let left_off = rt.state.group_tabs(app::GroupId::Left)[0].layout.scroll_offset()[1];
+        let right_off = rt.state.group_tabs(app::GroupId::Right)[0].layout.scroll_offset()[1];
+        assert!(right_off > 400.0, "right minimap scrubbed right editor: {right_off}");
+        assert!(left_off < 1.0, "left editor stayed put: {left_off}");
+        // Wheel over the right minimap forwards to the right editor viewport only.
+        rt.wheel_event(rune::WheelEvent::new(0.0, -240.0).at(cx, right_mini[1] + 12.0));
+        for _ in 0..20 {
+            rt.update(|s, tx| { app::poll(s, 1.0 / 60.0, tx); });
+            rt.frame(1.0 / 60.0);
+        }
+        let right_after_wheel = rt.state.group_tabs(app::GroupId::Right)[0].layout.scroll_offset()[1];
+        let left_after_wheel = rt.state.group_tabs(app::GroupId::Left)[0].layout.scroll_offset()[1];
+        assert!(right_after_wheel > right_off + 20.0, "wheel over minimap scrolls right editor: {right_off} -> {right_after_wheel}");
+        assert!(left_after_wheel < 1.0, "left editor unaffected by right minimap wheel: {left_after_wheel}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_mode_hides_minimap_and_returns_it_in_source_and_split() {
+        let dir = std::env::temp_dir().join(format!("tinta-minimap-preview-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let body: String = (0..160)
+            .map(|i| format!("## Heading {i}\n\nParagraph {i} with **bold** text and `code`.\n\n"))
+            .collect();
+        std::fs::write(dir.join("doc.md"), &body).unwrap();
+        let mut app = App::load(dir.clone(), Some("doc.md".to_string()));
+        app.dark_override = Some(true);
+        app.minimap = true;
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        let pump = |rt: &mut rune::Runtime<App>, frames: usize| {
+            for _ in 0..frames {
+                rt.update(|s, tx| { app::poll(s, 1.0 / 60.0, tx); });
+                rt.frame(1.0 / 60.0);
+            }
+        };
+        rt.frame(0.0);
+        pump(&mut rt, 3);
+        assert!(rt.find("minimap").is_some(), "source mode shows minimap");
+        rt.update(|s, tx| app::run_palette_row(s, app::PaletteRow::Command { id: "view-preview", label: "View: Preview / diagram", shortcut: "" }, tx));
+        pump(&mut rt, 3);
+        assert!(rt.find("minimap").is_none(), "preview mode hides minimap");
+        assert!(rt.find("md-scroll").is_some(), "preview scroll viewport present");
+        assert!(rt.find("md-preview").is_some());
+        rt.update(|s, tx| app::run_palette_row(s, app::PaletteRow::Command { id: "view-split", label: "View: Split", shortcut: "" }, tx));
+        pump(&mut rt, 3);
+        assert!(rt.find("minimap").is_some(), "split mode restores editor minimap");
+        assert!(rt.find("md-scroll").is_some(), "split mode still shows preview");
+        rt.update(|s, tx| app::run_palette_row(s, app::PaletteRow::Command { id: "view-source", label: "View: Source", shortcut: "" }, tx));
+        pump(&mut rt, 3);
+        assert!(rt.find("minimap").is_some(), "source mode minimap returns");
+        assert!(rt.find("md-scroll").is_none(), "source mode hides preview");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn minimap_scene_renders_headlessly() {
+        let mut rt = runtime();
+        rt.update(|s, _| scene_minimap(s));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("minimap").is_some(), "minimap rendered in scene");
+        assert!(rt.find("minimap-canvas").is_some());
+        assert!(rt.find("minimap-thumb").is_some());
     }
 
     #[test]

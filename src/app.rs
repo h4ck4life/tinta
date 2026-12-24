@@ -201,10 +201,14 @@ impl GroupId {
             GroupId::Right => "editor-1",
         }
     }
+    /// Key path to this group's CodeEditor vertical viewport. The editor root key
+    /// (`editor` / `editor-1`) uniquely identifies the group; the inner keys come from
+    /// CodeEditor's scroll wrapper (`scroll-scroll-area/scroll`). Key paths match contiguous
+    /// keyed ancestors, so the full chain is required to disambiguate split editors.
     pub fn scroll_key(self) -> &'static str {
         match self {
-            GroupId::Left => "scroll",
-            GroupId::Right => "editor-pane-1/scroll",
+            GroupId::Left => "editor/scroll-scroll-area/scroll",
+            GroupId::Right => "editor-1/scroll-scroll-area/scroll",
         }
     }
     pub fn md_scroll_key(self) -> &'static str {
@@ -873,6 +877,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "view-preview", label: "View: Preview / diagram", shortcut: "" },
     CommandSpec { id: "toggle-scroll-sync", label: "View: Toggle Markdown scroll sync", shortcut: "" },
     CommandSpec { id: "toggle-word-wrap", label: "View: Toggle word wrap", shortcut: "" },
+    CommandSpec { id: "toggle-minimap", label: "View: Toggle minimap", shortcut: "" },
     CommandSpec { id: "add-next-occurrence", label: "Editor: Add next occurrence (multi-cursor)", shortcut: "⌘D" },
     CommandSpec { id: "add-caret-above", label: "Editor: Add caret above", shortcut: "⌥⌘↑" },
     CommandSpec { id: "add-caret-below", label: "Editor: Add caret below", shortcut: "⌥⌘↓" },
@@ -1055,6 +1060,9 @@ pub struct App {
     /// Keep the Markdown source editor and rendered preview aligned while scrolling in Split.
     pub scroll_sync: bool,
     pub word_wrap: bool,
+    pub minimap: bool,
+    /// Last observed editor vertical scroll offsets per group, for minimap viewport redraws.
+    minimap_scroll: [f32; 2],
     /// Save edited buffers automatically after a short idle delay (persisted preference).
     pub auto_save: bool,
     pub pull_mode: PullMode,
@@ -1226,6 +1234,8 @@ impl App {
             is_git: false,
             scroll_sync: true,
             word_wrap: false,
+            minimap: true,
+            minimap_scroll: [0.0; 2],
             auto_save: false,
             pull_mode: PullMode::FfOnly,
             push_options: String::new(),
@@ -1683,6 +1693,9 @@ impl App {
         if let Some(wrap) = saved.word_wrap {
             self.word_wrap = wrap;
         }
+        if let Some(minimap) = saved.minimap {
+            self.minimap = minimap;
+        }
         if let Some(auto_save) = saved.auto_save {
             self.auto_save = auto_save;
         }
@@ -1829,6 +1842,7 @@ impl App {
             dark_override: self.dark_override,
             scroll_sync: Some(self.scroll_sync),
             word_wrap: Some(self.word_wrap),
+            minimap: Some(self.minimap),
             auto_save: Some(self.auto_save),
             pull_mode: Some(self.pull_mode.key().to_string()),
             push_options: Some(self.push_options.clone()),
@@ -3114,6 +3128,65 @@ impl App {
         self.word_wrap = !self.word_wrap;
         self.set_status(if self.word_wrap { "Word wrap on" } else { "Word wrap off" });
         self.mark_settings_dirty();
+    }
+
+    pub fn toggle_minimap(&mut self) {
+        self.minimap = !self.minimap;
+        self.set_status(if self.minimap { "Minimap shown" } else { "Minimap hidden" });
+        self.mark_settings_dirty();
+    }
+
+    /// Jumps the group's editor so the document fraction clicked/dragged on the minimap is
+    /// centred in the viewport. Uses the settled layout snapshot when available.
+    pub fn scroll_editor_from_minimap(
+        &mut self,
+        g: GroupId,
+        fraction: f32,
+        viewport_h: f32,
+        tx: &mut Tx,
+    ) -> bool {
+        if !fraction.is_finite() {
+            return false;
+        }
+        let fraction = fraction.clamp(0.0, 1.0);
+        let Some(tab) = self.active_tab_in_mut(g) else { return false; };
+        let Some(snapshot) = tab.layout.snapshot() else { return false; };
+        let pad = 16.0f32;
+        let total = snapshot.total_height().max(1.0);
+        let content_h = total + pad;
+        let viewport = viewport_h.max(1.0);
+        let max_scroll = (content_h - viewport).max(0.0);
+        let target_content_y = fraction * content_h;
+        let scroll_y = (target_content_y - viewport * 0.5).clamp(0.0, max_scroll);
+        let anchor_y = (scroll_y + viewport * 0.5).clamp(0.0, total);
+        let mut anchor = snapshot.anchor_at_text_y(anchor_y);
+        anchor.pixel_offset = viewport * 0.5;
+        let key = g.scroll_key();
+        if tab.layout.scroll_to_anchor(tx, key, anchor).is_none() {
+            tx.scroll_to_instant(key, 0.0, scroll_y);
+        }
+        self.minimap_scroll[g.index()] = scroll_y;
+        true
+    }
+
+    /// Detects CodeEditor scroll changes (its layout handle updates without an app callback) and
+    /// requests a redraw so the minimap viewport highlight stays in sync.
+    fn poll_minimap_scroll(&mut self) -> bool {
+        if !self.minimap || self.show_changes || self.show_history {
+            return false;
+        }
+        let mut changed = false;
+        for g in [GroupId::Left, GroupId::Right] {
+            let offset = self
+                .active_tab_in(g)
+                .map(|tab| tab.layout.scroll_offset()[1])
+                .unwrap_or(0.0);
+            if (self.minimap_scroll[g.index()] - offset).abs() > 0.25 {
+                self.minimap_scroll[g.index()] = offset;
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn reset_scroll_sync(&mut self) {
@@ -11980,6 +12053,7 @@ pub fn run_palette_row(s: &mut App, row: PaletteRow, tx: &mut Tx) {
             "view-preview" => set_active_view(s, ViewMode::Preview),
             "toggle-scroll-sync" => s.toggle_scroll_sync(),
             "toggle-word-wrap" => s.toggle_word_wrap(),
+            "toggle-minimap" => s.toggle_minimap(),
             "add-next-occurrence" => {
                 s.add_next_occurrence();
             }
@@ -12410,6 +12484,9 @@ pub fn poll(s: &mut App, dt: f64, tx: &mut Tx) -> bool {
     // Per-frame work: keep Markdown split scroll positions in sync and the completion popup
     // consistent with caret moves/clicks that do not fire an editor change.
     if s.poll_scroll_sync(tx) {
+        changed = true;
+    }
+    if s.poll_minimap_scroll() {
         changed = true;
     }
     if s.sync_completion() {
@@ -16285,6 +16362,27 @@ mod util {
             placement_to_string(&secondary_placement).as_deref()
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn minimap_preference_toggles_persists_and_exposes_command() {
+        let dir = temp_repo("minimap-pref");
+        std::fs::write(dir.join("long.txt"), (0..80).map(|i| format!("line {i}\n")).collect::<String>()).unwrap();
+        let mut app = App::load(dir.clone(), Some("long.txt".to_string()));
+        assert!(app.minimap, "minimap enabled by default");
+        assert_eq!(app.snapshot_settings().minimap, Some(true));
+        assert!(COMMANDS.iter().any(|c| c.id == "toggle-minimap" && c.label.contains("minimap")));
+        app.toggle_minimap();
+        assert!(!app.minimap);
+        assert_eq!(app.snapshot_settings().minimap, Some(false));
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("Minimap hidden")));
+        let saved = app.snapshot_settings();
+        let mut restored = App::load(dir.clone(), None);
+        restored.apply_settings(&saved, false);
+        assert!(!restored.minimap, "minimap preference restored");
+        restored.apply_settings(&Settings { minimap: Some(true), ..Settings::default() }, false);
+        assert!(restored.minimap);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }
