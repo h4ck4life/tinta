@@ -1182,14 +1182,14 @@ fn search_panel(s: &App, k: &Kit) -> El {
                 .color(if s.search_error.is_some() { k.c.danger.fg } else { k.c.text_faint })
                 .max_lines(1),
         );
-    let replace_row = row()
+    let mut replace_row = row()
         .key("search-replace-row")
         .w_full()
         .gap(4.0)
         .items_center()
         .child(el().key("search-replace").grow(1.0).min_w(0.0).child(replace_input))
         .child(
-            Button::new("Replace All")
+            Button::new(if s.workspace_replace_pending() { "Replacing…" } else { "Replace All" })
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .help("Replace every match in workspace files")
@@ -1198,6 +1198,18 @@ fn search_panel(s: &App, k: &Kit) -> El {
                 })
                 .build(k),
         );
+    if s.can_undo_workspace_replace() {
+        replace_row = replace_row.child(
+            Button::new("Undo")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .help("Undo the last workspace replace")
+                .on_press(|s: &mut App, tx: &mut Tx| {
+                    s.undo_workspace_replace(tx);
+                })
+                .build(k),
+        );
+    }
     let filters = row()
         .key("search-filters")
         .w_full()

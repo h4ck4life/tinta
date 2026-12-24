@@ -2785,6 +2785,51 @@ mod tests {
     }
 
     #[test]
+    fn search_replace_undo_button_renders_and_reverts_workspace_edits() {
+        let dir = std::env::temp_dir().join(format!("tinta-search-undo-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "foo
+").unwrap();
+        std::fs::write(dir.join("b.txt"), "foo
+").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.dark_override = Some(true);
+        app.sidebar_tab = app::SidebarTab::Search;
+        app.sidebar_open = true;
+        app.search_query = TextEdit::new("foo");
+        app.search_replace = TextEdit::new("bar");
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, tx| {
+            s.replace_in_workspace(tx);
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "bar
+");
+        assert!(rt.find("search-replace-row").is_some());
+        let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+        assert!(texts.iter().any(|t| t == "Undo"), "Undo button shown after replace: {texts:?}");
+        let undo_pos = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.text.as_deref() == Some("Undo") && !e.exiting)
+            .map(|e| (e.rect[0] + e.rect[2] * 0.5, e.rect[1] + e.rect[3] * 0.5))
+            .expect("undo text rect");
+        rt.pointer_down(undo_pos.0, undo_pos.1);
+        rt.pointer_up(undo_pos.0, undo_pos.1);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "foo
+", "Undo restored disk");
+        assert_eq!(rt.state.tabs[rt.state.active].edit.text, "foo
+", "Undo restored buffer");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn history_load_more_and_loading_states_render() {
         let mut rt = runtime();
         rt.update(|s, _| {
@@ -5309,6 +5354,9 @@ while True:
                 {"uri": main_uri, "range": {"start": {"line": 1, "character": 8}, "end": {"line": 1, "character": 16}}},
                 {"uri": base + "/lib.rs", "range": {"start": {"line": 0, "character": 7}, "end": {"line": 0, "character": 15}}}
             ]})
+    elif method in ("textDocument/typeDefinition", "textDocument/implementation"):
+        base = main_uri.rsplit("/", 1)[0]
+        send({"jsonrpc": "2.0", "id": mid, "result": {"uri": base + "/lib.rs", "range": {"start": {"line": 0, "character": 7}, "end": {"line": 0, "character": 15}}}})
     elif method == "shutdown":
         send({"jsonrpc": "2.0", "id": mid, "result": None})
     elif method == "exit":
@@ -5388,6 +5436,34 @@ while True:
         app::run_palette_row(&mut app, lib_row, &mut tx);
         assert_eq!(app.active_tab().map(|t| t.rel.as_str()), Some("lib.rs"));
         assert_eq!(app.tabs[app.active].edit.focus, byte);
+
+        // Type definition and implementation commands reuse the same navigation pipeline.
+        assert!(app::COMMANDS.iter().any(|c| c.id == "go-type-definition"));
+        assert!(app::COMMANDS.iter().any(|c| c.id == "go-implementation"));
+        app.open_file("main.rs");
+        let old_pos = app.tabs[app.active].edit.text.find("old_name").unwrap();
+        app.tabs[app.active].edit.set_caret(old_pos + 2);
+        assert!(app.go_to_type_definition_at_caret(&mut tx), "type definition request sent");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline
+            && app.active_tab().map(|t| t.rel.as_str()) != Some("lib.rs")
+        {
+            app::poll(&mut app, 0.016, &mut tx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(app.active_tab().map(|t| t.rel.as_str()), Some("lib.rs"), "type definition opened lib.rs");
+        app.open_file("main.rs");
+        let old_pos = app.tabs[app.active].edit.text.find("old_name").unwrap();
+        app.tabs[app.active].edit.set_caret(old_pos + 2);
+        assert!(app.go_to_implementation_at_caret(&mut tx), "implementation request sent");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline
+            && app.active_tab().map(|t| t.rel.as_str()) != Some("lib.rs")
+        {
+            app::poll(&mut app, 0.016, &mut tx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(app.active_tab().map(|t| t.rel.as_str()), Some("lib.rs"), "implementation opened lib.rs");
 
         // Switching tabs while a request is in flight still accepts the response for its file.
         app.open_file("main.rs");

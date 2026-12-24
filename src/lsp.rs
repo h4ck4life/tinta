@@ -2430,9 +2430,9 @@ impl LspManager {
         true
     }
 
-    /// Requests the definition location(s) at a byte offset.
-    pub fn request_definition(
+    fn request_location_method(
         &mut self,
+        method: &'static str,
         rel: &str,
         text: &str,
         byte: usize,
@@ -2458,7 +2458,7 @@ impl LspManager {
             return false;
         };
         let id = server.alloc_id();
-        let request = make_request(id, "textDocument/definition", params);
+        let request = make_request(id, method, params);
         if !send_json(&server.stdin, &request) {
             return false;
         }
@@ -2471,6 +2471,39 @@ impl LspManager {
             },
         );
         true
+    }
+
+    /// Requests the definition location(s) at a byte offset.
+    pub fn request_definition(
+        &mut self,
+        rel: &str,
+        text: &str,
+        byte: usize,
+        token: u64,
+    ) -> bool {
+        self.request_location_method("textDocument/definition", rel, text, byte, token)
+    }
+
+    /// Requests the type definition location(s) at a byte offset.
+    pub fn request_type_definition(
+        &mut self,
+        rel: &str,
+        text: &str,
+        byte: usize,
+        token: u64,
+    ) -> bool {
+        self.request_location_method("textDocument/typeDefinition", rel, text, byte, token)
+    }
+
+    /// Requests implementation location(s) at a byte offset.
+    pub fn request_implementation(
+        &mut self,
+        rel: &str,
+        text: &str,
+        byte: usize,
+        token: u64,
+    ) -> bool {
+        self.request_location_method("textDocument/implementation", rel, text, byte, token)
     }
 
     /// Requests reference locations at a byte offset, including declarations.

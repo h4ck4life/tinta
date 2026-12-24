@@ -617,6 +617,34 @@ enum GitInfoDone {
 const HISTORY_PAGE_SIZE: usize = 50;
 const GIT_POLL_INTERVAL_SECS: f64 = 2.0;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NativePickerKind {
+    Folder,
+    File,
+}
+
+struct PickerOutcome {
+    kind: NativePickerKind,
+    result: Result<String, String>,
+}
+
+struct WorkspaceReplaceEntry {
+    rel: String,
+    before: String,
+    after: String,
+    count: usize,
+    was_open: bool,
+}
+
+struct WorkspaceReplaceDone {
+    entries: Vec<WorkspaceReplaceEntry>,
+    failures: usize,
+}
+
+struct WorkspaceReplaceUndo {
+    entries: Vec<WorkspaceReplaceEntry>,
+}
+
 #[derive(Clone, Debug)]
 pub enum PromptKind {
     NewFile,
@@ -851,6 +879,14 @@ struct NavPending {
     text_hash: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NavRequestKind {
+    Definition,
+    References,
+    TypeDefinition,
+    Implementation,
+}
+
 #[derive(Clone, Debug)]
 pub struct NavLocation {
     pub rel: String,
@@ -936,7 +972,9 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "focus-explorer", label: "Focus file explorer", shortcut: "⇧⌘E" },
     CommandSpec { id: "new-file", label: "File: New file…", shortcut: "⌘N" },
     CommandSpec { id: "new-folder", label: "File: New folder…", shortcut: "⌘⇧N" },
-    CommandSpec { id: "open-folder", label: "File: Open folder…", shortcut: "" },
+    CommandSpec { id: "open-folder", label: "File: Open folder by path…", shortcut: "" },
+    CommandSpec { id: "open-folder-picker", label: "File: Open folder (system picker)…", shortcut: "" },
+    CommandSpec { id: "open-file-picker", label: "File: Open file (system picker)…", shortcut: "" },
     CommandSpec { id: "reveal-file", label: "File: Reveal active file in Finder", shortcut: "" },
     CommandSpec { id: "copy-path", label: "File: Copy path of active file", shortcut: "" },
     CommandSpec { id: "copy-relative-path", label: "File: Copy relative path of active file", shortcut: "" },
@@ -968,6 +1006,8 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "add-caret-above", label: "Editor: Add caret above", shortcut: "⌥⌘↑" },
     CommandSpec { id: "add-caret-below", label: "Editor: Add caret below", shortcut: "⌥⌘↓" },
     CommandSpec { id: "go-definition", label: "Go: Go to definition", shortcut: "F12" },
+    CommandSpec { id: "go-type-definition", label: "Go: Go to type definition", shortcut: "" },
+    CommandSpec { id: "go-implementation", label: "Go: Go to implementation", shortcut: "" },
     CommandSpec { id: "nav-back", label: "Go: Back", shortcut: if cfg!(target_os = "macos") { "⌃-" } else { "⌥←" } },
     CommandSpec { id: "nav-forward", label: "Go: Forward", shortcut: if cfg!(target_os = "macos") { "⌃⇧-" } else { "⌥→" } },
     CommandSpec { id: "find-references", label: "Go: Find all references", shortcut: "⇧F12" },
@@ -986,6 +1026,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "indent-width-4", label: "Editor: Indent width 4", shortcut: "" },
     CommandSpec { id: "indent-width-8", label: "Editor: Indent width 8", shortcut: "" },
     CommandSpec { id: "change-eol", label: "Editor: Convert line endings (LF / CRLF)", shortcut: "" },
+    CommandSpec { id: "undo-workspace-replace", label: "Search: Undo last workspace replace", shortcut: "" },
     CommandSpec { id: "toggle-theme", label: "Toggle light / dark theme", shortcut: "" },
     CommandSpec { id: "git-checkout", label: "Git: Checkout branch…", shortcut: "" },
     CommandSpec { id: "git-rebase-interactive", label: "Git: Rebase (interactive)…", shortcut: "" },
@@ -1079,6 +1120,14 @@ pub struct App {
     /// Read-only Git worker channel (polling, history pages, commit patches).
     git_info_tx: std::sync::mpsc::Sender<GitInfoDone>,
     git_info_rx: std::sync::mpsc::Receiver<GitInfoDone>,
+    /// Background native folder/file picker results.
+    picker_tx: std::sync::mpsc::Sender<PickerOutcome>,
+    picker_rx: std::sync::mpsc::Receiver<PickerOutcome>,
+    /// Background workspace Replace All job state and reversible history stack.
+    workspace_replace_pending: bool,
+    workspace_replace_tx: std::sync::mpsc::Sender<WorkspaceReplaceDone>,
+    workspace_replace_rx: std::sync::mpsc::Receiver<WorkspaceReplaceDone>,
+    workspace_undo_stack: Vec<WorkspaceReplaceUndo>,
     git_state_gen: u64,
     git_poll_in_flight: bool,
     git_poll_acc: f64,
@@ -1260,6 +1309,8 @@ impl App {
         let (search_tx, search_rx) = std::sync::mpsc::channel();
         let (git_tx, git_rx) = std::sync::mpsc::channel();
         let (git_info_tx, git_info_rx) = std::sync::mpsc::channel();
+        let (picker_tx, picker_rx) = std::sync::mpsc::channel();
+        let (workspace_replace_tx, workspace_replace_rx) = std::sync::mpsc::channel();
         let (ws_tx, ws_rx) = std::sync::mpsc::channel();
         let (blame_tx, blame_rx) = std::sync::mpsc::channel();
         let noop_waker: Waker = std::sync::Arc::new(|| {});
@@ -1311,6 +1362,12 @@ impl App {
             history_patch_loading: false,
             git_info_tx,
             git_info_rx,
+            picker_tx,
+            picker_rx,
+            workspace_replace_pending: false,
+            workspace_replace_tx,
+            workspace_replace_rx,
+            workspace_undo_stack: Vec::new(),
             git_state_gen: 0,
             git_poll_in_flight: false,
             git_poll_acc: 0.0,
@@ -5798,7 +5855,7 @@ impl App {
         }
     }
 
-    fn request_navigation(&mut self, references: bool, tx: &mut Tx) -> bool {
+    fn request_navigation(&mut self, kind: NavRequestKind, tx: &mut Tx) -> bool {
         if self.show_changes || self.show_history || self.prompt.is_some() || self.palette.is_some() {
             return false;
         }
@@ -5821,7 +5878,17 @@ impl App {
             text_len: text.len(),
             text_hash: text_fingerprint(&text),
         };
-        let ok = if references {
+        let (pending_status, failed_status) = match kind {
+            NavRequestKind::Definition => ("Finding definition…", "Definition request failed"),
+            NavRequestKind::References => ("Finding references…", "References request failed"),
+            NavRequestKind::TypeDefinition => {
+                ("Finding type definition…", "Type definition request failed")
+            }
+            NavRequestKind::Implementation => {
+                ("Finding implementation…", "Implementation request failed")
+            }
+        };
+        let ok = if kind == NavRequestKind::References {
             self.lsp_references_token = self.lsp_references_token.wrapping_add(1);
             let token = self.lsp_references_token;
             let ok = self.lsp.request_references(&rel, &text, focus, token);
@@ -5830,36 +5897,46 @@ impl App {
         } else {
             self.lsp_definition_token = self.lsp_definition_token.wrapping_add(1);
             let token = self.lsp_definition_token;
-            let ok = self.lsp.request_definition(&rel, &text, focus, token);
+            let ok = match kind {
+                NavRequestKind::TypeDefinition => {
+                    self.lsp.request_type_definition(&rel, &text, focus, token)
+                }
+                NavRequestKind::Implementation => {
+                    self.lsp.request_implementation(&rel, &text, focus, token)
+                }
+                _ => self.lsp.request_definition(&rel, &text, focus, token),
+            };
             self.lsp_definition_pending = ok.then_some(NavPending { token, ..pending });
             ok
         };
         if ok {
-            self.set_status(if references {
-                "Finding references…"
-            } else {
-                "Finding definition…"
-            });
+            self.set_status(pending_status);
             let _ = tx;
             true
         } else {
-            self.set_status(if references {
-                "References request failed"
-            } else {
-                "Definition request failed"
-            });
+            self.set_status(failed_status);
             false
         }
     }
 
     /// F12: jumps to the language-server definition at the caret.
     pub fn go_to_definition_at_caret(&mut self, tx: &mut Tx) -> bool {
-        self.request_navigation(false, tx)
+        self.request_navigation(NavRequestKind::Definition, tx)
     }
 
     /// Shift+F12: lists and jumps to language-server references for the symbol at the caret.
     pub fn find_references_at_caret(&mut self, tx: &mut Tx) -> bool {
-        self.request_navigation(true, tx)
+        self.request_navigation(NavRequestKind::References, tx)
+    }
+
+    /// Jumps to the language-server type definition at the caret.
+    pub fn go_to_type_definition_at_caret(&mut self, tx: &mut Tx) -> bool {
+        self.request_navigation(NavRequestKind::TypeDefinition, tx)
+    }
+
+    /// Jumps to language-server implementations of the symbol at the caret.
+    pub fn go_to_implementation_at_caret(&mut self, tx: &mut Tx) -> bool {
+        self.request_navigation(NavRequestKind::Implementation, tx)
     }
 
     fn location_preview(&self, rel: &str, line: usize) -> String {
@@ -6673,10 +6750,22 @@ impl App {
         self.apply_search_outcome(out);
     }
 
-    /// Replaces every current query match across the filtered workspace files. Open buffers are
-    /// edited in one undo step each (left dirty for the user); files that are not open are written
-    /// directly. Re-runs the search afterwards so the result list reflects the new contents.
+    pub fn workspace_replace_pending(&self) -> bool {
+        self.workspace_replace_pending
+    }
+
+    pub fn can_undo_workspace_replace(&self) -> bool {
+        !self.workspace_undo_stack.is_empty()
+    }
+
+    /// Replaces every current query match across the filtered workspace files. With a search
+    /// waker wired the scan/writes for closed files run on a worker thread; open buffers are
+    /// edited on the UI thread when the result arrives. Keeps an undo snapshot per call.
     pub fn replace_in_workspace(&mut self, tx: &mut Tx) -> usize {
+        if self.workspace_replace_pending {
+            self.set_status("Workspace replace already running");
+            return 0;
+        }
         let query = self.search_query.text.clone();
         if query.trim().is_empty() {
             self.set_status("Enter a search query to replace");
@@ -6690,148 +6779,109 @@ impl App {
         }
         let template = self.search_replace.text.clone();
         let files: Vec<String> = self.filtered_search_files();
-        let mut occurrences = 0usize;
-        let mut changed_files = 0usize;
-        let mut disk_changed = false;
-        let mut failures = 0usize;
-        let mut changed_open: Vec<String> = Vec::new();
-        let mut changed_disk: Vec<String> = Vec::new();
-
-        for rel in &files {
-            let open_text = self
-                .tabs
-                .iter()
-                .chain(self.right.iter().flat_map(|r| r.tabs.iter()))
-                .find(|t| &t.rel == rel)
-                .map(|t| t.edit.text.clone());
-            if let Some(text) = open_text {
-                let matches = match find_matches_with(&text, &query, opts) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        self.search_error = Some(e.clone());
-                        self.set_status(format!("Replace failed: {e}"));
-                        return 0;
+        let open: std::collections::BTreeMap<String, String> = self
+            .tabs
+            .iter()
+            .chain(self.right.iter().flat_map(|r| r.tabs.iter()))
+            .map(|t| (t.rel.clone(), t.edit.text.clone()))
+            .collect();
+        if let Some(waker) = self.search_waker.clone() {
+            self.workspace_replace_pending = true;
+            self.set_status("Replacing across workspace…");
+            let root = self.root.clone();
+            let sender = self.workspace_replace_tx.clone();
+            let worker_query = query.clone();
+            let worker_template = template.clone();
+            let worker_files = files.clone();
+            let worker_open = open.clone();
+            let spawned = std::thread::Builder::new()
+                .name("tinta-replace".into())
+                .spawn(move || {
+                    let done = run_workspace_replace_job(
+                        &root,
+                        &worker_files,
+                        &worker_open,
+                        &worker_query,
+                        opts,
+                        &worker_template,
+                    );
+                    if sender.send(done).is_ok() {
+                        waker();
                     }
-                };
-                if matches.is_empty() {
-                    continue;
-                }
-                let new_text = if opts.regex {
-                    match replace_all_regex(&text, &query, opts, &template) {
-                        Ok(t) => t,
-                        Err(e) => {
-                            self.set_status(format!("Replace failed: {e}"));
-                            return 0;
-                        }
-                    }
-                } else {
-                    let mut out = String::with_capacity(text.len());
-                    let mut last = 0usize;
-                    for &(start, end) in &matches {
-                        if start < last || end > text.len() {
-                            continue;
-                        }
-                        out.push_str(&text[last..start]);
-                        out.push_str(&template);
-                        last = end;
-                    }
-                    out.push_str(&text[last..]);
-                    out
-                };
-                if new_text == text {
-                    continue;
-                }
-                let original_len = text.len();
-                for tab in self.tabs.iter_mut() {
-                    if &tab.rel == rel {
-                        tab.edit.undo_group(|edit| {
-                            edit.set_selection(0, original_len);
-                            edit.insert(&new_text);
-                        });
-                    }
-                }
-                if let Some(right) = self.right.as_mut() {
-                    for tab in right.tabs.iter_mut() {
-                        if &tab.rel == rel {
-                            tab.edit.undo_group(|edit| {
-                                edit.set_selection(0, original_len);
-                                edit.insert(&new_text);
-                            });
-                        }
-                    }
-                }
-                occurrences += matches.len();
-                changed_files += 1;
-                changed_open.push(rel.clone());
-            } else {
-                let abs = self.root.join(rel);
-                let Ok(bytes) = std::fs::read(&abs) else {
-                    failures += 1;
-                    continue;
-                };
-                let Ok(text) = String::from_utf8(bytes) else {
-                    failures += 1;
-                    continue;
-                };
-                let matches = match find_matches_with(&text, &query, opts) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        self.search_error = Some(e.clone());
-                        self.set_status(format!("Replace failed: {e}"));
-                        return 0;
-                    }
-                };
-                if matches.is_empty() {
-                    continue;
-                }
-                let new_text = if opts.regex {
-                    match replace_all_regex(&text, &query, opts, &template) {
-                        Ok(t) => t,
-                        Err(e) => {
-                            self.set_status(format!("Replace failed: {e}"));
-                            return 0;
-                        }
-                    }
-                } else {
-                    let mut out = String::with_capacity(text.len());
-                    let mut last = 0usize;
-                    for &(start, end) in &matches {
-                        if start < last || end > text.len() {
-                            continue;
-                        }
-                        out.push_str(&text[last..start]);
-                        out.push_str(&template);
-                        last = end;
-                    }
-                    out.push_str(&text[last..]);
-                    out
-                };
-                if new_text == text {
-                    continue;
-                }
-                if std::fs::write(&abs, &new_text).is_ok() {
-                    disk_changed = true;
-                    occurrences += matches.len();
-                    changed_files += 1;
-                    changed_disk.push(rel.clone());
-                } else {
-                    failures += 1;
-                }
+                });
+            if spawned.is_ok() {
+                return 0;
             }
+            self.workspace_replace_pending = false;
         }
+        let done = run_workspace_replace_job(&self.root, &files, &open, &query, opts, &template);
+        let count: usize = done.entries.iter().map(|e| e.count).sum();
+        self.finish_workspace_replace(done, tx);
+        count
+    }
 
-        if occurrences == 0 {
+    fn finish_workspace_replace(&mut self, done: WorkspaceReplaceDone, tx: &mut Tx) -> usize {
+        let WorkspaceReplaceDone { entries, failures } = done;
+        if entries.is_empty() {
             self.set_status(if failures > 0 {
-                "No matches replaced (some files could not be read)"
+                "No matches replaced (some files could not be read or written)"
             } else {
                 "No matches to replace"
             });
             return 0;
         }
-        for rel in &changed_open {
-            self.lsp_sync_rel(rel);
+        let mut applied: Vec<WorkspaceReplaceEntry> = Vec::new();
+        let mut changed_open: Vec<String> = Vec::new();
+        let mut changed_disk: Vec<String> = Vec::new();
+        let mut skipped = 0usize;
+        let mut occurrences = 0usize;
+        for entry in entries {
+            if entry.was_open {
+                let mut edited = false;
+                let original_len = entry.before.len();
+                for tab in self.tabs.iter_mut() {
+                    if tab.rel == entry.rel && tab.edit.text == entry.before {
+                        tab.edit.undo_group(|edit| {
+                            edit.set_selection(0, original_len);
+                            edit.insert(&entry.after);
+                        });
+                        edited = true;
+                    }
+                }
+                if let Some(right) = self.right.as_mut() {
+                    for tab in right.tabs.iter_mut() {
+                        if tab.rel == entry.rel && tab.edit.text == entry.before {
+                            tab.edit.undo_group(|edit| {
+                                edit.set_selection(0, original_len);
+                                edit.insert(&entry.after);
+                            });
+                            edited = true;
+                        }
+                    }
+                }
+                if edited {
+                    occurrences += entry.count;
+                    changed_open.push(entry.rel.clone());
+                    applied.push(entry);
+                } else {
+                    skipped += entry.count;
+                }
+            } else {
+                occurrences += entry.count;
+                changed_disk.push(entry.rel.clone());
+                applied.push(entry);
+            }
         }
-        for rel in &changed_disk {
+        let applied_files = applied.len();
+        if occurrences == 0 {
+            self.set_status("No matches to replace");
+            return 0;
+        }
+        self.workspace_undo_stack.push(WorkspaceReplaceUndo { entries: applied });
+        if self.workspace_undo_stack.len() > 10 {
+            self.workspace_undo_stack.remove(0);
+        }
+        for rel in changed_open.iter().chain(changed_disk.iter()) {
             self.lsp_sync_rel(rel);
         }
         if !changed_open.is_empty() {
@@ -6840,7 +6890,7 @@ impl App {
             self.sync_find_after_edit();
             self.sync_active_folds();
         }
-        if disk_changed {
+        if !changed_disk.is_empty() {
             self.refresh_files();
             if !self.demo {
                 self.rebuild_changes();
@@ -6850,12 +6900,126 @@ impl App {
         self.invalidate_workspace_symbols();
         self.run_search();
         let mut msg = format!(
-            "Replaced {occurrences} occurrence{} in {changed_files} file{}",
+            "Replaced {occurrences} occurrence{} in {applied_files} file{}",
             if occurrences == 1 { "" } else { "s" },
-            if changed_files == 1 { "" } else { "s" }
+            if applied_files == 1 { "" } else { "s" }
         );
+        if skipped > 0 {
+            msg.push_str(&format!(" · skipped {skipped} changed"));
+        }
         if failures > 0 {
             msg.push_str(&format!(" · {failures} unreadable"));
+        }
+        self.set_status(msg);
+        occurrences
+    }
+
+    fn drain_workspace_replace(&mut self, tx: &mut Tx) -> bool {
+        let mut changed = false;
+        while let Ok(done) = self.workspace_replace_rx.try_recv() {
+            self.workspace_replace_pending = false;
+            self.finish_workspace_replace(done, tx);
+            changed = true;
+        }
+        changed
+    }
+
+    /// Reverts the most recent workspace Replace All. Open buffers and closed files are restored
+    /// only if they still match the text written by that replace; otherwise they are skipped as
+    /// changed since. Repeated calls undo older stack entries.
+    pub fn undo_workspace_replace(&mut self, tx: &mut Tx) -> usize {
+        if self.workspace_replace_pending {
+            self.set_status("Wait for workspace replace to finish");
+            return 0;
+        }
+        let Some(undo) = self.workspace_undo_stack.pop() else {
+            self.set_status("No workspace replace to undo");
+            return 0;
+        };
+        let mut occurrences = 0usize;
+        let mut files = 0usize;
+        let mut skipped = 0usize;
+        let mut changed_open: Vec<String> = Vec::new();
+        let mut changed_disk: Vec<String> = Vec::new();
+        for entry in undo.entries {
+            let open_now = self
+                .tabs
+                .iter()
+                .chain(self.right.iter().flat_map(|r| r.tabs.iter()))
+                .any(|t| t.rel == entry.rel);
+            if open_now {
+                let mut reverted = false;
+                let original_len = entry.after.len();
+                for tab in self.tabs.iter_mut() {
+                    if tab.rel == entry.rel && tab.edit.text == entry.after {
+                        tab.edit.undo_group(|edit| {
+                            edit.set_selection(0, original_len);
+                            edit.insert(&entry.before);
+                        });
+                        reverted = true;
+                    }
+                }
+                if let Some(right) = self.right.as_mut() {
+                    for tab in right.tabs.iter_mut() {
+                        if tab.rel == entry.rel && tab.edit.text == entry.after {
+                            tab.edit.undo_group(|edit| {
+                                edit.set_selection(0, original_len);
+                                edit.insert(&entry.before);
+                            });
+                            reverted = true;
+                        }
+                    }
+                }
+                if reverted {
+                    occurrences += entry.count;
+                    files += 1;
+                    changed_open.push(entry.rel);
+                } else {
+                    skipped += entry.count;
+                }
+            } else if entry.was_open {
+                skipped += entry.count;
+            } else {
+                let abs = self.root.join(&entry.rel);
+                match std::fs::read_to_string(&abs) {
+                    Ok(text) if text == entry.after && std::fs::write(&abs, &entry.before).is_ok() => {
+                        occurrences += entry.count;
+                        files += 1;
+                        changed_disk.push(entry.rel);
+                    }
+                    _ => skipped += entry.count,
+                }
+            }
+        }
+        if occurrences == 0 {
+            self.set_status("Workspace files changed since replace; nothing undone");
+            return 0;
+        }
+        for rel in changed_open.iter().chain(changed_disk.iter()) {
+            self.lsp_sync_rel(rel);
+        }
+        if !changed_open.is_empty() {
+            self.signature_cache = None;
+            self.note_edit(tx);
+            self.sync_find_after_edit();
+            self.sync_active_folds();
+        }
+        if !changed_disk.is_empty() {
+            self.refresh_files();
+            if !self.demo {
+                self.rebuild_changes();
+            }
+        }
+        self.recompute_all_folds();
+        self.invalidate_workspace_symbols();
+        self.run_search();
+        let mut msg = format!(
+            "Undid workspace replace: reverted {occurrences} occurrence{} in {files} file{}",
+            if occurrences == 1 { "" } else { "s" },
+            if files == 1 { "" } else { "s" }
+        );
+        if skipped > 0 {
+            msg.push_str(&format!(" · skipped {skipped} changed"));
         }
         self.set_status(msg);
         occurrences
@@ -7052,6 +7216,90 @@ impl App {
         self.window_request = Some((abs, None));
         self.set_status("Opening folder in a new window…");
         Ok(())
+    }
+
+    /// Opens the system folder/file dialog on a worker thread and applies the result on poll.
+    fn open_native_picker(&mut self, kind: NativePickerKind) -> bool {
+        let waker = self.git_waker.clone();
+        let sender = self.picker_tx.clone();
+        self.set_status(match kind {
+            NativePickerKind::Folder => "Opening folder picker…",
+            NativePickerKind::File => "Opening file picker…",
+        });
+        let spawned = std::thread::Builder::new()
+            .name("tinta-picker".into())
+            .spawn(move || {
+                let result = run_native_picker(kind);
+                if sender.send(PickerOutcome { kind, result }).is_ok() {
+                    if let Some(waker) = waker {
+                        waker();
+                    }
+                }
+            });
+        if spawned.is_err() {
+            self.set_status("Could not open the system picker");
+            return false;
+        }
+        true
+    }
+
+    pub fn open_folder_picker(&mut self) -> bool {
+        self.open_native_picker(NativePickerKind::Folder)
+    }
+
+    pub fn open_file_picker(&mut self) -> bool {
+        self.open_native_picker(NativePickerKind::File)
+    }
+
+    fn apply_picker_outcome(&mut self, out: PickerOutcome) -> bool {
+        match out.result {
+            Ok(raw) => {
+                let raw = raw.trim().to_string();
+                if raw.is_empty() {
+                    self.set_status("Picker cancelled");
+                    return true;
+                }
+                let path = PathBuf::from(&raw);
+                match out.kind {
+                    NativePickerKind::Folder => match self.open_folder_in_new_window(&raw) {
+                        Ok(()) => {}
+                        Err(e) => self.set_status(e),
+                    },
+                    NativePickerKind::File => {
+                        if !path.is_file() {
+                            self.set_status(format!("{} is not a file", path.display()));
+                        } else {
+                            let parent = path.parent().map(PathBuf::from).unwrap_or_else(|| self.root.clone());
+                            let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+                            self.window_request = Some((parent, name));
+                            self.set_status("Opening file in a new window…");
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                let lower = e.to_lowercase();
+                let cancelled = lower.contains("cancel")
+                    || lower.contains("user canceled")
+                    || lower.contains("-128")
+                    || lower.contains("exit 255")
+                    || lower.contains("exit 1");
+                if cancelled {
+                    self.set_status("Picker cancelled");
+                } else {
+                    self.set_status(format!("Picker failed: {e}"));
+                }
+            }
+        }
+        true
+    }
+
+    fn drain_picker_results(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(out) = self.picker_rx.try_recv() {
+            changed |= self.apply_picker_outcome(out);
+        }
+        changed
     }
 
     pub fn open_new_folder_prompt(&mut self, dir_hint: Option<&str>, tx: &mut Tx) {
@@ -10694,6 +10942,59 @@ pub fn compute_folds(text: &str, kind: DocKind) -> Vec<FoldRange> {
     ranges
 }
 
+/// Builds the native folder/file dialog command per platform. The worker runs it and sends the
+/// selected absolute path back; a cancelled dialog exits non-zero and is reported as cancelled.
+fn native_picker_command(kind: NativePickerKind) -> (String, Vec<String>) {
+    if cfg!(target_os = "macos") {
+        let script = match kind {
+            NativePickerKind::Folder => "POSIX path of (choose folder with prompt \"Open folder in Tinta\")",
+            NativePickerKind::File => "POSIX path of (choose file with prompt \"Open file in Tinta\")",
+        };
+        ("osascript".to_string(), vec!["-e".to_string(), script.to_string()])
+    } else if cfg!(target_os = "windows") {
+        let dialog = match kind {
+            NativePickerKind::Folder => "New-Object System.Windows.Forms.FolderBrowserDialog",
+            NativePickerKind::File => "New-Object System.Windows.Forms.OpenFileDialog",
+        };
+        let select = match kind {
+            NativePickerKind::Folder => "$d.SelectedPath",
+            NativePickerKind::File => "$d.FileName",
+        };
+        let script = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; $d = {dialog}; if ($d.ShowDialog() -eq 'OK') {{ {select} }} else {{ exit 1 }}"
+        );
+        ("powershell".to_string(), vec!["-NoProfile".to_string(), "-Command".to_string(), script])
+    } else {
+        let (zenity, kdialog) = match kind {
+            NativePickerKind::Folder => ("--file-selection --directory", "--getexistingdirectory"),
+            NativePickerKind::File => ("--file-selection", "--getopenfilename"),
+        };
+        let script = format!(
+            "if command -v zenity >/dev/null 2>&1; then exec zenity {zenity}; elif command -v kdialog >/dev/null 2>&1; then exec kdialog {kdialog}; else echo 'no folder picker available (install zenity or kdialog)' >&2; exit 2; fi"
+        );
+        ("sh".to_string(), vec!["-c".to_string(), script])
+    }
+}
+
+fn run_native_picker(kind: NativePickerKind) -> Result<String, String> {
+    let (program, args) = native_picker_command(kind);
+    let out = Command::new(&program)
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("could not run {program}: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if stderr.is_empty() {
+            Err(format!("picker exited with status {}", out.status))
+        } else {
+            Err(stderr)
+        }
+    }
+}
+
 /// External file-manager reveal command for a path. `is_dir` selects the platform behavior:
 /// Finder reveals the item in its folder, Explorer selects it, and Linux opens the containing
 /// folder (or the folder itself).
@@ -13912,6 +14213,96 @@ pub fn replace_all_regex(
     Ok(out)
 }
 
+fn replace_all_matches(
+    text: &str,
+    query: &str,
+    opts: MatchOpts,
+    template: &str,
+    matches: &[(usize, usize)],
+) -> Result<String, String> {
+    if opts.regex {
+        return replace_all_regex(text, query, opts, template);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0usize;
+    for &(start, end) in matches {
+        if start < last || end > text.len() {
+            continue;
+        }
+        out.push_str(&text[last..start]);
+        out.push_str(template);
+        last = end;
+    }
+    out.push_str(&text[last..]);
+    Ok(out)
+}
+
+/// Computes and applies workspace replace edits. Closed files are written on the calling worker;
+/// open buffers are returned as entries for the UI thread so each buffer stays a single undo step.
+fn run_workspace_replace_job(
+    root: &Path,
+    files: &[String],
+    open: &std::collections::BTreeMap<String, String>,
+    query: &str,
+    opts: MatchOpts,
+    template: &str,
+) -> WorkspaceReplaceDone {
+    let mut entries: Vec<WorkspaceReplaceEntry> = Vec::new();
+    let mut failures = 0usize;
+    for rel in files {
+        if let Some(text) = open.get(rel) {
+            let Ok(matches) = find_matches_with(text, query, opts) else { continue };
+            if matches.is_empty() {
+                continue;
+            }
+            let Ok(new_text) = replace_all_matches(text, query, opts, template, &matches) else {
+                continue;
+            };
+            if new_text != *text {
+                entries.push(WorkspaceReplaceEntry {
+                    rel: rel.clone(),
+                    before: text.clone(),
+                    after: new_text,
+                    count: matches.len(),
+                    was_open: true,
+                });
+            }
+        } else {
+            let abs = root.join(rel);
+            let Ok(bytes) = std::fs::read(&abs) else {
+                failures += 1;
+                continue;
+            };
+            let Ok(text) = String::from_utf8(bytes) else {
+                failures += 1;
+                continue;
+            };
+            let Ok(matches) = find_matches_with(&text, query, opts) else { continue };
+            if matches.is_empty() {
+                continue;
+            }
+            let Ok(new_text) = replace_all_matches(&text, query, opts, template, &matches) else {
+                continue;
+            };
+            if new_text == text {
+                continue;
+            }
+            if std::fs::write(&abs, &new_text).is_ok() {
+                entries.push(WorkspaceReplaceEntry {
+                    rel: rel.clone(),
+                    before: text,
+                    after: new_text,
+                    count: matches.len(),
+                    was_open: false,
+                });
+            } else {
+                failures += 1;
+            }
+        }
+    }
+    WorkspaceReplaceDone { entries, failures }
+}
+
 /// Validates a git branch name before it is passed to `git checkout -b`.
 pub fn normalize_branch(input: &str) -> Result<String, String> {
     let name = input.trim();
@@ -14393,6 +14784,12 @@ pub fn run_palette_row(s: &mut App, row: PaletteRow, tx: &mut Tx) {
             "new-file" => s.open_new_file_prompt(None, tx),
             "new-folder" => s.open_new_folder_prompt(None, tx),
             "open-folder" => s.open_open_folder_prompt(tx),
+            "open-folder-picker" => {
+                s.open_folder_picker();
+            }
+            "open-file-picker" => {
+                s.open_file_picker();
+            }
             "reveal-file" => s.reveal_active_in_file_manager(),
             "copy-path" => s.copy_active_path(true, tx),
             "copy-relative-path" => s.copy_active_path(false, tx),
@@ -14471,6 +14868,12 @@ pub fn run_palette_row(s: &mut App, row: PaletteRow, tx: &mut Tx) {
             "go-definition" => {
                 s.go_to_definition_at_caret(tx);
             }
+            "go-type-definition" => {
+                s.go_to_type_definition_at_caret(tx);
+            }
+            "go-implementation" => {
+                s.go_to_implementation_at_caret(tx);
+            }
             "nav-back" => {
                 s.navigate_back(tx);
             }
@@ -14512,6 +14915,9 @@ pub fn run_palette_row(s: &mut App, row: PaletteRow, tx: &mut Tx) {
             "indent-width-8" => s.set_indent_width(8),
             "change-eol" => {
                 s.toggle_line_endings(tx);
+            }
+            "undo-workspace-replace" => {
+                s.undo_workspace_replace(tx);
             }
             "toggle-theme" => {
                 let dark_now = s.dark_override.unwrap_or_else(|| s.system_dark.get());
@@ -14958,6 +15364,14 @@ pub fn poll(s: &mut App, dt: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
     s.git_poll_acc += dt.max(0.0);
     if s.drain_git_info_results() {
+        tx.instant();
+        changed = true;
+    }
+    if s.drain_picker_results() {
+        tx.instant();
+        changed = true;
+    }
+    if s.drain_workspace_replace(tx) {
         tx.instant();
         changed = true;
     }
@@ -19904,6 +20318,166 @@ mod util {
             .unwrap();
         assert!(!app.drain_git_info_results());
         assert_eq!(app.history_diff.files().len(), files_before, "stale patch ignored");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_picker_commands_and_results_open_windows_or_cancel() {
+        let (program, args) = native_picker_command(NativePickerKind::Folder);
+        assert!(!program.is_empty());
+        assert!(!args.is_empty());
+        if cfg!(target_os = "macos") {
+            assert_eq!(program, "osascript");
+            assert!(args[1].contains("choose folder"));
+            let (_, file_args) = native_picker_command(NativePickerKind::File);
+            assert!(file_args[1].contains("choose file"));
+        } else if cfg!(target_os = "windows") {
+            assert_eq!(program, "powershell");
+            assert!(args[2].contains("FolderBrowserDialog"));
+            let (_, file_args) = native_picker_command(NativePickerKind::File);
+            assert!(file_args[2].contains("OpenFileDialog"));
+        } else {
+            assert_eq!(program, "sh");
+            assert!(args[1].contains("zenity") && args[1].contains("kdialog"));
+        }
+
+        let base = temp_repo("native-picker");
+        let folder = base.join("picked-folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = base.join("picked.txt");
+        std::fs::write(&file, "picked\n").unwrap();
+        let mut app = App::load(base.clone(), None);
+
+        app.picker_tx
+            .send(PickerOutcome {
+                kind: NativePickerKind::Folder,
+                result: Ok(folder.display().to_string()),
+            })
+            .unwrap();
+        assert!(app.drain_picker_results());
+        let (root, open) = app.window_request.take().expect("folder window request");
+        assert_eq!(root, std::fs::canonicalize(&folder).unwrap());
+        assert!(open.is_none());
+
+        app.picker_tx
+            .send(PickerOutcome {
+                kind: NativePickerKind::File,
+                result: Ok(file.display().to_string()),
+            })
+            .unwrap();
+        assert!(app.drain_picker_results());
+        let (root, open) = app.window_request.take().expect("file window request");
+        assert_eq!(root, base);
+        assert_eq!(open.as_deref(), Some("picked.txt"));
+
+        // Cancellation is a quiet status, malformed paths report errors without a request.
+        app.picker_tx
+            .send(PickerOutcome {
+                kind: NativePickerKind::Folder,
+                result: Err("execution error: User canceled. (-128)".into()),
+            })
+            .unwrap();
+        assert!(app.drain_picker_results());
+        assert!(app.window_request.is_none());
+        assert!(matches!(&app.status, Some((m, _)) if m.contains("Picker cancelled")));
+        app.picker_tx
+            .send(PickerOutcome {
+                kind: NativePickerKind::Folder,
+                result: Ok(base.join("missing").display().to_string()),
+            })
+            .unwrap();
+        assert!(app.drain_picker_results());
+        assert!(app.window_request.is_none());
+        assert!(matches!(&app.status, Some((m, _)) if m.contains("Cannot open")));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn workspace_replace_undo_restores_buffers_and_disk_and_skips_modified_files() {
+        let dir = temp_repo("ws-replace-undo");
+        std::fs::write(dir.join("a.txt"), "foo foo\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "foo\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        let mut tx = Tx::default();
+        app.set_sidebar_tab(SidebarTab::Search);
+        app.search_query = TextEdit::new("foo");
+        app.search_replace = TextEdit::new("bar");
+        assert_eq!(app.replace_in_workspace(&mut tx), 3);
+        assert_eq!(app.tabs[0].edit.text, "bar bar\n");
+        assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "bar\n");
+        assert!(app.can_undo_workspace_replace());
+        assert_eq!(app.undo_workspace_replace(&mut tx), 3);
+        assert_eq!(app.tabs[0].edit.text, "foo foo\n");
+        assert!(!app.tabs[0].dirty(), "undo returns buffer to saved text");
+        assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "foo\n");
+        assert!(!app.can_undo_workspace_replace());
+        assert!(matches!(&app.status, Some((m, _)) if m.contains("Undid workspace replace: reverted 3 occurrences in 2 files")));
+
+        // Two replacements stack; repeated undo walks back in reverse order.
+        assert_eq!(app.replace_in_workspace(&mut tx), 3);
+        app.search_query = TextEdit::new("bar");
+        app.search_replace = TextEdit::new("baz");
+        assert_eq!(app.replace_in_workspace(&mut tx), 3);
+        assert_eq!(app.tabs[0].edit.text, "baz baz\n");
+        assert_eq!(app.undo_workspace_replace(&mut tx), 3);
+        assert_eq!(app.tabs[0].edit.text, "bar bar\n");
+        assert!(app.can_undo_workspace_replace());
+        assert_eq!(app.undo_workspace_replace(&mut tx), 3);
+        assert_eq!(app.tabs[0].edit.text, "foo foo\n");
+        assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "foo\n");
+        assert!(!app.can_undo_workspace_replace());
+        assert!(matches!(&app.status, Some((m, _)) if m.contains("Undid workspace replace")));
+        assert_eq!(app.undo_workspace_replace(&mut tx), 0);
+        assert!(matches!(&app.status, Some((m, _)) if m.contains("No workspace replace to undo")));
+
+        // Files edited after the replace are skipped rather than overwritten.
+        app.search_query = TextEdit::new("foo");
+        app.search_replace = TextEdit::new("qux");
+        assert_eq!(app.replace_in_workspace(&mut tx), 3);
+        app.tabs[0].edit.replace_text("baz baz\nedited after replace\n".to_string());
+        std::fs::write(dir.join("b.txt"), "changed on disk\n").unwrap();
+        assert_eq!(app.undo_workspace_replace(&mut tx), 0);
+        assert!(matches!(&app.status, Some((m, _)) if m.contains("nothing undone")));
+        assert_eq!(app.tabs[0].edit.text, "baz baz\nedited after replace\n");
+        assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "changed on disk\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_workspace_replace_runs_on_worker_and_guards_pending() {
+        let dir = temp_repo("ws-replace-async");
+        std::fs::write(dir.join("a.txt"), "foo\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "foo\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        let wakes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wakes2 = wakes.clone();
+        app.set_search_waker(std::sync::Arc::new(move || {
+            wakes2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        app.search_query = TextEdit::new("foo");
+        app.search_replace = TextEdit::new("baz");
+        let mut tx = Tx::default();
+        assert_eq!(app.replace_in_workspace(&mut tx), 0, "async start returns immediately");
+        assert!(app.workspace_replace_pending());
+        assert_eq!(app.tabs[0].edit.text, "foo\n", "open buffer untouched until worker result");
+        assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "foo\n");
+        assert_eq!(app.replace_in_workspace(&mut tx), 0);
+        assert!(matches!(&app.status, Some((m, _)) if m.contains("already running")));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.workspace_replace_pending() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            poll(&mut app, 0.016, &mut tx);
+        }
+        assert!(!app.workspace_replace_pending(), "worker result drained");
+        assert_eq!(app.tabs[0].edit.text, "baz\n");
+        assert!(app.tabs[0].dirty());
+        assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "baz\n");
+        assert!(wakes.load(std::sync::atomic::Ordering::SeqCst) >= 1, "worker wakes runtime");
+        assert!(matches!(&app.status, Some((m, _)) if m.contains("Replaced 2 occurrences in 2 files")));
+        assert!(app.can_undo_workspace_replace());
+        assert_eq!(app.undo_workspace_replace(&mut tx), 2);
+        assert_eq!(app.tabs[0].edit.text, "foo\n");
+        assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "foo\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
