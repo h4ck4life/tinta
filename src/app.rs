@@ -640,6 +640,14 @@ impl FindState {
     }
 }
 
+/// A restorable editor location for back/forward navigation history.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NavPoint {
+    pub group: GroupId,
+    pub rel: String,
+    pub offset: usize,
+}
+
 /// A tab closed by the user, kept so `⌘⇧T` can reopen it (including unsaved text).
 #[derive(Clone, Debug)]
 pub struct ClosedTab {
@@ -890,6 +898,9 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "new-file", label: "File: New file…", shortcut: "⌘N" },
     CommandSpec { id: "new-folder", label: "File: New folder…", shortcut: "⌘⇧N" },
     CommandSpec { id: "open-folder", label: "File: Open folder…", shortcut: "" },
+    CommandSpec { id: "reveal-file", label: "File: Reveal active file in Finder", shortcut: "" },
+    CommandSpec { id: "copy-path", label: "File: Copy path of active file", shortcut: "" },
+    CommandSpec { id: "copy-relative-path", label: "File: Copy relative path of active file", shortcut: "" },
     CommandSpec { id: "rename", label: "File: Rename…", shortcut: "F2" },
     CommandSpec { id: "duplicate", label: "File: Duplicate", shortcut: "" },
     CommandSpec { id: "delete", label: "File: Delete…", shortcut: "⌘⌫" },
@@ -918,6 +929,8 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "add-caret-above", label: "Editor: Add caret above", shortcut: "⌥⌘↑" },
     CommandSpec { id: "add-caret-below", label: "Editor: Add caret below", shortcut: "⌥⌘↓" },
     CommandSpec { id: "go-definition", label: "Go: Go to definition", shortcut: "F12" },
+    CommandSpec { id: "nav-back", label: "Go: Back", shortcut: if cfg!(target_os = "macos") { "⌃-" } else { "⌥←" } },
+    CommandSpec { id: "nav-forward", label: "Go: Forward", shortcut: if cfg!(target_os = "macos") { "⌃⇧-" } else { "⌥→" } },
     CommandSpec { id: "find-references", label: "Go: Find all references", shortcut: "⇧F12" },
     CommandSpec { id: "toggle-comment", label: "Editor: Toggle line comment", shortcut: "⌘/" },
     CommandSpec { id: "move-line-up", label: "Editor: Move line up", shortcut: "⌥↑" },
@@ -1154,6 +1167,9 @@ pub struct App {
     pub shortcuts_open: bool,
     /// Most recently closed tabs, newest last, for `⌘⇧T`.
     pub closed_tabs: Vec<ClosedTab>,
+    /// Navigation history stacks for go back/forward (oldest first / next first).
+    nav_back: Vec<NavPoint>,
+    nav_forward: Vec<NavPoint>,
     /// (original index, current index) while a tab is being dragged in the strip.
     tab_drag: Option<(usize, usize)>,
     /// Active tab whose chip should be scrolled into view on the next poll.
@@ -1332,6 +1348,8 @@ impl App {
             image_updates: 0,
             shortcuts_open: false,
             closed_tabs: Vec::new(),
+            nav_back: Vec::new(),
+            nav_forward: Vec::new(),
             tab_drag: None,
             reveal_tab: None,
             tab_rects: [Vec::new(), Vec::new()],
@@ -2523,6 +2541,10 @@ impl App {
         self.reset_scroll_sync();
         self.sync_active_folds();
         self.mark_settings_dirty();
+        if self.lsp.is_enabled() {
+            let text = self.tabs[self.active].edit.text.clone();
+            self.lsp.open_document(&rel, &text);
+        }
         self.focus_editor(tx);
     }
 
@@ -2870,6 +2892,41 @@ impl App {
     pub fn open_active_in_new_window(&mut self) {
         let rel = self.tabs.get(self.active).map(|t| t.rel.clone());
         self.open_new_window(rel);
+    }
+
+    pub fn reveal_in_file_manager(&mut self, rel: &str) {
+        let abs = self.root.join(rel);
+        let is_dir = rel.is_empty() || abs.is_dir();
+        let (program, args, shown) = reveal_command(&abs, is_dir);
+        match std::process::Command::new(&program).args(&args).spawn() {
+            Ok(_) => self.set_status(format!("Revealed {shown}")),
+            Err(e) => self.set_status(format!("Could not reveal {shown}: {e}")),
+        }
+    }
+
+    pub fn copy_path(&mut self, rel: &str, absolute: bool, tx: &mut Tx) {
+        let text = if absolute {
+            self.root.join(rel).display().to_string()
+        } else if rel.is_empty() {
+            ".".to_string()
+        } else {
+            rel.to_string()
+        };
+        tx.copy(text.clone());
+        self.set_status(format!(
+            "Copied {} path: {text}",
+            if absolute { "absolute" } else { "relative" }
+        ));
+    }
+
+    pub fn reveal_active_in_file_manager(&mut self) {
+        let rel = self.tabs.get(self.active).map(|t| t.rel.clone()).unwrap_or_default();
+        self.reveal_in_file_manager(&rel);
+    }
+
+    pub fn copy_active_path(&mut self, absolute: bool, tx: &mut Tx) {
+        let rel = self.tabs.get(self.active).map(|t| t.rel.clone()).unwrap_or_default();
+        self.copy_path(&rel, absolute, tx);
     }
 
     /// Opens the commit history pane and reloads the log.
@@ -4176,6 +4233,102 @@ impl App {
         self.open_prompt(Prompt { kind: PromptKind::GoToLine, input, error: None }, tx);
     }
 
+    // ---- navigation history ----
+
+    /// Current caret location, or `None` when no editor tab is active.
+    pub fn current_nav_point(&self) -> Option<NavPoint> {
+        let tab = self.active_tab_in(self.active_group)?;
+        Some(NavPoint {
+            group: self.active_group,
+            rel: tab.rel.clone(),
+            offset: tab.edit.focus.min(tab.edit.text.len()),
+        })
+    }
+
+    fn commit_nav_jump(&mut self, origin: Option<NavPoint>) {
+        let Some(from) = origin else { return };
+        let Some(to) = self.current_nav_point() else { return };
+        if from == to {
+            return;
+        }
+        self.nav_back.push(from);
+        if self.nav_back.len() > 100 {
+            self.nav_back.remove(0);
+        }
+        self.nav_forward.clear();
+    }
+
+    fn restore_nav_point(&mut self, p: NavPoint, tx: &mut Tx) -> bool {
+        let mut group = p.group;
+        if group == GroupId::Right && self.right.is_none() {
+            group = GroupId::Left;
+        }
+        let in_group = self.group_tabs(group).iter().position(|t| t.rel == p.rel);
+        if let Some(i) = in_group {
+            self.activate_tab_in(group, i);
+        } else {
+            if self.active_group != GroupId::Left {
+                self.focus_group(GroupId::Left);
+            }
+            self.open_file(&p.rel);
+        }
+        let g = self.active_group;
+        let Some(tab) = self.active_tab_in_mut(g) else { return false };
+        if tab.rel != p.rel {
+            return false;
+        }
+        let len = tab.edit.text.len();
+        let mut off = p.offset.min(len);
+        while off > 0 && !tab.edit.text.is_char_boundary(off) {
+            off -= 1;
+        }
+        tab.edit.set_caret(off);
+        let line = tab.edit.text[..off].bytes().filter(|b| *b == b'\n').count();
+        let anchor = SourceAnchor::at_line(line.saturating_sub(2));
+        let key = g.scroll_key();
+        if tab.layout.scroll_to_anchor(tx, key, anchor).is_none() {
+            let line_height = (self.font_size * 1.55).round().max(1.0);
+            tx.scroll_to_instant(key, 0.0, (line as f32 * line_height).max(0.0));
+        }
+        self.focus_editor(tx);
+        self.set_status(format!("{}:{}", p.rel, line + 1));
+        true
+    }
+
+    /// Returns to the previous navigation location (LSP jump, symbol, search hit, diagnostic).
+    pub fn navigate_back(&mut self, tx: &mut Tx) -> bool {
+        loop {
+            let Some(prev) = self.nav_back.pop() else {
+                self.set_status("No previous location");
+                return false;
+            };
+            let current = self.current_nav_point();
+            if self.restore_nav_point(prev, tx) {
+                if let Some(cur) = current {
+                    self.nav_forward.push(cur);
+                }
+                return true;
+            }
+        }
+    }
+
+    /// Moves forward to the location you came back from.
+    pub fn navigate_forward(&mut self, tx: &mut Tx) -> bool {
+        loop {
+            let Some(next) = self.nav_forward.pop() else {
+                self.set_status("No next location");
+                return false;
+            };
+            let current = self.current_nav_point();
+            if self.restore_nav_point(next, tx) {
+                if let Some(cur) = current {
+                    self.nav_back.push(cur);
+                }
+                return true;
+            }
+        }
+    }
+
     // ---- language server integration (diagnostics, completion, quick fixes) ----
 
     /// Wires the run-loop waker into the language-server manager.
@@ -4318,6 +4471,7 @@ impl App {
     }
 
     fn go_to_diagnostic(&mut self, rel: &str, range: lsp::Range, tx: &mut Tx) -> bool {
+        let origin = self.current_nav_point();
         self.open_file(rel);
         let g = self.active_group;
         let line_height = (self.font_size * 1.55).round().max(1.0);
@@ -4331,6 +4485,7 @@ impl App {
             tx.scroll_to_instant(key, 0.0, (line as f32 * line_height).max(0.0));
         }
         self.focus_editor(tx);
+        self.commit_nav_jump(origin);
         true
     }
 
@@ -4998,6 +5153,7 @@ impl App {
 
     /// Jumps to a document symbol, selecting its name and scrolling it into view.
     pub fn go_to_symbol(&mut self, symbol: DocumentSymbol, tx: &mut Tx) {
+        let origin = self.current_nav_point();
         let g = self.active_group;
         let Some(tab) = self.active_tab_in_mut(g) else { return };
         let len = tab.edit.text.len();
@@ -5012,6 +5168,7 @@ impl App {
         }
         self.focus_editor(tx);
         self.set_status(format!("{} {} · Ln {}", symbol.kind.label(), symbol.name, symbol.line + 1));
+        self.commit_nav_jump(origin);
     }
 
     fn invalidate_workspace_symbols(&mut self) {
@@ -5109,6 +5266,7 @@ impl App {
     /// Opens `rel` and jumps to a cached workspace symbol, revalidating its byte offset against
     /// the current buffer (stale indexes fall back to a fresh symbol match or the remembered line).
     pub fn go_to_workspace_symbol(&mut self, rel: String, symbol: DocumentSymbol, tx: &mut Tx) {
+        let origin = self.current_nav_point();
         self.open_file(&rel);
         let g = self.active_group;
         if self.active_tab_in(g).map(|t| t.rel.as_str()) != Some(rel.as_str()) {
@@ -5153,9 +5311,10 @@ impl App {
                 .map(|t| t.edit.text.split('\n').count().max(1))
                 .unwrap_or(1);
             let line = symbol.line.min(line_count.saturating_sub(1));
-            self.go_to_line(line + 1, 1, tx);
+            self.go_to_line_inner(line + 1, 1, tx);
             self.set_status(format!("Opened {rel}:{} — symbol {} no longer present", line + 1, symbol.name));
         }
+        self.commit_nav_jump(origin);
     }
 
     // ---- hover and language-server rename ----
@@ -5408,6 +5567,7 @@ impl App {
 
     /// Opens a workspace-relative location and places the caret on its LSP position.
     pub fn go_to_location(&mut self, rel: &str, line: usize, col: usize, tx: &mut Tx) -> bool {
+        let origin = self.current_nav_point();
         if self.active_rel().as_deref() != Some(rel) {
             self.open_file(rel);
         }
@@ -5435,6 +5595,7 @@ impl App {
         }
         self.focus_editor(tx);
         self.set_status(format!("{rel}:{}:{}", line_usize + 1, col + 1));
+        self.commit_nav_jump(origin);
         true
     }
 
@@ -5821,6 +5982,12 @@ impl App {
 
     /// Moves the active editor caret to 1-based `line` / `col` and scrolls it into view.
     pub fn go_to_line(&mut self, line: usize, col: usize, tx: &mut Tx) {
+        let origin = self.current_nav_point();
+        self.go_to_line_inner(line, col, tx);
+        self.commit_nav_jump(origin);
+    }
+
+    fn go_to_line_inner(&mut self, line: usize, col: usize, tx: &mut Tx) {
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
         let line_count = tab.edit.text.split('\n').count().max(1);
         let line0 = line.saturating_sub(1).min(line_count - 1);
@@ -6152,6 +6319,7 @@ impl App {
 
     pub fn open_search_hit(&mut self, index: usize, tx: &mut Tx) {
         let Some(hit) = self.search_hits.get(index).cloned() else { return };
+        let origin = self.current_nav_point();
         self.open_file(&hit.rel);
         self.search_selected = index;
         let query = self.search_query.text.clone();
@@ -6198,6 +6366,7 @@ impl App {
         } else {
             self.set_status(format!("No matches for \"{query}\" in {}", hit.rel));
         }
+        self.commit_nav_jump(origin);
     }
 
     // ---- prompt (new file / folder, rename, delete) ----
@@ -6440,6 +6609,7 @@ impl App {
         {
             if let Some(next) = map_rel(&tab.rel) {
                 tab.rel = next;
+                tab.kind = kind_for(&tab.rel);
             }
         }
         for (old, new) in &renamed {
@@ -9822,6 +9992,26 @@ pub fn compute_folds(text: &str, kind: DocKind) -> Vec<FoldRange> {
     ranges.sort_by_key(|r| (r.start_line, std::cmp::Reverse(r.end_line)));
     ranges.dedup_by_key(|r| r.start_line);
     ranges
+}
+
+/// External file-manager reveal command for a path. `is_dir` selects the platform behavior:
+/// Finder reveals the item in its folder, Explorer selects it, and Linux opens the containing
+/// folder (or the folder itself).
+fn reveal_command(abs: &std::path::Path, is_dir: bool) -> (String, Vec<String>, String) {
+    let shown = abs.display().to_string();
+    if cfg!(target_os = "macos") {
+        ("open".to_string(), vec!["-R".to_string(), shown.clone()], shown)
+    } else if cfg!(target_os = "windows") {
+        ("explorer".to_string(), vec![format!("/select,{shown}")], shown)
+    } else {
+        let target = if is_dir {
+            abs.to_path_buf()
+        } else {
+            abs.parent().map(std::path::Path::to_path_buf).unwrap_or_else(|| abs.to_path_buf())
+        };
+        let target_shown = target.display().to_string();
+        ("xdg-open".to_string(), vec![target_shown.clone()], target_shown)
+    }
 }
 
 pub fn kind_for(rel: &str) -> DocKind {
@@ -13423,6 +13613,9 @@ pub fn run_palette_row(s: &mut App, row: PaletteRow, tx: &mut Tx) {
             "new-file" => s.open_new_file_prompt(None, tx),
             "new-folder" => s.open_new_folder_prompt(None, tx),
             "open-folder" => s.open_open_folder_prompt(tx),
+            "reveal-file" => s.reveal_active_in_file_manager(),
+            "copy-path" => s.copy_active_path(true, tx),
+            "copy-relative-path" => s.copy_active_path(false, tx),
             "rename" => {
                 if s.sidebar_open
                     && s.sidebar_tab == SidebarTab::Files
@@ -13497,6 +13690,12 @@ pub fn run_palette_row(s: &mut App, row: PaletteRow, tx: &mut Tx) {
             }
             "go-definition" => {
                 s.go_to_definition_at_caret(tx);
+            }
+            "nav-back" => {
+                s.navigate_back(tx);
+            }
+            "nav-forward" => {
+                s.navigate_forward(tx);
             }
             "find-references" => {
                 s.find_references_at_caret(tx);
@@ -13840,6 +14039,40 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.toggle_sidebar();
         return true;
     }
+    let nav_back_key = if cfg!(target_os = "macos") {
+        ev.mods.ctrl
+            && !ev.mods.cmd
+            && !ev.mods.alt
+            && !ev.mods.shift
+            && ev.is_command('-')
+    } else {
+        ev.mods.alt
+            && !ev.mods.cmd
+            && !ev.mods.ctrl
+            && !ev.mods.shift
+            && matches!(ev.key, Key::Left)
+    };
+    let nav_forward_key = if cfg!(target_os = "macos") {
+        ev.mods.ctrl
+            && !ev.mods.cmd
+            && !ev.mods.alt
+            && ev.mods.shift
+            && (ev.is_command('-') || ev.is_command('_'))
+    } else {
+        ev.mods.alt
+            && !ev.mods.cmd
+            && !ev.mods.ctrl
+            && !ev.mods.shift
+            && matches!(ev.key, Key::Right)
+    };
+    if nav_back_key {
+        s.navigate_back(tx);
+        return true;
+    }
+    if nav_forward_key {
+        s.navigate_forward(tx);
+        return true;
+    }
     if ev.is_command('[') && ev.mods.alt {
         s.fold_at_caret(true);
         return true;
@@ -14030,6 +14263,7 @@ pub fn poll(s: &mut App, dt: f64, tx: &mut Tx) -> bool {
     }
     // Pick up external edits (an agent, a terminal) without disturbing dirty tabs.
     let mut reloaded = 0usize;
+    let mut reloaded_rels: Vec<String> = Vec::new();
     let mut conflicts = 0usize;
     let mut deleted = 0usize;
     let root = s.root.clone();
@@ -14062,6 +14296,7 @@ pub fn poll(s: &mut App, dt: f64, tx: &mut Tx) -> bool {
                             tab.edit.replace_text(text.clone());
                             tab.saved = text;
                             reloaded += 1;
+                            reloaded_rels.push(tab.rel.clone());
                         }
                     }
                 }
@@ -14070,6 +14305,11 @@ pub fn poll(s: &mut App, dt: f64, tx: &mut Tx) -> bool {
     }
     if reloaded > 0 {
         s.recompute_all_folds();
+        for rel in &reloaded_rels {
+            s.lsp_sync_rel(rel);
+        }
+        s.sync_find_after_edit();
+        s.invalidate_workspace_symbols();
         s.set_status(format!("Reloaded {reloaded} changed file(s) from disk"));
         changed = true;
     }
@@ -18447,6 +18687,98 @@ mod util {
         assert!(!restored.minimap, "minimap preference restored");
         restored.apply_settings(&Settings { minimap: Some(true), ..Settings::default() }, false);
         assert!(restored.minimap);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_recomputes_tab_kind_and_path_helpers_report_workspace_paths() {
+        let dir = temp_repo("rename-kind");
+        std::fs::write(dir.join("notes.txt"), "# Notes\n\nbody\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("notes.txt".to_string()));
+        assert_eq!(app.tabs[0].kind, DocKind::Text);
+        app.move_path("notes.txt", "notes.md").unwrap();
+        assert_eq!(app.tabs[0].rel, "notes.md");
+        assert_eq!(app.tabs[0].kind, DocKind::Markdown, "rename updates tab kind");
+        app.move_path("notes.md", "notes.rs").unwrap();
+        assert_eq!(app.tabs[0].kind, DocKind::Code);
+
+        // Copy path uses the absolute workspace path or the relative path.
+        let mut tx = Tx::default();
+        app.copy_path("notes.rs", true, &mut tx);
+        let abs = dir.join("notes.rs").display().to_string();
+        assert!(matches!(&app.status, Some((m, _)) if m.contains("Copied absolute path") && m.contains(&abs)));
+        app.copy_path("notes.rs", false, &mut tx);
+        assert!(matches!(&app.status, Some((m, _)) if m.contains("Copied relative path") && m.contains("notes.rs")));
+
+        // Reveal command selects the item on macOS and opens the containing folder elsewhere.
+        let abs = dir.join("notes.rs");
+        let (program, args, shown) = reveal_command(&abs, false);
+        assert_eq!(shown, abs.display().to_string());
+        if cfg!(target_os = "macos") {
+            assert_eq!(program, "open");
+            assert_eq!(args, vec!["-R".to_string(), abs.display().to_string()]);
+        } else if cfg!(target_os = "windows") {
+            assert_eq!(program, "explorer");
+            assert!(args[0].starts_with("/select,"));
+        } else {
+            assert_eq!(program, "xdg-open");
+            assert_eq!(args, vec![dir.display().to_string()]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn navigation_history_goes_back_and_forward_across_files() {
+        let dir = temp_repo("nav-history");
+        std::fs::write(dir.join("a.txt"), "alpha\nsecond\nthird\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "one\ntwo\nthree\nfour\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        let mut tx = Tx::default();
+        // Place caret on line 2 of a.txt, then jump to line 3 of b.txt.
+        app.go_to_line(2, 1, &mut tx);
+        let a_line2 = app.tabs[0].edit.focus;
+        app.go_to_location("b.txt", 2, 0, &mut tx);
+        assert_eq!(app.active_tab().unwrap().rel, "b.txt");
+        assert_eq!(app.caret_line(), 2);
+        assert_eq!(app.nav_back.len(), 2, "go-to-line and cross-file jump recorded origins");
+
+        // Back restores a.txt at the old caret; forward returns to b.txt line 2.
+        assert!(app.navigate_back(&mut tx));
+        assert_eq!(app.active_tab().unwrap().rel, "a.txt");
+        assert_eq!(app.active_tab().unwrap().edit.focus, a_line2);
+        assert!(app.navigate_forward(&mut tx));
+        assert_eq!(app.active_tab().unwrap().rel, "b.txt");
+        assert_eq!(app.caret_line(), 2);
+
+        // A fresh jump clears the forward stack.
+        assert!(app.navigate_back(&mut tx));
+        app.go_to_location("b.txt", 3, 0, &mut tx);
+        assert!(app.nav_forward.is_empty(), "new jump clears forward history");
+        assert!(app.navigate_back(&mut tx));
+        assert_eq!(app.active_tab().unwrap().rel, "a.txt");
+
+        // Same-location jumps do not add history entries or duplicates.
+        let before = app.nav_back.len();
+        let cur = app.caret_line() + 1;
+        app.go_to_line(cur, 1, &mut tx);
+        assert_eq!(app.nav_back.len(), before, "jump to current caret is not recorded");
+        let next = cur + 1;
+        app.go_to_line(next, 1, &mut tx);
+        assert_eq!(app.nav_back.len(), before + 1);
+        app.go_to_line(next, 1, &mut tx);
+        assert_eq!(app.nav_back.len(), before + 1, "repeat at same location is not duplicated");
+
+        // Keyboard shortcut: Ctrl+- (macOS) / Alt+Left (elsewhere) goes back.
+        let back = KeyEvent {
+            key: if cfg!(target_os = "macos") { Key::Command('-') } else { Key::Left },
+            mods: if cfg!(target_os = "macos") {
+                Mods { ctrl: true, ..Mods::default() }
+            } else {
+                Mods { alt: true, ..Mods::default() }
+            },
+        };
+        assert!(on_key(&mut app, &back, &mut tx), "back shortcut handled");
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("a.txt:") || m.contains("b.txt:")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

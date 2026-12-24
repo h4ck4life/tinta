@@ -122,6 +122,9 @@ fn tree_context_menu(s: &App, sidebar: El, k: &Kit, layers: &mut Vec<El>) -> El 
     let duplicate_target = target.clone();
     let delete_target = target.clone();
     let window_target = target.clone();
+    let reveal_target = target.clone();
+    let copy_path_target = target.clone();
+    let copy_rel_target = target.clone();
     context_menu("tree-menu", sidebar, s.tree_menu.as_ref().map(|(_, p)| *p))
         .item(
             MenuItem::new("New File…")
@@ -167,6 +170,33 @@ fn tree_context_menu(s: &App, sidebar: El, k: &Kit, layers: &mut Vec<El>) -> El 
                 .on_select_tx(move |s: &mut App, tx: &mut Tx| {
                     s.tree_menu = None;
                     s.open_delete_prompt(delete_target.clone(), tx);
+                }),
+        )
+        .item(
+            MenuItem::new(if cfg!(target_os = "macos") {
+                "Reveal in Finder"
+            } else if cfg!(target_os = "windows") {
+                "Reveal in File Explorer"
+            } else {
+                "Reveal in File Manager"
+            })
+            .on_select_tx(move |s: &mut App, _tx: &mut Tx| {
+                s.tree_menu = None;
+                s.reveal_in_file_manager(&reveal_target);
+            }),
+        )
+        .item(
+            MenuItem::new("Copy Path")
+                .on_select_tx(move |s: &mut App, tx: &mut Tx| {
+                    s.tree_menu = None;
+                    s.copy_path(&copy_path_target, true, tx);
+                }),
+        )
+        .item(
+            MenuItem::new("Copy Relative Path")
+                .on_select_tx(move |s: &mut App, tx: &mut Tx| {
+                    s.tree_menu = None;
+                    s.copy_path(&copy_rel_target, false, tx);
                 }),
         )
         .on_close(|s: &mut App| s.tree_menu = None)

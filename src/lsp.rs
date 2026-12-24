@@ -2555,6 +2555,16 @@ impl LspManager {
                         if let Some((rel, version, diagnostics)) =
                             parse_diagnostics_notification(&root, params)
                         {
+                            // Drop diagnostics for a document version we have already moved past.
+                            if let Some(published) = version {
+                                if self
+                                    .documents
+                                    .get(&rel)
+                                    .is_some_and(|doc| doc.version > published)
+                                {
+                                    continue;
+                                }
+                            }
                             out.push(Event::Diagnostics {
                                 language,
                                 rel,
@@ -3640,6 +3650,8 @@ while True:
         td = params.get("textDocument", {})
         changes = params.get("contentChanges", [])
         text = changes[0].get("text") if changes else ""
+        if td.get("version") == 2:
+            notify("textDocument/publishDiagnostics", {"uri": td.get("uri"), "version": 1, "diagnostics": [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}, "message": "stale:v1"}]})
         notify("textDocument/publishDiagnostics", {"uri": td.get("uri"), "version": td.get("version"), "diagnostics": [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}, "message": "changed:" + text}]})
     elif method == "textDocument/didSave":
         td = params.get("textDocument", {})
@@ -3722,7 +3734,7 @@ while True:
         }
 
         assert!(manager.change_document("src/main.rs", "fn main() { let x = 1; }"));
-        let events = drive_until(&mut manager, 5000, |events| {
+        let mut events = drive_until(&mut manager, 5000, |events| {
             events.iter().any(|e| match e {
                 Event::Diagnostics {
                     version: Some(2),
@@ -3742,6 +3754,20 @@ while True:
                 ..
             }
         )));
+        // A late publish for an older document version must be dropped.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        while std::time::Instant::now() < deadline {
+            events.extend(manager.poll());
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            !events.iter().any(|e| matches!(
+                e,
+                Event::Diagnostics { diagnostics, .. }
+                    if diagnostics.first().is_some_and(|d| d.message == "stale:v1")
+            )),
+            "stale version diagnostics should be filtered: {events:?}"
+        );
 
         assert!(manager.save_document("src/main.rs", Some("saved text")));
         drive_until(&mut manager, 5000, |events| {
