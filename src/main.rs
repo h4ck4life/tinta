@@ -114,6 +114,11 @@ fn editor_spec(init: fn() -> App) -> AppSpec<App> {
             ("bigpreview", scene_bigpreview),
             ("light", scene_light),
             ("light-diff", scene_light_diff),
+            ("light-source", scene_light_source),
+            ("folded", scene_folded),
+            ("wrap", scene_wrap),
+            ("multicursor", scene_multicursor),
+            ("save-guard", scene_save_guard),
         ],
         fonts: rune_theme_opencode::FONTS,
         families: rune_theme_opencode::FAMILIES,
@@ -1101,6 +1106,73 @@ fn scene_light_diff(s: &mut App) {
     scene_diff(s);
 }
 
+fn scene_light_source(s: &mut App) {
+    s.dark_override = Some(false);
+    scene_source(s);
+}
+
+fn scene_folded(s: &mut App) {
+    scene_source(s);
+    s.show_history = false;
+    s.find = None;
+    s.palette = None;
+    s.prompt = None;
+    let rel = "src/main.rs".to_string();
+    if let Some(list) = s.folds.get_mut(&rel) {
+        for f in list.iter_mut().take(2) {
+            f.collapsed = true;
+        }
+    }
+    s.set_status("Folded regions · ⌥⌘[ fold at cursor · ⌥⌘] unfold");
+}
+
+fn scene_wrap(s: &mut App) {
+    s.show_changes = false;
+    s.show_history = false;
+    s.find = None;
+    s.palette = None;
+    s.sidebar_open = true;
+    s.sidebar_tab = app::SidebarTab::Files;
+    s.word_wrap = true;
+    s.font_size = 16.0;
+    if let Some(i) = s.tabs.iter().position(|t| t.rel == "README.md") {
+        s.activate_tab(i);
+        s.tabs[i].view = app::ViewMode::Source;
+    }
+}
+
+fn scene_multicursor(s: &mut App) {
+    scene_source(s);
+    s.show_history = false;
+    s.find = None;
+    s.palette = None;
+    s.prompt = None;
+    if let Some(tab) = s.tabs.get_mut(s.active) {
+        let needle = "let ";
+        if let Some(pos) = tab.edit.text.find(needle) {
+            tab.edit.set_selection(pos, pos + needle.len());
+        }
+    }
+    s.add_next_occurrence();
+    s.add_next_occurrence();
+    s.set_status("Multi-cursor · Esc clears extra carets");
+}
+
+fn scene_save_guard(s: &mut App) {
+    scene_source(s);
+    s.show_history = false;
+    s.find = None;
+    s.palette = None;
+    if let Some(tab) = s.tabs.get_mut(s.active) {
+        tab.edit.replace_text(format!("{}// unsaved edit\n", tab.edit.text));
+    }
+    s.prompt = Some(app::Prompt {
+        kind: app::PromptKind::Quit,
+        input: TextEdit::new(""),
+        error: None,
+    });
+}
+
 fn setup(s: &mut App, waker: rune::Waker) {
     s.set_search_waker(waker.clone());
     s.set_media_waker(waker.clone());
@@ -1160,6 +1232,31 @@ mod tests {
             rt.frame(1.0 / 60.0);
             assert!(rt.find("app").is_some(), "root element exists");
         }
+    }
+
+    #[test]
+    fn new_editor_state_scenes_render_and_multicursor_has_extra_carets() {
+        for scene in [scene_folded, scene_wrap, scene_multicursor, scene_save_guard, scene_light_source] {
+            let mut rt = runtime();
+            rt.update(|s, _| scene(s));
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert!(rt.find("app").is_some(), "root element exists");
+        }
+        let mut rt = runtime();
+        rt.update(|s, _| scene_multicursor(s));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.tabs[rt.state.active].edit.has_extra_carets(), "scene keeps secondary carets");
+        let mut rt = runtime();
+        rt.update(|s, _| scene_folded(s));
+        rt.frame(1.0 / 60.0);
+        let rel = rt.state.tabs[rt.state.active].rel.clone();
+        assert!(rt.state.folds[&rel].iter().any(|f| f.collapsed), "folded scene collapses a range");
+        let mut rt = runtime();
+        rt.update(|s, _| scene_save_guard(s));
+        rt.frame(1.0 / 60.0);
+        assert!(matches!(rt.state.prompt.as_ref().map(|p| &p.kind), Some(app::PromptKind::Quit)));
+        assert!(rt.state.tabs[rt.state.active].dirty(), "save guard scene has an unsaved tab");
     }
 
     #[test]
@@ -1522,6 +1619,56 @@ mod tests {
         pump(&mut rt, 3);
         assert!(rt.find("minimap").is_some(), "source mode minimap returns");
         assert!(rt.find("md-scroll").is_none(), "source mode hides preview");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_restore_reapplies_scroll_and_caret_after_first_layout() {
+        let dir = std::env::temp_dir().join(format!("tinta-restore-scroll-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let body: String = (0..260).map(|i| format!("fn f_{i}() -> usize {{ {i} }}\n")).collect();
+        std::fs::write(dir.join("long.rs"), &body).unwrap();
+        let mut app = App::load(dir.clone(), Some("long.rs".to_string()));
+        app.dark_override = Some(true);
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        let pump = |rt: &mut rune::Runtime<App>, frames: usize| {
+            for _ in 0..frames {
+                rt.update(|s, tx| {
+                    app::poll(s, 1.0 / 60.0, tx);
+                });
+                rt.frame(1.0 / 60.0);
+            }
+        };
+        rt.frame(0.0);
+        pump(&mut rt, 4);
+        rt.update(|s, tx| s.go_to_line(120, 1, tx));
+        pump(&mut rt, 6);
+        let anchor_line = rt.state.tabs[0].layout.read_anchor().map(|a| a.line).unwrap_or(0);
+        assert!(anchor_line > 60, "scrolled anchor line recorded: {anchor_line}");
+        let saved = rt.state.snapshot_session_settings();
+        let round = crate::settings::Settings::parse(&saved.render());
+        let layout = round.tab_layouts.iter().find(|l| l.rel == "long.rs").expect("layout saved");
+        assert!(layout.scroll_line.unwrap_or(0) > 60, "scroll line persisted: {:?}", layout.scroll_line);
+        let saved_caret = layout.caret.expect("caret saved");
+
+        // Restore into a fresh app/runtime; poll applies the queued scroll once layout exists.
+        let mut fresh = App::load(dir.clone(), None);
+        fresh.dark_override = Some(true);
+        fresh.apply_settings(&round, true);
+        let mut rt2 = rune::Runtime::new(fresh, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt2.frame(0.0);
+        for _ in 0..8 {
+            rt2.update(|s, tx| {
+                app::poll(s, 1.0 / 60.0, tx);
+            });
+            rt2.frame(1.0 / 60.0);
+        }
+        let restored_y = rt2.scroll_offset_f64("scroll").map(|(_, y)| y).unwrap_or(0.0);
+        assert!(restored_y > 500.0, "restored scroll offset applied: {restored_y}");
+        assert_eq!(rt2.state.tabs[0].edit.focus, saved_caret, "caret restored");
+        let restored_anchor = rt2.state.tabs[0].layout.read_anchor().map(|a| a.line).unwrap_or(0);
+        assert!(restored_anchor + 5 >= layout.scroll_line.unwrap_or(0), "anchor restored: {restored_anchor}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3365,6 +3512,9 @@ mod tests {
         rt.frame(1.0 / 60.0);
         rt.frame(1.0 / 60.0);
         assert!(rt.find("search-progress").is_some(), "live progress row rendered");
+        assert!(rt.find("search-replace").is_some(), "replace input rendered");
+        let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+        assert!(texts.iter().any(|t| t == "Replace All"), "Replace All button rendered: {texts:?}");
         assert!(rt.find("search-cancel").is_some(), "Cancel button rendered");
         let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
         assert!(

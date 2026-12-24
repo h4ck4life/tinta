@@ -95,6 +95,8 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
 fn sidebar_grip(k: &Kit) -> El {
     row()
         .key("sidebar-grip")
+        .label("Resize sidebar")
+        .help("Drag to resize sidebar; double-click to reset")
         .w(6.0)
         .h_full()
         .items_center()
@@ -325,8 +327,11 @@ fn tab_chip(s: &App, g: GroupId, i: usize, tab: &Tab, k: &Kit) -> El {
         && s.active_group == g
         && i == s.group_active(g);
     let dirty = tab.dirty();
+    let tab_name = file_name(&tab.rel);
     let mut r = row()
         .key(format!("tab{}-{i}", g.suffix()))
+        .label(if dirty { format!("{tab_name} (unsaved)") } else { tab_name.to_string() })
+        .a11y_selected(active)
         .on_layout(move |s: &mut App, rect: [f32; 4]| {
             let rects = &mut s.tab_rects[g.index()];
             if rects.len() <= i {
@@ -367,6 +372,7 @@ fn tab_chip(s: &App, g: GroupId, i: usize, tab: &Tab, k: &Kit) -> El {
         .child(
             el()
                 .key(format!("tab-close{}-{i}", g.suffix()))
+                .label(format!("Close {tab_name}"))
                 .size(18.0, 18.0)
                 .radius(4.0)
                 .center()
@@ -377,6 +383,7 @@ fn tab_chip(s: &App, g: GroupId, i: usize, tab: &Tab, k: &Kit) -> El {
     if dirty {
         r = r.child(
             el()
+                .a11y_hidden()
                 .size(6.0, 6.0)
                 .radius(3.0)
                 .fill(if tab.disk_conflict { k.c.danger.fg } else { k.c.text_accent }),
@@ -415,6 +422,7 @@ fn side_tab(
 ) -> El {
     let mut r = row()
         .key(key)
+        .a11y_selected(active)
         .h(28.0)
         .px(4.0)
         .gap(3.0)
@@ -723,6 +731,7 @@ fn files_panel(s: &App, k: &Kit) -> El {
             .child(
                 row()
                     .key("refresh-all")
+                    .label("Refresh workspace")
                     .size(22.0, 22.0)
                     .radius(5.0)
                     .center()
@@ -990,6 +999,22 @@ fn search_input_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 }
 
+fn replace_input_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    match &ev.key {
+        Key::Escape if s.search_pending => {
+            s.cancel_search(tx);
+            true
+        }
+        Key::Down if !s.search_hits.is_empty() => s.search_step(1, tx),
+        Key::Up if !s.search_hits.is_empty() => s.search_step(-1, tx),
+        Key::Enter => {
+            s.replace_in_workspace(tx);
+            true
+        }
+        _ => false,
+    }
+}
+
 fn search_panel(s: &App, k: &Kit) -> El {
     let input = TextInput::new(&s.search_query)
         .placeholder("Search in files…")
@@ -998,6 +1023,13 @@ fn search_panel(s: &App, k: &Kit) -> El {
         .on_edit(|s: &mut App| &mut s.search_query)
         .on_change(|s: &mut App, tx: &mut Tx| s.search_query_changed(tx))
         .on_key_preview(search_input_key)
+        .build(k);
+    let replace_input = TextInput::new(&s.search_replace)
+        .placeholder("Replace with…")
+        .label("Replace with")
+        .width(None)
+        .on_edit(|s: &mut App| &mut s.search_replace)
+        .on_key_preview(replace_input_key)
         .build(k);
     let include_input = TextInput::new(&s.search_include)
         .placeholder("include: src/, *.rs")
@@ -1150,6 +1182,22 @@ fn search_panel(s: &App, k: &Kit) -> El {
                 .color(if s.search_error.is_some() { k.c.danger.fg } else { k.c.text_faint })
                 .max_lines(1),
         );
+    let replace_row = row()
+        .key("search-replace-row")
+        .w_full()
+        .gap(4.0)
+        .items_center()
+        .child(el().key("search-replace").grow(1.0).min_w(0.0).child(replace_input))
+        .child(
+            Button::new("Replace All")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .help("Replace every match in workspace files")
+                .on_press(|s: &mut App, tx: &mut Tx| {
+                    s.replace_in_workspace(tx);
+                })
+                .build(k),
+        );
     let filters = row()
         .key("search-filters")
         .w_full()
@@ -1164,6 +1212,7 @@ fn search_panel(s: &App, k: &Kit) -> El {
         .min_h(0.0)
         .gap(6.0)
         .child(el().key("search-input").w_full().child(input))
+        .child(replace_row)
         .child(filters)
         .child(toggles);
     if s.search_pending || s.search_cancelled {
@@ -2253,27 +2302,27 @@ fn tab_body(s: &App, g: GroupId, tab: &Tab, k: &Kit, dark: bool, editor_h: f32) 
     let diags: &[Diagnostic] = s.diagnostics.get(&tab.rel).map(Vec::as_slice).unwrap_or(&[]);
     match tab.kind {
         DocKind::Markdown => match tab.view {
-            ViewMode::Source => editor_pane(g, tab, k, editor_h, s.font_size, wrap, &folds, highlights, diags, s.minimap_ui(g)),
+            ViewMode::Source => editor_pane(g, tab, k, editor_h, s.font_size, wrap, s.indent_width, s.use_tabs, &folds, highlights, diags, s.minimap_ui(g)),
             ViewMode::Split => split_panes(
                 g,
-                editor_pane(g, tab, k, editor_h, s.font_size, wrap, &folds, highlights, diags, s.minimap_ui(g)),
+                editor_pane(g, tab, k, editor_h, s.font_size, wrap, s.indent_width, s.use_tabs, &folds, highlights, diags, s.minimap_ui(g)),
                 markdown_preview(s, g, tab, k, true, scale),
                 k,
             ),
             ViewMode::Preview => markdown_preview(s, g, tab, k, false, scale),
         },
         DocKind::Mermaid => match tab.view {
-            ViewMode::Source => editor_pane(g, tab, k, editor_h, s.font_size, wrap, &folds, highlights, diags, s.minimap_ui(g)),
+            ViewMode::Source => editor_pane(g, tab, k, editor_h, s.font_size, wrap, s.indent_width, s.use_tabs, &folds, highlights, diags, s.minimap_ui(g)),
             ViewMode::Split => split_panes(
                 g,
-                editor_pane(g, tab, k, editor_h, s.font_size, wrap, &folds, highlights, diags, s.minimap_ui(g)),
+                editor_pane(g, tab, k, editor_h, s.font_size, wrap, s.indent_width, s.use_tabs, &folds, highlights, diags, s.minimap_ui(g)),
                 diagram_pane(s, g, tab, k, dark),
                 k,
             ),
             ViewMode::Preview => diagram_pane(s, g, tab, k, dark),
         },
         DocKind::Code | DocKind::Text => {
-            editor_pane(g, tab, k, editor_h, s.font_size, wrap, &folds, highlights, diags, s.minimap_ui(g))
+            editor_pane(g, tab, k, editor_h, s.font_size, wrap, s.indent_width, s.use_tabs, &folds, highlights, diags, s.minimap_ui(g))
         }
     }
 }
@@ -2302,6 +2351,8 @@ fn editor_pane(
     height: f32,
     font_size: f32,
     wrap: bool,
+    indent_width: u32,
+    use_tabs: bool,
     folds: &[FoldRange],
     highlights: Vec<rune::TextHighlight>,
     diags: &[Diagnostic],
@@ -2326,11 +2377,10 @@ fn editor_pane(
         .scroll_bar(true)
         .caret_blink(false)
         .layout_handle(&tab.layout)
-        .tab_width(4)
-        .use_tabs(false)
         .wrap(wrap)
         .wrap_anywhere(wrap)
-        .indent(Default::default())
+        .tab_width(indent_width.max(1) as usize)
+        .use_tabs(use_tabs)
         .auto_indent(true)
         .auto_close_pairs(true)
         .handle_enter(true)
@@ -3819,8 +3869,13 @@ fn status_bar(s: &App, k: &Kit) -> El {
                     text(format!("{selected} selected")).font(k.ty.small).color(k.c.text_muted),
                 );
             }
+            let indent_label = if s.use_tabs {
+                format!("Tabs: {}", s.indent_width)
+            } else {
+                format!("Spaces: {}", s.indent_width)
+            };
             right = right
-                .child(text("Spaces: 4").font(k.ty.small).color(k.c.text_faint))
+                .child(text(indent_label).font(k.ty.small).color(k.c.text_faint))
                 .child(text(lang).font(k.ty.small).color(k.c.text_muted))
                 .child(text("UTF-8").font(k.ty.small).color(k.c.text_faint));
             if tab.kind == DocKind::Code {
@@ -3900,6 +3955,7 @@ fn shortcuts_overlay(_s: &App, k: &Kit) -> El {
                 ("Ctrl+G", "Go to line (line or line:column)"),
                 ("⇧⌘O", "Go to symbol in file"),
                 ("F12 / ⇧F12", "Go to definition / find all references"),
+                ("⌃- / ⌃⇧-", "Go back / forward (⌥←/→ on Windows/Linux)"),
                 ("Ctrl+Space", "Trigger completion popup"),
                 ("⌘I", "Show hover / type info"),
                 ("⌘.", "Quick fix at caret"),
@@ -3915,6 +3971,7 @@ fn shortcuts_overlay(_s: &App, k: &Kit) -> El {
             "View & git",
             &[
                 ("⌘B", "Toggle sidebar"),
+                ("⌥⌘[ / ⌥⌘]", "Fold / unfold region at cursor"),
                 ("⌘⇧G", "Working-tree changes"),
                 ("⌘R", "Reload workspace"),
                 ("⌘+ / ⌘− / ⌘0", "Font size up / down / reset"),

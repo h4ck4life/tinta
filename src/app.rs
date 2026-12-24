@@ -942,6 +942,11 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "unfold-all", label: "View: Unfold all", shortcut: "" },
     CommandSpec { id: "fold-at-cursor", label: "View: Fold at cursor", shortcut: "⌥⌘[" },
     CommandSpec { id: "unfold-at-cursor", label: "View: Unfold at cursor", shortcut: "⌥⌘]" },
+    CommandSpec { id: "toggle-indent-tabs", label: "Editor: Toggle indentation tabs / spaces", shortcut: "" },
+    CommandSpec { id: "indent-width-2", label: "Editor: Indent width 2", shortcut: "" },
+    CommandSpec { id: "indent-width-4", label: "Editor: Indent width 4", shortcut: "" },
+    CommandSpec { id: "indent-width-8", label: "Editor: Indent width 8", shortcut: "" },
+    CommandSpec { id: "change-eol", label: "Editor: Convert line endings (LF / CRLF)", shortcut: "" },
     CommandSpec { id: "toggle-theme", label: "Toggle light / dark theme", shortcut: "" },
     CommandSpec { id: "git-checkout", label: "Git: Checkout branch…", shortcut: "" },
     CommandSpec { id: "git-rebase-interactive", label: "Git: Rebase (interactive)…", shortcut: "" },
@@ -1078,6 +1083,7 @@ pub struct App {
     pub font_size: f32,
     pub find: Option<FindState>,
     pub search_query: TextEdit,
+    pub search_replace: TextEdit,
     pub search_include: TextEdit,
     pub search_exclude: TextEdit,
     pub search_selected: usize,
@@ -1140,6 +1146,9 @@ pub struct App {
     pub scroll_sync: bool,
     pub word_wrap: bool,
     pub minimap: bool,
+    /// Indentation width in columns and whether Tab emits literal tabs.
+    pub indent_width: u32,
+    pub use_tabs: bool,
     /// Live vertical translation of each group's minimap viewport thumb; updated on scroll
     /// without re-running the whole view.
     minimap_offsets: [Live<[f32; 2]>; 2],
@@ -1153,6 +1162,8 @@ pub struct App {
     auto_save_paused: bool,
     /// Fold ranges per workspace-relative file, preserving collapsed state across edits.
     pub folds: std::collections::BTreeMap<String, Vec<FoldRange>>,
+    /// Session-restored scroll anchors waiting for the first layout snapshot per group.
+    pending_restore_scroll: [Option<(String, usize)>; 2],
     /// Independent Markdown scroll-sync state per editor group.
     sync: [ScrollSyncState; 2],
     /// Async math renderer for Markdown (`$…$`, ```math```).
@@ -1281,6 +1292,7 @@ impl App {
             font_size: FONT_DEFAULT,
             find: None,
             search_query: TextEdit::new(""),
+            search_replace: TextEdit::new(""),
             search_include: TextEdit::new(""),
             search_exclude: TextEdit::new(""),
             search_selected: 0,
@@ -1333,6 +1345,8 @@ impl App {
             scroll_sync: true,
             word_wrap: false,
             minimap: true,
+            indent_width: 4,
+            use_tabs: false,
             minimap_offsets: [Live::new([0.0, 0.0]), Live::new([0.0, 0.0])],
             minimap_metrics: [Cell::new(MinimapMetrics::default()), Cell::new(MinimapMetrics::default())],
             auto_save: false,
@@ -1341,6 +1355,7 @@ impl App {
             auto_save_due: None,
             auto_save_paused: false,
             folds: std::collections::BTreeMap::new(),
+            pending_restore_scroll: [None, None],
             sync: [ScrollSyncState::default(), ScrollSyncState::default()],
             math: rune_kit::math::Client::default(),
             image_store: Rc::new(ImageStore::new(noop_waker)),
@@ -1721,6 +1736,36 @@ impl App {
         self.settings_dirty = false;
     }
 
+    /// Per-tab display/navigation state shared by the session and full snapshots.
+    fn snapshot_tab_layouts(&self) -> Vec<TabLayout> {
+        self.group_tabs(GroupId::Left)
+            .iter()
+            .chain(self.group_tabs(GroupId::Right).iter())
+            .map(|tab| TabLayout {
+                rel: tab.rel.clone(),
+                view: match tab.view {
+                    ViewMode::Source => "source",
+                    ViewMode::Split => "split",
+                    ViewMode::Preview => "preview",
+                }
+                .to_string(),
+                diagram_style: tab.diagram_style,
+                caret: Some(tab.edit.focus.min(tab.edit.text.len())),
+                scroll_line: tab.layout.read_anchor().map(|a| a.line),
+                collapsed_folds: self
+                    .folds
+                    .get(&tab.rel)
+                    .map(|list| {
+                        list.iter()
+                            .filter(|f| f.collapsed)
+                            .map(|f| f.start_line)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            })
+            .collect()
+    }
+
     /// Session-only part of the snapshot written to the per-workspace session file.
     pub fn snapshot_session_settings(&self) -> Settings {
         let left = self.group_tabs(GroupId::Left);
@@ -1743,20 +1788,7 @@ impl App {
             ),
             root: Some(self.root.to_string_lossy().into_owned()),
             session_saved: Some(true),
-            tab_layouts: left
-                .iter()
-                .chain(right.iter())
-                .map(|tab| TabLayout {
-                    rel: tab.rel.clone(),
-                    view: match tab.view {
-                        ViewMode::Source => "source",
-                        ViewMode::Split => "split",
-                        ViewMode::Preview => "preview",
-                    }
-                    .to_string(),
-                    diagram_style: tab.diagram_style,
-                })
-                .collect(),
+            tab_layouts: self.snapshot_tab_layouts(),
             window_placement: self.window_placement.as_ref().and_then(placement_to_string),
             ..Settings::default()
         }
@@ -1799,6 +1831,12 @@ impl App {
         }
         if let Some(minimap) = saved.minimap {
             self.minimap = minimap;
+        }
+        if let Some(width) = saved.indent_width {
+            self.indent_width = width.clamp(1, 16);
+        }
+        if let Some(tabs) = saved.use_tabs {
+            self.use_tabs = tabs;
         }
         if let Some(auto_save) = saved.auto_save {
             self.auto_save = auto_save;
@@ -1851,9 +1889,17 @@ impl App {
                     None => (default_view, 0),
                 };
                 let mtime = std::fs::metadata(&abs).ok().and_then(|m| m.modified().ok());
+                let mut edit = TextEdit::new(text.clone());
+                if let Some(caret) = layout.and_then(|l| l.caret) {
+                    let mut off = caret.min(edit.text.len());
+                    while off > 0 && !edit.text.is_char_boundary(off) {
+                        off -= 1;
+                    }
+                    edit.set_caret(off);
+                }
                 Some(Tab {
                     rel: rel.to_string(),
-                    edit: TextEdit::new(text.clone()),
+                    edit,
                     saved: text,
                     kind,
                     view,
@@ -1922,6 +1968,63 @@ impl App {
             // by App::load rather than presenting a misleading explicit empty session.
         }
         self.recompute_all_folds();
+        if restore_tabs && same_root && has_saved_session {
+            for layout in &saved.tab_layouts {
+                if layout.collapsed_folds.is_empty() {
+                    continue;
+                }
+                if let Some(list) = self.folds.get_mut(&layout.rel) {
+                    for f in list.iter_mut() {
+                        if layout.collapsed_folds.contains(&f.start_line) {
+                            f.collapsed = true;
+                        }
+                    }
+                }
+            }
+            let mut pending: Vec<(usize, String, usize)> = Vec::new();
+            for g in [GroupId::Left, GroupId::Right] {
+                if let Some(tab) = self.active_tab_in(g) {
+                    if let Some(layout) = saved.tab_layouts.iter().find(|l| l.rel == tab.rel) {
+                        if let Some(line) = layout.scroll_line {
+                            pending.push((g.index(), layout.rel.clone(), line));
+                        }
+                    }
+                }
+            }
+            for (idx, rel, line) in pending {
+                self.pending_restore_scroll[idx] = Some((rel, line));
+            }
+        }
+    }
+
+    /// Applies session-restored scroll anchors once the editor layout snapshot exists.
+    fn poll_restore_scroll(&mut self, tx: &mut Tx) -> bool {
+        let mut changed = false;
+        for g in [GroupId::Left, GroupId::Right] {
+            let Some((rel, line)) = self.pending_restore_scroll[g.index()].clone() else {
+                continue;
+            };
+            let Some(tab) = self.active_tab_in(g) else {
+                self.pending_restore_scroll[g.index()] = None;
+                continue;
+            };
+            if tab.rel != rel {
+                self.pending_restore_scroll[g.index()] = None;
+                continue;
+            }
+            if tab.layout.snapshot().is_none() {
+                continue;
+            }
+            let key = g.scroll_key();
+            let applied = self
+                .active_tab_in(g)
+                .is_some_and(|tab| tab.layout.scroll_to_anchor(tx, key, SourceAnchor::at_line(line)).is_some());
+            if applied {
+                self.pending_restore_scroll[g.index()] = None;
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn snapshot_settings(&self) -> Settings {
@@ -1947,6 +2050,8 @@ impl App {
             scroll_sync: Some(self.scroll_sync),
             word_wrap: Some(self.word_wrap),
             minimap: Some(self.minimap),
+            indent_width: Some(self.indent_width),
+            use_tabs: Some(self.use_tabs),
             auto_save: Some(self.auto_save),
             pull_mode: Some(self.pull_mode.key().to_string()),
             push_options: Some(self.push_options.clone()),
@@ -1964,20 +2069,7 @@ impl App {
             ),
             root: Some(self.root.to_string_lossy().into_owned()),
             session_saved: Some(true),
-            tab_layouts: left
-                .iter()
-                .chain(right.iter())
-                .map(|tab| TabLayout {
-                    rel: tab.rel.clone(),
-                    view: match tab.view {
-                        ViewMode::Source => "source",
-                        ViewMode::Split => "split",
-                        ViewMode::Preview => "preview",
-                    }
-                    .to_string(),
-                    diagram_style: tab.diagram_style,
-                })
-                .collect(),
+            tab_layouts: self.snapshot_tab_layouts(),
             window_placement: self.window_placement.as_ref().and_then(placement_to_string),
         }
     }
@@ -3452,6 +3544,68 @@ impl App {
         self.mark_settings_dirty();
     }
 
+    pub fn toggle_indent_tabs(&mut self) {
+        self.use_tabs = !self.use_tabs;
+        self.mark_settings_dirty();
+        self.set_status(self.indent_status());
+    }
+
+    pub fn set_indent_width(&mut self, width: u32) {
+        self.indent_width = width.clamp(1, 16);
+        self.mark_settings_dirty();
+        self.set_status(self.indent_status());
+    }
+
+    fn indent_status(&self) -> String {
+        if self.use_tabs {
+            format!("Indentation: Tabs (width {})", self.indent_width)
+        } else {
+            format!("Indentation: Spaces ({})", self.indent_width)
+        }
+    }
+
+    /// Converts the active buffer between LF and CRLF in one undo step, preserving the caret's
+    /// line and column. Mixed files normalize to LF first; files with no line breaks are left alone.
+    pub fn toggle_line_endings(&mut self, tx: &mut Tx) -> bool {
+        let Some(tab) = self.active_tab_mut() else { return false };
+        let text = tab.edit.text.clone();
+        let has_crlf = text.contains("\r\n");
+        let converted = if has_crlf {
+            text.replace("\r\n", "\n")
+        } else if text.contains('\n') {
+            text.replace('\n', "\r\n")
+        } else {
+            self.set_status("File has no line breaks to convert");
+            return false;
+        };
+        if converted == text {
+            return false;
+        }
+        let pos = tab.edit.focus.min(text.len());
+        let line = text[..pos].matches('\n').count();
+        let line_start = text[..pos].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let col = text[line_start..pos].chars().count();
+        let original_len = text.len();
+        tab.edit.undo_group(|edit| {
+            edit.set_selection(0, original_len);
+            edit.insert(&converted);
+        });
+        let mut caret = byte_at_line_col(&tab.edit.text, line, col);
+        let len = tab.edit.text.len();
+        caret = caret.min(len);
+        while caret > 0 && !tab.edit.text.is_char_boundary(caret) {
+            caret -= 1;
+        }
+        tab.edit.set_caret(caret);
+        self.after_editor_command(tx);
+        self.set_status(if has_crlf {
+            "Converted line endings to LF"
+        } else {
+            "Converted line endings to CRLF"
+        });
+        true
+    }
+
     pub(crate) fn minimap_ui(
         &self,
         g: GroupId,
@@ -4622,7 +4776,10 @@ impl App {
         let text_hash = text_fingerprint(&tab.edit.text);
         self.lsp_format_token = self.lsp_format_token.wrapping_add(1);
         let token = self.lsp_format_token;
-        let options = lsp::FormattingOptions { tab_size: 4, insert_spaces: true };
+        let options = lsp::FormattingOptions {
+            tab_size: self.indent_width,
+            insert_spaces: !self.use_tabs,
+        };
         if self.lsp.request_formatting(&rel, options, token) {
             self.lsp_format_pending = Some(FormatPending {
                 token,
@@ -6315,6 +6472,194 @@ impl App {
             .collect();
         let out = search_workspace(&self.root, &files, &open, &query, opts);
         self.apply_search_outcome(out);
+    }
+
+    /// Replaces every current query match across the filtered workspace files. Open buffers are
+    /// edited in one undo step each (left dirty for the user); files that are not open are written
+    /// directly. Re-runs the search afterwards so the result list reflects the new contents.
+    pub fn replace_in_workspace(&mut self, tx: &mut Tx) -> usize {
+        let query = self.search_query.text.clone();
+        if query.trim().is_empty() {
+            self.set_status("Enter a search query to replace");
+            return 0;
+        }
+        let opts = self.search_opts();
+        if let Err(e) = compile_query(&query, opts) {
+            self.search_error = Some(e.clone());
+            self.set_status(format!("Replace failed: {e}"));
+            return 0;
+        }
+        let template = self.search_replace.text.clone();
+        let files: Vec<String> = self.filtered_search_files();
+        let mut occurrences = 0usize;
+        let mut changed_files = 0usize;
+        let mut disk_changed = false;
+        let mut failures = 0usize;
+        let mut changed_open: Vec<String> = Vec::new();
+        let mut changed_disk: Vec<String> = Vec::new();
+
+        for rel in &files {
+            let open_text = self
+                .tabs
+                .iter()
+                .chain(self.right.iter().flat_map(|r| r.tabs.iter()))
+                .find(|t| &t.rel == rel)
+                .map(|t| t.edit.text.clone());
+            if let Some(text) = open_text {
+                let matches = match find_matches_with(&text, &query, opts) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        self.search_error = Some(e.clone());
+                        self.set_status(format!("Replace failed: {e}"));
+                        return 0;
+                    }
+                };
+                if matches.is_empty() {
+                    continue;
+                }
+                let new_text = if opts.regex {
+                    match replace_all_regex(&text, &query, opts, &template) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            self.set_status(format!("Replace failed: {e}"));
+                            return 0;
+                        }
+                    }
+                } else {
+                    let mut out = String::with_capacity(text.len());
+                    let mut last = 0usize;
+                    for &(start, end) in &matches {
+                        if start < last || end > text.len() {
+                            continue;
+                        }
+                        out.push_str(&text[last..start]);
+                        out.push_str(&template);
+                        last = end;
+                    }
+                    out.push_str(&text[last..]);
+                    out
+                };
+                if new_text == text {
+                    continue;
+                }
+                let original_len = text.len();
+                for tab in self.tabs.iter_mut() {
+                    if &tab.rel == rel {
+                        tab.edit.undo_group(|edit| {
+                            edit.set_selection(0, original_len);
+                            edit.insert(&new_text);
+                        });
+                    }
+                }
+                if let Some(right) = self.right.as_mut() {
+                    for tab in right.tabs.iter_mut() {
+                        if &tab.rel == rel {
+                            tab.edit.undo_group(|edit| {
+                                edit.set_selection(0, original_len);
+                                edit.insert(&new_text);
+                            });
+                        }
+                    }
+                }
+                occurrences += matches.len();
+                changed_files += 1;
+                changed_open.push(rel.clone());
+            } else {
+                let abs = self.root.join(rel);
+                let Ok(bytes) = std::fs::read(&abs) else {
+                    failures += 1;
+                    continue;
+                };
+                let Ok(text) = String::from_utf8(bytes) else {
+                    failures += 1;
+                    continue;
+                };
+                let matches = match find_matches_with(&text, &query, opts) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        self.search_error = Some(e.clone());
+                        self.set_status(format!("Replace failed: {e}"));
+                        return 0;
+                    }
+                };
+                if matches.is_empty() {
+                    continue;
+                }
+                let new_text = if opts.regex {
+                    match replace_all_regex(&text, &query, opts, &template) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            self.set_status(format!("Replace failed: {e}"));
+                            return 0;
+                        }
+                    }
+                } else {
+                    let mut out = String::with_capacity(text.len());
+                    let mut last = 0usize;
+                    for &(start, end) in &matches {
+                        if start < last || end > text.len() {
+                            continue;
+                        }
+                        out.push_str(&text[last..start]);
+                        out.push_str(&template);
+                        last = end;
+                    }
+                    out.push_str(&text[last..]);
+                    out
+                };
+                if new_text == text {
+                    continue;
+                }
+                if std::fs::write(&abs, &new_text).is_ok() {
+                    disk_changed = true;
+                    occurrences += matches.len();
+                    changed_files += 1;
+                    changed_disk.push(rel.clone());
+                } else {
+                    failures += 1;
+                }
+            }
+        }
+
+        if occurrences == 0 {
+            self.set_status(if failures > 0 {
+                "No matches replaced (some files could not be read)"
+            } else {
+                "No matches to replace"
+            });
+            return 0;
+        }
+        for rel in &changed_open {
+            self.lsp_sync_rel(rel);
+        }
+        for rel in &changed_disk {
+            self.lsp_sync_rel(rel);
+        }
+        if !changed_open.is_empty() {
+            self.signature_cache = None;
+            self.note_edit(tx);
+            self.sync_find_after_edit();
+            self.sync_active_folds();
+        }
+        if disk_changed {
+            self.refresh_files();
+            if !self.demo {
+                self.rebuild_changes();
+            }
+        }
+        self.recompute_all_folds();
+        self.invalidate_workspace_symbols();
+        self.run_search();
+        let mut msg = format!(
+            "Replaced {occurrences} occurrence{} in {changed_files} file{}",
+            if occurrences == 1 { "" } else { "s" },
+            if changed_files == 1 { "" } else { "s" }
+        );
+        if failures > 0 {
+            msg.push_str(&format!(" · {failures} unreadable"));
+        }
+        self.set_status(msg);
+        occurrences
     }
 
     pub fn open_search_hit(&mut self, index: usize, tx: &mut Tx) {
@@ -13726,6 +14071,13 @@ pub fn run_palette_row(s: &mut App, row: PaletteRow, tx: &mut Tx) {
             "unfold-at-cursor" => {
                 s.fold_at_caret(false);
             }
+            "toggle-indent-tabs" => s.toggle_indent_tabs(),
+            "indent-width-2" => s.set_indent_width(2),
+            "indent-width-4" => s.set_indent_width(4),
+            "indent-width-8" => s.set_indent_width(8),
+            "change-eol" => {
+                s.toggle_line_endings(tx);
+            }
             "toggle-theme" => {
                 let dark_now = s.dark_override.unwrap_or_else(|| s.system_dark.get());
                 s.toggle_theme(dark_now);
@@ -14228,6 +14580,9 @@ pub fn poll(s: &mut App, dt: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     if s.poll_minimap_scroll() {
+        changed = true;
+    }
+    if s.poll_restore_scroll(tx) {
         changed = true;
     }
     if s.sync_completion() {
@@ -18779,6 +19134,132 @@ mod util {
         };
         assert!(on_key(&mut app, &back, &mut tx), "back shortcut handled");
         assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("a.txt:") || m.contains("b.txt:")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_restore_keeps_caret_and_collapsed_folds() {
+        let dir = temp_repo("restore-caret");
+        let code = "fn main() {\n    let a = 1;\n    let b = 2;\n}\n";
+        std::fs::write(dir.join("a.rs"), code).unwrap();
+        let mut app = App::load(dir.clone(), Some("a.rs".to_string()));
+        let caret = code.find("let b").unwrap() + 4;
+        app.tabs[0].edit.set_caret(caret);
+        app.toggle_fold(0);
+        assert!(app.folds["a.rs"].iter().any(|f| f.start_line == 0 && f.collapsed));
+        let saved = app.snapshot_session_settings();
+        let layout = saved.tab_layouts.iter().find(|l| l.rel == "a.rs").unwrap();
+        assert_eq!(layout.caret, Some(caret));
+        assert_eq!(layout.collapsed_folds, vec![0]);
+        let round = Settings::parse(&saved.render());
+        let mut restored = App::load(dir.clone(), None);
+        restored.apply_settings(&round, true);
+        assert_eq!(restored.tabs[0].rel, "a.rs");
+        assert_eq!(restored.tabs[0].edit.focus, caret);
+        assert!(
+            restored.folds["a.rs"].iter().any(|f| f.start_line == 0 && f.collapsed),
+            "collapsed fold restored"
+        );
+        // A caret beyond a shortened file clamps to a valid char boundary.
+        let saved_root = restored.root.to_string_lossy().into_owned();
+        let text = format!(
+            "root={saved_root}\nsession_saved=true\nopen_file=a.rs\ntab_layout=a.rs\tsource\t0\t99999\t-\t-\n"
+        );
+        let mut clamped = App::load(dir.clone(), None);
+        clamped.apply_settings(&Settings::parse(&text), true);
+        assert_eq!(clamped.tabs[0].edit.focus, code.len(), "caret clamps to text length");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn indentation_settings_persist_and_line_endings_convert_with_undo() {
+        let dir = temp_repo("indent-eol");
+        std::fs::write(dir.join("a.rs"), "fn main() {\n    let x = 1;\n}\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.rs".to_string()));
+        let mut tx = Tx::default();
+        assert_eq!(app.indent_width, 4);
+        assert!(!app.use_tabs);
+        app.set_indent_width(2);
+        app.toggle_indent_tabs();
+        assert_eq!(app.indent_width, 2);
+        assert!(app.use_tabs);
+        assert!(matches!(&app.status, Some((m, _)) if m.contains("Tabs (width 2)")));
+        let saved = app.snapshot_settings();
+        assert_eq!(saved.indent_width, Some(2));
+        assert_eq!(saved.use_tabs, Some(true));
+        let round = Settings::parse(&saved.render());
+        assert_eq!(round.indent_width, Some(2));
+        assert_eq!(round.use_tabs, Some(true));
+        let mut restored = App::load(dir.clone(), None);
+        restored.apply_settings(&round, false);
+        assert_eq!(restored.indent_width, 2);
+        assert!(restored.use_tabs);
+
+        // CRLF conversion keeps line/column and marks the tab dirty; undo restores LF bytes.
+        app.go_to_line(2, 5, &mut tx);
+        let caret_before = app.tabs[0].edit.focus;
+        let col_before = app.caret_line();
+        assert!(app.toggle_line_endings(&mut tx));
+        assert_eq!(app.tabs[0].edit.text, "fn main() {\r\n    let x = 1;\r\n}\r\n");
+        assert!(app.tabs[0].dirty());
+        assert_eq!(app.caret_line(), col_before);
+        // Caret column should remain on line 2; byte offset differs only by inserted CRs.
+        let text = &app.tabs[0].edit.text;
+        let line_start = text[..app.tabs[0].edit.focus].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        assert_eq!(text[line_start..app.tabs[0].edit.focus].chars().count(), 4);
+        let _ = caret_before;
+        app.tabs[0].edit.undo();
+        assert_eq!(app.tabs[0].edit.text, "fn main() {\n    let x = 1;\n}\n");
+        // Toggle back to LF.
+        app.tabs[0].edit.replace_text("a\r\nb\r\n".to_string());
+        assert!(app.toggle_line_endings(&mut tx));
+        assert_eq!(app.tabs[0].edit.text, "a\nb\n");
+        assert!(matches!(&app.status, Some((m, _)) if m.contains("LF")));
+        // A single-line file reports no line breaks.
+        app.tabs[0].edit.replace_text("single".to_string());
+        assert!(!app.toggle_line_endings(&mut tx));
+        assert!(matches!(&app.status, Some((m, _)) if m.contains("no line breaks")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_replace_updates_open_buffers_and_disk_files_and_respects_filters() {
+        let dir = temp_repo("ws-replace");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a.rs"), "foo foo\nlet foo = 1;\n").unwrap();
+        std::fs::write(dir.join("src/b.rs"), "foo bar\n").unwrap();
+        std::fs::write(dir.join("notes.md"), "foo outside\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("src/a.rs".to_string()));
+        let mut tx = Tx::default();
+        app.sidebar_tab = SidebarTab::Search;
+        app.search_query = TextEdit::new("foo");
+        app.search_replace = TextEdit::new("baz");
+        app.search_include = TextEdit::new("src/");
+        assert_eq!(app.replace_in_workspace(&mut tx), 4, "replaced in a.rs buffer and b.rs disk");
+        // Open buffer is edited in memory (dirty), not written to disk yet.
+        assert_eq!(app.tabs[0].edit.text, "baz baz\nlet baz = 1;\n");
+        assert!(app.tabs[0].dirty());
+        assert_eq!(std::fs::read_to_string(dir.join("src/a.rs")).unwrap(), "foo foo\nlet foo = 1;\n");
+        // Closed in-scope file is written directly; excluded file is untouched.
+        assert_eq!(std::fs::read_to_string(dir.join("src/b.rs")).unwrap(), "baz bar\n");
+        assert_eq!(std::fs::read_to_string(dir.join("notes.md")).unwrap(), "foo outside\n");
+        // Search reruns against new text: no matches for the old query.
+        assert!(app.search_hits.is_empty(), "search results refresh after replace");
+        assert!(matches!(&app.status, Some((m, _)) if m.contains("4 occurrences in 2 files")));
+        // Undo restores the open buffer in one step.
+        app.tabs[0].edit.undo();
+        assert_eq!(app.tabs[0].edit.text, "foo foo\nlet foo = 1;\n");
+
+        // Regex replacement expands captures in buffers and files.
+        app.search_query = TextEdit::new("(f)(o+)");
+        app.search_replace = TextEdit::new("$2$1");
+        app.search_regex = true;
+        app.search_include = TextEdit::new("");
+        let n = app.replace_in_workspace(&mut tx);
+        assert_eq!(n, 4, "3 in buffer + 1 in notes.md? files: a.rs (3), notes.md (1)");
+        assert_eq!(app.tabs[0].edit.text, "oof oof\nlet oof = 1;\n");
+        assert_eq!(std::fs::read_to_string(dir.join("notes.md")).unwrap(), "oof outside\n");
+        assert_eq!(std::fs::read_to_string(dir.join("src/b.rs")).unwrap(), "baz bar\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

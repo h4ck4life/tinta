@@ -8,13 +8,20 @@ use std::sync::atomic::AtomicU64;
 
 static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Persisted per-tab display state (view mode and diagram preset) keyed by relative path.
+/// Persisted per-tab display state (view mode, diagram preset, caret and fold/scroll position)
+/// keyed by relative path.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TabLayout {
     pub rel: String,
     /// "source", "split" or "preview"; validated by the app when restoring.
     pub view: String,
     pub diagram_style: usize,
+    /// Caret byte offset, clamped to the reloaded text.
+    pub caret: Option<usize>,
+    /// 0-based line restored as the editor scroll anchor.
+    pub scroll_line: Option<usize>,
+    /// Start lines of collapsed fold ranges. Older files simply have none.
+    pub collapsed_folds: Vec<usize>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -29,6 +36,10 @@ pub struct Settings {
     pub scroll_sync: Option<bool>,
     pub word_wrap: Option<bool>,
     pub minimap: Option<bool>,
+    /// Indentation width in columns (1–16); defaults to 4.
+    pub indent_width: Option<u32>,
+    /// Whether Tab inserts literal tabs instead of spaces; defaults to false.
+    pub use_tabs: Option<bool>,
     pub auto_save: Option<bool>,
     /// Git pull strategy: "ff-only", "merge" or "rebase".
     pub pull_mode: Option<String>,
@@ -73,6 +84,8 @@ impl Settings {
                 "scroll_sync" => s.scroll_sync = parse_bool(&val),
                 "word_wrap" => s.word_wrap = parse_bool(&val),
                 "minimap" => s.minimap = parse_bool(&val),
+                "indent_width" => s.indent_width = val.parse::<u32>().ok().map(|v| v.clamp(1, 16)),
+                "use_tabs" => s.use_tabs = parse_bool(&val),
                 "auto_save" => s.auto_save = parse_bool(&val),
                 "pull_mode" => s.pull_mode = (!val.is_empty()).then_some(val),
                 "push_options" => s.push_options = (!val.is_empty()).then_some(val),
@@ -83,17 +96,38 @@ impl Settings {
                 "session_saved" => s.session_saved = parse_bool(&val),
                 "window_placement" => s.window_placement = (!val.is_empty()).then_some(val),
                 "tab_layout" => {
-                    let mut parts = raw.trim().splitn(3, '\t');
-                    if let (Some(rel), Some(view)) = (parts.next(), parts.next()) {
-                        let rel = unescape(rel);
-                        let view = unescape(view);
+                    let parts: Vec<&str> = raw.trim().split('\t').collect();
+                    if parts.len() >= 2 {
+                        let rel = unescape(parts[0]);
+                        let view = unescape(parts[1]);
                         if !rel.is_empty() && !view.is_empty() {
-                            let diagram_style = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                            let diagram_style = parts.get(2).and_then(|v| v.parse().ok()).unwrap_or(0);
+                            let parse_opt = |v: Option<&&str>| -> Option<usize> {
+                                v.filter(|v| **v != "-" && !v.is_empty()).and_then(|v| v.parse().ok())
+                            };
+                            let caret = parse_opt(parts.get(3));
+                            let scroll_line = parse_opt(parts.get(4));
+                            let collapsed_folds = parts
+                                .get(5)
+                                .filter(|v| **v != "-")
+                                .map(|v| {
+                                    v.split(',')
+                                        .filter_map(|n| n.parse::<usize>().ok())
+                                        .collect::<Vec<_>>()
+                                })
+                                .unwrap_or_default();
+                            let incoming = TabLayout {
+                                rel: rel.clone(),
+                                view,
+                                diagram_style,
+                                caret,
+                                scroll_line,
+                                collapsed_folds,
+                            };
                             if let Some(existing) = s.tab_layouts.iter_mut().find(|l| l.rel == rel) {
-                                existing.view = view;
-                                existing.diagram_style = diagram_style;
+                                *existing = incoming;
                             } else {
-                                s.tab_layouts.push(TabLayout { rel, view, diagram_style });
+                                s.tab_layouts.push(incoming);
                             }
                         }
                     }
@@ -145,6 +179,12 @@ impl Settings {
         if let Some(v) = self.minimap {
             out.push_str(&format!("minimap={v}\n"));
         }
+        if let Some(v) = self.indent_width {
+            out.push_str(&format!("indent_width={v}\n"));
+        }
+        if let Some(v) = self.use_tabs {
+            out.push_str(&format!("use_tabs={v}\n"));
+        }
         if let Some(v) = self.auto_save {
             out.push_str(&format!("auto_save={v}\n"));
         }
@@ -164,11 +204,29 @@ impl Settings {
             out.push_str(&format!("window_placement={}\n", escape(v)));
         }
         for layout in &self.tab_layouts {
+            let caret = layout.caret.map(|v| v.to_string()).unwrap_or_else(|| "-".to_string());
+            let scroll = layout
+                .scroll_line
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".to_string());
+            let folds = if layout.collapsed_folds.is_empty() {
+                "-".to_string()
+            } else {
+                layout
+                    .collapsed_folds
+                    .iter()
+                    .map(|v| v.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
             out.push_str(&format!(
-                "tab_layout={}\t{}\t{}\n",
+                "tab_layout={}\t{}\t{}\t{}\t{}\t{}\n",
                 escape(&layout.rel),
                 escape(&layout.view),
-                layout.diagram_style
+                layout.diagram_style,
+                caret,
+                scroll,
+                folds
             ));
         }
         if let Some(v) = &self.active_file {
@@ -490,6 +548,8 @@ mod tests {
             scroll_sync: Some(false),
             word_wrap: Some(true),
             minimap: Some(false),
+            indent_width: Some(2),
+            use_tabs: Some(true),
             auto_save: Some(true),
             pull_mode: Some("rebase".into()),
             push_options: Some("ci.skip merge_request.create".into()),
@@ -501,8 +561,22 @@ mod tests {
             root: Some("/tmp/ws".into()),
             session_saved: Some(true),
             tab_layouts: vec![
-                TabLayout { rel: "src/main.rs".into(), view: "split".into(), diagram_style: 2 },
-                TabLayout { rel: "docs/a\tb.md".into(), view: "preview".into(), diagram_style: 0 },
+                TabLayout {
+                    rel: "src/main.rs".into(),
+                    view: "split".into(),
+                    diagram_style: 2,
+                    caret: Some(120),
+                    scroll_line: Some(7),
+                    collapsed_folds: vec![3, 9],
+                },
+                TabLayout {
+                    rel: "docs/a\tb.md".into(),
+                    view: "preview".into(),
+                    diagram_style: 0,
+                    caret: None,
+                    scroll_line: None,
+                    collapsed_folds: Vec::new(),
+                },
             ],
             window_placement: Some("-500,-300,1200,800,2,0,0".into()),
         };
@@ -546,6 +620,18 @@ mod tests {
         assert_eq!(bad.tab_layouts.len(), 1);
         assert_eq!(bad.tab_layouts[0].view, "bogus", "app validates view names");
         assert_eq!(bad.tab_layouts[0].diagram_style, 7);
+        assert_eq!(bad.tab_layouts[0].caret, None);
+        assert_eq!(bad.tab_layouts[0].scroll_line, None);
+        assert!(bad.tab_layouts[0].collapsed_folds.is_empty());
+        // Old 3-column lines still parse; newer caret/scroll/fold columns round-trip.
+        let old = Settings::parse("tab_layout=a.md\tpreview\t3\n");
+        assert_eq!(old.tab_layouts[0].diagram_style, 3);
+        assert_eq!(old.tab_layouts[0].caret, None);
+        let new = Settings::parse("tab_layout=a.md\tsplit\t1\t42\t9\t2,5,11\n");
+        assert_eq!(new.tab_layouts[0].caret, Some(42));
+        assert_eq!(new.tab_layouts[0].scroll_line, Some(9));
+        assert_eq!(new.tab_layouts[0].collapsed_folds, vec![2, 5, 11]);
+        assert_eq!(Settings::parse(&new.render()), new);
     }
 
     #[test]
