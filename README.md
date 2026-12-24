@@ -29,6 +29,7 @@ Pre-built downloads are on the [releases page](https://github.com/h4ck4life/tint
 - **Search** — quick open, command palette, in-file find/replace, background workspace search with glob filters, live progress, cancel, and undoable Replace All.
 - **Git** — staging, diffs, history, blame, branches, fetch/pull/push, conflict resolution, and merge/rebase/cherry-pick/revert flows.
 - **Workspace** — gitignore-aware tree, inline rename, drag move/copy, Trash delete, system pickers, light/dark themes, and persisted multi-window layouts.
+- **Lean by design** — no AI features, no usage telemetry, no integrated terminal. Only the editor, workspace, Git, and Markdown essentials.
 
 ## Shortcuts
 
