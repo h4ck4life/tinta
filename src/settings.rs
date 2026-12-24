@@ -552,6 +552,110 @@ fn valid_secondary_id(id: &str) -> bool {
         .is_some_and(|n| n > 0 && format!("secondary-{n}") == id)
 }
 
+pub const RECENT_LIMIT: usize = 10;
+
+/// Recent files and folders shared across all Tinta windows (`recent.conf` beside `state.conf`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecentLists {
+    pub files: Vec<String>,
+    pub folders: Vec<String>,
+}
+
+fn push_recent_unique(list: &mut Vec<String>, path: String) {
+    if path.is_empty() {
+        return;
+    }
+    list.retain(|item| item != &path);
+    list.insert(0, path);
+    list.truncate(RECENT_LIMIT);
+}
+
+impl RecentLists {
+    pub fn add_file(&mut self, path: &str) {
+        push_recent_unique(&mut self.files, path.to_string());
+    }
+
+    pub fn add_folder(&mut self, path: &str) {
+        push_recent_unique(&mut self.folders, path.to_string());
+    }
+
+    pub fn parse(text: &str) -> Self {
+        let mut out = RecentLists::default();
+        for line in text.lines() {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            if let Some(raw) = line.strip_prefix("file=") {
+                let path = unescape(raw);
+                if !path.is_empty()
+                    && out.files.len() < RECENT_LIMIT
+                    && !out.files.iter().any(|item| item == &path)
+                {
+                    out.files.push(path);
+                }
+            } else if let Some(raw) = line.strip_prefix("folder=") {
+                let path = unescape(raw);
+                if !path.is_empty()
+                    && out.folders.len() < RECENT_LIMIT
+                    && !out.folders.iter().any(|item| item == &path)
+                {
+                    out.folders.push(path);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn render(&self) -> String {
+        let mut out = String::from("# Tinta recent files and folders
+");
+        for path in self.files.iter().take(RECENT_LIMIT) {
+            out.push_str(&format!("file={}
+", escape(path)));
+        }
+        for path in self.folders.iter().take(RECENT_LIMIT) {
+            out.push_str(&format!("folder={}
+", escape(path)));
+        }
+        out
+    }
+
+    pub fn load(path: &Path) -> Self {
+        std::fs::read_to_string(path)
+            .map(|text| RecentLists::parse(&text))
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        atomic_write(path, &self.render())
+    }
+}
+
+/// Sibling file holding recent files and folders shared across windows.
+pub fn recent_path(state_path: &Path) -> PathBuf {
+    let dir = state_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    dir.join("recent.conf")
+}
+
+/// Serialized read-modify-write of the shared recent list.
+pub fn update_recent(state_path: &Path, update: impl FnOnce(&mut RecentLists)) -> RecentLists {
+    let path = recent_path(state_path);
+    let _lock = acquire_file_lock(&path.with_extension("lock"));
+    let mut lists = RecentLists::load(&path);
+    update(&mut lists);
+    let _ = lists.save(&path);
+    lists
+}
+
+pub fn record_recent_file(state_path: &Path, path: &str) -> RecentLists {
+    update_recent(state_path, |lists| lists.add_file(path))
+}
+
+pub fn record_recent_folder(state_path: &Path, path: &str) -> RecentLists {
+    update_recent(state_path, |lists| lists.add_folder(path))
+}
+
 /// Best-effort cross-process lock using an exclusive sibling lock file. Stale locks older than
 /// 30 seconds are reclaimed so a crashed process cannot block persistence forever.
 pub struct FileLock {
@@ -1084,6 +1188,34 @@ mod tests {
         assert!(session.is_file(), "session survives failed window open");
         assert!(journal.is_file(), "journal survives failed window open");
         assert!(WindowRegistry::load(&windows_path(&state)).windows.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn recent_lists_dedupe_cap_preserve_spaces_and_save_atomically() {
+        let dir = std::env::temp_dir().join(format!("tinta-recent-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = dir.join("state.conf");
+        for i in 0..12 {
+            record_recent_file(&state, &format!("/tmp/file {i}"));
+        }
+        let lists = record_recent_file(&state, "/tmp/file 5");
+        assert_eq!(lists.files.len(), 10);
+        assert_eq!(lists.files[0], "/tmp/file 5");
+        assert_eq!(lists.files.iter().filter(|p| *p == "/tmp/file 5").count(), 1);
+        let lists = record_recent_folder(&state, "/tmp/folder ");
+        assert_eq!(lists.folders, vec!["/tmp/folder ".to_string()]);
+        let loaded = RecentLists::load(&recent_path(&state));
+        assert_eq!(loaded.files[0], "/tmp/file 5");
+        assert_eq!(loaded.folders[0], "/tmp/folder ");
+        let cleared = update_recent(&state, |lists| {
+            lists.files.clear();
+            lists.folders.clear();
+        });
+        assert!(cleared.files.is_empty() && cleared.folders.is_empty());
+        assert!(RecentLists::load(&recent_path(&state)).files.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

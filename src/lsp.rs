@@ -1956,6 +1956,8 @@ impl LspManager {
             "jsx" => Some("javascriptreact"),
             "ts" => Some("typescript"),
             "tsx" => Some("typescriptreact"),
+            "java" => Some("java"),
+            "kt" | "kts" => Some("kotlin"),
             _ => None,
         }
     }
@@ -1972,6 +1974,8 @@ impl LspManager {
                 Some("TINTA_LSP_TYPESCRIPT")
             }
             "go" => Some("TINTA_LSP_GO"),
+            "java" => Some("TINTA_LSP_JAVA"),
+            "kotlin" => Some("TINTA_LSP_KOTLIN"),
             _ => None,
         };
         if let Some(key) = env_key {
@@ -1997,6 +2001,8 @@ impl LspManager {
                 vec!["--stdio".to_string()],
             ),
             "go" => ("gopls".to_string(), Vec::new()),
+            "java" => ("jdtls".to_string(), Vec::new()),
+            "kotlin" => ("kotlin-language-server".to_string(), Vec::new()),
             other => (other.to_string(), Vec::new()),
         }
     }
@@ -3610,9 +3616,15 @@ mod tests {
             LspManager::language_for_rel("a.tsx"),
             Some("typescriptreact")
         );
+        assert_eq!(LspManager::language_for_rel("a.java"), Some("java"));
+        assert_eq!(LspManager::language_for_rel("a.kt"), Some("kotlin"));
+        assert_eq!(LspManager::language_for_rel("build.gradle.kts"), Some("kotlin"));
         assert_eq!(LspManager::language_for_rel("a.RS"), Some("rust"));
         assert_eq!(LspManager::language_for_rel("README.md"), None);
         assert_eq!(LspManager::language_for_rel("Makefile"), None);
+        let manager = LspManager::new(PathBuf::from("/tmp"));
+        assert_eq!(manager.command_for("java").0, "jdtls");
+        assert_eq!(manager.command_for("kotlin").0, "kotlin-language-server");
     }
 
     #[test]
@@ -4929,4 +4941,57 @@ while True:
         let _ = fs::remove_dir_all(&root);
     }
 
+
+    #[test]
+    fn real_typescript_language_server_completion_smoke() {
+        // Opt-in local smoke (needs typescript-language-server + a workspace with node_modules/typescript).
+        let Some(workspace) = std::env::var_os("TINTA_TEST_TS_WORKSPACE") else { return };
+        let workspace = PathBuf::from(workspace);
+        if !workspace.join("node_modules/typescript/lib/tsserver.js").is_file() {
+            return;
+        }
+        if Command::new("typescript-language-server").arg("--version").output().is_err() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("tinta-real-tsls-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let _ = std::os::unix::fs::symlink(
+            workspace.join("node_modules"),
+            root.join("node_modules"),
+        );
+        fs::write(
+            root.join("tsconfig.json"),
+            r#"{"compilerOptions":{"strict":true,"target":"ES2020","module":"ESNext"}}"#,
+        )
+        .unwrap();
+        let src = "interface User { name: string; age: number }\nconst user: User = { name: \"a\", age: 1 };\nuser.\n";
+        fs::write(root.join("app.ts"), src).unwrap();
+        let mut manager = LspManager::new(root.clone());
+        assert!(manager.open_document("app.ts", src), "typescript server starts");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+        while std::time::Instant::now() < deadline && !manager.is_ready("typescript") {
+            let _ = manager.poll();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(manager.is_ready("typescript"), "typescript server initializes");
+        let caret = src.len();
+        assert!(manager.request_completion("app.ts", src, caret, 91));
+        let mut labels: Vec<String> = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+        while std::time::Instant::now() < deadline && labels.is_empty() {
+            for event in manager.poll() {
+                if let Event::Completion { token: 91, entries, .. } = event {
+                    labels = entries.into_iter().map(|e| e.label).collect();
+                }
+            }
+            if labels.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        assert!(labels.iter().any(|l| l == "name"), "member completion includes name: {labels:?}");
+        assert!(labels.iter().any(|l| l == "age"), "member completion includes age: {labels:?}");
+        manager.shutdown();
+        let _ = fs::remove_dir_all(&root);
+    }
 }

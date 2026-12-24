@@ -11,7 +11,7 @@ use rune_kit::diff::{DiffMode, DiffView, FileStatus};
 use rune_kit::code_editor::{GutterMarker, MarkerTone};
 use rune_kit::{
     Button, ButtonVariant, CodeEditor, ControlSize, FileNode, FoldRange, Kit, Markdown, MarkdownStyle,
-    ScrollBar, SegmentedControl, TextArea, TextInput, Tree, TreeItem, TreeRow, context_menu, MenuItem,
+    ScrollBar, SegmentedControl, TextArea, TextInput, Tree, TreeItem, TreeRow, context_menu, file_icon, MenuItem,
 };
 
 use crate::app::{
@@ -362,6 +362,7 @@ fn tab_chip(s: &App, g: GroupId, i: usize, tab: &Tab, k: &Kit) -> El {
             Phase::Move => s.tab_drag_move(d.dx),
             Phase::Up => s.tab_drag_end(),
         })
+        .child(icon(file_icon(&tab.rel), 12.0).color(if active { k.c.text_muted } else { k.c.text_faint }))
         .child(
             text(file_name(&tab.rel))
                 .font(if active { k.ty.ui_medium } else { k.ty.ui })
@@ -378,7 +379,7 @@ fn tab_chip(s: &App, g: GroupId, i: usize, tab: &Tab, k: &Kit) -> El {
                 .center()
                 .hover_fill(k.c.layer_04)
                 .on_press(move |s: &mut App, tx: &mut Tx| s.request_close_tab_in(g, i, tx))
-                .child(text("×").font(k.ty.small).color(if active { k.c.text_muted } else { k.c.text_faint })),
+                .child(icon(k.glyph.close, 11.0).color(if active { k.c.text_muted } else { k.c.text_faint })),
         );
     if dirty {
         r = r.child(
@@ -722,6 +723,7 @@ fn files_panel(s: &App, k: &Kit) -> El {
                         Button::new("New file")
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
+                            .icon(&rune_kit::glyphs::FILE_TEXT)
                             .help("New file (⌘N)")
                             .on_press(move |s: &mut App, tx: &mut Tx| {
                                 let hint = (!new_file_dir.is_empty()).then_some(new_file_dir.as_str());
@@ -733,6 +735,7 @@ fn files_panel(s: &App, k: &Kit) -> El {
                         Button::new("New folder")
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
+                            .icon(&rune_kit::glyphs::FOLDER)
                             .help("New folder (⌘⇧N)")
                             .on_press(move |s: &mut App, tx: &mut Tx| {
                                 let hint = (!new_folder_dir.is_empty()).then_some(new_folder_dir.as_str());
@@ -2300,7 +2303,7 @@ fn welcome(s: &App, k: &Kit) -> El {
                 .child(text(what).font(k.ty.ui).color(k.c.text_muted)),
         );
     }
-    col()
+    let mut welcome_col = col()
         .key("welcome")
         .w_full()
         .grow(1.0)
@@ -2312,7 +2315,92 @@ fn welcome(s: &App, k: &Kit) -> El {
                 .font(k.ty.ui)
                 .color(k.c.text_muted),
         )
-        .child(hints)
+        .child(hints);
+    if !s.recent_files.is_empty() || !s.recent_folders.is_empty() {
+        let mut recent = col().key("welcome-recent").w(520.0).max_w_full().gap(2.0);
+        recent = recent.child(
+            row()
+                .gap(6.0)
+                .items_center()
+                .px(8.0)
+                .pb(2.0)
+                .child(icon(&rune_kit::glyphs::CLOCK, 12.0).color(k.c.text_faint))
+                .child(text("Recent").font(k.ty.small).color(k.c.text_faint)),
+        );
+        for (i, path) in s.recent_files.iter().take(4).enumerate() {
+            let path_c = path.clone();
+            recent = recent.child(
+                row()
+                    .key(format!("welcome-recent-file-{i}"))
+                    .w_full()
+                    .h(28.0)
+                    .px(8.0)
+                    .gap(8.0)
+                    .items_center()
+                    .radius(6.0)
+                    .hover_fill(k.c.hover)
+                    .on_press(move |s: &mut App, tx: &mut Tx| s.open_recent_file(&path_c, tx))
+                    .child(icon(file_icon(path), 13.0).color(k.c.text_muted))
+                    .child(
+                        text(
+                            std::path::Path::new(path)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(path),
+                        )
+                        .font(k.ty.ui)
+                        .color(k.c.text_base)
+                        .max_lines(1)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                    )
+                    .child(
+                        text(recent_row_display(path, false).1)
+                            .font(k.ty.small)
+                            .color(k.c.text_faint)
+                            .max_lines(1)
+                            .truncate()
+                            .max_w(220.0),
+                    ),
+            );
+        }
+        for (i, path) in s.recent_folders.iter().take(4).enumerate() {
+            let path_c = path.clone();
+            recent = recent.child(
+                row()
+                    .key(format!("welcome-recent-folder-{i}"))
+                    .w_full()
+                    .h(28.0)
+                    .px(8.0)
+                    .gap(8.0)
+                    .items_center()
+                    .radius(6.0)
+                    .hover_fill(k.c.hover)
+                    .on_press(move |s: &mut App, _tx: &mut Tx| s.open_recent_folder(&path_c))
+                    .child(icon(&rune_kit::glyphs::FOLDER, 13.0).color(k.c.text_muted))
+                    .child(
+                        text(recent_row_display(path, true).0)
+                            .font(k.ty.ui)
+                            .color(k.c.text_base)
+                            .max_lines(1)
+                            .truncate()
+                            .grow(1.0)
+                            .min_w(0.0),
+                    )
+                    .child(
+                        text(recent_row_display(path, true).1)
+                            .font(k.ty.small)
+                            .color(k.c.text_faint)
+                            .max_lines(1)
+                            .truncate()
+                            .max_w(220.0),
+                    ),
+            );
+        }
+        welcome_col = welcome_col.child(recent);
+    }
+    welcome_col
 }
 
 fn tab_header(s: &App, g: GroupId, tab: &Tab, k: &Kit) -> El {
@@ -2514,6 +2602,9 @@ fn editor_pane(
             s.note_edit(tx);
             s.sync_folds_in(g);
             s.lsp_document_changed(g);
+            if g == s.active_group {
+                s.schedule_auto_completion(tx);
+            }
         })
         .on_focus_change(move |s: &mut App, focused, _tx: &mut Tx| {
             if s.active_group == g {
@@ -2523,6 +2614,7 @@ fn editor_pane(
                 if s.completion.as_ref().is_some_and(|c| c.group == g) {
                     s.completion = None;
                 }
+                s.cancel_auto_completion();
                 s.clear_signature();
             }
         })
@@ -2537,11 +2629,11 @@ fn editor_pane(
             if s.completion.as_ref().is_some_and(|c| c.group == g) {
                 let plain = ev.mods.is_empty();
                 match &ev.key {
-                    Key::Up if plain => {
+                    Key::Up => {
                         s.move_completion(-1);
                         return true;
                     }
-                    Key::Down if plain => {
+                    Key::Down => {
                         s.move_completion(1);
                         return true;
                     }
@@ -2551,7 +2643,7 @@ fn editor_pane(
                             return true;
                         }
                     }
-                    Key::Escape if plain => {
+                    Key::Escape => {
                         s.dismiss_completion();
                         return true;
                     }
@@ -4233,6 +4325,7 @@ fn palette_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
         PaletteKind::WorkspaceSymbols => "Go to symbol in workspace…",
         PaletteKind::Locations => "Go to location…",
         PaletteKind::OpenTabs => "Switch to open tab…",
+        PaletteKind::Recent => "Open recent file or folder…",
         PaletteKind::QuickFixes => {
             if s.organize_imports_active() {
                 "Select organize imports action…"
@@ -4285,6 +4378,8 @@ fn palette_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
             "No locations".to_string()
         } else if p.kind == PaletteKind::OpenTabs {
             "No open tabs".to_string()
+        } else if p.kind == PaletteKind::Recent {
+            "No recent files or folders".to_string()
         } else if p.kind == PaletteKind::QuickFixes {
             if s.organize_imports_active() {
                 "No organize imports actions".to_string()
@@ -4321,8 +4416,16 @@ fn palette_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
     }
     for (i, item) in rows.iter().enumerate().skip(start).take(max_rows) {
         let active = i == sel;
+        let leading_icon: Option<&'static rune::Icon> = match item {
+            PaletteRow::File { rel } => Some(file_icon(rel)),
+            PaletteRow::RecentFile { path } => Some(file_icon(path)),
+            PaletteRow::RecentFolder { .. } => Some(&rune_kit::glyphs::FOLDER),
+            _ => None,
+        };
         let (title, meta) = match item {
             PaletteRow::File { rel } => (rel.clone(), "file".to_string()),
+            PaletteRow::RecentFile { path } => recent_row_display(path, false),
+            PaletteRow::RecentFolder { path } => recent_row_display(path, true),
             PaletteRow::Command { shortcut, .. } => {
                 let label = match item {
                     PaletteRow::Command { label, .. } => label,
@@ -4378,8 +4481,7 @@ fn palette_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
             ),
         };
         let click_item = item.clone();
-        list = list.child(
-            row()
+        let mut row_el = row()
                 .key(format!("palette-row-{i}"))
                 .w_full()
                 .h(34.0)
@@ -4390,7 +4492,12 @@ fn palette_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
                 .fill(if active { k.c.layer_03 } else { Color::TRANSPARENT })
                 .on_press(move |s: &mut App, tx: &mut Tx| {
                     crate::app::run_palette_row(s, click_item.clone(), tx);
-                })
+                });
+        if let Some(glyph) = leading_icon {
+            row_el = row_el.child(icon(glyph, 13.0).color(if active { k.c.text_muted } else { k.c.text_faint }));
+        }
+        list = list.child(
+            row_el
                 .child(
                     text(title)
                         .font(k.ty.ui)
@@ -4616,7 +4723,11 @@ fn completion_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
                 .gap(8.0)
                 .items_center()
                 .radius(5.0)
-                .fill(if active { k.c.layer_03 } else { Color::TRANSPARENT })
+                .fill(if active {
+                    k.alpha(k.c.text_accent, if k.dark { 0.24 } else { 0.16 })
+                } else {
+                    Color::TRANSPARENT
+                })
                 .on_press(move |s: &mut App, tx: &mut Tx| {
                     if s.accept_completion_at(i) {
                         s.note_edit(tx);
@@ -5340,7 +5451,34 @@ pub fn row_title(r: &PaletteRow) -> String {
         }
         PaletteRow::Tab { rel, .. } => rel.clone(),
         PaletteRow::QuickFix { title, .. } => title.clone(),
+        PaletteRow::RecentFile { path } | PaletteRow::RecentFolder { path } => {
+            std::path::Path::new(path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(path)
+                .to_string()
+        }
     }
+}
+
+fn recent_row_display(path: &str, folder: bool) -> (String, String) {
+    let p = std::path::Path::new(path);
+    let name = p
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(path)
+        .to_string();
+    let parent = p
+        .parent()
+        .map(|d| d.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let kind = if folder { "recent folder" } else { "recent file" };
+    let meta = if parent.is_empty() {
+        kind.to_string()
+    } else {
+        format!("{kind} · {parent}")
+    };
+    (name, meta)
 }
 
 /// Keeps `kind_for` and `file_name` referenced from UI code paths that predate tabs.

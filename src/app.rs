@@ -91,6 +91,8 @@ const AUTO_SAVE_DELAY: f64 = 1.0;
 const AUTO_SAVE_WAKE: WakeKey = WakeKey::new(2);
 const HOVER_DEBOUNCE: f64 = 0.22;
 const HOVER_WAKE: WakeKey = WakeKey::new(3);
+const COMPLETION_WAKE: WakeKey = WakeKey::new(4);
+const COMPLETION_DELAY: f64 = 0.14;
 
 #[derive(Clone, Debug)]
 struct SearchOutcome {
@@ -815,6 +817,7 @@ pub enum PaletteKind {
     Locations,
     OpenTabs,
     QuickFixes,
+    Recent,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -893,6 +896,10 @@ pub struct CompletionItem {
     pub template: Option<String>,
     /// Plain insertion text when it differs from `label` (for example LSP `insertText`).
     pub insert_text: Option<String>,
+    /// LSP filterText used for matching when present.
+    pub filter_text: Option<String>,
+    /// LSP sortText used to preserve server relevance ordering.
+    pub sort_text: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -997,6 +1004,8 @@ pub enum PaletteRow {
     Location { rel: String, line: usize, col: usize, preview: String },
     Tab { rel: String, index: usize, current: bool },
     QuickFix { index: usize, title: String, preferred: bool },
+    RecentFile { path: String },
+    RecentFolder { path: String },
 }
 
 pub struct CommandSpec {
@@ -1041,6 +1050,8 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "open-folder", label: "File: Open folder by path…", shortcut: "" },
     CommandSpec { id: "open-folder-picker", label: "File: Open folder (system picker)…", shortcut: "" },
     CommandSpec { id: "open-file-picker", label: "File: Open file (system picker)…", shortcut: "" },
+    CommandSpec { id: "open-recent", label: "File: Open Recent…", shortcut: "" },
+    CommandSpec { id: "clear-recent", label: "File: Clear Recent", shortcut: "" },
     CommandSpec { id: "reveal-file", label: "File: Reveal active file in Finder", shortcut: "" },
     CommandSpec { id: "copy-path", label: "File: Copy path of active file", shortcut: "" },
     CommandSpec { id: "copy-relative-path", label: "File: Copy relative path of active file", shortcut: "" },
@@ -1234,6 +1245,10 @@ pub struct App {
     pub lsp: LspManager,
     lsp_completion_token: u64,
     lsp_completion_pending: Option<(u64, GroupId)>,
+    /// Debounced auto-completion wake deadline.
+    completion_due: Option<f64>,
+    /// Whether the in-flight LSP completion request was auto-triggered (no failure status).
+    lsp_completion_auto: bool,
     /// Code actions returned for the current quick-fix request.
     pub quick_fixes: Vec<lsp::CodeAction>,
     lsp_code_action_organize: bool,
@@ -1381,6 +1396,9 @@ pub struct App {
     tab_drag_step: f32,
     /// Optional settings file; enabled by the real entry point (tests opt in explicitly).
     pub persist_path: Option<PathBuf>,
+    /// Recent files/folders shared through `recent.conf` across windows.
+    pub recent_files: Vec<String>,
+    pub recent_folders: Vec<String>,
     /// Last global preference snapshot this window wrote/observed in prefs.conf.
     synced_prefs: Settings,
     /// Last saved per-tab layout snapshot (caret/scroll/folds) for dirty detection.
@@ -1485,6 +1503,8 @@ impl App {
             lsp,
             lsp_completion_token: 0,
             lsp_completion_pending: None,
+            completion_due: None,
+            lsp_completion_auto: false,
             quick_fixes: Vec::new(),
             lsp_code_action_organize: false,
             lsp_code_action_source: false,
@@ -1596,6 +1616,8 @@ impl App {
             tab_rects: [Vec::new(), Vec::new()],
             tab_drag_step: 132.0,
             persist_path: None,
+            recent_files: Vec::new(),
+            recent_folders: Vec::new(),
             synced_prefs: Settings::default(),
             saved_tab_layouts: Vec::new(),
             window_id: "main".to_string(),
@@ -1978,6 +2000,12 @@ impl App {
             // Migrate legacy single-workspace state (or recover from a corrupt session file).
             self.apply_settings(&saved, true);
         }
+        let recent = crate::settings::RecentLists::load(&crate::settings::recent_path(&path));
+        self.recent_files = recent.files;
+        self.recent_folders = recent.folders;
+        let lists = crate::settings::record_recent_folder(&path, &root);
+        self.recent_files = lists.files;
+        self.recent_folders = lists.folders;
         self.synced_prefs = self.snapshot_prefs();
         self.saved_tab_layouts = self.snapshot_tab_layouts();
         self.load_replace_journal();
@@ -2439,6 +2467,124 @@ impl App {
 
     /// Writes pending state now. Returns true when state changed from syncing preferences or
     /// flushing data. Called from the periodic poll and by tests.
+    fn sync_recent_files(&mut self, path: &Path) -> bool {
+        let disk = crate::settings::RecentLists::load(&crate::settings::recent_path(path));
+        if disk.files == self.recent_files && disk.folders == self.recent_folders {
+            return false;
+        }
+        self.recent_files = disk.files;
+        self.recent_folders = disk.folders;
+        true
+    }
+
+    fn remember_recent_file(&mut self, abs: &str) {
+        if let Some(path) = self.persist_path.clone() {
+            let lists = crate::settings::record_recent_file(&path, abs);
+            self.recent_files = lists.files;
+            self.recent_folders = lists.folders;
+        } else {
+            let mut lists = crate::settings::RecentLists {
+                files: std::mem::take(&mut self.recent_files),
+                folders: std::mem::take(&mut self.recent_folders),
+            };
+            lists.add_file(abs);
+            self.recent_files = lists.files;
+            self.recent_folders = lists.folders;
+        }
+    }
+
+    fn remember_recent_folder(&mut self, abs: &str) {
+        if let Some(path) = self.persist_path.clone() {
+            let lists = crate::settings::record_recent_folder(&path, abs);
+            self.recent_files = lists.files;
+            self.recent_folders = lists.folders;
+        } else {
+            let mut lists = crate::settings::RecentLists {
+                files: std::mem::take(&mut self.recent_files),
+                folders: std::mem::take(&mut self.recent_folders),
+            };
+            lists.add_folder(abs);
+            self.recent_files = lists.files;
+            self.recent_folders = lists.folders;
+        }
+    }
+
+    fn forget_recent(&mut self, path: &str, folder: bool) {
+        if let Some(state) = self.persist_path.clone() {
+            let lists = crate::settings::update_recent(&state, |lists| {
+                if folder {
+                    lists.folders.retain(|item| item != path);
+                } else {
+                    lists.files.retain(|item| item != path);
+                }
+            });
+            self.recent_files = lists.files;
+            self.recent_folders = lists.folders;
+        } else if folder {
+            self.recent_folders.retain(|item| item != path);
+        } else {
+            self.recent_files.retain(|item| item != path);
+        }
+    }
+
+    /// Opens a recent file. Files inside the current workspace open in this window; files from
+    /// another workspace open a new window rooted at their parent folder.
+    pub fn open_recent_file(&mut self, path: &str, tx: &mut Tx) {
+        let raw = PathBuf::from(path);
+        let abs = std::fs::canonicalize(&raw).unwrap_or(raw);
+        if !abs.is_file() {
+            self.forget_recent(path, false);
+            self.set_status(format!("Recent file no longer exists: {path}"));
+            return;
+        }
+        let canonical = abs.to_string_lossy().into_owned();
+        self.remember_recent_file(&canonical);
+        if let Ok(rel) = abs.strip_prefix(&self.root) {
+            let rel = rel.to_string_lossy().replace('\\', "/");
+            if !rel.is_empty() {
+                self.open_file(&rel);
+                self.focus_editor(tx);
+                return;
+            }
+        }
+        let parent = abs.parent().map(Path::to_path_buf);
+        let name = abs.file_name().map(|n| n.to_string_lossy().into_owned());
+        if let (Some(parent), Some(name)) = (parent, name) {
+            self.window_request = Some((parent, Some(name)));
+            self.set_status(format!("Opening {path} in a new window…"));
+        } else {
+            self.set_status(format!("Could not open recent file: {path}"));
+        }
+    }
+
+    /// Opens a recent folder in a new window (Tinta keeps one workspace per window).
+    pub fn open_recent_folder(&mut self, path: &str) {
+        let p = PathBuf::from(path);
+        if !p.is_dir() {
+            self.forget_recent(path, true);
+            self.set_status(format!("Recent folder no longer exists: {path}"));
+            return;
+        }
+        let canonical = std::fs::canonicalize(&p).unwrap_or(p);
+        let canonical = canonical.to_string_lossy().into_owned();
+        self.remember_recent_folder(&canonical);
+        if let Err(e) = self.open_folder_in_new_window(&canonical) {
+            self.set_status(e);
+        }
+    }
+
+    pub fn clear_recent(&mut self) {
+        if let Some(state) = self.persist_path.clone() {
+            let _ = crate::settings::update_recent(&state, |lists| {
+                lists.files.clear();
+                lists.folders.clear();
+            });
+        }
+        self.recent_files.clear();
+        self.recent_folders.clear();
+        self.set_status("Cleared recent files and folders");
+    }
+
     pub fn flush_settings(&mut self) -> bool {
         let Some(path) = self.persist_path.clone() else {
             self.settings_dirty = false;
@@ -2448,6 +2594,7 @@ impl App {
             return false;
         }
         let mut changed = self.sync_preferences(&path);
+        changed |= self.sync_recent_files(&path);
         let layouts = self.snapshot_tab_layouts();
         if !self.settings_dirty && layouts != self.saved_tab_layouts {
             self.settings_dirty = true;
@@ -2704,6 +2851,8 @@ impl App {
             self.show_changes = false;
             self.show_history = false;
             self.tab_menu = None;
+            let abs = self.root.join(rel).to_string_lossy().into_owned();
+            self.remember_recent_file(&abs);
             self.reset_scroll_sync();
             self.sync_active_folds();
             self.sync_find_after_edit();
@@ -2754,6 +2903,8 @@ impl App {
         self.tree.expand_to(rel);
         self.tree.select(rel);
         self.sync_active_folds();
+        let abs = self.root.join(rel).to_string_lossy().into_owned();
+        self.remember_recent_file(&abs);
         self.mark_settings_dirty();
         if self.lsp.is_enabled() {
             let text = self.tabs.last().map(|t| t.edit.text.clone()).unwrap_or_default();
@@ -5648,6 +5799,7 @@ impl App {
                     return;
                 }
                 self.lsp_completion_pending = None;
+                self.lsp_completion_auto = false;
                 let Some(tab) = self.active_tab_in(g) else { return };
                 if tab.rel != rel {
                     return;
@@ -5669,6 +5821,8 @@ impl App {
                             kind: CompletionKind::Lsp(e.kind_label),
                             template,
                             insert_text,
+                            filter_text: e.filter_text,
+                            sort_text: e.sort_text,
                         }
                     })
                     .collect();
@@ -5706,9 +5860,13 @@ impl App {
                     return;
                 }
                 self.lsp_completion_pending = None;
+                let auto = self.lsp_completion_auto;
+                self.lsp_completion_auto = false;
                 if self.open_local_completion_in(g) {
-                    self.set_status(format!("Completion fallback: {message}"));
-                } else {
+                    if !auto {
+                        self.set_status(format!("Completion fallback: {message}"));
+                    }
+                } else if !auto {
                     self.set_status(format!("Completion failed for {rel}: {message}"));
                 }
             }
@@ -6731,10 +6889,88 @@ impl App {
         true
     }
 
+    /// Shows whether the caret is in a position where completion should pop up automatically:
+    /// inside a typed identifier prefix or immediately after `.` in a code file.
+    fn auto_completion_ready(&self) -> bool {
+        if self.show_changes
+            || self.show_history
+            || self.prompt.is_some()
+            || self.palette.is_some()
+            || self.shortcuts_open
+            || !self.editor_field_focused
+        {
+            return false;
+        }
+        let Some(tab) = self.active_tab_in(self.active_group) else { return false };
+        if tab.kind != DocKind::Code {
+            return false;
+        }
+        let text = &tab.edit.text;
+        let focus = tab.edit.focus.min(text.len());
+        if !text.is_char_boundary(focus) || is_in_masked_region(text, &tab.rel, focus) {
+            return false;
+        }
+        let (_, _, prefix) = identifier_prefix_at(text, focus);
+        let after_dot = text[..focus].chars().next_back() == Some('.');
+        !prefix.is_empty() || after_dot
+    }
+
+    /// Schedules a debounced auto-completion popup after typing; focus/modal/tab changes cancel it.
+    pub fn schedule_auto_completion(&mut self, tx: &mut Tx) {
+        if !self.auto_completion_ready() {
+            self.completion_due = None;
+            return;
+        }
+        let Some(tab) = self.active_tab_in(self.active_group) else { return };
+        let text = &tab.edit.text;
+        let focus = tab.edit.focus.min(text.len());
+        let (_, _, prefix) = identifier_prefix_at(text, focus);
+        let after_dot = text[..focus].chars().next_back() == Some('.');
+        // Keep refining an existing list locally; only `.` starts a new LSP request.
+        if self.completion.is_some() && !after_dot {
+            return;
+        }
+        if prefix.is_empty() && !after_dot {
+            self.completion_due = None;
+            return;
+        }
+        let due = tx.clock() + COMPLETION_DELAY;
+        self.completion_due = Some(due);
+        tx.wake_at_key(COMPLETION_WAKE, due);
+    }
+
+    pub fn cancel_auto_completion(&mut self) {
+        self.completion_due = None;
+    }
+
+    fn poll_auto_completion(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let Some(due) = self.completion_due else { return false };
+        if now + 1e-9 < due {
+            return false;
+        }
+        self.completion_due = None;
+        if !self.auto_completion_ready() {
+            return false;
+        }
+        let Some(tab) = self.active_tab_in(self.active_group) else { return false };
+        let text = &tab.edit.text;
+        let focus = tab.edit.focus.min(text.len());
+        let after_dot = text[..focus].chars().next_back() == Some('.');
+        if self.completion.is_some() && !after_dot {
+            return false;
+        }
+        self.open_completion_with(tx, false)
+    }
+
     /// Recomputes completion candidates and prefix for the focused editor at its current caret.
     /// Uses a ready language server for type-aware items and falls back to local heuristics.
     /// Returns false when there is no prefix/candidate to show.
     pub fn open_completion(&mut self, tx: &mut Tx) -> bool {
+        self.open_completion_with(tx, true)
+    }
+
+    fn open_completion_with(&mut self, tx: &mut Tx, manual: bool) -> bool {
+        self.completion_due = None;
         if self.show_changes || self.show_history || self.prompt.is_some() || self.palette.is_some() {
             return false;
         }
@@ -6742,7 +6978,9 @@ impl App {
         let g = self.active_group;
         let Some(tab) = self.active_tab_in(g) else { return false };
         if is_in_masked_region(&tab.edit.text, &tab.rel, tab.edit.focus) {
-            self.set_status("No completions inside strings or comments");
+            if manual {
+                self.set_status("No completions inside strings or comments");
+            }
             return false;
         }
         let rel = tab.rel.clone();
@@ -6754,6 +6992,7 @@ impl App {
                 let token = self.lsp_completion_token;
                 if self.lsp.request_completion(&rel, &text, focus, token) {
                     self.lsp_completion_pending = Some((token, g));
+                    self.lsp_completion_auto = !manual;
                     self.completion = None;
                     self.signature = None;
                     return true;
@@ -6763,7 +7002,9 @@ impl App {
         if self.open_local_completion_in(g) {
             return true;
         }
-        self.set_status("No completions");
+        if manual {
+            self.set_status("No completions");
+        }
         let _ = tx;
         false
     }
@@ -6814,6 +7055,8 @@ impl App {
 
     /// Accepts the selected completion, replacing the typed prefix in one undo step.
     pub fn accept_completion(&mut self) -> bool {
+        self.completion_due = None;
+        self.lsp_completion_auto = false;
         let Some(state) = self.completion.take() else { return false };
         if state.group != self.active_group {
             return false;
@@ -6870,6 +7113,8 @@ impl App {
 
     pub fn dismiss_completion(&mut self) {
         self.completion = None;
+        self.completion_due = None;
+        self.lsp_completion_auto = false;
     }
 
     /// Dismisses parameter hints and drops the cached caret snapshot (used on editor blur).
@@ -11329,6 +11574,8 @@ pub fn completion_candidates(text: &str, rel: &str) -> Vec<CompletionItem> {
                 kind: CompletionKind::Symbol,
                 template: None,
                 insert_text: None,
+                filter_text: None,
+                sort_text: None,
             });
         }
     }
@@ -11340,6 +11587,8 @@ pub fn completion_candidates(text: &str, rel: &str) -> Vec<CompletionItem> {
                 kind: CompletionKind::Snippet,
                 template: Some(template.to_string()),
                 insert_text: None,
+                filter_text: None,
+                sort_text: None,
             });
         }
     }
@@ -11351,6 +11600,8 @@ pub fn completion_candidates(text: &str, rel: &str) -> Vec<CompletionItem> {
                 kind: CompletionKind::Keyword,
                 template: None,
                 insert_text: None,
+                filter_text: None,
+                sort_text: None,
             });
         }
     }
@@ -11381,6 +11632,8 @@ pub fn completion_candidates(text: &str, rel: &str) -> Vec<CompletionItem> {
                     kind: CompletionKind::Word,
                     template: None,
                     insert_text: None,
+                    filter_text: None,
+                    sort_text: None,
                 });
             }
         }
@@ -11418,28 +11671,48 @@ fn completion_match_score(query: &str, label: &str) -> Option<i32> {
     (qi == q.len()).then_some(score)
 }
 
+fn completion_haystack(item: &CompletionItem) -> &str {
+    item.filter_text
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&item.label)
+}
+
 fn filter_completion_items(all: &[CompletionItem], prefix: &str) -> Vec<CompletionItem> {
     let p = prefix.to_lowercase();
-    let mut scored: Vec<(i32, CompletionItem)> = all
+    let mut scored: Vec<(i32, usize, &CompletionItem)> = all
         .iter()
-        .filter_map(|item| {
-            let score = completion_match_score(&p, &item.label)?;
-            Some((score, item.clone()))
+        .enumerate()
+        .filter_map(|(order, item)| {
+            let score = completion_match_score(&p, completion_haystack(item))?;
+            Some((score, order, item))
         })
         .collect();
     scored.sort_by(|a, b| {
-        let la = a.1.label.to_lowercase();
-        let lb = b.1.label.to_lowercase();
-        let sa = if p.is_empty() || la.starts_with(&p) { 0 } else { 1 };
-        let sb = if p.is_empty() || lb.starts_with(&p) { 0 } else { 1 };
-        let ka = match a.1.kind {
+        let ha = completion_haystack(a.2).to_lowercase();
+        let hb = completion_haystack(b.2).to_lowercase();
+        let sa = if p.is_empty() || ha.starts_with(&p) { 0 } else { 1 };
+        let sb = if p.is_empty() || hb.starts_with(&p) { 0 } else { 1 };
+        let both_lsp = matches!(a.2.kind, CompletionKind::Lsp(_)) && matches!(b.2.kind, CompletionKind::Lsp(_));
+        if both_lsp {
+            return sa.cmp(&sb)
+                .then_with(|| {
+                    a.2.sort_text
+                        .as_deref()
+                        .unwrap_or("")
+                        .cmp(b.2.sort_text.as_deref().unwrap_or(""))
+                })
+                .then(a.1.cmp(&b.1))
+                .then(a.2.label.cmp(&b.2.label));
+        }
+        let ka = match a.2.kind {
             CompletionKind::Symbol => 0,
             CompletionKind::Snippet => 1,
             CompletionKind::Keyword => 2,
             CompletionKind::Word => 3,
             CompletionKind::Lsp(_) => 0,
         };
-        let kb = match b.1.kind {
+        let kb = match b.2.kind {
             CompletionKind::Symbol => 0,
             CompletionKind::Snippet => 1,
             CompletionKind::Keyword => 2,
@@ -11449,10 +11722,10 @@ fn filter_completion_items(all: &[CompletionItem], prefix: &str) -> Vec<Completi
         sa.cmp(&sb)
             .then(ka.cmp(&kb))
             .then(b.0.cmp(&a.0))
-            .then(a.1.label.chars().count().cmp(&b.1.label.chars().count()))
-            .then(la.cmp(&lb))
+            .then(a.2.label.chars().count().cmp(&b.2.label.chars().count()))
+            .then(ha.cmp(&hb))
     });
-    scored.into_iter().take(50).map(|(_, item)| item).collect()
+    scored.into_iter().take(50).map(|(_, _, item)| item.clone()).collect()
 }
 
 fn visible_completion_items(all: &[CompletionItem], prefix: &str) -> Vec<CompletionItem> {
@@ -16086,6 +16359,27 @@ pub fn palette_rows(s: &App) -> Vec<PaletteRow> {
                 })
                 .collect()
         }
+        PaletteKind::Recent => {
+            let qt = q.trim().to_lowercase();
+            let matches = |path: &str| {
+                qt.is_empty()
+                    || qt
+                        .split_whitespace()
+                        .all(|tok| path.to_lowercase().contains(tok))
+            };
+            let mut rows: Vec<PaletteRow> = Vec::new();
+            for path in &s.recent_files {
+                if matches(path) {
+                    rows.push(PaletteRow::RecentFile { path: path.clone() });
+                }
+            }
+            for path in &s.recent_folders {
+                if matches(path) {
+                    rows.push(PaletteRow::RecentFolder { path: path.clone() });
+                }
+            }
+            rows
+        }
         PaletteKind::WorkspaceSymbols => {
             let qt = q.trim();
             if qt.is_empty() {
@@ -16222,6 +16516,12 @@ pub fn run_palette_row(s: &mut App, row: PaletteRow, tx: &mut Tx) {
         PaletteRow::QuickFix { index, .. } => {
             s.apply_quick_fix(index, tx);
         }
+        PaletteRow::RecentFile { path } => {
+            s.open_recent_file(&path, tx);
+        }
+        PaletteRow::RecentFolder { path } => {
+            s.open_recent_folder(&path);
+        }
         PaletteRow::Branch { name, remote, .. } => match palette_kind {
             Some(PaletteKind::RenameBranch) => s.open_rename_branch_prompt(name, tx),
             Some(PaletteKind::DeleteBranch) => s.open_delete_branch_prompt(name, tx),
@@ -16291,6 +16591,8 @@ pub fn run_palette_row(s: &mut App, row: PaletteRow, tx: &mut Tx) {
             "open-file-picker" => {
                 s.open_file_picker();
             }
+            "open-recent" => s.open_palette(PaletteKind::Recent, tx),
+            "clear-recent" => s.clear_recent(),
             "reveal-file" => s.reveal_active_in_file_manager(),
             "copy-path" => s.copy_active_path(true, tx),
             "copy-relative-path" => s.copy_active_path(false, tx),
@@ -16597,6 +16899,29 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         return false;
+    }
+    if s.completion.is_some() {
+        match &ev.key {
+            Key::Up => {
+                s.move_completion(-1);
+                return true;
+            }
+            Key::Down => {
+                s.move_completion(1);
+                return true;
+            }
+            Key::Enter | Key::Tab if ev.mods.is_empty() => {
+                if s.accept_completion() {
+                    s.note_edit(tx);
+                    return true;
+                }
+            }
+            Key::Escape => {
+                s.dismiss_completion();
+                return true;
+            }
+            _ => {}
+        }
     }
     if matches!(ev.key, Key::Escape) && s.hover.is_some() {
         s.cancel_hover();
@@ -16948,6 +17273,10 @@ pub fn poll(s: &mut App, dt: f64, tx: &mut Tx) -> bool {
     }
     let now = tx.clock();
     if s.poll_auto_save(now, tx) {
+        changed = true;
+    }
+    if s.poll_auto_completion(now, tx) {
+        tx.instant();
         changed = true;
     }
     if s.search_due.is_some_and(|due| now + 1e-9 >= due) {
@@ -19935,8 +20264,8 @@ mod tests {
     #[test]
     fn completion_supports_fuzzy_abbreviations_midword_replacement_and_blocks_literals() {
         let pool = vec![
-            CompletionItem { label: "parse_file_bytes".into(), detail: String::new(), kind: CompletionKind::Symbol, template: None, insert_text: None },
-            CompletionItem { label: "format".into(), detail: String::new(), kind: CompletionKind::Keyword, template: None, insert_text: None },
+            CompletionItem { label: "parse_file_bytes".into(), detail: String::new(), kind: CompletionKind::Symbol, template: None, insert_text: None, filter_text: None, sort_text: None },
+            CompletionItem { label: "format".into(), detail: String::new(), kind: CompletionKind::Keyword, template: None, insert_text: None, filter_text: None, sort_text: None },
         ];
         let filtered = filter_completion_items(&pool, "pfb");
         assert_eq!(filtered.first().map(|i| i.label.as_str()), Some("parse_file_bytes"));
@@ -22944,6 +23273,78 @@ mod util {
         assert_eq!(app.tree.editing().map(str::to_string), editing, "draft stays active");
         assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("Finish or cancel the rename")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn completion_respects_lsp_filter_and_sort_text() {
+        let item = |label: &str, filter: Option<&str>, sort: Option<&str>| CompletionItem {
+            label: label.to_string(),
+            detail: String::new(),
+            kind: CompletionKind::Lsp("fn"),
+            template: None,
+            insert_text: None,
+            filter_text: filter.map(str::to_string),
+            sort_text: sort.map(str::to_string),
+        };
+        let all = vec![
+            item("zebra", None, Some("b")),
+            item("alpha", Some("beta_target"), Some("a")),
+            item("gamma", None, Some("0")),
+        ];
+        let ranked = filter_completion_items(&all, "");
+        assert_eq!(
+            ranked.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(),
+            vec!["gamma", "alpha", "zebra"],
+            "LSP sortText and server order beat label length/sort"
+        );
+        let filtered = filter_completion_items(&all, "bet");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].label, "alpha", "filterText drives matching");
+    }
+
+    #[test]
+    fn recent_files_and_folders_persist_sync_and_clear() {
+        let dir = temp_repo("recent-app");
+        let state_dir = temp_repo("recent-state");
+        let state = state_dir.join("state.conf");
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "b\n").unwrap();
+        let other = temp_repo("recent-other");
+        let other_file = other.join("other.txt");
+        std::fs::write(&other_file, "other\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.enable_persistence(state.clone(), Settings::default(), false);
+        app.open_file("a.txt");
+        let root = std::fs::canonicalize(&dir).unwrap();
+        assert_eq!(app.recent_folders.first().map(String::as_str), Some(root.to_string_lossy().as_ref()));
+        app.open_file("b.txt");
+        assert!(app.recent_files[0].ends_with("b.txt"));
+        assert!(app.recent_files.iter().any(|p| p.ends_with("a.txt")));
+        // Another window sees updates on sync and the recent palette filters both kinds.
+        app.open_recent_folder(&root.to_string_lossy());
+        assert!(app.window_request.is_some());
+        let mut second = App::load(dir.clone(), None);
+        second.enable_persistence(state.clone(), Settings::default(), false);
+        second.recent_files.clear();
+        assert!(second.flush_settings());
+        assert!(second.recent_files.iter().any(|p| p.ends_with("b.txt")), "synced from recent.conf");
+        second.palette = Some(Palette { kind: PaletteKind::Recent, query: TextEdit::new("b.txt"), sel: 0 });
+        let rows = palette_rows(&second);
+        assert!(rows.iter().any(|r| matches!(r, PaletteRow::RecentFile { path } if path.ends_with("b.txt"))));
+        let other_abs = std::fs::canonicalize(&other_file).unwrap().to_string_lossy().into_owned();
+        second.open_recent_file(&other_abs, &mut Tx::default());
+        assert!(second.window_request.is_some(), "file outside workspace opens a window");
+        let missing = other.join("gone.txt").to_string_lossy().into_owned();
+        second.recent_files.insert(0, missing.clone());
+        second.open_recent_file(&missing, &mut Tx::default());
+        assert!(!second.recent_files.contains(&missing), "missing recent file is dropped");
+        second.clear_recent();
+        assert!(second.recent_files.is_empty() && second.recent_folders.is_empty());
+        assert!(crate::settings::RecentLists::load(&crate::settings::recent_path(&state)).files.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&state_dir);
+        let _ = std::fs::remove_dir_all(&other);
     }
 
 }

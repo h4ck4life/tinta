@@ -6576,4 +6576,83 @@ while True:
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
+    #[test]
+    fn typing_auto_opens_completion_and_modified_arrows_navigate() {
+        let dir = std::env::temp_dir().join(format!("tinta-autocomplete-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = "def calculate_total(items):\n    return sum(items)\n\ndef calculate_tax(items):\n    return 0\n\ndef main():\n    \n";
+        std::fs::write(dir.join("auto.py"), src).unwrap();
+        let mut app = App::load(dir.clone(), Some("auto.py".to_string()));
+        app.dark_override = Some(true);
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        let step = 1.0 / 60.0;
+        let pump = |rt: &mut rune::Runtime<App>, frames: usize| {
+            for _ in 0..frames {
+                rt.update(|s, tx| {
+                    app::poll(s, step, tx);
+                });
+                rt.frame(step);
+            }
+        };
+        rt.frame(0.0);
+        pump(&mut rt, 2);
+        let (ex, ey) = rt.find("editor").expect("editor element");
+        rt.pointer_down(ex + 120.0, ey + 80.0);
+        rt.pointer_up(ex + 120.0, ey + 80.0);
+        pump(&mut rt, 2);
+        let caret = rt.state.tabs[0].edit.text.rfind("    ").unwrap() + 4;
+        rt.update(|s, _| s.tabs[0].edit.set_caret(caret));
+        pump(&mut rt, 2);
+        rt.key(KeyEvent { key: Key::Text("c".into()), mods: Mods::default() });
+        pump(&mut rt, 1);
+        assert!(rt.state.completion.is_none(), "debounce waits before popping");
+        pump(&mut rt, 12);
+        let state = rt.state.completion.as_ref().expect("auto-completion opens after debounce");
+        assert_eq!(state.prefix, "c");
+        assert!(state.items.iter().any(|i| i.label == "calculate_total"));
+        assert!(rt.state.tabs[0].edit.text.ends_with("    c\n"));
+        let before = state.selected;
+        rt.key(KeyEvent { key: Key::Down, mods: Mods { ctrl: true, ..Mods::default() } });
+        pump(&mut rt, 1);
+        assert_ne!(
+            rt.state.completion.as_ref().map(|c| c.selected),
+            Some(before),
+            "Down navigates even while Ctrl is still held"
+        );
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        pump(&mut rt, 1);
+        assert!(rt.state.completion.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn welcome_shows_recent_files_and_folders_and_click_opens_file() {
+        let dir = std::env::temp_dir().join(format!("tinta-welcome-recent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("notes.txt");
+        std::fs::write(&file, "hello\n").unwrap();
+        let mut app = App::load(dir.clone(), None);
+        assert!(app.tabs.is_empty(), "plain workspace starts on welcome view");
+        app.dark_override = Some(true);
+        app.recent_files = vec![file.to_string_lossy().into_owned()];
+        app.recent_folders = vec![dir.to_string_lossy().into_owned()];
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("welcome").is_some());
+        assert!(rt.find("welcome-recent").is_some(), "recent block rendered");
+        let (x, y) = rt.find("welcome-recent-file-0").expect("recent file row");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.tabs.get(rt.state.active).map(|t| t.rel.as_str()), Some("notes.txt"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

@@ -27,10 +27,10 @@ Pre-built downloads are on the [releases page](https://github.com/h4ck4life/tint
 
 - **Editor** — tabs, split groups, multi-cursor, undo/redo, folds, word wrap, minimap, auto-save, indentation and LF/CRLF conversion, session restore.
 - **Markdown** — GFM tables and task lists, Mermaid diagrams, local images, LaTeX math, split preview with two-way scroll sync.
-- **Code intelligence** — external LSP diagnostics, completion, quick fixes, formatting, definitions, references, hover, rename, organize imports, source actions, signatures, and symbols. Heuristic fallback works without a server.
+- **Code intelligence** — external LSP diagnostics, auto-completion (debounced while typing, plus `Ctrl+Space`), quick fixes, formatting, definitions, references, hover, rename, organize imports, source actions, signatures, and symbols. Heuristic fallback works without a server.
 - **Search** — quick open, command palette, in-file find/replace, background workspace search with glob filters, live progress, cancel, and undoable Replace All.
 - **Git** — staging, diffs, history, blame, branches, fetch/pull/push, conflict resolution, and merge/rebase/cherry-pick/revert flows.
-- **Workspace** — gitignore-aware tree, inline rename, drag move/copy, Trash delete, system pickers, light/dark themes, and persisted multi-window layouts.
+- **Workspace** — gitignore-aware tree, inline rename, drag move/copy, Trash delete, recent files/folders in the palette and welcome view, system pickers, light/dark themes, and persisted multi-window layouts.
 - **Lean by design** — no AI features, no usage telemetry, no integrated terminal. Only the editor, workspace, Git, and Markdown essentials.
 
 ## Shortcuts
@@ -43,6 +43,7 @@ macOS shortcuts shown; Windows/Linux use `Ctrl` instead of `⌘`.
 | `⌘F` / `⌥⌘F` / `⇧⌘F` | Find / replace / workspace search |
 | `⌘S` / `⇧⌘S` | Save / save as |
 | `⌘T` / `F12` / `F2` | Workspace symbols / go to definition / rename |
+| `Ctrl+Space` | Trigger completion |
 | `⌘/` / `⇧⌘K` | Toggle line comment / delete line |
 | `⌘\` / `⌘B` | Split editor / toggle sidebar |
 | `⌘⏎` | Commit staged changes |
@@ -80,7 +81,7 @@ Pushing the `vX.Y.Z` tag runs GitHub Actions to build the universal macOS app an
 
 ## Limits
 
-- Language features need an external server on `PATH` (`rust-analyzer`, `clangd`, `pyright-langserver`, `typescript-language-server`, or `gopls`). Without one, completion/symbols/rename fall back to heuristics; hover, formatting, and definitions require a server.
+- Language features need an external server on `PATH` (`rust-analyzer`, `clangd`, `pyright-langserver`, `typescript-language-server`, `gopls`, `jdtls`, or `kotlin-language-server`). Override any server with `TINTA_LSP_RUST`, `TINTA_LSP_CLANGD`, `TINTA_LSP_PYTHON`, `TINTA_LSP_TYPESCRIPT`, `TINTA_LSP_GO`, `TINTA_LSP_JAVA`, or `TINTA_LSP_KOTLIN`. Without one, completion/symbols/rename fall back to heuristics; hover, formatting, and definitions require a server.
 - Files must be UTF-8 text under 8 MB. Workspace search skips files over 512 KB and defaults to 3,000 files / 200 hits (configurable up to 50,000 / 5,000). Workspace symbols index up to 2,000 files under 128 KB each; the Explorer lists up to 20,000 files / 10,000 folders.
 - System pickers use `osascript` on macOS, PowerShell on Windows, and `zenity` or `kdialog` on Linux. Git push options require server support; interactive rebase requires Git's merge backend.
 - Up to 8 secondary windows restore on normal launch. Window placement is native-only, and on Wayland it is compositor-owned. macOS arm64 is the primary target; CI also builds Windows x64/ARM64 and Intel macOS.
