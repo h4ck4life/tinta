@@ -212,6 +212,7 @@ pub fn demo_app() -> App {
         view: ViewMode::Split,
         diagram_style: 0,
         mtime: None,
+        disk_conflict: false,
         layout: rune_kit::CodeLayoutHandle::new(),
     });
     app.tabs.push(Tab {
@@ -222,6 +223,7 @@ pub fn demo_app() -> App {
         view: ViewMode::Split,
         diagram_style: 0,
         mtime: None,
+        disk_conflict: false,
         layout: rune_kit::CodeLayoutHandle::new(),
     });
     app.tabs.push(Tab {
@@ -232,6 +234,7 @@ pub fn demo_app() -> App {
         view: ViewMode::Preview,
         diagram_style: 0,
         mtime: None,
+        disk_conflict: false,
         layout: rune_kit::CodeLayoutHandle::new(),
     });
     let mut main_edit = TextEdit::new(MAIN_RS);
@@ -244,6 +247,7 @@ pub fn demo_app() -> App {
         view: ViewMode::Source,
         diagram_style: 0,
         mtime: None,
+        disk_conflict: false,
         layout: rune_kit::CodeLayoutHandle::new(),
     });
     app.tabs.push(Tab {
@@ -254,6 +258,7 @@ pub fn demo_app() -> App {
         view: ViewMode::Source,
         diagram_style: 0,
         mtime: None,
+        disk_conflict: false,
         layout: rune_kit::CodeLayoutHandle::new(),
     });
     app.tabs.push(Tab {
@@ -264,6 +269,7 @@ pub fn demo_app() -> App {
         view: ViewMode::Source,
         diagram_style: 0,
         mtime: None,
+        disk_conflict: false,
         layout: rune_kit::CodeLayoutHandle::new(),
     });
     app.active = 0;
@@ -290,13 +296,41 @@ pub fn demo_app() -> App {
         binary: false,
     }];
     app.branches = vec![
-        crate::app::BranchInfo { name: "main".to_string(), current: true },
-        crate::app::BranchInfo { name: "feat/diagram-studio".to_string(), current: false },
+        crate::app::BranchInfo { name: "main".to_string(), current: true, remote: false },
+        crate::app::BranchInfo { name: "feat/diagram-studio".to_string(), current: false, remote: false },
+        crate::app::BranchInfo { name: "origin/main".to_string(), current: false, remote: true },
+    ];
+    app.history = vec![
+        crate::app::CommitInfo {
+            hash: "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678".into(),
+            short: "a1b2c3d".into(),
+            author: "Tinta".into(),
+            date: "2026-12-23".into(),
+            refs: "HEAD -> main, origin/main".into(),
+            subject: "Add repo-local PR review notes and conflict triage".into(),
+        },
+        crate::app::CommitInfo {
+            hash: "b2c3d4e5f60718293a4b5c6d7e8f90123456789a".into(),
+            short: "b2c3d4e".into(),
+            author: "Tinta".into(),
+            date: "2026-12-22".into(),
+            refs: "tag: v0.1.0".into(),
+            subject: "Polish markdown preview and diagram studio".into(),
+        },
+        crate::app::CommitInfo {
+            hash: "c3d4e5f60718293a4b5c6d7e8f90123456789ab2".into(),
+            short: "c3d4e5f".into(),
+            author: "Tinta".into(),
+            date: "2026-12-21".into(),
+            refs: String::new(),
+            subject: "Initial commit".into(),
+        },
     ];
     app.is_git = true;
     app.diff = DiffState::new(vec![main_diff.clone(), note_diff.clone()]);
     app.diff_all = vec![main_diff.clone(), note_diff.clone()];
     app.diff_staged = vec![main_diff];
     app.diff_unstaged = vec![note_diff];
+    app.recompute_all_folds();
     app
 }

@@ -1,16 +1,20 @@
 //! All rendering for Tinta. `view` is a pure function of [`App`]; every button and key handler
 //! mutates the app in a queued callback.
 
-use rune::{Color, Cursor, Cx, Drag, El, Key, KeyEvent, Phase, ScrollSpec, TextStyle, Tx, col, el, row, text};
-use rune_kit::diff::{DiffMode, DiffView};
+use rune::{
+    Color, Cursor, Cx, Drag, El, Key, KeyEvent, Phase, ScrollPos, ScrollSpec, TextStyle, Tx, col, el, row,
+    text,
+};
+use rune_kit::diff::{DiffMode, DiffView, FileStatus};
 use rune_kit::{
-    Button, ButtonVariant, CodeEditor, ControlSize, FileNode, Kit, Markdown, MarkdownStyle, ScrollBar,
-    SegmentedControl, TextInput, Tree, TreeItem, context_menu, MenuItem,
+    Button, ButtonVariant, CodeEditor, ControlSize, FileNode, FoldRange, Kit, Markdown, MarkdownStyle,
+    ScrollBar, SegmentedControl, TextInput, Tree, TreeItem, context_menu, MenuItem,
 };
 
 use crate::app::{
-    App, ChangedEntry, DocKind, FindState, PaletteKind, PaletteRow, PromptKind, SidebarTab, Tab, ViewMode,
-    file_name, kind_for, language_for, palette_key, palette_rows, view_from_index, view_index,
+    App, ChangedEntry, ConflictChoice, DocKind, FindState, GroupId, PaletteKind, PaletteRow, PromptKind,
+    SidebarTab, Tab, ViewMode, file_name, kind_for, language_for, palette_key, palette_rows,
+    parse_conflict_blocks, view_from_index, view_index,
 };
 use crate::theme::{DIAGRAM_PRESETS, diagram_style};
 
@@ -18,14 +22,17 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     // Tinta is deliberately snappy: no UI springs, transitions, caret blink or wheel easing.
     cx.reduced_motion(true);
     let dark = s.dark_override.unwrap_or_else(|| cx.system_dark());
+    s.system_dark.set(dark);
     let k = rune_theme_opencode::kit(dark);
-    let (_, win_h) = cx.window_size();
+    let (win_w, win_h) = cx.window_size();
     // Width macOS draws its traffic lights over the content (0 elsewhere / in full screen).
     let titlebar_inset = cx.titlebar_inset();
     let mut layers = Vec::new();
     let mut body_row = row().key("body").w_full().grow(1.0).min_h(0.0).min_w(0.0);
     if s.sidebar_open {
-        let mut side = sidebar(s, k);
+        // Keep at least ~420 pt for the editor/search pane on narrow windows.
+        let side_w = s.sidebar_w.min((win_w - 420.0).max(crate::app::SIDEBAR_MIN));
+        let mut side = sidebar(s, k, side_w);
         if s.sidebar_tab == SidebarTab::Files {
             side = tree_context_menu(s, side, k, &mut layers);
         }
@@ -37,14 +44,23 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         .w_full()
         .h_full()
         .fill(k.c.bg_base)
-        .child(top_bar(s, k, dark, titlebar_inset))
+        .child(top_bar(s, k, dark, titlebar_inset, &mut layers))
         .child(body_row)
         .child(status_bar(s, k));
+    if s.shortcuts_open {
+        layers.push(shortcuts_overlay(s, k));
+    }
     if s.palette.is_some() {
         layers.push(palette_overlay(s, k));
     }
     if s.prompt.is_some() {
         layers.push(prompt_overlay(s, k));
+    }
+    if s.completion.is_some() {
+        layers.push(completion_overlay(s, k, win_w, win_h));
+    }
+    if s.signature.is_some() {
+        layers.push(signature_overlay(s, k, win_w, win_h));
     }
     rune_kit::root(body, layers)
 }
@@ -73,16 +89,27 @@ fn sidebar_grip(k: &Kit) -> El {
 fn tree_context_menu(s: &App, sidebar: El, k: &Kit, layers: &mut Vec<El>) -> El {
     let target = s.tree_menu.as_ref().map(|(id, _)| id.clone()).unwrap_or_default();
     let is_dir = target.is_empty() || s.tree.get(&target).map(|n| n.dir).unwrap_or(false);
-    let new_file_dir = is_dir.then(|| target.clone());
-    let new_folder_dir = is_dir.then(|| target.clone());
+    let dir_hint = if is_dir { target.clone() } else { dir_of(&target).to_string() };
+    let new_file_dir = Some(dir_hint.clone());
+    let new_folder_dir = Some(dir_hint);
     let rename_target = target.clone();
     let delete_target = target.clone();
+    let window_target = target.clone();
     context_menu("tree-menu", sidebar, s.tree_menu.as_ref().map(|(_, p)| *p))
         .item(
             MenuItem::new("New File…")
                 .on_select_tx(move |s: &mut App, tx: &mut Tx| {
                     s.tree_menu = None;
                     s.open_new_file_prompt(new_file_dir.as_deref(), tx);
+                }),
+        )
+        .item(
+            MenuItem::new("Open in New Window")
+                .on_select_tx(move |s: &mut App, _tx: &mut Tx| {
+                    s.tree_menu = None;
+                    if !window_target.is_empty() {
+                        s.open_path_in_new_window(&window_target);
+                    }
                 }),
         )
         .item(
@@ -126,11 +153,22 @@ fn brand(s: &App, k: &Kit) -> El {
         .child(text(s.project_name.clone()).font(k.ty.ui_medium).color(k.c.text_base).max_lines(1))
 }
 
-fn top_bar(s: &App, k: &Kit, dark: bool, titlebar_inset: f32) -> El {
-    let mut tabs = row().key("tabs").gap(3.0).items_center().min_w(0.0).grow(1.0).h_full();
-    for (i, tab) in s.tabs.iter().enumerate() {
-        tabs = tabs.child(tab_chip(s, i, tab, k));
-    }
+fn top_bar(s: &App, k: &Kit, dark: bool, titlebar_inset: f32, layers: &mut Vec<El>) -> El {
+    let left = tab_strip(s, GroupId::Left, k, layers);
+    let tabs = if s.right.is_some() {
+        row()
+            .key("tabs-split")
+            .gap(6.0)
+            .items_center()
+            .min_w(0.0)
+            .grow(1.0)
+            .h_full()
+            .child(left)
+            .child(el().w(1.0).h(18.0).fill(k.c.border_weak))
+            .child(tab_strip(s, GroupId::Right, k, layers))
+    } else {
+        left
+    };
     row()
         .key("top")
         .w_full()
@@ -151,16 +189,78 @@ fn top_bar(s: &App, k: &Kit, dark: bool, titlebar_inset: f32) -> El {
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .help("Toggle light / dark theme")
-                .on_press(move |s: &mut App| s.dark_override = Some(!dark))
+                .on_press(move |s: &mut App| s.toggle_theme(dark))
                 .build(k),
         )
 }
 
-fn tab_chip(s: &App, i: usize, tab: &Tab, k: &Kit) -> El {
-    let active = !s.show_changes && i == s.active;
+fn tab_strip(s: &App, g: GroupId, k: &Kit, layers: &mut Vec<El>) -> El {
+    let mut strip = row().gap(3.0).items_center().h_full();
+    for (i, tab) in s.group_tabs(g).iter().enumerate() {
+        strip = strip.child(tab_chip(s, g, i, tab, k));
+    }
+    let key = match g {
+        GroupId::Left => "tabs",
+        GroupId::Right => "tabs-1",
+    };
+    let tabs = row()
+        .key(key)
+        .gap(3.0)
+        .items_center()
+        .min_w(0.0)
+        .grow(1.0)
+        .h_full()
+        .scroll_x()
+        .scroll_x_wheel(true)
+        .child(strip);
+    let menu_here = s.tab_menu.is_some() && s.tab_menu_group == g;
+    if !menu_here {
+        return tabs;
+    }
+    let target = s.tab_menu.as_ref().map(|(i, _)| *i).unwrap_or(0);
+    context_menu("tab-menu", tabs, s.tab_menu.as_ref().map(|(_, p)| *p))
+        .item(
+            MenuItem::new("Close Tab")
+                .on_select_tx(move |s: &mut App, tx: &mut Tx| {
+                    s.tab_menu = None;
+                    s.request_close_tab_in(g, target, tx);
+                }),
+        )
+        .item(
+            MenuItem::new("Close Other Tabs")
+                .on_select_tx(move |s: &mut App, _tx: &mut Tx| {
+                    s.tab_menu = None;
+                    if target < s.group_tabs(g).len() {
+                        s.activate_tab_in(g, target);
+                        s.close_other_tabs();
+                    }
+                }),
+        )
+        .item(
+            MenuItem::new("Reveal in Explorer")
+                .on_select_tx(move |s: &mut App, _tx: &mut Tx| s.reveal_tab_in_explorer_in(g, target)),
+        )
+        .item(
+            MenuItem::new("Open in New Window")
+                .on_select_tx(move |s: &mut App, _tx: &mut Tx| {
+                    if let Some(rel) = s.group_tabs(g).get(target).map(|t| t.rel.clone()) {
+                        s.tab_menu = None;
+                        s.open_new_window(Some(rel));
+                    }
+                }),
+        )
+        .on_close(|s: &mut App| s.tab_menu = None)
+        .build(k, layers)
+}
+
+fn tab_chip(s: &App, g: GroupId, i: usize, tab: &Tab, k: &Kit) -> El {
+    let active = !s.show_changes
+        && !s.show_history
+        && s.active_group == g
+        && i == s.group_active(g);
     let dirty = tab.dirty();
     let mut r = row()
-        .key(format!("tab-{i}"))
+        .key(format!("tab{}-{i}", g.suffix()))
         .h(28.0)
         .px(9.0)
         .gap(6.0)
@@ -170,34 +270,52 @@ fn tab_chip(s: &App, i: usize, tab: &Tab, k: &Kit) -> El {
         .hover_fill(k.c.hover)
         // Middle-click closes the tab, like a browser or VS Code / Zed (the row keeps its primary
         // click for activation; `on_middle_press` must not be pre-claimed by `pointer_buttons`).
-        .on_middle_press(move |s: &mut App| s.close_tab(i))
-        .on_press(move |s: &mut App| s.activate_tab(i))
+        .on_middle_press(move |s: &mut App, tx: &mut Tx| s.request_close_tab_in(g, i, tx))
+        .on_press(move |s: &mut App| {
+            s.tab_menu = None;
+            s.activate_tab_in(g, i)
+        })
+        .on_secondary_press(move |s: &mut App, p, _tx: &mut Tx| {
+            s.tab_menu = Some((i, p));
+            s.tab_menu_group = g;
+        })
+        .on_drag(move |s: &mut App, d: &mut Drag, _tx: &mut Tx| match d.phase {
+            Phase::Down => s.tab_drag_begin_in(g, i),
+            Phase::Move => s.tab_drag_move(d.dx),
+            Phase::Up => s.tab_drag_end(),
+        })
         .child(
             text(file_name(&tab.rel))
                 .font(if active { k.ty.ui_medium } else { k.ty.ui })
                 .color(if active { k.c.text_base } else { k.c.text_muted })
+                .max_w(150.0)
                 .max_lines(1),
         )
         .child(
             el()
-                .key(format!("tab-close-{i}"))
+                .key(format!("tab-close{}-{i}", g.suffix()))
                 .size(18.0, 18.0)
                 .radius(4.0)
                 .center()
                 .hover_fill(k.c.layer_04)
-                .on_press(move |s: &mut App| s.close_tab(i))
+                .on_press(move |s: &mut App, tx: &mut Tx| s.request_close_tab_in(g, i, tx))
                 .child(text("×").font(k.ty.small).color(if active { k.c.text_muted } else { k.c.text_faint })),
         );
     if dirty {
-        r = r.child(el().size(6.0, 6.0).radius(3.0).fill(k.c.text_accent));
+        r = r.child(
+            el()
+                .size(6.0, 6.0)
+                .radius(3.0)
+                .fill(if tab.disk_conflict { k.c.danger.fg } else { k.c.text_accent }),
+        );
     }
     r
 }
 
-fn sidebar(s: &App, k: &Kit) -> El {
+fn sidebar(s: &App, k: &Kit, width: f32) -> El {
     col()
         .key("sidebar")
-        .w(s.sidebar_w)
+        .w(width)
         .h_full()
         .min_h(0.0)
         .px(10.0)
@@ -213,7 +331,14 @@ fn sidebar(s: &App, k: &Kit) -> El {
         })
 }
 
-fn side_tab(label: &str, key: &str, active: bool, badge: Option<usize>, k: &Kit, on_press: impl Fn(&mut App) + 'static) -> El {
+fn side_tab(
+    label: &str,
+    key: &str,
+    active: bool,
+    badge: Option<usize>,
+    k: &Kit,
+    on_press: impl Fn(&mut App, &mut Tx) + 'static,
+) -> El {
     let mut r = row()
         .key(key)
         .h(28.0)
@@ -258,7 +383,7 @@ fn sidebar_switcher(s: &App, k: &Kit) -> El {
             s.sidebar_tab == SidebarTab::Files,
             None,
             k,
-            |s: &mut App| s.set_sidebar_tab(SidebarTab::Files),
+            |s: &mut App, _tx: &mut Tx| s.set_sidebar_tab(SidebarTab::Files),
         ))
         .child(side_tab(
             "Search",
@@ -266,7 +391,10 @@ fn sidebar_switcher(s: &App, k: &Kit) -> El {
             s.sidebar_tab == SidebarTab::Search,
             None,
             k,
-            |s: &mut App| s.set_sidebar_tab(SidebarTab::Search),
+            |s: &mut App, tx: &mut Tx| {
+                s.set_sidebar_tab(SidebarTab::Search);
+                tx.focus_when_shown("search-input", true);
+            },
         ))
         .child(side_tab(
             "Changes",
@@ -274,7 +402,7 @@ fn sidebar_switcher(s: &App, k: &Kit) -> El {
             s.sidebar_tab == SidebarTab::Changes,
             Some(n),
             k,
-            |s: &mut App| s.set_sidebar_tab(SidebarTab::Changes),
+            |s: &mut App, _tx: &mut Tx| s.set_sidebar_tab(SidebarTab::Changes),
         ))
         .child(row().grow(1.0))
         .child(
@@ -307,7 +435,7 @@ fn files_panel(s: &App, k: &Kit) -> El {
     .open_on_click(true)
     .on_open(|s: &mut App, id, tx| {
         s.open_file(id);
-        tx.focus_when_shown("editor", false);
+        s.focus_editor(tx);
     })
     .on_menu(|s: &mut App, id, p, _tx| {
         s.tree.select(id);
@@ -319,7 +447,28 @@ fn files_panel(s: &App, k: &Kit) -> El {
     .min_h(0.0)
     .min_w(0.0);
 
-    let mut panel = col().key("files-panel").w_full().grow(1.0).min_h(0.0).gap(8.0).child(filter).child(tree);
+    let mut panel = col()
+        .key("files-panel")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(8.0)
+        .child(el().key("files-filter").w_full().child(filter))
+        .child(tree);
+    let dir_hint = s
+        .tree
+        .cursor()
+        .filter(|id| s.tree.get(id).is_some())
+        .map(|id| {
+            if s.tree.get(id).is_some_and(|n| n.dir) {
+                id.to_string()
+            } else {
+                dir_of(id).to_string()
+            }
+        })
+        .unwrap_or_default();
+    let new_file_dir = dir_hint.clone();
+    let new_folder_dir = dir_hint;
     panel = panel.child(
         row()
             .w_full()
@@ -330,7 +479,10 @@ fn files_panel(s: &App, k: &Kit) -> El {
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .help("New file (⌘N)")
-                    .on_press(|s: &mut App, tx: &mut Tx| s.open_new_file_prompt(None, tx))
+                    .on_press(move |s: &mut App, tx: &mut Tx| {
+                        let hint = (!new_file_dir.is_empty()).then_some(new_file_dir.as_str());
+                        s.open_new_file_prompt(hint, tx);
+                    })
                     .build(k),
             )
             .child(
@@ -338,7 +490,10 @@ fn files_panel(s: &App, k: &Kit) -> El {
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .help("New folder (⌘⇧N)")
-                    .on_press(|s: &mut App, tx: &mut Tx| s.open_new_folder_prompt(None, tx))
+                    .on_press(move |s: &mut App, tx: &mut Tx| {
+                        let hint = (!new_folder_dir.is_empty()).then_some(new_folder_dir.as_str());
+                        s.open_new_folder_prompt(hint, tx);
+                    })
                     .build(k),
             )
             .child(row().grow(1.0))
@@ -357,9 +512,13 @@ fn search_panel(s: &App, k: &Kit) -> El {
         .label("Search in files")
         .width(None)
         .on_edit(|s: &mut App| &mut s.search_query)
-        .on_change(|s: &mut App, _tx: &mut Tx| s.run_search())
+        .on_change(|s: &mut App, tx: &mut Tx| s.search_query_changed(tx))
         .build(k);
-    let summary = if !s.search_ran {
+    let summary = if let Some(err) = &s.search_error {
+        format!("Invalid regex: {err}")
+    } else if s.search_pending {
+        "Searching…".to_string()
+    } else if !s.search_ran {
         "Type to search every workspace file".to_string()
     } else if s.search_hits.is_empty() {
         "No matches".to_string()
@@ -447,6 +606,40 @@ fn search_panel(s: &App, k: &Kit) -> El {
         .scroll(ScrollSpec { stick_bottom: false })
         .child(results)
         .scroll_bar(k);
+    let toggle = |key: &'static str, label: &'static str, active: bool, help: &'static str, k: &Kit| {
+        row().key(key).child(
+            Button::new(label)
+                .variant(if active { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
+                .control_size(ControlSize::Small)
+                .pressed(active)
+                .help(help)
+                .on_press(move |s: &mut App, tx: &mut Tx| {
+                    if key == "search-case" {
+                        s.toggle_search_case(tx);
+                    } else if key == "search-regex" {
+                        s.toggle_search_regex(tx);
+                    } else {
+                        s.toggle_search_whole_word(tx);
+                    }
+                    tx.focus_when_shown("search-input", true);
+                })
+                .build(k),
+        )
+    };
+    let toggles = row()
+        .w_full()
+        .gap(4.0)
+        .items_center()
+        .child(toggle("search-case", "Aa", s.search_match_case, "Match case", k))
+        .child(toggle("search-word", "Word", s.search_whole_word, "Match whole word", k))
+        .child(toggle("search-regex", ".*", s.search_regex, "Use regular expression", k))
+        .child(row().grow(1.0))
+        .child(
+            text(summary)
+                .font(k.ty.small)
+                .color(if s.search_error.is_some() { k.c.danger.fg } else { k.c.text_faint })
+                .max_lines(1),
+        );
     col()
         .key("search-panel")
         .w_full()
@@ -454,7 +647,7 @@ fn search_panel(s: &App, k: &Kit) -> El {
         .min_h(0.0)
         .gap(6.0)
         .child(el().key("search-input").w_full().child(input))
-        .child(text(summary).font(k.ty.small).color(k.c.text_faint))
+        .child(toggles)
         .child(list)
 }
 
@@ -474,6 +667,47 @@ fn scm_panel(s: &App, k: &Kit) -> El {
                     .wrap(),
             );
     }
+    let git_busy = s.git_busy.is_some();
+    let branch_label = if s.branch.is_empty() {
+        "detached".to_string()
+    } else {
+        format!("⎇ {}", s.branch)
+    };
+    let toolbar = row()
+        .key("scm-toolbar")
+        .w_full()
+        .gap(2.0)
+        .items_center()
+        .child(
+            row().key("scm-branch").child(
+                Button::new(branch_label)
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .disabled(git_busy)
+                    .help("Checkout / create / rename / delete branches")
+                    .on_press(|s: &mut App, tx: &mut Tx| s.open_branches_palette(tx))
+                    .build(k),
+            ),
+        )
+        .child(row().grow(1.0))
+        .child(scm_tool_button("scm-fetch", "Fetch", "Fetch from remote (prune)", k, git_busy, |s, _| {
+            s.fetch_remote();
+        }))
+        .child({
+            let help = format!(
+                "Pull using {} strategy (configure with Git: Set pull strategy…)",
+                s.pull_mode.label()
+            );
+            scm_tool_button("scm-pull", "Pull", &help, k, git_busy, |s, _| {
+                s.pull_remote();
+            })
+        })
+        .child(scm_tool_button("scm-push", "Push", "Push current branch", k, git_busy, |s, _| {
+            s.push_remote();
+        }))
+        .child(scm_tool_button("scm-history", "History", "Show commit history", k, git_busy, |s, _| {
+            s.show_history_view();
+        }));
     // Commit box (same pattern as VS Code's Source Control view).
     let commit_input = TextInput::new(&s.commit_msg)
         .placeholder("Commit message")
@@ -484,54 +718,130 @@ fn scm_panel(s: &App, k: &Kit) -> El {
             s.commit_staged();
         })
         .build(k);
-    let can_commit = !s.commit_msg.text.trim().is_empty() && !s.staged.is_empty();
-    let commit_btn = Button::new("Commit")
+    let can_commit = s.conflicts.is_empty()
+        && !s.commit_msg.text.trim().is_empty()
+        && (!s.staged.is_empty() || s.commit_amend || s.merge_in_progress);
+    let commit_btn = Button::new(if s.commit_amend { "Amend" } else { "Commit" })
         .variant(if can_commit { ButtonVariant::Submit } else { ButtonVariant::Outline })
         .control_size(ControlSize::Small)
-        .disabled(!can_commit)
+        .disabled(!can_commit || git_busy)
         .shortcut("⌘⏎")
         .help("Commit staged changes (⌘⏎)")
         .on_press(|s: &mut App| {
             s.commit_staged();
         })
         .build(k);
+    let amend_btn = row().key("commit-amend").child(
+        Button::new("Amend")
+            .variant(if s.commit_amend { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
+            .control_size(ControlSize::Small)
+            .disabled(git_busy)
+            .pressed(s.commit_amend)
+            .help("Amend the last commit instead of creating a new one")
+            .on_press(|s: &mut App| s.toggle_commit_amend())
+            .build(k),
+    );
     let commit_block = col()
         .w_full()
         .gap(6.0)
         .child(el().key("commit-input").w_full().child(commit_input))
-        .child(row().w_full().gap(6.0).items_center().child(row().key("commit-button").child(commit_btn)));
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .items_center()
+                .child(row().key("commit-button").child(commit_btn))
+                .child(amend_btn)
+                .child(row().grow(1.0))
+                .child(
+                    row().key("discard-all").child(
+                        Button::new("Discard all")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .disabled(s.change_count() == 0 || git_busy)
+                            .help("Discard every staged, unstaged and untracked change…")
+                            .on_press(|s: &mut App, tx: &mut Tx| s.request_discard_all(tx))
+                            .build(k),
+                    ),
+                ),
+        );
 
     // Change lists.
     let mut list = col().key("scm-list-content").w_full().gap(2.0);
-    if s.staged.is_empty() && s.unstaged.is_empty() {
+    if s.staged.is_empty() && s.unstaged.is_empty() && s.conflicts.is_empty() {
+        let (title, detail) = if s.merge_in_progress {
+            ("Merge in progress", "All conflicts are resolved. Commit to finish the merge.")
+        } else {
+            ("Working tree clean", "No changes against HEAD.")
+        };
         list = list.child(
             col()
+                .key("scm-clean")
                 .w_full()
                 .padding(10.0)
                 .gap(4.0)
-                .child(text("Working tree clean").font(k.ty.ui_medium).color(k.c.text_base))
-                .child(text("No changes against HEAD.").font(k.ty.small).color(k.c.text_muted)),
+                .child(text(title).font(k.ty.ui_medium).color(k.c.text_base))
+                .child(text(detail).font(k.ty.small).color(k.c.text_muted)),
+        );
+    }
+    if !s.conflicts.is_empty() {
+        list = list.child(
+            col()
+                .key("scm-conflicts")
+                .w_full()
+                .gap(2.0)
+                .child(scm_section_header(
+                    "MERGE CHANGES",
+                    s.conflicts.len(),
+                    None,
+                    k,
+                    |_: &mut App| {},
+                ))
+                .child(col().key("scm-conflict-rows").gap(2.0).children(
+                    s.conflicts.iter().enumerate().map(|(i, e)| {
+                        let blocked = git_busy || s.conflict_dirty_open(&e.rel);
+                        scm_conflict_row(e, i, k, blocked)
+                    }),
+                )),
         );
     }
     if !s.staged.is_empty() {
-        list = list
-            .child(scm_section_header("STAGED CHANGES", s.staged.len(), Some(("Unstage all", "unstage-all")), k, |s: &mut App| {
-                s.unstage_all()
-            }))
-            .child(col().gap(2.0).children(s.staged.iter().enumerate().map(|(i, e)| {
-                let selected = matches!(&s.change_filter, Some((true, rel)) if rel == &e.rel);
-                scm_row(e, true, i, k, selected)
-            })));
+        list = list.child(
+            col()
+                .key("scm-staged")
+                .w_full()
+                .gap(2.0)
+                .child(scm_section_header("STAGED CHANGES", s.staged.len(), Some(("Unstage all", "unstage-all")), k, |s: &mut App| {
+                    s.unstage_all()
+                }))
+                .child(col().key("scm-staged-rows").gap(2.0).children(s.staged.iter().enumerate().map(|(i, e)| {
+                    let selected = matches!(&s.change_filter, Some((true, rel)) if rel == &e.rel);
+                    scm_row(e, true, i, k, selected)
+                }))),
+        );
     }
     if !s.unstaged.is_empty() {
-        list = list
-            .child(scm_section_header("CHANGES", s.unstaged.len(), Some(("Stage all", "stage-all")), k, |s: &mut App| {
-                s.stage_all()
-            }))
-            .child(col().gap(2.0).children(s.unstaged.iter().enumerate().map(|(i, e)| {
-                let selected = matches!(&s.change_filter, Some((false, rel)) if rel == &e.rel);
-                scm_row(e, false, i, k, selected)
-            })));
+        list = list.child(
+            col()
+                .key("scm-unstaged")
+                .w_full()
+                .gap(2.0)
+                .child(scm_section_header(
+                    "CHANGES",
+                    s.unstaged.len(),
+                    if s.conflicts.is_empty() {
+                        Some(("Stage all", "stage-all"))
+                    } else {
+                        None
+                    },
+                    k,
+                    |s: &mut App| s.stage_all(),
+                ))
+                .child(col().key("scm-unstaged-rows").gap(2.0).children(s.unstaged.iter().enumerate().map(|(i, e)| {
+                    let selected = matches!(&s.change_filter, Some((false, rel)) if rel == &e.rel);
+                    scm_row(e, false, i, k, selected)
+                }))),
+        );
     }
     let lists = col()
         .key("scm-list")
@@ -547,10 +857,30 @@ fn scm_panel(s: &App, k: &Kit) -> El {
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .gap(8.0)
+        .gap(6.0)
+        .child(toolbar)
         .child(commit_block)
         .child(el().w_full().h(1.0).fill(k.c.border_weak))
         .child(lists)
+}
+
+fn scm_tool_button(
+    key: &str,
+    label: &str,
+    help: &str,
+    k: &Kit,
+    disabled: bool,
+    on_press: impl Fn(&mut App, &mut Tx) + 'static,
+) -> El {
+    row().key(key).child(
+        Button::new(label)
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .disabled(disabled)
+            .help(help)
+            .on_press(on_press)
+            .build(k),
+    )
 }
 
 fn scm_section_header(
@@ -587,6 +917,7 @@ fn status_paint(status: char, k: &Kit) -> (&'static str, Color) {
         'D' => ("D", k.c.danger.fg),
         'R' => ("R", k.c.text_accent),
         'C' => ("C", k.c.text_accent),
+        '!' => ("!", k.c.danger.fg),
         _ => ("M", k.c.warning.fg),
     }
 }
@@ -595,10 +926,19 @@ fn scm_row(entry: &ChangedEntry, staged: bool, index: usize, k: &Kit, selected: 
     let (letter, color) = status_paint(entry.status, k);
     let rel_click = entry.rel.clone();
     let rel_action = entry.rel.clone();
+    let rel_discard = entry.rel.clone();
     let (action_label, action_key, shade) = if staged {
         ("−", format!("unstage-{index}"), k.c.text_muted)
     } else {
         ("+", format!("stage-{index}"), k.c.text_muted)
+    };
+    let discard_key = format!("discard-{}-{}", if staged { "staged" } else { "unstaged" }, entry.rel);
+    let discard_help = if !staged && entry.status == 'U' {
+        "Delete untracked file…"
+    } else if staged {
+        "Discard staged changes…"
+    } else {
+        "Discard unstaged changes…"
     };
     let counts = if entry.binary {
         "binary".to_string()
@@ -617,8 +957,41 @@ fn scm_row(entry: &ChangedEntry, staged: bool, index: usize, k: &Kit, selected: 
         .hover_fill(k.c.hover)
         .on_press(move |s: &mut App| s.open_change(&rel_click, staged))
         .child(text(letter).font(k.ty.mono).color(color).w(12.0))
-        .child(text(entry.rel.clone()).font(k.ty.ui).color(k.c.text_base).max_lines(1).grow(1.0))
+        .child(
+            row()
+                .gap(5.0)
+                .items_center()
+                .min_w(0.0)
+                .grow(1.0)
+                .child(
+                    text(file_name(&entry.rel))
+                        .font(k.ty.ui)
+                        .color(k.c.text_base)
+                        .max_lines(1),
+                )
+                .child(
+                    text(dir_of(&entry.rel))
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .max_lines(1),
+                ),
+        )
         .child(text(counts).font(k.ty.small).color(k.c.text_faint).max_lines(1))
+        .child(
+            row()
+                .key(format!("discard-row-{index}"))
+                .size(22.0, 22.0)
+                .radius(5.0)
+                .center()
+                .hover_fill(k.c.layer_03)
+                .help(discard_help)
+                .on_press(move |s: &mut App, tx: &mut Tx| {
+                    s.request_discard_file(&rel_discard, staged, tx)
+                })
+                .child(row().key(discard_key).child(
+                    text("↩").font(TextStyle::new(13.0, 500.0)).color(k.c.text_faint),
+                )),
+        )
         .child(
             row()
                 .key(action_key)
@@ -637,23 +1010,251 @@ fn scm_row(entry: &ChangedEntry, staged: bool, index: usize, k: &Kit, selected: 
         )
 }
 
+
+fn conflict_action_button(
+    key: String,
+    label: &str,
+    help: &str,
+    blocked: bool,
+    k: &Kit,
+    on_press: impl Fn(&mut App, &mut Tx) + 'static,
+) -> El {
+    row().key(key).child(
+        Button::new(label)
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .disabled(blocked)
+            .help(help)
+            .on_press(on_press)
+            .build(k),
+    )
+}
+
+fn scm_conflict_row(entry: &ChangedEntry, index: usize, k: &Kit, blocked: bool) -> El {
+    let rel_click = entry.rel.clone();
+    let rel_ours = entry.rel.clone();
+    let rel_theirs = entry.rel.clone();
+    let rel_both = entry.rel.clone();
+    col()
+        .key(format!("scm-conflict-{}", entry.rel))
+        .w_full()
+        .gap(2.0)
+        .px(4.0)
+        .py(3.0)
+        .radius(5.0)
+        .child(
+            row()
+                .key(format!("scm-row-conflict-{}", entry.rel))
+                .w_full()
+                .h(24.0)
+                .px(2.0)
+                .gap(7.0)
+                .items_center()
+                .radius(4.0)
+                .hover_fill(k.c.hover)
+                .help("Open the conflicted file")
+                .on_press(move |s: &mut App, _tx: &mut Tx| s.open_file(&rel_click))
+                .child(text("!").font(k.ty.mono).color(k.c.danger.fg).w(12.0))
+                .child(
+                    text(file_name(&entry.rel))
+                        .font(k.ty.ui)
+                        .color(k.c.text_base)
+                        .max_lines(1)
+                        .grow(1.0),
+                )
+                .child(
+                    text(dir_of(&entry.rel))
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .max_lines(1),
+                )
+                .child(text("conflict").font(k.ty.small).color(k.c.danger.fg)),
+        )
+        .child(
+            row()
+                .key(format!("scm-conflict-actions-{index}"))
+                .w_full()
+                .h(24.0)
+                .pl(18.0)
+                .gap(4.0)
+                .items_center()
+                .child(conflict_action_button(
+                    format!("conflict-ours-{index}"),
+                    "Ours",
+                    "Accept our version and stage the file",
+                    blocked,
+                    k,
+                    move |s: &mut App, _tx: &mut Tx| {
+                        let _ = s.resolve_conflict(&rel_ours, ConflictChoice::Ours);
+                    },
+                ))
+                .child(conflict_action_button(
+                    format!("conflict-theirs-{index}"),
+                    "Theirs",
+                    "Accept their version and stage the file",
+                    blocked,
+                    k,
+                    move |s: &mut App, _tx: &mut Tx| {
+                        let _ = s.resolve_conflict(&rel_theirs, ConflictChoice::Theirs);
+                    },
+                ))
+                .child(conflict_action_button(
+                    format!("conflict-both-{index}"),
+                    "Both",
+                    "Keep our lines followed by their lines and stage the file",
+                    blocked,
+                    k,
+                    move |s: &mut App, _tx: &mut Tx| {
+                        let _ = s.resolve_conflict(&rel_both, ConflictChoice::Both);
+                    },
+                )),
+        )
+}
+
 fn node_label(n: &FileNode<()>) -> &str {
     n.label()
 }
 
 fn main_pane(s: &App, k: &Kit, dark: bool, win_h: f32) -> El {
     let pane = col().key("main").grow(1.0).min_w(0.0).min_h(0.0).h_full().fill(k.c.bg_base);
+    if s.show_history {
+        return pane.child(history_header(s, k)).child(history_body(s, k));
+    }
     if s.show_changes {
         return pane.child(changes_header(s, k)).child(changes_body(s, k));
     }
-    let Some(tab) = s.tabs.get(s.active) else {
-        return pane.child(welcome(s, k));
-    };
-    let mut pane = pane.child(tab_header(tab, k));
-    if let Some(find) = &s.find {
-        pane = pane.child(find_bar(find, k));
+    let left = editor_group_pane(s, GroupId::Left, k, dark, win_h);
+    if s.right.is_some() {
+        pane.child(
+            row()
+                .key("split-groups")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .min_w(0.0)
+                .child(left)
+                .child(el().w(1.0).h_full().fill(k.c.border_weak))
+                .child(editor_group_pane(s, GroupId::Right, k, dark, win_h)),
+        )
+    } else {
+        pane.child(left)
     }
-    pane.child(tab_body(s, tab, k, dark, win_h))
+}
+
+fn editor_group_pane(s: &App, g: GroupId, k: &Kit, dark: bool, win_h: f32) -> El {
+    let pane = col()
+        .key(format!("editor-group{}", g.suffix()))
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .h_full()
+        .on_focus_within_change(move |s: &mut App, focused, _tx: &mut Tx| {
+            if focused {
+                s.editor_focused(g);
+            }
+        });
+    let Some(tab) = s.active_tab_in(g) else {
+        return if g == GroupId::Left {
+            pane.child(welcome(s, k))
+        } else {
+            pane
+        };
+    };
+    let mut pane = pane.child(tab_header(s, g, tab, k));
+    let find_h = if g == s.active_group {
+        if let Some(find) = &s.find {
+            pane = pane.child(find_bar(find, k));
+            find_bar_height(find)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    let conflict_h = if s.conflicts.iter().any(|e| e.rel == tab.rel) {
+        pane = pane.child(conflict_bar(s, tab, k));
+        34.0
+    } else {
+        0.0
+    };
+    // 44 px top bar + 40 px tab header + 24 px status bar + find bar + conflict bar.
+    let editor_h = (win_h - 108.0 - find_h - conflict_h).max(120.0);
+    pane.child(tab_body(s, g, tab, k, dark, editor_h))
+}
+
+/// Conflict resolution bar shown under the tab header while a conflicted file is open.
+fn conflict_bar(s: &App, tab: &Tab, k: &Kit) -> El {
+    let rel = tab.rel.clone();
+    let parsed = parse_conflict_blocks(&tab.edit.text);
+    let (blocks, parse_error) = match parsed {
+        Ok(blocks) => (blocks.len(), None),
+        Err(e) => (0, Some(e)),
+    };
+    let dirty = tab.dirty();
+    let blocked = dirty || s.git_busy.is_some() || parse_error.is_some();
+    let mut summary = if let Some(err) = &parse_error {
+        format!("Merge conflict — malformed markers: {err}")
+    } else if blocks == 0 {
+        "Merge conflict — no markers (Ours/Theirs use Git stages)".to_string()
+    } else {
+        format!("Merge conflict · {blocks} block{}", if blocks == 1 { "" } else { "s" })
+    };
+    if dirty {
+        summary.push_str(" · save or discard edits before resolving");
+    }
+    let button = |key: &str, label: &str, help: &str, choice: ConflictChoice, rel: String, disabled: bool| {
+        row().key(key).child(
+            Button::new(label)
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .disabled(disabled)
+                .help(help)
+                .on_press(move |s: &mut App, _tx: &mut Tx| {
+                    let _ = s.resolve_conflict(&rel, choice);
+                })
+                .build(k),
+        )
+    };
+    row()
+        .key("conflict-bar")
+        .w_full()
+        .h(34.0)
+        .px(12.0)
+        .gap(8.0)
+        .items_center()
+        .fill(k.c.layer_02)
+        .child(el().w(3.0).h(18.0).radius(1.5).fill(k.c.danger.fg))
+        .child(
+            text(summary)
+                .font(k.ty.small)
+                .color(if parse_error.is_some() { k.c.danger.fg } else { k.c.text_base })
+                .max_lines(1)
+                .grow(1.0),
+        )
+        .child(button(
+            "conflict-bar-ours",
+            "Ours",
+            "Accept our version and stage the file",
+            ConflictChoice::Ours,
+            rel.clone(),
+            blocked,
+        ))
+        .child(button(
+            "conflict-bar-theirs",
+            "Theirs",
+            "Accept their version and stage the file",
+            ConflictChoice::Theirs,
+            rel.clone(),
+            blocked,
+        ))
+        .child(button(
+            "conflict-bar-both",
+            "Both",
+            "Keep our lines followed by their lines and stage the file",
+            ConflictChoice::Both,
+            rel,
+            blocked,
+        ))
 }
 
 fn keyed_button(
@@ -671,11 +1272,15 @@ fn keyed_button(
     )
 }
 
+fn find_bar_height(find: &FindState) -> f32 {
+    if find.show_replace { 72.0 } else { 38.0 }
+}
+
 fn find_bar(find: &FindState, k: &Kit) -> El {
     let input = TextInput::new(&find.query)
         .placeholder("Find in file…")
         .label("Find in file")
-        .width(Some(260.0))
+        .width(Some(240.0))
         .on_edit(|s: &mut App| -> &mut rune::TextEdit { &mut s.find.as_mut().expect("find open").query })
         .on_change(|s: &mut App, tx: &mut Tx| s.update_find(tx))
         .on_key_preview(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| match &ev.key {
@@ -690,27 +1295,114 @@ fn find_bar(find: &FindState, k: &Kit) -> El {
             _ => false,
         })
         .build(k);
-    let count = if find.query.text.is_empty() {
+    let count = if let Some(err) = &find.error {
+        format!("Invalid regex: {err}")
+    } else if find.query.text.is_empty() {
         String::new()
     } else if find.matches.is_empty() {
         "No matches".to_string()
     } else {
         format!("{} of {}", find.index + 1, find.matches.len())
     };
-    row()
-        .key("find-bar")
+    let toggle_btn = |key: &'static str, label: &'static str, active: bool, help: &'static str, k: &Kit| {
+        row().key(key).child(
+            Button::new(label)
+                .variant(if active { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
+                .control_size(ControlSize::Small)
+                .pressed(active)
+                .help(help)
+                .on_press(move |s: &mut App, tx: &mut Tx| {
+                    if key == "find-case" {
+                        s.toggle_find_case(tx);
+                    } else if key == "find-regex" {
+                        s.toggle_find_regex(tx);
+                    } else {
+                        s.toggle_find_whole_word(tx);
+                    }
+                    tx.focus_when_shown("find-input", true);
+                })
+                .build(k),
+        )
+    };
+    let top = row()
         .w_full()
         .h(38.0)
-        .px(14.0)
         .gap(8.0)
         .items_center()
-        .fill(k.c.layer_01)
         .child(el().key("find-input").child(input))
-        .child(text(count).font(k.ty.small).color(k.c.text_muted))
+        .child(
+            text(count)
+                .font(k.ty.small)
+                .color(if find.error.is_some() { k.c.danger.fg } else { k.c.text_muted })
+                .max_lines(1),
+        )
+        .child(toggle_btn("find-case", "Aa", find.match_case, "Match case", k))
+        .child(toggle_btn("find-word", "Word", find.whole_word, "Match whole word", k))
+        .child(toggle_btn("find-regex", ".*", find.regex, "Use regular expression", k))
         .child(row().grow(1.0))
-        .child(keyed_button("find-prev", "↑", k, |s, tx| s.find_step(false, tx)))
-        .child(keyed_button("find-next", "↓", k, |s, tx| s.find_step(true, tx)))
-        .child(keyed_button("find-close", "×", k, |s, tx| s.close_find(tx)))
+        .child(keyed_button("find-prev", "↑", k, |s, tx| {
+            s.find_step(false, tx);
+            tx.focus_when_shown("find-input", true);
+        }))
+        .child(keyed_button("find-next", "↓", k, |s, tx| {
+            s.find_step(true, tx);
+            tx.focus_when_shown("find-input", true);
+        }))
+        .child(
+            row().key("find-toggle-replace").child(
+                Button::new(if find.show_replace { "Hide replace" } else { "Replace" })
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .help("Show / hide replace")
+                    .on_press(|s: &mut App, tx: &mut Tx| {
+                        let show = s.find.as_ref().is_some_and(|f| !f.show_replace);
+                        s.set_find_replace_shown(show, tx);
+                        if !show {
+                            tx.focus_when_shown("find-input", true);
+                        }
+                    })
+                    .build(k),
+            ),
+        )
+        .child(keyed_button("find-close", "×", k, |s, tx| s.close_find(tx)));
+    let mut bar = col().key("find-bar").w_full().fill(k.c.layer_01).gap(0.0).child(top.px(14.0));
+    if find.show_replace {
+        let replace_input = TextInput::new(&find.replace)
+            .placeholder("Replace…")
+            .label("Replace with")
+            .width(Some(240.0))
+            .on_edit(|s: &mut App| -> &mut rune::TextEdit {
+                &mut s.find.as_mut().expect("find open").replace
+            })
+            .on_key_preview(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| match &ev.key {
+                Key::Escape => {
+                    s.close_find(tx);
+                    true
+                }
+                Key::Enter => {
+                    s.replace_current(tx);
+                    true
+                }
+                _ => false,
+            })
+            .build(k);
+        let row_el = row()
+            .w_full()
+            .h(34.0)
+            .px(14.0)
+            .gap(8.0)
+            .items_center()
+            .child(el().key("replace-input").child(replace_input))
+            .child(row().grow(1.0))
+            .child(keyed_button("replace-one", "Replace", k, |s, tx| {
+                s.replace_current(tx);
+            }))
+            .child(keyed_button("replace-all", "Replace all", k, |s, tx| {
+                s.replace_all(tx);
+            }));
+        bar = bar.child(row_el);
+    }
+    bar
 }
 
 fn welcome(s: &App, k: &Kit) -> El {
@@ -753,7 +1445,7 @@ fn welcome(s: &App, k: &Kit) -> El {
         .child(hints)
 }
 
-fn tab_header(tab: &Tab, k: &Kit) -> El {
+fn tab_header(s: &App, g: GroupId, tab: &Tab, k: &Kit) -> El {
     let dirty = tab.dirty();
     let mut left = row().gap(8.0).items_center().grow(1.0).min_w(0.0).child(
         text(tab.rel.clone())
@@ -761,7 +1453,15 @@ fn tab_header(tab: &Tab, k: &Kit) -> El {
             .color(k.c.text_base)
             .max_lines(1),
     );
-    if dirty {
+    if tab.disk_conflict {
+        left = left.child(
+            row()
+                .gap(4.0)
+                .items_center()
+                .child(el().size(6.0, 6.0).radius(3.0).fill(k.c.warning.fg))
+                .child(text("changed on disk").font(k.ty.small).color(k.c.warning.fg)),
+        );
+    } else if dirty {
         left = left.child(
             row()
                 .gap(4.0)
@@ -771,7 +1471,7 @@ fn tab_header(tab: &Tab, k: &Kit) -> El {
         );
     }
     let mut bar = row()
-        .key("tab-header")
+        .key(format!("tab-header{}", g.suffix()))
         .w_full()
         .h(40.0)
         .px(14.0)
@@ -785,13 +1485,25 @@ fn tab_header(tab: &Tab, k: &Kit) -> El {
         } else {
             &["Source", "Split", "Preview"]
         };
+        if tab.kind == DocKind::Markdown && tab.view == ViewMode::Split {
+            let sync = s.scroll_sync;
+            bar = bar.child(
+                row().key(format!("sync-scroll-toggle{}", g.suffix())).child(
+                    Button::new(if sync { "Sync ✓" } else { "Sync" })
+                        .variant(if sync { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
+                        .control_size(ControlSize::Small)
+                        .pressed(sync)
+                        .help("Keep source and preview scrolled together")
+                        .on_press(|s: &mut App| s.toggle_scroll_sync())
+                        .build(k),
+                ),
+            );
+        }
         bar = bar.child(
             SegmentedControl::new(labels, Some(view_index(tab.view)))
                 .width(Some(232.0))
-                .on_pick(|s: &mut App, i, _tx: &mut Tx| {
-                    if let Some(t) = s.tabs.get_mut(s.active) {
-                        t.view = view_from_index(i);
-                    }
+                .on_pick(move |s: &mut App, i, _tx: &mut Tx| {
+                    s.set_view_for_group(g, view_from_index(i));
                 })
                 .build(k),
         );
@@ -799,36 +1511,56 @@ fn tab_header(tab: &Tab, k: &Kit) -> El {
     bar
 }
 
-fn tab_body(s: &App, tab: &Tab, k: &Kit, dark: bool, win_h: f32) -> El {
-    // 44 px top bar + 40 px tab header + 24 px status bar.
-    let editor_h = (win_h - 108.0).max(120.0);
+fn tab_body(s: &App, g: GroupId, tab: &Tab, k: &Kit, dark: bool, editor_h: f32) -> El {
     let scale = s.font_scale();
+    let wrap = s.word_wrap;
+    let highlights: Vec<rune::TextHighlight> = if g == s.active_group {
+        match &s.find {
+            Some(f) if !f.matches.is_empty() => f
+                .matches
+                .iter()
+                .enumerate()
+                .map(|(i, &(a, b))| {
+                    let alpha = if i == f.index { 0.72 } else { 0.3 };
+                    rune::TextHighlight::new(a..b, k.c.warning.fg.alpha(alpha))
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+    let folds = s.folds.get(&tab.rel).cloned().unwrap_or_default();
     match tab.kind {
         DocKind::Markdown => match tab.view {
-            ViewMode::Source => editor_pane(tab, k, editor_h, s.font_size),
+            ViewMode::Source => editor_pane(g, tab, k, editor_h, s.font_size, wrap, &folds, highlights),
             ViewMode::Split => split_panes(
-                editor_pane(tab, k, editor_h, s.font_size),
-                markdown_preview(tab, k, true, scale),
+                g,
+                editor_pane(g, tab, k, editor_h, s.font_size, wrap, &folds, highlights),
+                markdown_preview(s, g, tab, k, true, scale),
                 k,
             ),
-            ViewMode::Preview => markdown_preview(tab, k, false, scale),
+            ViewMode::Preview => markdown_preview(s, g, tab, k, false, scale),
         },
         DocKind::Mermaid => match tab.view {
-            ViewMode::Source => editor_pane(tab, k, editor_h, s.font_size),
+            ViewMode::Source => editor_pane(g, tab, k, editor_h, s.font_size, wrap, &folds, highlights),
             ViewMode::Split => split_panes(
-                editor_pane(tab, k, editor_h, s.font_size),
-                diagram_pane(s, tab, k, dark),
+                g,
+                editor_pane(g, tab, k, editor_h, s.font_size, wrap, &folds, highlights),
+                diagram_pane(s, g, tab, k, dark),
                 k,
             ),
-            ViewMode::Preview => diagram_pane(s, tab, k, dark),
+            ViewMode::Preview => diagram_pane(s, g, tab, k, dark),
         },
-        DocKind::Code | DocKind::Text => editor_pane(tab, k, editor_h, s.font_size),
+        DocKind::Code | DocKind::Text => {
+            editor_pane(g, tab, k, editor_h, s.font_size, wrap, &folds, highlights)
+        }
     }
 }
 
-fn split_panes(left: El, right: El, k: &Kit) -> El {
+fn split_panes(g: GroupId, left: El, right: El, k: &Kit) -> El {
     row()
-        .key("split")
+        .key(format!("split{}", g.suffix()))
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -843,7 +1575,16 @@ fn editor_style(k: &Kit, font_size: f32) -> rune::TextStyle {
     rune::TextStyle { size: font_size, line_height, ..k.ty.mono }
 }
 
-fn editor_pane(tab: &Tab, k: &Kit, height: f32, font_size: f32) -> El {
+fn editor_pane(
+    g: GroupId,
+    tab: &Tab,
+    k: &Kit,
+    height: f32,
+    font_size: f32,
+    wrap: bool,
+    folds: &[FoldRange],
+    highlights: Vec<rune::TextHighlight>,
+) -> El {
     let lang = match tab.kind {
         DocKind::Markdown => Some("markdown".to_string()),
         DocKind::Mermaid => None,
@@ -852,7 +1593,7 @@ fn editor_pane(tab: &Tab, k: &Kit, height: f32, font_size: f32) -> El {
     // A concrete height lets CodeEditor own its vertical scroll viewport (with scroll bars); the
     // height follows the window, so resizing the window keeps the editor scrollable.
     let editor = CodeEditor::new(&tab.edit)
-        .key("editor")
+        .key(g.editor_key())
         .label(format!("Editor: {}", tab.rel))
         .language_opt(lang)
         .style(editor_style(k, font_size))
@@ -862,6 +1603,8 @@ fn editor_pane(tab: &Tab, k: &Kit, height: f32, font_size: f32) -> El {
         .layout_handle(&tab.layout)
         .tab_width(4)
         .use_tabs(false)
+        .wrap(wrap)
+        .wrap_anywhere(wrap)
         .indent(Default::default())
         .auto_indent(true)
         .auto_close_pairs(true)
@@ -870,10 +1613,112 @@ fn editor_pane(tab: &Tab, k: &Kit, height: f32, font_size: f32) -> El {
         .reveal_caret_on_focus(true)
         .highlight_active_line(true)
         .highlight_matching_brackets(true)
-        .on_edit(|s: &mut App| -> &mut rune::TextEdit { &mut s.tabs[s.active].edit })
+        .text_highlights(highlights)
+        .folds(folds)
+        .on_fold_toggle(move |s: &mut App, start_line, _tx: &mut Tx| {
+            s.toggle_fold_in(g, start_line)
+        })
+        .on_edit(move |s: &mut App| -> &mut rune::TextEdit {
+            let idx = s.group_active(g);
+            &mut s.tab_mut_in(g, idx).expect("editor tab").edit
+        })
+        .on_change(move |s: &mut App, tx: &mut Tx| {
+            if g == s.active_group {
+                s.sync_find_after_edit();
+                s.refresh_completion();
+            }
+            s.note_edit(tx);
+            s.sync_folds_in(g);
+        })
+        .on_focus_change(move |s: &mut App, focused, _tx: &mut Tx| {
+            if s.active_group == g {
+                s.editor_field_focused = focused;
+            }
+            if !focused {
+                if s.completion.as_ref().is_some_and(|c| c.group == g) {
+                    s.completion = None;
+                }
+                s.clear_signature();
+            }
+        })
+        .on_key(move |s: &mut App, ev: &KeyEvent, tx: &mut Tx| {
+            if s.active_group != g {
+                s.focus_group(g);
+            }
+            if s.completion.as_ref().is_some_and(|c| c.group == g) {
+                let plain = ev.mods.is_empty();
+                match &ev.key {
+                    Key::Up if plain => {
+                        s.move_completion(-1);
+                        return true;
+                    }
+                    Key::Down if plain => {
+                        s.move_completion(1);
+                        return true;
+                    }
+                    Key::Enter | Key::Tab if plain => {
+                        if s.accept_completion() {
+                            s.note_edit(tx);
+                            return true;
+                        }
+                    }
+                    Key::Escape if plain => {
+                        s.dismiss_completion();
+                        return true;
+                    }
+                    Key::Backspace | Key::Delete | Key::Text(_) => {}
+                    _ => s.dismiss_completion(),
+                }
+            }
+            if ev.is_command('o') && ev.mods.shift && !ev.mods.alt {
+                if s.active_group != g {
+                    s.focus_group(g);
+                }
+                s.open_symbol_palette(tx);
+                return true;
+            }
+            if crate::app::is_ctrl_space(ev) {
+                if s.active_group != g {
+                    s.focus_group(g);
+                }
+                s.open_completion(tx);
+                return true;
+            }
+            if matches!(ev.key, Key::Function(2)) && !ev.mods.cmd && !ev.mods.alt {
+                if s.active_group != g {
+                    s.focus_group(g);
+                }
+                s.open_rename_symbol_prompt(tx);
+                return true;
+            }
+            if ev.is_command('d') && !ev.mods.shift && !ev.mods.alt {
+                s.add_next_occurrence();
+                return true;
+            }
+            if ev.mods.cmd && ev.mods.alt && !ev.mods.shift {
+                match ev.key {
+                    Key::Up => {
+                        s.add_caret_above();
+                        return true;
+                    }
+                    Key::Down => {
+                        s.add_caret_below();
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            if matches!(ev.key, Key::Escape) {
+                return s.clear_extra_carets();
+            }
+            false
+        })
         .build(k);
     col()
-        .key("editor-pane")
+        .key(format!("editor-pane{}", g.suffix()))
+        .on_layout(move |s: &mut App, rect: [f32; 4]| {
+            s.editor_rects[g.index()] = rect;
+        })
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
@@ -881,7 +1726,7 @@ fn editor_pane(tab: &Tab, k: &Kit, height: f32, font_size: f32) -> El {
         .child(editor)
 }
 
-fn markdown_preview(tab: &Tab, k: &Kit, split: bool, scale: f32) -> El {
+fn markdown_preview(s: &App, g: GroupId, tab: &Tab, k: &Kit, split: bool, scale: f32) -> El {
     // `with_text_scale` scales body, headings, code blocks and diagrams together.
     let md_kit = k.with_text_scale(scale);
     // Keep Mermaid fences inside the column: a narrower diagram budget in the split half lets
@@ -890,24 +1735,62 @@ fn markdown_preview(tab: &Tab, k: &Kit, split: bool, scale: f32) -> El {
     let style = MarkdownStyle::from_kit(&md_kit)
         .diagram_max_width(width)
         .diagram_min_scale(0.0);
-    let md = Markdown::new(tab.edit.text.clone())
-        .key("md-preview")
+    let preview_key = g.md_preview_key();
+    let block_prefix = match g {
+        GroupId::Left => "md-l",
+        GroupId::Right => "md-l1-",
+    };
+    let mut md = Markdown::new(tab.edit.text.clone())
+        .key(preview_key)
         .style(style)
         .selectable(true)
-        .build(&md_kit);
+        .scroll_wide(true)
+        .on_task(move |s: &mut App, _block, marker_offset, checked| {
+            s.toggle_markdown_task_in(g, marker_offset, checked);
+        });
+    if split {
+        // Every rendered top-level block gets a key naming its first source line, enabling
+        // block-accurate scroll mapping in `App::poll_scroll_sync`.
+        let keys: Vec<(usize, String)> = rune_kit::code_editor::source_line_starts(&tab.edit.text)
+            .into_iter()
+            .enumerate()
+            .map(|(line, byte)| (byte, format!("{block_prefix}{line}")))
+            .collect();
+        md = md.block_keys(keys);
+        if s.scroll_sync {
+            let highlights = crate::app::markdown_line_anchors_g(&tab.edit.text, g)
+                .into_iter()
+                .map(|(_, range, key)| {
+                    (range, rune_kit::Highlight::new().bg(Color::TRANSPARENT).key(key))
+                });
+            md = md.highlights(highlights);
+        }
+    }
+    if tab.edit.text.contains("![") {
+        let store = s.image_store.clone();
+        let root = s.root.clone();
+        let doc_rel = tab.rel.clone();
+        md = md
+            .images(move |src| store.resolve(&root, &doc_rel, src))
+            .missing_image(rune_kit::MissingImage::AltText);
+    }
+    let md = md.build(&md_kit);
     col()
-        .key("md-scroll")
+        .key(g.md_scroll_key())
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
         .h_full()
         .fill(k.c.bg_base)
         .scroll(ScrollSpec { stick_bottom: false })
+        .on_scroll_offset_state(move |s: &mut App, pos: ScrollPos, tx: &mut Tx| {
+            s.on_preview_scroll(g, pos, tx)
+        })
         .child(col().w_full().padding(22.0).child(md))
         .scroll_bar(k)
 }
 
-fn diagram_pane(s: &App, tab: &Tab, k: &Kit, dark: bool) -> El {
+fn diagram_pane(s: &App, g: GroupId, tab: &Tab, k: &Kit, dark: bool) -> El {
     let _ = dark;
     let src = tab.edit.text.as_str();
     let preset = tab.diagram_style.min(DIAGRAM_PRESETS.len() - 1);
@@ -952,11 +1835,7 @@ fn diagram_pane(s: &App, tab: &Tab, k: &Kit, dark: bool) -> El {
                 .variant(if active { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
                 .control_size(ControlSize::Small)
                 .pressed(active)
-                .on_press(move |s: &mut App| {
-                    if let Some(t) = s.tabs.get_mut(s.active) {
-                        t.diagram_style = i;
-                    }
-                })
+                .on_press(move |s: &mut App| s.set_diagram_style_for_group(g, i))
                 .build(k),
         );
     }
@@ -967,13 +1846,13 @@ fn diagram_pane(s: &App, tab: &Tab, k: &Kit, dark: bool) -> El {
             .control_size(ControlSize::Small)
             .help("Write a standalone .svg next to this diagram")
             .on_press(move |s: &mut App| {
-                s.export_active_diagram_svg(&export_kit);
+                s.export_diagram_svg_in(g, &export_kit);
             })
             .build(k),
     );
 
     let pane = col()
-        .key("diagram-pane")
+        .key(format!("diagram-pane{}", g.suffix()))
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
@@ -997,6 +1876,269 @@ fn diagram_pane(s: &App, tab: &Tab, k: &Kit, dark: bool) -> El {
     pane
 }
 
+fn history_header(s: &App, k: &Kit) -> El {
+    let summary = if s.history.is_empty() {
+        "no commits yet".to_string()
+    } else {
+        format!("{} commit{}", s.history.len(), if s.history.len() == 1 { "" } else { "s" })
+    };
+    row()
+        .key("history-header")
+        .w_full()
+        .h(40.0)
+        .px(14.0)
+        .gap(10.0)
+        .items_center()
+        .fill(k.c.bg_base)
+        .child(text("Commit history").font(k.ty.ui_medium).color(k.c.text_base))
+        .child(text(summary).font(k.ty.small).color(k.c.text_muted))
+        .child(row().grow(1.0))
+        .child(keyed_button("history-refresh", "Refresh", k, |s, _tx| s.load_history()))
+        .child(keyed_button("history-close", "Close", k, |s, _tx| s.close_history_view()))
+}
+
+fn history_status_paint(status: FileStatus, k: &Kit) -> (&'static str, Color) {
+    match status {
+        FileStatus::Added => ("A", k.c.success.fg),
+        FileStatus::Deleted => ("D", k.c.danger.fg),
+        FileStatus::Renamed => ("R", k.c.text_accent),
+        FileStatus::Copied => ("C", k.c.text_accent),
+        _ => ("M", k.c.warning.fg),
+    }
+}
+
+fn history_body(s: &App, k: &Kit) -> El {
+    if !s.is_git {
+        return col()
+            .key("history-empty")
+            .w_full()
+            .grow(1.0)
+            .center()
+            .gap(8.0)
+            .child(text("Not a git repository").font(k.ty.ui_medium).color(k.c.text_base))
+            .child(
+                text("Commit history appears for folders inside a Git repository.")
+                    .font(k.ty.ui)
+                    .color(k.c.text_muted),
+            );
+    }
+    if s.history.is_empty() {
+        return col()
+            .key("history-empty")
+            .w_full()
+            .grow(1.0)
+            .center()
+            .gap(8.0)
+            .child(text("No commits yet").font(k.ty.ui_medium).color(k.c.text_base))
+            .child(
+                text("Stage files and commit to start the history.")
+                    .font(k.ty.ui)
+                    .color(k.c.text_muted),
+            );
+    }
+    let mut list = col().key("history-list-content").w_full().gap(2.0);
+    for (i, commit) in s.history.iter().enumerate() {
+        let mut meta = format!("{} · {}", commit.author, commit.date);
+        if !commit.refs.is_empty() {
+            meta.push_str(&format!(" · {}", commit.refs));
+        }
+        let selected = s.history_selected == Some(i);
+        list = list.child(
+            row()
+                .key(format!("history-row-{i}"))
+                .w_full()
+                .min_h(44.0)
+                .px(12.0)
+                .py(5.0)
+                .gap(10.0)
+                .items_center()
+                .radius(5.0)
+                .fill(if selected { k.c.layer_03 } else { Color::TRANSPARENT })
+                .hover_fill(k.c.hover)
+                .help(commit.hash.clone())
+                .on_press(move |s: &mut App, _tx: &mut Tx| s.select_history_commit(i))
+                .child(
+                    text(commit.short.clone())
+                        .font(k.ty.mono)
+                        .color(k.c.text_accent)
+                        .w(64.0)
+                        .max_lines(1),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(commit.subject.clone())
+                                .font(k.ty.ui)
+                                .color(k.c.text_base)
+                                .max_lines(1),
+                        )
+                        .child(text(meta).font(k.ty.small).color(k.c.text_faint).max_lines(1)),
+                ),
+        );
+    }
+    let list_col = col()
+        .key("history-list")
+        .w(310.0)
+        .min_w(180.0)
+        .h_full()
+        .min_h(0.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(list)
+        .scroll_bar(k);
+    row()
+        .key("history-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .min_w(0.0)
+        .child(list_col)
+        .child(el().w(1.0).h_full().fill(k.c.border_weak))
+        .child(history_detail(s, k))
+}
+
+fn history_detail(s: &App, k: &Kit) -> El {
+    let detail = col()
+        .key("history-detail")
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .h_full();
+    let Some(idx) = s.history_selected else {
+        return detail
+            .center()
+            .gap(6.0)
+            .child(text("Select a commit").font(k.ty.ui_medium).color(k.c.text_base))
+            .child(text("Changed files and a read-only diff appear here.").font(k.ty.ui).color(k.c.text_muted));
+    };
+    let Some(commit) = s.history.get(idx) else {
+        return detail
+            .center()
+            .child(text("Select a commit").font(k.ty.ui_medium).color(k.c.text_base));
+    };
+    let split = s.diff_mode == DiffMode::Split;
+    let head = row()
+        .key("history-selected")
+        .w_full()
+        .h(40.0)
+        .px(12.0)
+        .gap(10.0)
+        .items_center()
+        .fill(k.c.bg_base)
+        .child(
+            text(commit.short.clone())
+                .font(k.ty.mono)
+                .color(k.c.text_accent)
+                .max_lines(1),
+        )
+        .child(
+            text(commit.subject.clone())
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base)
+                .max_lines(1)
+                .grow(1.0),
+        )
+        .child(
+            SegmentedControl::new(&["Unified", "Split"], Some(split as usize))
+                .width(Some(140.0))
+                .on_pick(|s: &mut App, i, _tx: &mut Tx| {
+                    s.set_diff_mode(if i == 1 { DiffMode::Split } else { DiffMode::Unified });
+                })
+                .build(k),
+        );
+    let detail = detail.child(head).child(el().w_full().h(1.0).fill(k.c.border_weak));
+    if let Some(err) = &s.history_error {
+        return detail.child(
+            col()
+                .key("history-error")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .center()
+                .padding(20.0)
+                .gap(6.0)
+                .child(text("Could not load commit diff").font(k.ty.ui_medium).color(k.c.text_base))
+                .child(text(err.clone()).font(k.ty.ui).color(k.c.danger.fg).wrap()),
+        );
+    }
+    let files = s.history_diff.files();
+    if files.is_empty() {
+        return detail.child(
+            col()
+                .key("history-empty-diff")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .center()
+                .gap(6.0)
+                .child(text("No file changes in this commit").font(k.ty.ui_medium).color(k.c.text_base))
+                .child(text("Empty or merge commit with no first-parent changes.").font(k.ty.ui).color(k.c.text_muted)),
+        );
+    }
+    let mut chips = row()
+        .key("history-files")
+        .w_full()
+        .h(36.0)
+        .px(8.0)
+        .gap(4.0)
+        .items_center()
+        .scroll_x()
+        .scroll_x_wheel(true);
+    for (i, file) in files.iter().enumerate() {
+        let (letter, color) = history_status_paint(file.status, k);
+        let selected = s.history_file_selected == Some(i);
+        let meta = if file.binary {
+            "binary".to_string()
+        } else {
+            format!("+{} −{}", file.additions(), file.deletions())
+        };
+        let path = file.path().to_string();
+        chips = chips.child(
+            row()
+                .key(format!("history-file-{i}"))
+                .h(24.0)
+                .px(7.0)
+                .gap(5.0)
+                .items_center()
+                .radius(5.0)
+                .fill(if selected { k.c.layer_03 } else { Color::TRANSPARENT })
+                .hover_fill(k.c.hover)
+                .on_press(move |s: &mut App, tx: &mut Tx| {
+                    s.history_file_selected = Some(i);
+                    s.history_diff.scroll_to_file(i, tx);
+                })
+                .child(text(letter).font(k.ty.mono).color(color))
+                .child(
+                    text(path)
+                        .font(k.ty.mono)
+                        .color(if selected { k.c.text_base } else { k.c.text_muted })
+                        .max_w(220.0)
+                        .max_lines(1),
+                )
+                .child(
+                    text(meta)
+                        .font(k.ty.small)
+                        .color(if file.binary { k.c.text_faint } else { k.c.success.fg })
+                        .max_lines(1),
+                ),
+        );
+    }
+    let diff = DiffView::new(|s: &App| &s.history_diff, |s: &mut App| &mut s.history_diff)
+        .key("history-diff")
+        .build(s, k);
+    detail.child(chips).child(
+        col()
+            .key("history-diff-wrap")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .min_w(0.0)
+            .child(diff),
+    )
+}
+
 fn changes_header(s: &App, k: &Kit) -> El {
     let adds: usize = s.diff.files().iter().map(|f| f.additions()).sum();
     let dels: usize = s.diff.files().iter().map(|f| f.deletions()).sum();
@@ -1007,6 +2149,12 @@ fn changes_header(s: &App, k: &Kit) -> El {
             "{} · {rel} · +{adds} −{dels}",
             if *staged { "staged vs HEAD" } else { "working vs index" }
         )
+    } else if count == 0 && s.change_count() > 0 {
+        format!(
+            "vs HEAD · {} change{} · no text diff",
+            s.change_count(),
+            if s.change_count() == 1 { "" } else { "s" }
+        )
     } else {
         match count {
             0 => "vs HEAD · clean".to_string(),
@@ -1014,40 +2162,171 @@ fn changes_header(s: &App, k: &Kit) -> El {
             n => format!("vs HEAD · {n} files +{adds} −{dels}"),
         }
     };
-    let mut bar = row()
-        .key("changes-header")
+    let mut top = row()
+        .key("changes-header-top")
         .w_full()
-        .h(40.0)
+        .h(38.0)
         .px(14.0)
         .gap(10.0)
         .items_center()
         .fill(k.c.bg_base)
         .child(text("Working tree").font(k.ty.ui_medium).color(k.c.text_base))
-        .child(text(summary).font(k.ty.small).color(k.c.text_muted).max_lines(1));
+        .child(text(summary).font(k.ty.small).color(k.c.text_muted).max_lines(1))
+        .child(row().grow(1.0));
     if s.change_filter.is_some() {
-        bar = bar.child(
+        top = top.child(row().key("all-changes").child(
             Button::new("All changes")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .help("Show every changed file (Esc)")
                 .on_press(|s: &mut App| s.show_changes_view())
                 .build(k),
-        );
+        ));
     }
-    bar.child(row().grow(1.0))
-        .child(
-            SegmentedControl::new(&["Unified", "Split"], Some(split as usize))
-                .width(Some(164.0))
-                .on_pick(|s: &mut App, i, _tx: &mut Tx| {
-                    s.set_diff_mode(if i == 1 { DiffMode::Split } else { DiffMode::Unified });
-                })
-                .build(k),
-        )
+    top = top.child(
+        SegmentedControl::new(&["Unified", "Split"], Some(split as usize))
+            .width(Some(154.0))
+            .on_pick(|s: &mut App, i, _tx: &mut Tx| {
+                s.set_diff_mode(if i == 1 { DiffMode::Split } else { DiffMode::Unified });
+            })
+            .build(k),
+    );
+    let mut head = col()
+        .key("changes-header")
+        .w_full()
+        .fill(k.c.bg_base)
+        .child(top);
+    if let Some((staged, _rel)) = &s.change_filter {
+        let line_supported = s
+            .diff
+            .files()
+            .first()
+            .is_some_and(|f| !f.binary && f.old_path.is_some() && f.new_path.is_some());
+        let has_line = line_supported && s.selected_line_target().is_some();
+        let has_hunk = s.selected_hunk_target().is_some();
+        let line_help = if !line_supported {
+            "Line actions need a modified text file; use the file action for added or deleted files"
+        } else if has_line {
+            "Act on the selected added/removed line (paired replacement lines apply together)"
+        } else {
+            "Select an added or removed line in the diff"
+        };
+        let hunk_help = if has_hunk {
+            "Act on the selected hunk"
+        } else {
+            "Click a line in the diff to pick a hunk"
+        };
+        let mut actions = row()
+            .key("changes-actions")
+            .w_full()
+            .h(32.0)
+            .px(14.0)
+            .gap(6.0)
+            .items_center();
+        if *staged {
+            actions = actions
+                .child(
+                    row().key("unstage-lines").child(
+                        Button::new("Unstage line")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .disabled(!has_line)
+                            .help(line_help)
+                            .on_press(|s: &mut App| {
+                                s.unstage_selected_lines();
+                            })
+                            .build(k),
+                    ),
+                )
+                .child(
+                    row().key("unstage-hunk").child(
+                        Button::new("Unstage hunk")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .disabled(!has_hunk)
+                            .help(hunk_help)
+                            .on_press(|s: &mut App| {
+                                s.unstage_selected_hunk();
+                            })
+                            .build(k),
+                    ),
+                );
+        } else {
+            actions = actions
+                .child(
+                    row().key("stage-lines").child(
+                        Button::new("Stage line")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .disabled(!has_line)
+                            .help(line_help)
+                            .on_press(|s: &mut App| {
+                                s.stage_selected_lines();
+                            })
+                            .build(k),
+                    ),
+                )
+                .child(
+                    row().key("stage-hunk").child(
+                        Button::new("Stage hunk")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .disabled(!has_hunk)
+                            .help(hunk_help)
+                            .on_press(|s: &mut App| {
+                                s.stage_selected_hunk();
+                            })
+                            .build(k),
+                    ),
+                )
+                .child(
+                    row().key("discard-lines").child(
+                        Button::new("Discard line")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .disabled(!has_line)
+                            .help(line_help)
+                            .on_press(|s: &mut App, tx: &mut Tx| s.request_discard_selected_lines(tx))
+                            .build(k),
+                    ),
+                )
+                .child(
+                    row().key("discard-hunk").child(
+                        Button::new("Discard hunk")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .disabled(!has_hunk)
+                            .help(hunk_help)
+                            .on_press(|s: &mut App, tx: &mut Tx| s.request_discard_selected_hunk(tx))
+                            .build(k),
+                    ),
+                );
+        }
+        actions = actions.child(row().key("changes-actions-spacer").grow(1.0)).child(
+            row().key("changes-actions-hint").child(
+                text("Select a changed line for line actions")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint),
+            ),
+        );
+        head = head.child(actions);
+    }
+    head
 }
 
 fn changes_body(s: &App, k: &Kit) -> El {
     if s.diff.files().is_empty() {
-        if let Some((_, rel)) = &s.change_filter {
+        if let Some((staged, rel)) = &s.change_filter {
+            let entry = if *staged {
+                s.staged.iter().find(|e| &e.rel == rel)
+            } else {
+                s.unstaged.iter().find(|e| &e.rel == rel)
+            };
+            let detail = match entry {
+                Some(e) if e.binary => "Binary file — no text diff to display.",
+                Some(_) => "This change has no text diff (for example an empty file or permission change).",
+                None => "This file is no longer changed.",
+            };
             return col()
                 .key("changes-empty")
                 .w_full()
@@ -1055,11 +2334,7 @@ fn changes_body(s: &App, k: &Kit) -> El {
                 .center()
                 .gap(8.0)
                 .child(text(format!("No text diff for {rel}")).font(k.ty.ui_medium).color(k.c.text_base))
-                .child(
-                    text("The file is binary, or its change is not text.")
-                        .font(k.ty.ui)
-                        .color(k.c.text_muted),
-                )
+                .child(text(detail).font(k.ty.ui).color(k.c.text_muted))
                 .child(
                     Button::new("Show all changes")
                         .variant(ButtonVariant::Outline)
@@ -1068,18 +2343,95 @@ fn changes_body(s: &App, k: &Kit) -> El {
                         .build(k),
                 );
         }
+        if s.change_count() > 0 {
+            let mut rows = col().key("changes-nontext").w_full().max_w(620.0).gap(4.0);
+            for e in &s.conflicts {
+                rows = rows.child(
+                    row()
+                        .w_full()
+                        .h(28.0)
+                        .px(8.0)
+                        .gap(8.0)
+                        .items_center()
+                        .radius(5.0)
+                        .fill(k.c.layer_01)
+                        .border(1.0, k.c.border_weak)
+                        .child(text("!").font(k.ty.mono).color(k.c.danger.fg))
+                        .child(
+                            text(e.rel.clone())
+                                .font(k.ty.mono)
+                                .color(k.c.text_base)
+                                .max_lines(1)
+                                .grow(1.0),
+                        )
+                        .child(text("conflict").font(k.ty.small).color(k.c.danger.fg))
+                        .child(text("unresolved").font(k.ty.small).color(k.c.text_muted)),
+                );
+            }
+            for (staged, entries) in [(true, &s.staged), (false, &s.unstaged)] {
+                for e in entries {
+                    let (letter, color) = status_paint(e.status, k);
+                    rows = rows.child(
+                        row()
+                            .w_full()
+                            .h(28.0)
+                            .px(8.0)
+                            .gap(8.0)
+                            .items_center()
+                            .radius(5.0)
+                            .fill(k.c.layer_01)
+                            .border(1.0, k.c.border_weak)
+                            .child(text(letter).font(k.ty.mono).color(color))
+                            .child(
+                                text(e.rel.clone())
+                                    .font(k.ty.mono)
+                                    .color(k.c.text_base)
+                                    .max_lines(1)
+                                    .grow(1.0),
+                            )
+                            .child(
+                                text(if e.binary { "binary" } else { "no text diff" })
+                                    .font(k.ty.small)
+                                    .color(k.c.text_faint),
+                            )
+                            .child(
+                                text(if staged { "staged" } else { "unstaged" })
+                                    .font(k.ty.small)
+                                    .color(k.c.text_muted),
+                            ),
+                    );
+                }
+            }
+            return col()
+                .key("changes-empty")
+                .w_full()
+                .grow(1.0)
+                .center()
+                .gap(12.0)
+                .child(
+                    text(format!(
+                        "{} change{} without a text diff",
+                        s.change_count(),
+                        if s.change_count() == 1 { "" } else { "s" }
+                    ))
+                    .font(k.ty.ui_medium)
+                    .color(k.c.text_base),
+                )
+                .child(rows);
+        }
+        let (title, detail) = if s.merge_in_progress {
+            ("Merge in progress", "All conflicts are resolved. Commit to finish the merge.")
+        } else {
+            ("Working tree clean", "Edit a file or save a new one, then press Refresh (or ⌘R).")
+        };
         return col()
             .key("changes-empty")
             .w_full()
             .grow(1.0)
             .center()
             .gap(8.0)
-            .child(text("Working tree clean").font(k.ty.ui_medium).color(k.c.text_base))
-            .child(
-                text("Edit a file or save a new one, then press Refresh (or ⌘R).")
-                    .font(k.ty.ui)
-                    .color(k.c.text_muted),
-            );
+            .child(text(title).font(k.ty.ui_medium).color(k.c.text_base))
+            .child(text(detail).font(k.ty.ui).color(k.c.text_muted));
     }
     let diff = DiffView::new(|s: &App| &s.diff, |s: &mut App| &mut s.diff)
         .key("changes-diff")
@@ -1123,7 +2475,9 @@ fn status_bar(s: &App, k: &Kit) -> El {
             |s: &mut App, tx: &mut Tx| s.open_branches_palette(tx),
         ));
         let n = s.change_count();
-        let (label, color) = if n == 0 {
+        let (label, color) = if n == 0 && s.merge_in_progress {
+            ("merge".to_string(), k.c.text_accent)
+        } else if n == 0 {
             ("✓ clean".to_string(), k.c.text_faint)
         } else {
             (format!("{} change{}", n, if n == 1 { "" } else { "s" }), k.c.warning.fg)
@@ -1132,23 +2486,50 @@ fn status_bar(s: &App, k: &Kit) -> El {
             s.show_changes_view();
         }));
     }
-    if let Some((msg, _)) = &s.status {
+    if let Some(busy) = &s.git_busy {
+        left = left.child(text(format!("Git: {busy}…")).font(k.ty.small).color(k.c.text_accent).max_lines(1));
+    } else if let Some((msg, _)) = &s.status {
         left = left.child(text(msg.clone()).font(k.ty.small).color(k.c.text_base).max_lines(1));
     }
 
     let mut right = row().gap(8.0).items_center();
     if !s.show_changes {
         if let Some(tab) = s.tabs.get(s.active) {
-            let lines = tab.edit.text.lines().count().max(1);
+            let body_text = tab.edit.text.as_str();
+            let (sel_start, sel_end) = tab.edit.range();
+            let pos = sel_end.min(body_text.len());
+            let line0 = tab.edit.line_of_byte(pos);
+            let line_start = tab.edit.line_range(line0).start;
+            let col = body_text[line_start..pos].chars().count() + 1;
+            let lines = body_text.split('\n').count().max(1);
             let lang = match tab.kind {
                 DocKind::Markdown => "Markdown",
                 DocKind::Mermaid => "Mermaid",
                 DocKind::Code => language_for(&tab.rel).unwrap_or("Code"),
                 DocKind::Text => "Plain text",
             };
+            let selected = body_text[sel_start.min(body_text.len())..sel_end.min(body_text.len())]
+                .chars()
+                .count();
+            let eol = if body_text.contains("\r\n") { "CRLF" } else { "LF" };
             right = right
-                .child(text(lang).font(k.ty.small).color(k.c.text_muted))
+                .child(status_pill(
+                    "status-cursor",
+                    format!("Ln {}, Col {}", line0 + 1, col),
+                    k.c.text_muted,
+                    k,
+                    |s: &mut App, tx: &mut Tx| s.open_goto_line_prompt(tx),
+                ))
                 .child(text(format!("{lines} lines")).font(k.ty.small).color(k.c.text_faint))
+                .child(text(eol).font(k.ty.small).color(k.c.text_faint));
+            if selected > 0 {
+                right = right.child(
+                    text(format!("{selected} selected")).font(k.ty.small).color(k.c.text_muted),
+                );
+            }
+            right = right
+                .child(text("Spaces: 4").font(k.ty.small).color(k.c.text_faint))
+                .child(text(lang).font(k.ty.small).color(k.c.text_muted))
                 .child(text("UTF-8").font(k.ty.small).color(k.c.text_faint));
         }
     }
@@ -1157,6 +2538,15 @@ fn status_bar(s: &App, k: &Kit) -> El {
     } else {
         format!("{:.1} pt", s.font_size)
     };
+    right = right.child(
+        row().key("status-auto-save-wrap").help("Toggle auto save after 1s idle").child(status_pill(
+            "status-auto-save",
+            "Auto Save".to_string(),
+            if s.auto_save { k.c.text_accent } else { k.c.text_faint },
+            k,
+            |s: &mut App, _tx| s.toggle_auto_save(),
+        )),
+    );
     right = right
         .child(status_pill("font-dec", "A−".to_string(), k.c.text_muted, k, |s: &mut App, _tx| {
             s.adjust_font(-1.0)
@@ -1177,6 +2567,119 @@ fn status_bar(s: &App, k: &Kit) -> El {
         .child(right)
 }
 
+fn shortcuts_overlay(_s: &App, k: &Kit) -> El {
+    let groups: &[(&str, &[(&str, &str)])] = &[
+        (
+            "Files & tabs",
+            &[
+                ("⌘P", "Jump to file"),
+                ("⌘⇧P / F1", "Command palette"),
+                ("⌘T", "Go to symbol in workspace"),
+                ("⌘N / ⌘⇧N", "New file / folder"),
+                ("F2 / ⌘⌫", "Rename symbol or file / delete file"),
+                ("⌘S / ⌘⇧S", "Save / save as"),
+                ("⌥⌘S", "Save all"),
+                ("⌘W / ⌘⇧T", "Close tab / reopen closed tab"),
+                ("⌘1 … ⌘9", "Switch to tab"),
+            ],
+        ),
+        (
+            "Find & navigate",
+            &[
+                ("⌘F / ⌥⌘F", "Find / find and replace"),
+                ("⌘⇧F", "Search in files"),
+                ("Ctrl+G", "Go to line (line or line:column)"),
+                ("⇧⌘O", "Go to symbol in file"),
+                ("Ctrl+Space", "Trigger completion popup"),
+                ("↵ / ⇧↵", "Next / previous match"),
+                ("⌘⇧E", "Focus file explorer"),
+                ("Esc", "Close dialog, find bar or diff filter"),
+            ],
+        ),
+        (
+            "View & git",
+            &[
+                ("⌘B", "Toggle sidebar"),
+                ("⌘⇧G", "Working-tree changes"),
+                ("⌘R", "Reload workspace"),
+                ("⌘+ / ⌘− / ⌘0", "Font size up / down / reset"),
+                ("⌘⏎", "Commit staged changes"),
+                ("j / k", "Next / previous diff hunk"),
+            ],
+        ),
+    ];
+    let mut list = col().w_full().gap(14.0);
+    for (heading, rows) in groups {
+        let mut section = col().w_full().gap(4.0).child(
+            text(*heading).font(TextStyle::new(11.0, 650.0)).color(k.c.text_faint),
+        );
+        for (keys, what) in *rows {
+            section = section.child(
+                row()
+                    .w_full()
+                    .h(24.0)
+                    .gap(12.0)
+                    .items_center()
+                    .child(
+                        row()
+                            .w(132.0)
+                            .h(22.0)
+                            .px(6.0)
+                            .radius(5.0)
+                            .center()
+                            .fill(k.c.layer_02)
+                            .border(1.0, k.c.border_weak)
+                            .child(text(*keys).font(k.ty.mono).color(k.c.text_base).max_lines(1)),
+                    )
+                    .child(text(*what).font(k.ty.ui).color(k.c.text_muted).max_lines(1)),
+            );
+        }
+        list = list.child(section);
+    }
+    let card = col()
+        .key("shortcuts-card")
+        .w(620.0)
+        .padding(18.0)
+        .gap(12.0)
+        .radius(12.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_strong)
+        .on_press(|_: &mut App| {})
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .child(text("Keyboard shortcuts").font(k.ty.ui_medium).color(k.c.text_base).grow(1.0))
+                .child(
+                    row().key("shortcuts-close").child(
+                        Button::new("Close")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut App| s.shortcuts_open = false)
+                            .build(k),
+                    ),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .max_h(500.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(list)
+                .scroll_bar(k),
+        );
+    col()
+        .key("shortcuts-scrim")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .items_center()
+        .pt(72.0)
+        .fill(k.c.scrim)
+        .on_press(|s: &mut App| s.shortcuts_open = false)
+        .child(card)
+}
+
 fn palette_overlay(s: &App, k: &Kit) -> El {
     let Some(p) = &s.palette else { return el(); };
     let rows = palette_rows(s);
@@ -1184,6 +2687,11 @@ fn palette_overlay(s: &App, k: &Kit) -> El {
         PaletteKind::Files => "Jump to file…",
         PaletteKind::Commands => "Run a command…",
         PaletteKind::Branches => "Checkout branch…",
+        PaletteKind::RenameBranch => "Rename branch…",
+        PaletteKind::DeleteBranch => "Delete branch…",
+        PaletteKind::PullMode => "Select pull strategy…",
+        PaletteKind::Symbols => "Go to symbol in file…",
+        PaletteKind::WorkspaceSymbols => "Go to symbol in workspace…",
     };
     let input = TextInput::new(&p.query)
         .placeholder(placeholder)
@@ -1203,19 +2711,49 @@ fn palette_overlay(s: &App, k: &Kit) -> El {
     let sel = p.sel.min(rows.len().saturating_sub(1));
     let mut list = col().key("palette-list").w_full().gap(2.0);
     if rows.is_empty() {
+        let empty_label = if matches!(
+            p.kind,
+            PaletteKind::Branches | PaletteKind::RenameBranch | PaletteKind::DeleteBranch
+        ) {
+            "No branches".to_string()
+        } else if p.kind == PaletteKind::Symbols {
+            "No symbols".to_string()
+        } else if p.kind == PaletteKind::PullMode {
+            "No pull strategies".to_string()
+        } else if p.kind == PaletteKind::WorkspaceSymbols {
+            if s.workspace_symbols_pending {
+                "Indexing symbols…".to_string()
+            } else if let Some(err) = &s.workspace_symbols_error {
+                err.clone()
+            } else {
+                "No workspace symbols".to_string()
+            }
+        } else {
+            "No matches".to_string()
+        };
         list = list.child(
             row()
                 .h(36.0)
                 .px(10.0)
                 .items_center()
-                .child(
-                    text(if p.kind == PaletteKind::Branches { "No branches" } else { "No matches" })
-                        .font(k.ty.ui)
-                        .color(k.c.text_muted),
-                ),
+                .child(text(empty_label).font(k.ty.ui).color(k.c.text_muted)),
         );
     }
-    for (i, item) in rows.iter().enumerate().take(12) {
+    const MAX_ROWS: usize = 12;
+    let start = if rows.len() > MAX_ROWS {
+        sel.saturating_sub(MAX_ROWS / 2).min(rows.len() - MAX_ROWS)
+    } else {
+        0
+    };
+    if rows.len() > MAX_ROWS {
+        list = list.child(
+            text(format!("{}–{} of {}", start + 1, (start + MAX_ROWS).min(rows.len()), rows.len()))
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .px(10.0),
+        );
+    }
+    for (i, item) in rows.iter().enumerate().skip(start).take(MAX_ROWS) {
         let active = i == sel;
         let (title, meta) = match item {
             PaletteRow::File { rel } => (rel.clone(), "file".to_string()),
@@ -1226,9 +2764,33 @@ fn palette_overlay(s: &App, k: &Kit) -> El {
                 };
                 (label.to_string(), shortcut.to_string())
             }
-            PaletteRow::Branch { name, current } => (
-                if *current { format!("● {name}") } else { name.clone() },
+            PaletteRow::Branch { name, current, remote } => (
+                if *current {
+                    format!("● {name}")
+                } else if *remote {
+                    format!("↗ {name}")
+                } else {
+                    name.clone()
+                },
+                if *current {
+                    "current".to_string()
+                } else if *remote {
+                    "remote".to_string()
+                } else {
+                    String::new()
+                },
+            ),
+            PaletteRow::PullMode { mode, current } => (
+                if *current { format!("● {}", mode.label()) } else { mode.label().to_string() },
                 if *current { "current".to_string() } else { String::new() },
+            ),
+            PaletteRow::Symbol(sym) => (
+                sym.name.clone(),
+                format!("{} · Ln {}", sym.kind.label(), sym.line + 1),
+            ),
+            PaletteRow::WorkspaceSymbol { rel, symbol } => (
+                symbol.name.clone(),
+                format!("{} · {}:{}", symbol.kind.label(), rel, symbol.line + 1),
             ),
         };
         let click_item = item.clone();
@@ -1290,100 +2852,653 @@ fn palette_overlay(s: &App, k: &Kit) -> El {
         .child(card)
 }
 
+/// Floating completion list anchored just below the caret in the focused editor. It is rendered
+/// as a root layer so the CodeEditor keeps focus and its key handler can navigate/accept.
+fn completion_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
+    let Some(state) = &s.completion else { return el(); };
+    if state.items.is_empty() {
+        return el();
+    }
+    let g = state.group;
+    let gi = g.index();
+    let line_height = (s.font_size * 1.55).round().max(1.0);
+    let tab = s.active_tab_in(g);
+    let caret = tab.map(|t| t.edit.focus).unwrap_or(0);
+    let local = tab.and_then(|t| t.layout.position_for_byte(caret));
+    let start_local = tab.and_then(|t| t.layout.position_for_byte(state.start));
+    let text_rect = tab.and_then(|t| t.layout.text_rect());
+    let rect = s.editor_rects[gi];
+    let (anchor_x, anchor_y) = match (local, text_rect) {
+        (Some([_, y]), Some([rx, ry, rw, rh])) if rw > 0.0 && rh > 0.0 => {
+            let x = start_local.map(|p| p[0]).unwrap_or(0.0);
+            (rx + x, ry + y)
+        }
+        _ => {
+            let scroll_y = tab.map(|t| t.layout.scroll_offset()[1]).unwrap_or(0.0);
+            let x = rect[0] + 62.0 + start_local.map(|p| p[0]).unwrap_or(0.0);
+            let y = rect[1] + 12.0 + local.map(|p| p[1]).unwrap_or(0.0) - scroll_y;
+            (x, y)
+        }
+    };
+    const W: f32 = 336.0;
+    const ROW_H: f32 = 27.0;
+    const MAX_ROWS: usize = 9;
+    let total = state.items.len();
+    let show = total.min(MAX_ROWS);
+    let sel = state.selected.min(total - 1);
+    let start = if total > show {
+        sel.saturating_sub(show / 2).min(total - show)
+    } else {
+        0
+    };
+    let height = show as f32 * ROW_H + 30.0;
+    let mut x = anchor_x.clamp(8.0, (win_w - W - 8.0).max(8.0));
+    if rect[2] > 10.0 && rect[0] + rect[2] > 20.0 {
+        x = x.min(rect[0] + rect[2] - W - 14.0).max(rect[0].min(win_w - W - 8.0)).max(8.0);
+    }
+    let mut y = anchor_y + line_height + 4.0;
+    if y + height > win_h - 28.0 {
+        y = (anchor_y - height - 4.0).max(46.0);
+    }
+    let mut list = col().key("completion-list").w_full().gap(1.0);
+    if total > show {
+        list = list.child(
+            text(format!("{}–{} of {}", start + 1, (start + show).min(total), total))
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .px(9.0)
+                .h(16.0),
+        );
+    }
+    for (i, item) in state.items.iter().enumerate().skip(start).take(show) {
+        let active = i == sel;
+        list = list.child(
+            row()
+                .key(format!("completion-row-{i}"))
+                .w_full()
+                .h(ROW_H)
+                .px(9.0)
+                .gap(8.0)
+                .items_center()
+                .radius(5.0)
+                .fill(if active { k.c.layer_03 } else { Color::TRANSPARENT })
+                .on_press(move |s: &mut App, tx: &mut Tx| {
+                    if s.accept_completion_at(i) {
+                        s.note_edit(tx);
+                        s.focus_editor(tx);
+                    }
+                })
+                .child(
+                    text(item.label.clone())
+                        .font(k.ty.ui)
+                        .color(if active { k.c.text_base } else { k.c.text_muted })
+                        .max_lines(1)
+                        .grow(1.0),
+                )
+                .child(
+                    text(item.kind.label())
+                        .font(k.ty.small)
+                        .color(if active { k.c.text_accent } else { k.c.text_faint })
+                        .max_lines(1),
+                )
+                .child(
+                    text(item.detail.clone())
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .max_lines(1),
+                ),
+        );
+    }
+    let footer = row()
+        .w_full()
+        .px(9.0)
+        .h(22.0)
+        .items_center()
+        .child(text("↑↓ navigate · ↵/tab accept · esc dismiss").font(k.ty.small).color(k.c.text_faint));
+    col()
+        .key("completion-popup")
+        .absolute(x, y)
+        .w(W)
+        .padding(4.0)
+        .radius(8.0)
+        .fill(k.c.layer_02)
+        .border(1.0, k.c.border_strong)
+        .preserve_focus_on_press(true)
+        .on_press(|_: &mut App| {})
+        .child(list)
+        .child(footer)
+}
+
+/// Parameter hints anchored under the caret; non-focusing so typing stays in the editor.
+fn signature_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
+    let Some(sig) = &s.signature else { return el(); };
+    let g = s.active_group;
+    let gi = g.index();
+    let line_height = (s.font_size * 1.55).round().max(1.0);
+    let tab = s.active_tab_in(g);
+    let caret = tab.map(|t| t.edit.focus).unwrap_or(0);
+    let local = tab.and_then(|t| t.layout.position_for_byte(caret));
+    let text_rect = tab.and_then(|t| t.layout.text_rect());
+    let rect = s.editor_rects[gi];
+    let (anchor_x, anchor_y) = match (local, text_rect) {
+        (Some([x, y]), Some([rx, ry, rw, rh])) if rw > 0.0 && rh > 0.0 => (rx + x, ry + y),
+        _ => {
+            let scroll_y = tab.map(|t| t.layout.scroll_offset()[1]).unwrap_or(0.0);
+            let x = rect[0] + 62.0 + local.map(|p| p[0]).unwrap_or(0.0);
+            let y = rect[1] + 12.0 + local.map(|p| p[1]).unwrap_or(0.0) - scroll_y;
+            (x, y)
+        }
+    };
+    let width = 520.0_f32.min((win_w - 16.0).max(240.0));
+    let height = 36.0;
+    let mut x = (anchor_x - 10.0).clamp(8.0, (win_w - width - 8.0).max(8.0));
+    if rect[2] > 10.0 && rect[0] + rect[2] > 20.0 {
+        x = x
+            .min(rect[0] + rect[2] - width - 14.0)
+            .max(rect[0].min(win_w - width - 8.0))
+            .max(8.0);
+    }
+    let mut y = anchor_y + line_height + 4.0;
+    if y + height > win_h - 28.0 {
+        y = (anchor_y - height - 4.0).max(46.0);
+    }
+    let active = if sig.params.is_empty() {
+        None
+    } else {
+        Some(sig.active_param.min(sig.params.len() - 1))
+    };
+    let mut row_el = row()
+        .key("signature-content")
+        .gap(0.0)
+        .items_center()
+        .child(
+            text(sig.name.clone())
+                .font(k.ty.mono)
+                .color(k.c.text_accent)
+                .max_lines(1),
+        )
+        .child(text("(").font(k.ty.mono).color(k.c.text_muted));
+    for (i, param) in sig.params.iter().enumerate() {
+        if i > 0 {
+            row_el = row_el.child(text(", ").font(k.ty.mono).color(k.c.text_muted));
+        }
+        let is_active = active == Some(i);
+        row_el = row_el.child(
+            text(param.clone())
+                .font(k.ty.mono)
+                .color(if is_active { k.c.text_accent } else { k.c.text_muted })
+                .max_lines(1),
+        );
+    }
+    row_el = row_el.child(text(")").font(k.ty.mono).color(k.c.text_muted));
+    if let Some(ret) = &sig.return_type {
+        row_el = row_el.child(
+            text(format!(" -> {ret}"))
+                .font(k.ty.mono)
+                .color(k.c.text_faint)
+                .max_lines(1),
+        );
+    }
+    col()
+        .key("signature-popup")
+        .absolute(x, y)
+        .w(width)
+        .h(height)
+        .px(10.0)
+        .items_center()
+        .radius(8.0)
+        .fill(k.c.layer_02)
+        .border(1.0, k.c.border_strong)
+        .preserve_focus_on_press(true)
+        .on_press(|_: &mut App| {})
+        .child(row_el)
+}
+
 fn prompt_overlay(s: &App, k: &Kit) -> El {
     let Some(p) = &s.prompt else { return el(); };
-    let danger = matches!(p.kind, PromptKind::Delete { .. });
-    let (title, hint, confirm_label) = match &p.kind {
-        PromptKind::NewFile => (
-            "New file",
-            "Path relative to the workspace. Missing folders are created.",
-            "Create",
-        ),
-        PromptKind::NewFolder => ("New folder", "Folder path relative to the workspace.", "Create"),
-        PromptKind::Rename { .. } => (
-            "Rename",
-            "New path relative to the workspace. Open tabs follow the rename.",
-            "Rename",
-        ),
-        PromptKind::Delete { .. } => ("Delete", "", "Delete"),
+    let cancel_btn = |k: &Kit| {
+        row().key("prompt-cancel").child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut App, tx: &mut Tx| s.cancel_prompt(tx))
+                .build(k),
+        )
     };
-    let confirm_key = if danger { "prompt-confirm" } else { "prompt-submit" };
-    let cancel = row().key("prompt-cancel").child(
-        Button::new("Cancel")
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Small)
-            .on_press(|s: &mut App, tx: &mut Tx| s.cancel_prompt(tx))
-            .build(k),
+    let danger = matches!(
+        p.kind,
+        PromptKind::Delete { .. }
+            | PromptKind::DeleteBranch { .. }
+            | PromptKind::ForceDeleteBranch { .. }
+            | PromptKind::Discard { .. }
     );
-    let confirm = row().key(confirm_key).child(
-        Button::new(confirm_label)
-            .variant(if danger { ButtonVariant::Danger } else { ButtonVariant::Submit })
-            .control_size(ControlSize::Small)
-            .on_press(|s: &mut App, tx: &mut Tx| s.submit_prompt(tx))
-            .build(k),
-    );
-
-    let mut card = if let PromptKind::Delete { path } = &p.kind {
-        col()
-            .key("prompt-card")
-            .focusable(true)
-            .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| s.prompt_key(ev, tx))
-            .w(520.0)
-            .padding(16.0)
-            .gap(10.0)
-            .radius(12.0)
-            .fill(k.c.layer_01)
-            .border(1.0, k.c.border_strong)
-            .on_press(|_: &mut App| {})
-            .child(text("Delete file or folder?").font(k.ty.ui_medium).color(k.c.text_base))
-            .child(
-                text(format!(
-                    "Delete \"{path}\"? This cannot be undone. Folders are deleted recursively."
-                ))
-                .font(k.ty.ui)
-                .color(k.c.text_muted)
-                .wrap(),
+    let card = match &p.kind {
+        PromptKind::ForceDeleteBranch { name } => {
+            let confirm = row().key("prompt-confirm").child(
+                Button::new("Force delete branch")
+                    .variant(ButtonVariant::Danger)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut App, tx: &mut Tx| s.submit_prompt(tx))
+                    .build(k),
+            );
+            col()
+                .key("prompt-card")
+                .focusable(true)
+                .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| s.prompt_key(ev, tx))
+                .w(560.0)
+                .padding(16.0)
+                .gap(10.0)
+                .radius(12.0)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_strong)
+                .on_press(|_: &mut App| {})
+                .child(
+                    text(format!("Force delete branch {name}?"))
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base),
+                )
+                .child(
+                    text(format!(
+                        "Branch {name} has commits that are not merged into HEAD. Force-deleting runs `git branch -D {name}`; unmerged commits may become unreachable. Continue?"
+                    ))
+                    .font(k.ty.ui)
+                    .color(k.c.text_muted)
+                    .wrap(),
+                )
+                .child(text("↵ force delete · esc cancel").font(k.ty.small).color(k.c.text_faint))
+                .child(row().w_full().gap(8.0).items_center().child(row().grow(1.0)).child(cancel_btn(k)).child(confirm))
+        }
+        PromptKind::DeleteBranch { name } => {
+            let confirm = row().key("prompt-confirm").child(
+                Button::new("Delete branch")
+                    .variant(ButtonVariant::Danger)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut App, tx: &mut Tx| s.submit_prompt(tx))
+                    .build(k),
+            );
+            col()
+                .key("prompt-card")
+                .focusable(true)
+                .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| s.prompt_key(ev, tx))
+                .w(540.0)
+                .padding(16.0)
+                .gap(10.0)
+                .radius(12.0)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_strong)
+                .on_press(|_: &mut App| {})
+                .child(
+                    text(format!("Delete branch {name}?"))
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base),
+                )
+                .child(
+                    text(format!(
+                        "Runs `git branch -d {name}`. If the branch contains unmerged commits, a second confirmation offers an explicit force delete."
+                    ))
+                    .font(k.ty.ui)
+                    .color(k.c.text_muted)
+                    .wrap(),
+                )
+                .child(text("↵ confirm · esc cancel").font(k.ty.small).color(k.c.text_faint))
+                .child(row().w_full().gap(8.0).items_center().child(row().grow(1.0)).child(cancel_btn(k)).child(confirm))
+        }
+        PromptKind::Delete { path } => {
+            let confirm = row().key("prompt-confirm").child(
+                Button::new("Delete")
+                    .variant(ButtonVariant::Danger)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut App, tx: &mut Tx| s.submit_prompt(tx))
+                    .build(k),
+            );
+            col()
+                .key("prompt-card")
+                .focusable(true)
+                .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| s.prompt_key(ev, tx))
+                .w(520.0)
+                .padding(16.0)
+                .gap(10.0)
+                .radius(12.0)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_strong)
+                .on_press(|_: &mut App| {})
+                .child(text("Delete file or folder?").font(k.ty.ui_medium).color(k.c.text_base))
+                .child(
+                    text(format!(
+                        "Delete \"{path}\"? This cannot be undone. Folders are deleted recursively."
+                    ))
+                    .font(k.ty.ui)
+                    .color(k.c.text_muted)
+                    .wrap(),
+                )
+                .child(text("↵ confirm · esc cancel").font(k.ty.small).color(k.c.text_faint))
+                .child(row().w_full().gap(8.0).items_center().child(row().grow(1.0)).child(cancel_btn(k)).child(confirm))
+        }
+        PromptKind::Discard { request } => {
+            let (title, body, confirm_label) = match request {
+                crate::app::DiscardRequest::UnstagedFile { rel } => (
+                    format!("Discard changes in {rel}?"),
+                    format!(
+                        "Your unstaged changes to {rel} will permanently be lost. Staged changes and other files are not affected."
+                    ),
+                    "Discard",
+                ),
+                crate::app::DiscardRequest::UntrackedFile { rel } => (
+                    format!("Delete untracked file {rel}?"),
+                    format!("{rel} is not tracked by Git and will be permanently deleted from disk. This cannot be undone."),
+                    "Delete file",
+                ),
+                crate::app::DiscardRequest::StagedFile { rel } => {
+                    let entry = s.staged.iter().find(|e| &e.rel == rel);
+                    let is_new = entry.is_some_and(|e| e.status == 'A');
+                    let has_unstaged = s.unstaged.iter().any(|e| &e.rel == rel);
+                    let mut body = if is_new {
+                        format!("{rel} is not in the last commit; it will be removed from the index and deleted from disk.")
+                    } else {
+                        format!("{rel} will be restored to its last committed version. Other staged changes are not affected.")
+                    };
+                    if has_unstaged && !is_new {
+                        body.push_str(" This also discards unstaged changes to this file.");
+                    }
+                    (format!("Discard staged changes in {rel}?"), body, "Discard")
+                }
+                crate::app::DiscardRequest::Hunk { rel, hunks } => (
+                    format!("Discard change in {rel}?"),
+                    format!(
+                        "{} hunk{} will be reverted in the working tree. Staged changes are not affected.",
+                        hunks.len(),
+                        if hunks.len() == 1 { "" } else { "s" }
+                    ),
+                    "Discard hunk",
+                ),
+                crate::app::DiscardRequest::Lines { rel, lines } => (
+                    format!("Discard change in {rel}?"),
+                    format!(
+                        "{} selected line{} will be reverted in the working tree. Staged changes and other lines are not affected.",
+                        lines.len(),
+                        if lines.len() == 1 { "" } else { "s" }
+                    ),
+                    "Discard lines",
+                ),
+                crate::app::DiscardRequest::All => {
+                    let untracked = s.unstaged.iter().filter(|e| e.status == 'U').count();
+                    let conflicts = s.conflicts.len();
+                    let conflict_note = if conflicts > 0 {
+                        format!(
+                            " and abandons {conflicts} unresolved conflict{}",
+                            if conflicts == 1 { "" } else { "s" }
+                        )
+                    } else {
+                        String::new()
+                    };
+                    (
+                        "Discard all changes?".to_string(),
+                        format!(
+                            "This permanently discards {} staged, {} unstaged and {} untracked file{}{}. Untracked files are deleted from disk. This cannot be undone.",
+                            s.staged.len(),
+                            s.unstaged.len(),
+                            untracked,
+                            if untracked == 1 { "" } else { "s" },
+                            conflict_note
+                        ),
+                        "Discard all",
+                    )
+                }
+            };
+            let confirm = row().key("prompt-confirm").child(
+                Button::new(confirm_label)
+                    .variant(ButtonVariant::Danger)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut App, tx: &mut Tx| s.submit_prompt(tx))
+                    .build(k),
+            );
+            let mut card = col()
+                .key("prompt-card")
+                .focusable(true)
+                .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| s.prompt_key(ev, tx))
+                .w(560.0)
+                .padding(16.0)
+                .gap(10.0)
+                .radius(12.0)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_strong)
+                .on_press(|_: &mut App| {})
+                .child(text(title).font(k.ty.ui_medium).color(k.c.text_base))
+                .child(text(body).font(k.ty.ui).color(k.c.text_muted).wrap());
+            if let Some(err) = &p.error {
+                card = card.child(text(err.clone()).font(k.ty.small).color(k.c.danger.fg));
+            }
+            card.child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .items_center()
+                    .child(text("↵ confirm · esc cancel").font(k.ty.small).color(k.c.text_faint))
+                    .child(row().grow(1.0))
+                    .child(cancel_btn(k))
+                    .child(confirm),
             )
-    } else {
-        let placeholder = match &p.kind {
-            PromptKind::NewFile => "path/to/file.ext",
-            PromptKind::NewFolder => "path/to/folder",
-            _ => "new/path",
-        };
-        let input = TextInput::new(&p.input)
-            .placeholder(placeholder)
-            .label(title)
-            .width(None)
-            .on_edit(|s: &mut App| -> &mut rune::TextEdit { &mut s.prompt.as_mut().expect("prompt open").input })
-            .on_key_preview(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| s.prompt_key(ev, tx))
-            .build(k);
-        col()
-            .key("prompt-card")
-            .w(560.0)
-            .padding(16.0)
-            .gap(10.0)
-            .radius(12.0)
-            .fill(k.c.layer_01)
-            .border(1.0, k.c.border_strong)
-            .on_press(|_: &mut App| {})
-            .child(text(title).font(k.ty.ui_medium).color(k.c.text_base))
-            .child(text(hint).font(k.ty.small).color(k.c.text_muted))
-            .child(el().key("prompt-input").w_full().child(input))
+        }
+        PromptKind::Quit => {
+            let dirty: Vec<String> = s.dirty_rels();
+            let discard = row().key("prompt-discard").child(
+                Button::new("Don't Save")
+                    .variant(ButtonVariant::Danger)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut App, tx: &mut Tx| s.discard_quit(tx))
+                    .build(k),
+            );
+            let save = row().key("prompt-save").child(
+                Button::new("Save All & Quit")
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut App, tx: &mut Tx| s.submit_prompt(tx))
+                    .build(k),
+            );
+            let mut card = col()
+                .key("prompt-card")
+                .focusable(true)
+                .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| s.prompt_key(ev, tx))
+                .w(560.0)
+                .padding(16.0)
+                .gap(10.0)
+                .radius(12.0)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_strong)
+                .on_press(|_: &mut App| {})
+                .child(text("Save changes before quitting?").font(k.ty.ui_medium).color(k.c.text_base))
+                .child(
+                    text(format!(
+                        "{} unsaved file{}: {}",
+                        dirty.len(),
+                        if dirty.len() == 1 { "" } else { "s" },
+                        dirty.join(", ")
+                    ))
+                    .font(k.ty.ui)
+                    .color(k.c.text_muted)
+                    .wrap(),
+                );
+            if let Some(err) = &p.error {
+                card = card.child(text(err.clone()).font(k.ty.small).color(k.c.danger.fg));
+            }
+            card.child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .items_center()
+                    .child(text("↵ save all · esc cancel").font(k.ty.small).color(k.c.text_faint))
+                    .child(row().grow(1.0))
+                    .child(cancel_btn(k))
+                    .child(discard)
+                    .child(save),
+            )
+        }
+        PromptKind::CloseTab { index } => {
+            let rel = s.tabs.get(*index).map(|t| t.rel.clone()).unwrap_or_default();
+            let discard = row().key("prompt-discard").child(
+                Button::new("Don't Save")
+                    .variant(ButtonVariant::Danger)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut App, tx: &mut Tx| s.discard_close_prompt(tx))
+                    .build(k),
+            );
+            let save = row().key("prompt-save").child(
+                Button::new("Save")
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut App, tx: &mut Tx| s.submit_prompt(tx))
+                    .build(k),
+            );
+            let mut card = col()
+                .key("prompt-card")
+                .focusable(true)
+                .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| s.prompt_key(ev, tx))
+                .w(540.0)
+                .padding(16.0)
+                .gap(10.0)
+                .radius(12.0)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_strong)
+                .on_press(|_: &mut App| {})
+                .child(text("Save changes before closing?").font(k.ty.ui_medium).color(k.c.text_base))
+                .child(
+                    text(format!(
+                        "\"{rel}\" has unsaved changes. Your changes will be lost if you don't save them."
+                    ))
+                    .font(k.ty.ui)
+                    .color(k.c.text_muted)
+                    .wrap(),
+                );
+            if let Some(err) = &p.error {
+                card = card.child(text(err.clone()).font(k.ty.small).color(k.c.danger.fg));
+            }
+            card.child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .items_center()
+                    .child(text("↵ save · esc cancel").font(k.ty.small).color(k.c.text_faint))
+                    .child(row().grow(1.0))
+                    .child(cancel_btn(k))
+                    .child(discard)
+                    .child(save),
+            )
+        }
+        _ => {
+            let (title, hint, confirm_label, placeholder) = match &p.kind {
+                PromptKind::NewFile => (
+                    "New file",
+                    "Path relative to the workspace. Missing folders are created.",
+                    "Create",
+                    "path/to/file.ext",
+                ),
+                PromptKind::NewFolder => (
+                    "New folder",
+                    "Folder path relative to the workspace.",
+                    "Create",
+                    "path/to/folder",
+                ),
+                PromptKind::Rename { .. } => (
+                    "Rename",
+                    "New path relative to the workspace. Open tabs follow the rename.",
+                    "Rename",
+                    "new/path",
+                ),
+                PromptKind::SaveAs => (
+                    "Save as",
+                    "Save the active tab under a new workspace path.",
+                    "Save",
+                    "path/to/file.ext",
+                ),
+                PromptKind::GoToLine => (
+                    "Go to line",
+                    "Type a line number, optionally with :column (for example 42 or 42:7).",
+                    "Go",
+                    "42 or 42:7",
+                ),
+                PromptKind::NewBranch => (
+                    "Create branch",
+                    "Creates a new branch at HEAD and switches to it.",
+                    "Create",
+                    "feature/my-branch",
+                ),
+                PromptKind::RenameBranch { old } => (
+                    "Rename branch",
+                    if old == "HEAD" || old.is_empty() {
+                        "New local branch name."
+                    } else {
+                        "New local branch name. Remote tracking settings are preserved."
+                    },
+                    "Rename",
+                    "new-branch-name",
+                ),
+                PromptKind::RenameSymbol { old } => (
+                    "Rename symbol",
+                    if old.is_empty() {
+                        "Rename whole-word occurrences of the identifier in the active file."
+                    } else {
+                        "Rename whole-word occurrences in the active file as one undoable edit."
+                    },
+                    "Rename",
+                    "new-name",
+                ),
+                PromptKind::Delete { .. }
+                | PromptKind::DeleteBranch { .. }
+                | PromptKind::ForceDeleteBranch { .. }
+                | PromptKind::Discard { .. }
+                | PromptKind::CloseTab { .. }
+                | PromptKind::Quit => unreachable!(),
+            };
+            let input = TextInput::new(&p.input)
+                .placeholder(placeholder)
+                .label(title)
+                .width(None)
+                .on_edit(|s: &mut App| -> &mut rune::TextEdit {
+                    &mut s.prompt.as_mut().expect("prompt open").input
+                })
+                .on_change(|s: &mut App, _tx: &mut Tx| {
+                    if let Some(p) = &mut s.prompt {
+                        p.error = None;
+                    }
+                })
+                .on_key_preview(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| s.prompt_key(ev, tx))
+                .build(k);
+            let confirm = row().key("prompt-submit").child(
+                Button::new(confirm_label)
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut App, tx: &mut Tx| s.submit_prompt(tx))
+                    .build(k),
+            );
+            let mut card = col()
+                .key("prompt-card")
+                .w(560.0)
+                .padding(16.0)
+                .gap(10.0)
+                .radius(12.0)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_strong)
+                .on_press(|_: &mut App| {})
+                .child(text(title).font(k.ty.ui_medium).color(k.c.text_base))
+                .child(text(hint).font(k.ty.small).color(k.c.text_muted))
+                .child(el().key("prompt-input").w_full().child(input));
+            if let Some(err) = &p.error {
+                card = card.child(text(err.clone()).font(k.ty.small).color(k.c.danger.fg));
+            }
+            card.child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .items_center()
+                    .child(text("↵ confirm · esc cancel").font(k.ty.small).color(k.c.text_faint))
+                    .child(row().grow(1.0))
+                    .child(cancel_btn(k))
+                    .child(confirm),
+            )
+        }
     };
-    if let Some(err) = &p.error {
-        card = card.child(text(err.clone()).font(k.ty.small).color(k.c.danger.fg));
-    }
-    card = card.child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .items_center()
-            .child(text("↵ confirm · esc cancel").font(k.ty.small).color(k.c.text_faint))
-            .child(row().grow(1.0))
-            .child(cancel)
-            .child(confirm),
-    );
 
+    let _ = danger;
     col()
         .key("prompt-scrim")
         .absolute(0.0, 0.0)
@@ -1403,6 +3518,9 @@ pub fn row_title(r: &PaletteRow) -> String {
         PaletteRow::File { rel } => rel.clone(),
         PaletteRow::Command { label, .. } => label.to_string(),
         PaletteRow::Branch { name, .. } => name.clone(),
+        PaletteRow::PullMode { mode, .. } => mode.label().to_string(),
+        PaletteRow::Symbol(sym) => sym.name.clone(),
+        PaletteRow::WorkspaceSymbol { symbol, .. } => symbol.name.clone(),
     }
 }
 

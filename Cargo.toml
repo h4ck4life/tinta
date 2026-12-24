@@ -67,6 +67,7 @@ rune-kit = { git = "https://github.com/anomalyco/rune", rev = "c91e65b0112133d62
     "syntax",
     "markdown",
     "mermaid",
+    "math",
     "code-editor",
     "shell-layout",
     "menu",
@@ -74,6 +75,7 @@ rune-kit = { git = "https://github.com/anomalyco/rune", rev = "c91e65b0112133d62
     "extra-widgets",
 ] }
 rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "c91e65b0112133d62a8942afdbf3c16e0aa0daa8" }
+regex = "1"
 
 # Same profile shape Rune itself recommends: line tables only, deps built without debug info.
 [profile.dev]

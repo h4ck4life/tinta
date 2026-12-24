@@ -17,6 +17,7 @@
 
 mod app;
 mod demo;
+mod settings;
 mod theme;
 mod ui;
 
@@ -38,15 +39,22 @@ fn init() -> App {
             }
         }
     }
-    App::load(root, open_rel)
+    let explicit_file = open_rel.is_some();
+    let mut app = App::load(root, open_rel);
+    if let Some(path) = settings::default_path() {
+        let saved = settings::Settings::load(&path);
+        app.enable_persistence(path, saved, !explicit_file);
+    }
+    app
 }
 
 fn init_demo() -> App {
     demo::demo_app()
 }
 
-fn build_app(demo: bool) -> rune::App<App> {
-    let spec = AppSpec {
+fn editor_spec(init: fn() -> App) -> AppSpec<App> {
+    AppSpec {
+        min_size: Some((900.0, 560.0)),
         scenes: &[
             ("source", scene_source),
             ("preview", scene_preview),
@@ -57,13 +65,26 @@ fn build_app(demo: bool) -> rune::App<App> {
             ("diff-split", scene_diff_split),
             ("diff-one", scene_diff_one),
             ("find", scene_find),
+            ("replace", scene_replace),
+            ("goto", scene_goto),
+            ("markdown-split", scene_markdown_split),
+            ("split", scene_split),
+            ("completion", scene_completion),
+            ("symbols", scene_symbols),
+            ("workspace-symbols", scene_workspace_symbols),
+            ("snippets", scene_snippets),
+            ("signature", scene_signature),
+            ("shortcuts", scene_shortcuts),
+            ("history", scene_history),
             ("search", scene_search),
             ("newfile", scene_newfile),
             ("delete", scene_delete),
             ("palette", scene_palette),
             ("commands", scene_commands),
             ("branches", scene_branches),
+            ("pull-mode", scene_pull_mode),
             ("scm", scene_scm),
+            ("conflict", scene_conflict),
             ("python", scene_python),
             ("typescript", scene_typescript),
             ("bigfont", scene_bigfont),
@@ -73,16 +94,49 @@ fn build_app(demo: bool) -> rune::App<App> {
         ],
         fonts: rune_theme_opencode::FONTS,
         families: rune_theme_opencode::FAMILIES,
-        setup: None,
+        setup: Some(setup),
         poll: Some(poll),
         on_key: Some(on_key),
-        ..AppSpec::new("tinta", (1180.0, 760.0), if demo { init_demo } else { init }, ui::view)
-    };
-    rune::App::new(spec)
-        .modifier_keys()
+        ..AppSpec::new("tinta", (1180.0, 760.0), init, ui::view)
+    }
+}
+
+fn configure_app(app: rune::App<App>) -> rune::App<App> {
+    app.modifier_keys()
+        .on_quit_request(app::on_quit_request)
         // No wheel easing / trackpad coasting: scrolling lands exactly where the gesture ends.
         .wheel_glide(false)
         .trackpad_momentum(false)
+}
+
+fn build_app(demo: bool) -> rune::App<App> {
+    configure_app(rune::App::new(editor_spec(if demo { init_demo } else { init })))
+}
+
+fn secondary_state(root: PathBuf, open_rel: Option<String>) -> App {
+    let mut state = App::load(root, open_rel);
+    if let Some(path) = settings::default_path() {
+        let saved = settings::Settings::load(&path);
+        state.apply_settings(&saved, false);
+    }
+    state
+}
+
+static NEXT_WINDOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
+fn open_editor_window(root: PathBuf, open_rel: Option<String>) -> Result<(), String> {
+    let key = format!(
+        "editor-{}",
+        NEXT_WINDOW.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    );
+    let state = secondary_state(root, open_rel);
+    let app = configure_app(rune::App::new(editor_spec(init)).with_state(state));
+    let handle = rune::open_window(rune::WindowSpec::from_app(key, app));
+    if let Some(err) = handle.failure() {
+        Err(err)
+    } else {
+        Ok(())
+    }
 }
 
 fn resolve_root() -> (PathBuf, Option<String>) {
@@ -205,7 +259,181 @@ fn scene_find(s: &mut App) {
     if let Some(&(a, b)) = matches.first() {
         s.tabs[0].edit.set_selection(a, b);
     }
-    s.find = Some(app::FindState { query, matches, index: 0 });
+    let mut f = app::FindState::new(query, None, false);
+    f.matches = matches;
+    s.find = Some(f);
+}
+
+fn scene_replace(s: &mut App) {
+    scene_find(s);
+    if let Some(f) = &mut s.find {
+        f.show_replace = true;
+        f.replace = TextEdit::new("diagram");
+        f.whole_word = true;
+    }
+}
+
+fn scene_goto(s: &mut App) {
+    s.show_changes = false;
+    s.active = 0;
+    if let Some(t) = s.tabs.get_mut(0) {
+        t.view = app::ViewMode::Source;
+    }
+    s.prompt = Some(app::Prompt {
+        kind: app::PromptKind::GoToLine,
+        input: TextEdit::new("42:7"),
+        error: None,
+    });
+}
+
+fn scene_markdown_split(s: &mut App) {
+    s.show_changes = false;
+    s.sidebar_open = true;
+    s.active = 0;
+    if let Some(t) = s.tabs.get_mut(0) {
+        t.view = app::ViewMode::Split;
+    }
+    s.scroll_sync = true;
+}
+
+fn scene_split(s: &mut App) {
+    s.show_changes = false;
+    s.show_history = false;
+    s.sidebar_open = true;
+    s.find = None;
+    if let Some(i) = s.tabs.iter().position(|t| t.rel == "src/main.rs") {
+        s.activate_tab(i);
+        s.toggle_split_editor();
+    }
+    s.focus_group(app::GroupId::Left);
+    if let Some(i) = s.tabs.iter().position(|t| t.rel == "README.md") {
+        s.activate_tab(i);
+        if let Some(t) = s.tabs.get_mut(i) {
+            t.view = app::ViewMode::Split;
+        }
+    }
+    s.focus_group(app::GroupId::Left);
+    s.reset_scroll_sync_in(app::GroupId::Left);
+    s.reset_scroll_sync_in(app::GroupId::Right);
+}
+
+fn scene_completion(s: &mut App) {
+    s.show_changes = false;
+    s.show_history = false;
+    s.find = None;
+    s.palette = None;
+    s.prompt = None;
+    s.sidebar_open = true;
+    if let Some(i) = s.tabs.iter().position(|t| t.rel == "scripts/demo.py") {
+        s.activate_tab(i);
+        if let Some(t) = s.tabs.get_mut(i) {
+            if let Some(pos) = t.edit.text.find("task in enumerate") {
+                t.edit.set_caret(pos + 2);
+            }
+        }
+        let mut tx = Tx::default();
+        s.open_completion(&mut tx);
+    }
+}
+
+fn scene_symbols(s: &mut App) {
+    s.show_changes = false;
+    s.show_history = false;
+    s.find = None;
+    s.prompt = None;
+    s.sidebar_open = true;
+    if let Some(i) = s.tabs.iter().position(|t| t.rel == "scripts/demo.py") {
+        s.activate_tab(i);
+        let mut tx = Tx::default();
+        s.open_symbol_palette(&mut tx);
+    }
+}
+
+fn scene_workspace_symbols(s: &mut App) {
+    s.show_changes = false;
+    s.show_history = false;
+    s.find = None;
+    s.prompt = None;
+    s.sidebar_open = true;
+    let mut tx = Tx::default();
+    s.open_workspace_symbol_palette(&mut tx);
+    if let Some(p) = &mut s.palette {
+        p.query.replace_text("ta");
+    }
+}
+
+fn scene_snippets(s: &mut App) {
+    s.show_changes = false;
+    s.show_history = false;
+    s.find = None;
+    s.palette = None;
+    s.prompt = None;
+    s.sidebar_open = true;
+    let rel = "src/snippet_demo.rs";
+    let body = "fn main() {\n    f\n}\n";
+    s.tabs.push(app::Tab {
+        rel: rel.to_string(),
+        edit: TextEdit::new(body),
+        saved: body.to_string(),
+        kind: app::DocKind::Code,
+        view: app::ViewMode::Source,
+        diagram_style: 0,
+        mtime: None,
+        disk_conflict: false,
+        layout: rune_kit::CodeLayoutHandle::new(),
+    });
+    s.active = s.tabs.len() - 1;
+    s.show_changes = false;
+    s.show_history = false;
+    let caret = body.find("    f\n").unwrap() + 5;
+    s.tabs[s.active].edit.set_caret(caret);
+    s.editor_rects[0] = [270.0, 84.0, 910.0, 652.0];
+    let mut tx = Tx::default();
+    s.open_completion(&mut tx);
+}
+
+fn scene_signature(s: &mut App) {
+    s.show_changes = false;
+    s.show_history = false;
+    s.find = None;
+    s.palette = None;
+    s.prompt = None;
+    s.sidebar_open = true;
+    let rel = "src/signature_demo.rs";
+    let body = "fn greet(name: &str, count: usize) -> String {\n    String::new()\n}\n\nfn main() {\n    let message = greet(\"world\", 3);\n}\n";
+    s.tabs.push(app::Tab {
+        rel: rel.to_string(),
+        edit: TextEdit::new(body),
+        saved: body.to_string(),
+        kind: app::DocKind::Code,
+        view: app::ViewMode::Source,
+        diagram_style: 0,
+        mtime: None,
+        disk_conflict: false,
+        layout: rune_kit::CodeLayoutHandle::new(),
+    });
+    s.active = s.tabs.len() - 1;
+    s.show_changes = false;
+    s.show_history = false;
+    let caret = body.find("greet(\"world\", ").unwrap() + "greet(\"world\", ".len();
+    s.tabs[s.active].edit.set_caret(caret);
+    s.editor_rects[0] = [270.0, 84.0, 910.0, 652.0];
+    s.editor_field_focused = true;
+    s.signature = app::signature_help_at(body, rel, caret);
+}
+
+fn scene_shortcuts(s: &mut App) {
+    s.show_changes = false;
+    s.active = 0;
+    s.shortcuts_open = true;
+}
+
+fn scene_history(s: &mut App) {
+    s.show_changes = false;
+    s.sidebar_open = true;
+    s.sidebar_tab = app::SidebarTab::Changes;
+    s.show_history = true;
+    s.select_history_commit(0);
 }
 
 fn scene_search(s: &mut App) {
@@ -213,6 +441,7 @@ fn scene_search(s: &mut App) {
     s.sidebar_open = true;
     s.sidebar_tab = app::SidebarTab::Search;
     s.search_query = TextEdit::new("mermaid");
+    s.search_match_case = false;
     s.run_search();
 }
 
@@ -264,6 +493,19 @@ fn scene_branches(s: &mut App) {
     s.palette = Some(Palette { kind: PaletteKind::Branches, query: q, sel: 0 });
 }
 
+fn scene_pull_mode(s: &mut App) {
+    s.show_changes = false;
+    s.sidebar_tab = app::SidebarTab::Changes;
+    s.pull_mode = app::PullMode::Merge;
+    s.active = 0;
+    if let Some(t) = s.tabs.get_mut(0) {
+        t.view = app::ViewMode::Split;
+    }
+    let mut q = TextEdit::new("");
+    q.focused = false;
+    s.palette = Some(Palette { kind: PaletteKind::PullMode, query: q, sel: 1 });
+}
+
 fn scene_scm(s: &mut App) {
     s.show_changes = false;
     s.sidebar_open = true;
@@ -271,6 +513,46 @@ fn scene_scm(s: &mut App) {
     s.active = 0;
     if let Some(t) = s.tabs.get_mut(0) {
         t.view = app::ViewMode::Split;
+    }
+}
+
+fn scene_conflict(s: &mut App) {
+    s.show_changes = false;
+    s.show_history = false;
+    s.find = None;
+    s.palette = None;
+    s.prompt = None;
+    s.sidebar_open = true;
+    s.sidebar_tab = app::SidebarTab::Changes;
+    let rel = "src/merge_demo.rs";
+    let body = "fn merge_demo() {\n<<<<<<< HEAD\n    println!(\"ours\");\n=======\n    println!(\"theirs\");\n>>>>>>> feature\n}\n";
+    if !s.conflicts.iter().any(|e| e.rel == rel) {
+        s.conflicts.push(app::ChangedEntry {
+            rel: rel.to_string(),
+            status: '!',
+            added: 0,
+            deleted: 0,
+            binary: false,
+        });
+    }
+    if let Some(i) = s.tabs.iter().position(|t| t.rel == rel) {
+        s.activate_tab(i);
+    } else {
+        s.tabs.push(app::Tab {
+            rel: rel.to_string(),
+            edit: TextEdit::new(body),
+            saved: body.to_string(),
+            kind: app::DocKind::Code,
+            view: app::ViewMode::Source,
+            diagram_style: 0,
+            mtime: None,
+            disk_conflict: false,
+            layout: rune_kit::CodeLayoutHandle::new(),
+        });
+        s.active = s.tabs.len() - 1;
+        s.show_changes = false;
+        s.show_history = false;
+        s.reset_scroll_sync();
     }
 }
 
@@ -312,11 +594,23 @@ fn scene_light_diff(s: &mut App) {
     scene_diff(s);
 }
 
+fn setup(s: &mut App, waker: rune::Waker) {
+    s.set_search_waker(waker.clone());
+    s.set_media_waker(waker.clone());
+    s.set_git_waker(waker);
+}
+
 fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     app::on_key(s, ev, tx)
 }
 
 fn poll(s: &mut App, dt: f64, tx: &mut Tx) -> bool {
+    if let Some((root, open_rel)) = s.window_request.take() {
+        match open_editor_window(root, open_rel) {
+            Ok(()) => s.set_status("Opened new window"),
+            Err(e) => s.set_status(format!("Could not open window: {e}")),
+        }
+    }
     app::poll(s, dt, tx)
 }
 
@@ -958,6 +1252,1527 @@ mod tests {
         let svg = std::fs::read_to_string(dir.join("docs/flow.svg")).unwrap();
         assert!(svg.contains("<svg"), "exported file is SVG");
         assert!(svg.contains("Start"), "exported SVG carries the node labels");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn markdown_editor_and_preview_scroll_in_sync_both_ways() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.active = 0;
+            s.tabs[0].view = app::ViewMode::Split;
+            s.scroll_sync = true;
+            s.reset_scroll_sync();
+        });
+        for _ in 0..6 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (ex, ey) = rt.find("editor").expect("editor element");
+        rt.wheel(ex, ey, -480.0);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        let preview_y = rt
+            .scroll_offset_f64("md-scroll")
+            .map(|(_, y)| y)
+            .unwrap_or(0.0);
+        assert!(preview_y > 20.0, "editor scroll mirrors into preview, got {preview_y}");
+        assert!(rt.state.preview_block_count() > 0, "Markdown top-level blocks were keyed for sync fallback");
+        assert!(
+            rt.state.preview_line_anchor_count() > 10,
+            "line-level highlight anchors populated: {}",
+            rt.state.preview_line_anchor_count()
+        );
+        let editor_line = rt.state.tabs[0].layout.read_anchor().map(|a| a.line).unwrap_or(0);
+        assert!(editor_line > 0, "editor scrolled before preview check");
+
+        // Preview-driven scroll updates the editor too.
+        let (mx, my) = rt.find("md-scroll").expect("markdown preview viewport");
+        rt.wheel(mx, my, -600.0);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        let new_line = rt.state.tabs[0].layout.read_anchor().map(|a| a.line).unwrap_or(0);
+        assert!(
+            new_line > editor_line,
+            "preview scroll drives the editor: line {editor_line} -> {new_line}, preview y={:?}",
+            rt.scroll_offset_f64("md-scroll")
+        );
+    }
+
+    #[test]
+    fn find_replace_updates_matches_all_and_undo_restores() {
+        let dir = std::env::temp_dir().join(format!("tinta-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("note.md"), "foo Foo food foo\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("note.md".to_string()));
+        app.tabs[0].view = app::ViewMode::Source;
+        let mut tx = rune::Tx::default();
+        app.open_replace(&mut tx);
+        {
+            let f = app.find.as_mut().unwrap();
+            f.query.replace_text("foo");
+            f.replace.replace_text("bar");
+            f.whole_word = true;
+        }
+        app.update_find(&mut tx);
+        assert_eq!(app.find.as_ref().unwrap().matches.len(), 3, "whole-word skips food");
+        app.replace_all(&mut tx);
+        assert_eq!(app.tabs[0].edit.text, "bar bar food bar\n");
+        app.tabs[0].edit.undo();
+        assert_eq!(app.tabs[0].edit.text, "foo Foo food foo\n", "replace all is one undo step");
+        // Match-case toggle: default smart-case already exact for uppercase; lowercase + match_case
+        // leaves only the exact-lowercase occurrence.
+        app.find.as_mut().unwrap().whole_word = true;
+        app.find.as_mut().unwrap().match_case = true;
+        app.find.as_mut().unwrap().query.replace_text("foo");
+        app.update_find(&mut tx);
+        assert_eq!(app.find.as_ref().unwrap().matches.len(), 2, "foo and foo, not Foo/food");
+
+        // Editing the buffer refreshes find offsets without stale ranges.
+        app.find = None;
+        app.tabs[0].edit.replace_text("foo foo\n".to_string());
+        app.open_find(&mut tx);
+        app.find.as_mut().unwrap().query.replace_text("foo");
+        app.update_find(&mut tx);
+        app.tabs[0].edit.set_caret(0);
+        app.tabs[0].edit.insert("X ");
+        app.sync_find_after_edit();
+        let matches = app.find.as_ref().unwrap().matches.clone();
+        assert_eq!(matches.len(), 2);
+        for (a, b) in matches {
+            assert_eq!(&app.tabs[0].edit.text[a..b], "foo");
+        }
+
+        // Regex replace uses capture groups, applies Replace current once, and reports errors.
+        app.find = None;
+        app.tabs[0].edit.replace_text("foo_bar baz_qux\n".to_string());
+        app.open_replace(&mut tx);
+        {
+            let f = app.find.as_mut().unwrap();
+            f.regex = true;
+            f.query.replace_text(r"(\w+)_(\w+)");
+            f.replace.replace_text("$2-$1");
+        }
+        app.update_find(&mut tx);
+        assert_eq!(app.find.as_ref().unwrap().matches.len(), 2);
+        app.replace_current(&mut tx);
+        assert_eq!(app.tabs[0].edit.text, "bar-foo baz_qux\n");
+        app.replace_all(&mut tx);
+        assert_eq!(app.tabs[0].edit.text, "bar-foo qux-baz\n");
+        app.tabs[0].edit.undo();
+        assert_eq!(app.tabs[0].edit.text, "bar-foo baz_qux\n");
+        app.find.as_mut().unwrap().query.replace_text("(");
+        app.update_find(&mut tx);
+        assert!(app.find.as_ref().unwrap().error.is_some(), "invalid regex sets error");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn go_to_line_places_caret_and_scrolls() {
+        let dir = std::env::temp_dir().join(format!("tinta-goto-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let body: String = (0..240).map(|i| format!("line {i:03}\n")).collect();
+        std::fs::write(dir.join("long.txt"), body).unwrap();
+        let mut app = App::load(dir.clone(), Some("long.txt".to_string()));
+        app.dark_override = Some(true);
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let goto = KeyEvent { key: Key::Command('g'), mods: Mods { ctrl: true, ..Mods::default() } };
+        rt.update(|s, tx| {
+            app::on_key(s, &goto, tx);
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(matches!(rt.state.prompt.as_ref().map(|p| &p.kind), Some(app::PromptKind::GoToLine)));
+        rt.update(|s, _| {
+            if let Some(p) = &mut s.prompt {
+                p.input.replace_text("200:5");
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.prompt.is_none());
+        let active = rt.state.active;
+        let pos = rt.state.tabs[active].edit.range().0;
+        let line = rt.state.tabs[active].edit.line_of_byte(pos);
+        let col = pos - rt.state.tabs[active].edit.line_range(line).start;
+        assert_eq!((line, col), (199, 4), "caret lands on line 200, column 5");
+        let top = rt.state.tabs[active].layout.read_anchor().map(|a| a.line);
+        assert!(top.is_some_and(|l| l >= 180 && l <= 200), "editor scrolls near line 200: {top:?}");
+        let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+        assert!(texts.iter().any(|t| t.contains("Ln 200, Col 5")), "status shows caret: {texts:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn closing_dirty_tab_prompts_and_resolves_save_or_discard() {
+        let dir = std::env::temp_dir().join(format!("tinta-close-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "alpha\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "beta\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.open_file("b.txt");
+        app.tabs[0].edit.replace_text("changed\n".to_string());
+        app.dark_override = Some(true);
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, tx| s.request_close_tab(0, tx));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(matches!(rt.state.prompt.as_ref().map(|p| &p.kind), Some(app::PromptKind::CloseTab { index: 0 })));
+        assert!(rt.find("prompt-card").is_some());
+        assert!(rt.find("prompt-discard").is_some());
+        assert!(rt.find("prompt-save").is_some());
+        // Cancel keeps the tab and its text.
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.prompt.is_none());
+        assert_eq!(rt.state.tabs.len(), 2);
+        assert_eq!(rt.state.tabs[0].edit.text, "changed\n");
+        // Discard closes without writing.
+        rt.update(|s, tx| s.request_close_tab(0, tx));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, tx| s.request_close_tab(0, tx));
+        rt.frame(1.0 / 60.0);
+        let (dx, dy) = rt.find("prompt-discard").expect("discard button");
+        rt.pointer_down(dx, dy);
+        rt.pointer_up(dx, dy);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.tabs.len(), 1);
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "alpha\n");
+        // Save prompt writes before closing.
+        rt.update(|s, _| {
+            s.tabs[0].edit.replace_text("beta changed\n".to_string());
+        });
+        rt.update(|s, tx| s.request_close_tab(0, tx));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.tabs.is_empty());
+        assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "beta changed\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_persist_and_restore_session_tabs() {
+        let dir = std::env::temp_dir().join(format!("tinta-persist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("one.txt"), "one\n").unwrap();
+        std::fs::write(dir.join("two.txt"), "two\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("one.txt".to_string()));
+        app.open_file("two.txt");
+        app.set_font_size(16.0);
+        app.sidebar_w = 330.0;
+        app.dark_override = Some(true);
+        app.scroll_sync = false;
+        app.word_wrap = true;
+        let path = dir.join("state.conf");
+        app.enable_persistence(path.clone(), crate::settings::Settings::default(), false);
+        app.mark_settings_dirty();
+        app.flush_settings();
+        let saved = crate::settings::Settings::load(&path);
+        assert_eq!(saved.font_size, Some(16.0));
+        assert_eq!(saved.open_files, vec!["one.txt".to_string(), "two.txt".to_string()]);
+        assert_eq!(saved.active_file.as_deref(), Some("two.txt"));
+
+        let mut restored = App::load(dir.clone(), None);
+        restored.enable_persistence(path.clone(), saved, true);
+        assert_eq!(restored.font_size, 16.0);
+        assert_eq!(restored.sidebar_w, 330.0);
+        assert_eq!(restored.dark_override, Some(true));
+        assert!(!restored.scroll_sync);
+        assert!(restored.word_wrap);
+        let rels: Vec<_> = restored.tabs.iter().map(|t| t.rel.clone()).collect();
+        assert_eq!(rels, vec!["one.txt".to_string(), "two.txt".to_string()]);
+        assert_eq!(restored.tabs[restored.active].rel, "two.txt");
+
+        // CLI file opening wins over restored session tabs.
+        let mut cli = App::load(dir.clone(), Some("one.txt".to_string()));
+        cli.enable_persistence(path.clone(), crate::settings::Settings::load(&path), false);
+        assert_eq!(cli.tabs.len(), 1);
+        assert_eq!(cli.tabs[0].rel, "one.txt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scm_ui_discard_button_confirms_and_hunk_button_stages_selection() {
+        let dir = std::env::temp_dir().join(format!("tinta-scm2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().expect("git runs");
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        let base: String = (0..30).map(|i| format!("line {i:02}\n")).collect();
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "t@example.com"]);
+        run(&["config", "user.name", "T"]);
+        std::fs::write(dir.join("a.txt"), &base).unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "init"]);
+        let mut new_text: Vec<String> = (0..30).map(|i| format!("line {i:02}\n")).collect();
+        new_text[2] = "line 02 edited\n".to_string();
+        new_text[25] = "line 25 edited\n".to_string();
+        std::fs::write(dir.join("a.txt"), new_text.concat()).unwrap();
+        std::fs::write(dir.join("u.txt"), "untracked\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.dark_override = Some(true);
+        app.sidebar_open = true;
+        app.sidebar_tab = app::SidebarTab::Changes;
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.unstaged.len(), 2);
+        // Click discard on the untracked row (second row), see confirmation, cancel.
+        let (dx, dy) = rt.find("discard-row-1").expect("discard button rendered");
+        rt.pointer_down(dx, dy);
+        rt.pointer_up(dx, dy);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(matches!(
+            rt.state.prompt.as_ref().map(|p| &p.kind),
+            Some(app::PromptKind::Discard { request: app::DiscardRequest::UntrackedFile { .. } })
+        ));
+        let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+        assert!(texts.iter().any(|t| t.contains("Delete untracked file u.txt?")), "dialog copy: {texts:?}");
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(dir.join("u.txt").exists(), "cancel leaves untracked file");
+
+        // Open the a.txt diff, select a hunk line, and click Stage hunk.
+        rt.update(|s, _| s.open_change("a.txt", false));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, _| {
+            use rune_kit::diff::{DiffLine, LineRef, Side};
+            s.diff.set_cursor(Some(DiffLine { file: 0, at: LineRef::new(Side::New, 3) }));
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let (sx, sy) = rt.find("stage-hunk").expect("stage-hunk button");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.staged.iter().any(|e| e.rel == "a.txt"), "hunk staged via UI");
+        let index = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["show", ":a.txt"])
+            .output()
+            .unwrap();
+        let index = String::from_utf8_lossy(&index.stdout);
+        assert!(index.contains("line 02 edited"));
+        assert!(!index.contains("line 25 edited"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scm_ui_stage_and_unstage_line_buttons_act_on_only_the_selected_line() {
+        let dir = std::env::temp_dir().join(format!("tinta-scm-lines-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().expect("git runs");
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        let base: String = (0..20).map(|i| format!("line {i:02}\n")).collect();
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "t@example.com"]);
+        run(&["config", "user.name", "T"]);
+        std::fs::write(dir.join("a.txt"), &base).unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "init"]);
+        let mut changed: Vec<String> = (0..20).map(|i| format!("line {i:02}\n")).collect();
+        changed[2] = "line 02 edited\n".to_string();
+        changed[4] = "line 04 edited\n".to_string();
+        std::fs::write(dir.join("a.txt"), changed.concat()).unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.dark_override = Some(true);
+        app.sidebar_open = true;
+        app.sidebar_tab = app::SidebarTab::Changes;
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, _| s.open_change("a.txt", false));
+        rt.update(|s, _| {
+            use rune_kit::diff::{DiffLine, LineRef, Side};
+            s.diff.set_cursor(Some(DiffLine { file: 0, at: LineRef::new(Side::New, 3) }));
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("stage-lines").is_some(), "Stage line button rendered");
+        let (sx, sy) = rt.find("stage-lines").expect("stage-lines button");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let index = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["show", ":a.txt"])
+            .output()
+            .unwrap();
+        let index = String::from_utf8_lossy(&index.stdout);
+        assert!(index.contains("line 02 edited"), "selected line staged via UI");
+        assert!(!index.contains("line 04 edited"), "same-hunk unselected line stays unstaged");
+
+        rt.update(|s, _| s.open_change("a.txt", true));
+        rt.update(|s, _| {
+            use rune_kit::diff::{DiffLine, LineRef, Side};
+            s.diff.set_cursor(Some(DiffLine { file: 0, at: LineRef::new(Side::New, 3) }));
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let (ux, uy) = rt.find("unstage-lines").expect("unstage-lines button");
+        rt.pointer_down(ux, uy);
+        rt.pointer_up(ux, uy);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let index = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["show", ":a.txt"])
+            .output()
+            .unwrap();
+        let index = String::from_utf8_lossy(&index.stdout);
+        assert!(index.contains("line 02\n") && !index.contains("line 02 edited"), "selected line unstaged via UI");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_pane_clicking_commit_shows_files_and_diff() {
+        let dir = std::env::temp_dir().join(format!("tinta-history-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().expect("git runs");
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "t@example.com"]);
+        run(&["config", "user.name", "T"]);
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "initial"]);
+        std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "bee\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "second commit"]);
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.dark_override = Some(true);
+        app.sidebar_open = true;
+        app.sidebar_tab = app::SidebarTab::Changes;
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let (hx, hy) = rt.find("scm-history").expect("history toolbar button");
+        rt.pointer_down(hx, hy);
+        rt.pointer_up(hx, hy);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.show_history);
+        assert_eq!(rt.state.history_selected, Some(0), "newest commit selected on open");
+        assert_eq!(rt.state.history_diff.files().len(), 2);
+        assert!(rt.find("history-header").is_some());
+        assert!(rt.find("history-diff").is_some(), "commit diff rendered");
+        assert!(rt.find("history-file-0").is_some(), "changed file chip rendered");
+        assert!(rt.find("history-file-1").is_some());
+
+        // Clicking the root commit selects its diff (a.txt added).
+        let (rx, ry) = rt.find("history-row-1").expect("root commit row");
+        rt.pointer_down(rx, ry);
+        rt.pointer_up(rx, ry);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.history_selected, Some(1));
+        let files = rt.state.history_diff.files();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path(), "a.txt");
+        assert!(rt.find("history-diff").is_some());
+        let (fx, fy) = rt.find("history-file-0").expect("root commit file chip");
+        rt.pointer_down(fx, fy);
+        rt.pointer_up(fx, fy);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.history_file_selected, Some(0));
+        let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+        assert!(texts.iter().any(|t| t.contains("initial")), "commit subject rendered");
+        assert!(texts.iter().any(|t| t.contains("a.txt")), "changed file listed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_save_debounces_after_typing_and_toggles_from_status_bar() {
+        let dir = std::env::temp_dir().join(format!("tinta-autosave-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.auto_save = true;
+        app.dark_override = Some(true);
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        let step = 1.0 / 60.0;
+        let pump = |rt: &mut rune::Runtime<App>, frames: usize| {
+            for _ in 0..frames {
+                rt.update(|s, tx| {
+                    app::poll(s, step, tx);
+                });
+                rt.frame(step);
+            }
+        };
+        rt.frame(0.0);
+        pump(&mut rt, 2);
+        let (ex, ey) = rt.find("editor").expect("editor element");
+        rt.pointer_down(ex + 100.0, ey + 70.0);
+        rt.pointer_up(ex + 100.0, ey + 70.0);
+        pump(&mut rt, 2);
+        rt.update(|s, _| {
+            let len = s.tabs[0].edit.text.len();
+            s.tabs[0].edit.set_caret(len);
+        });
+        rt.frame(step);
+        rt.key(KeyEvent { key: Key::Text("X".into()), mods: Mods::default() });
+        pump(&mut rt, 2);
+        assert!(rt.state.tabs[0].dirty(), "typing marks the tab dirty");
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "one\n", "not saved immediately");
+
+        // Half a second idle: still waiting for the one-second debounce.
+        pump(&mut rt, 30);
+        assert!(rt.state.tabs[0].dirty(), "auto save waits for an idle second");
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "one\n");
+
+        // Typing again resets the idle timer.
+        rt.key(KeyEvent { key: Key::Text("Y".into()), mods: Mods::default() });
+        pump(&mut rt, 45);
+        assert!(rt.state.tabs[0].dirty(), "second edit restarted the debounce window");
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "one\n");
+
+        // Once the timer elapses the buffer is written and becomes clean.
+        pump(&mut rt, 30);
+        assert!(!rt.state.tabs[0].dirty(), "auto save clears the dirty marker");
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "one\nXY");
+        assert!(rt.state.status.as_ref().is_some_and(|(m, _)| m.contains("Auto-saved 1 file")));
+
+        // A modal prompt pauses auto-save so Don't Save/Cancel semantics stay intact.
+        rt.key(KeyEvent { key: Key::Text("Z".into()), mods: Mods::default() });
+        pump(&mut rt, 2);
+        assert!(rt.state.tabs[0].dirty());
+        rt.update(|s, tx| s.open_save_as_prompt(tx));
+        pump(&mut rt, 70);
+        assert!(rt.state.tabs[0].dirty(), "prompt pauses the idle save");
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "one\nXY");
+        rt.update(|s, tx| s.cancel_prompt(tx));
+        pump(&mut rt, 70);
+        assert!(!rt.state.tabs[0].dirty(), "save resumes after the prompt closes");
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "one\nXYZ");
+
+        // Status bar pill toggles the preference off.
+        let (sx, sy) = rt.find("status-auto-save").expect("auto save status pill");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        pump(&mut rt, 2);
+        assert!(!rt.state.auto_save, "status pill toggles auto save off");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scm_ui_conflict_row_editor_bar_and_sidebar_buttons_resolve_conflicts() {
+        let make_conflict = |tag: &str| {
+            let dir = std::env::temp_dir().join(format!("tinta-conflict-ui-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let run = |args: &[&str]| {
+                let out = std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().expect("git runs");
+                assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            };
+            run(&["init", "-q"]);
+            run(&["config", "user.email", "t@example.com"]);
+            run(&["config", "user.name", "T"]);
+            std::fs::write(dir.join("a.txt"), "line 1\ncommon\nline 3\n").unwrap();
+            run(&["add", "."]);
+            run(&["commit", "-q", "-m", "base"]);
+            let branch = String::from_utf8_lossy(
+                &std::process::Command::new("git").arg("-C").arg(&dir).args(["rev-parse", "--abbrev-ref", "HEAD"]).output().unwrap().stdout,
+            )
+            .trim()
+            .to_string();
+            run(&["checkout", "-q", "-b", "feature"]);
+            std::fs::write(dir.join("a.txt"), "line 1\nTHEIRS\nline 3\n").unwrap();
+            run(&["add", "."]);
+            run(&["commit", "-q", "-m", "theirs"]);
+            run(&["checkout", "-q", &branch]);
+            std::fs::write(dir.join("a.txt"), "line 1\nOURS\nline 3\n").unwrap();
+            run(&["add", "."]);
+            run(&["commit", "-q", "-m", "ours"]);
+            let out = std::process::Command::new("git").arg("-C").arg(&dir).args(["merge", "--no-edit", "feature"]).output().unwrap();
+            assert!(!out.status.success(), "merge conflicts");
+            dir
+        };
+
+        // Editor conflict bar + sidebar conflict row.
+        let dir = make_conflict("bar");
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.dark_override = Some(true);
+        app.sidebar_open = true;
+        app.sidebar_tab = app::SidebarTab::Changes;
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.conflicts.len(), 1);
+        assert!(rt.find("scm-row-conflict-a.txt").is_some(), "conflict row rendered");
+        assert!(rt.find("conflict-ours-0").is_some());
+        assert!(rt.find("conflict-theirs-0").is_some());
+        assert!(rt.find("conflict-both-0").is_some());
+        let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+        assert!(texts.iter().any(|t| t.contains("MERGE CHANGES")), "conflict section header: {texts:?}");
+        assert!(texts.iter().any(|t| t.contains("conflict")));
+        let (cx, cy) = rt.find("scm-row-conflict-a.txt").expect("conflict row");
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.active_tab().map(|t| t.rel.as_str()), Some("a.txt"));
+        assert!(rt.find("conflict-bar").is_some(), "editor conflict bar rendered");
+        let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+        assert!(texts.iter().any(|t| t.contains("Merge conflict · 1 block")), "conflict block count: {texts:?}");
+        let (tx, ty) = rt.find("conflict-bar-theirs").expect("Theirs button");
+        rt.pointer_down(tx, ty);
+        rt.pointer_up(tx, ty);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "line 1\nTHEIRS\nline 3\n");
+        assert!(rt.state.conflicts.is_empty());
+        assert!(rt.find("conflict-bar").is_none());
+        assert!(rt.find("scm-row-conflict-a.txt").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Sidebar Both button resolves without opening the file first.
+        let dir = make_conflict("both");
+        let mut app = App::load(dir.clone(), None);
+        app.dark_override = Some(true);
+        app.sidebar_open = true;
+        app.sidebar_tab = app::SidebarTab::Changes;
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let (bx, by) = rt.find("conflict-both-0").expect("Both button");
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "line 1\nOURS\nTHEIRS\nline 3\n"
+        );
+        assert!(rt.state.conflicts.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_search_debounces_and_delivers_results_in_background() {
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.sidebar_tab = app::SidebarTab::Search;
+            s.search_query = TextEdit::new("Mermaid");
+            s.search_query_changed(tx);
+        });
+        assert!(rt.state.search_pending, "typing arms the debounce");
+        assert!(rt.state.search_hits.is_empty(), "old/empty hits are cleared immediately");
+        rt.frame(0.10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut frames = 0;
+        while rt.state.search_pending && std::time::Instant::now() < deadline && frames < 400 {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            rt.frame(1.0 / 60.0);
+            frames += 1;
+        }
+        assert!(!rt.state.search_pending, "background worker finishes");
+        assert!(rt.state.search_hits.len() >= 2, "demo README matches Mermaid: {}", rt.state.search_hits.len());
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("search-hit-0").is_some(), "results render after delivery");
+
+        // Invalid regex fails before spawning and reports immediately.
+        rt.update(|s, tx| {
+            s.search_regex = true;
+            s.search_query = TextEdit::new("(");
+            s.search_query_changed(tx);
+        });
+        assert!(!rt.state.search_pending);
+        assert!(rt.state.search_error.is_some());
+        assert!(rt.state.search_hits.is_empty());
+    }
+
+    #[test]
+    fn workspace_search_finds_unsaved_text_and_respects_options() {
+        let dir = std::env::temp_dir().join(format!("tinta-searchbuf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "alpha beta\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.tabs[0].edit.replace_text("unsaved needle\n".to_string());
+        app.search_query = rune::TextEdit::new("needle");
+        app.run_search();
+        assert_eq!(app.search_hits.len(), 1, "dirty open buffer is searched instead of stale disk");
+        app.tabs[0].edit.replace_text("Needle needle\n".to_string());
+        app.search_match_case = true;
+        app.run_search();
+        assert_eq!(app.search_hits.len(), 1, "match case filters");
+        assert_eq!(&app.tabs[0].edit.text[app.search_hits[0].start..app.search_hits[0].end], "needle");
+        app.search_match_case = false;
+        app.search_regex = true;
+        app.search_query = TextEdit::new(r"N\w+");
+        app.run_search();
+        assert_eq!(app.search_hits.len(), 1);
+        assert_eq!(&app.tabs[0].edit.text[app.search_hits[0].start..app.search_hits[0].end], "Needle");
+        app.search_query = TextEdit::new("(");
+        app.run_search();
+        assert!(app.search_error.is_some());
+        assert!(app.search_hits.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn binary_only_change_does_not_render_clean_state() {
+        let dir = std::env::temp_dir().join(format!("tinta-bin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().expect("git runs");
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "t@example.com"]);
+        run(&["config", "user.name", "T"]);
+        std::fs::write(dir.join("img.bin"), [0u8, 1, 2, 3]).unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "init"]);
+        std::fs::write(dir.join("img.bin"), [0u8, 9, 9, 9]).unwrap();
+        let mut app = App::load(dir.clone(), None);
+        app.show_changes_view();
+        assert_eq!(app.change_count(), 1);
+        assert!(app.diff.files().is_empty(), "binary files have no text diff");
+        app.dark_override = Some(true);
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+        assert!(texts.iter().any(|t| t.contains("img.bin")), "binary file listed: {texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("Working tree clean")), "not reported clean: {texts:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn palette_keeps_selection_visible_beyond_first_twelve_rows() {
+        let mut rt = runtime();
+        rt.key(KeyEvent { key: Key::Function(1), mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.palette.as_ref().map(|p| p.kind), Some(PaletteKind::Commands));
+        rt.update(|s, _| {
+            let p = s.palette.as_mut().unwrap();
+            p.query.replace_text("");
+            p.sel = 16;
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("palette-row-16").is_some(), "selected command beyond row 12 is rendered");
+        assert!(rt.find("palette-row-0").is_none(), "window scrolls off the top rows");
+        let _ = rt;
+    }
+
+    #[test]
+    fn cmd_t_indexes_workspace_symbols_and_jumps_to_a_match() {
+        let mut rt = runtime();
+        rt.key(KeyEvent { key: Key::Command('t'), mods: Mods::CMD });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.palette.as_ref().map(|p| p.kind),
+            Some(PaletteKind::WorkspaceSymbols),
+            "Cmd+T opens the workspace symbol palette"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut frames = 0;
+        while rt.state.workspace_symbols_pending && std::time::Instant::now() < deadline && frames < 400 {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            rt.frame(1.0 / 60.0);
+            frames += 1;
+        }
+        assert!(!rt.state.workspace_symbols_pending, "background workspace symbol index finishes");
+        assert!(!rt.state.workspace_symbols.is_empty(), "demo open buffers contribute symbols");
+        assert!(rt.find("palette-row-0").is_some(), "indexed rows render");
+        let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+        assert!(
+            texts.iter().any(|t| t.contains("scripts/demo.py:") || t.contains("src/main.rs:") || t.contains("README.md:")),
+            "symbol row meta carries path and line: {texts:?}"
+        );
+        rt.update(|s, _| {
+            s.palette.as_mut().unwrap().query.replace_text("pending");
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let rows = app::palette_rows(&rt.state);
+        assert!(
+            rows.iter().any(|r| matches!(
+                r,
+                app::PaletteRow::WorkspaceSymbol { rel, symbol }
+                    if rel == "scripts/demo.py" && symbol.name == "pending"
+            )),
+            "query filters workspace symbols: {rows:?}"
+        );
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.palette.is_none(), "Enter closes the workspace symbol palette");
+        assert_eq!(rt.state.active_tab().map(|t| t.rel.as_str()), Some("scripts/demo.py"));
+        assert_eq!(rt.state.active_tab().unwrap().edit.selected(), "pending");
+    }
+
+    #[test]
+    fn completion_popup_filters_accepts_escapes_and_undoes_from_editor() {
+        let dir = std::env::temp_dir().join(format!("tinta-completion-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = "def calculate_total(items):\n    return sum(items)\n\ndef calculate_tax(items):\n    return 0\n\ndef main():\n    calc\n";
+        std::fs::write(dir.join("complete.py"), src).unwrap();
+        let mut app = App::load(dir.clone(), Some("complete.py".to_string()));
+        app.dark_override = Some(true);
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let (ex, ey) = rt.find("editor").expect("editor element");
+        rt.pointer_down(ex + 110.0, ey + 70.0);
+        rt.pointer_up(ex + 110.0, ey + 70.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let caret = rt.state.tabs[0].edit.text.find("    calc\n").unwrap() + "    calc".len();
+        rt.update(|s, _| s.tabs[0].edit.set_caret(caret));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+
+        let ctrl_space = KeyEvent { key: Key::Text(" ".into()), mods: Mods::CTRL };
+        rt.key(ctrl_space.clone());
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let state = rt.state.completion.as_ref().expect("Ctrl+Space opens completion");
+        assert_eq!(state.prefix, "calc");
+        let labels: Vec<_> = state.items.iter().map(|i| i.label.clone()).collect();
+        assert!(
+            labels.contains(&"calculate_total".to_string()) && labels.contains(&"calculate_tax".to_string()),
+            "symbol candidates filtered by prefix: {labels:?}"
+        );
+        assert!(rt.state.tabs[0].edit.text.contains("    calc\n"), "trigger key inserted no space");
+        assert!(rt.find("completion-popup").is_some(), "completion popup rendered as a layer");
+        assert!(rt.find("completion-row-0").is_some(), "first completion row rendered");
+
+        // Escape dismisses without editing.
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.completion.is_none(), "Escape dismisses completion");
+        assert!(rt.find("completion-popup").is_none());
+
+        // Reopen, keep typing to filter live, move selection, and accept with Enter.
+        rt.key(ctrl_space);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.completion.is_some());
+        rt.key(KeyEvent { key: Key::Text("u".into()), mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let state = rt.state.completion.as_ref().expect("popup stays open while typing");
+        assert_eq!(state.prefix, "calcu", "typed character updates the filtering prefix");
+        assert!(rt.state.tabs[0].edit.text.contains("    calcu\n"), "typed character reached the editor");
+        assert!(state.items.len() >= 2, "both calculate_* symbols still match");
+        let picked = state.items[1].label.clone();
+        rt.key(KeyEvent { key: Key::Down, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.completion.as_ref().map(|c| c.selected), Some(1));
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.completion.is_none(), "Enter accepts and closes");
+        let text = rt.state.tabs[0].edit.text.clone();
+        assert!(text.contains(&format!("    {picked}\n")), "accepted label replaces typed prefix: {text:?}");
+        assert!(text.contains("def calculate_total(items):"), "unrelated symbol untouched");
+
+        // One undo restores the typed prefix.
+        rt.key(KeyEvent { key: Key::Command('z'), mods: Mods::CMD });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.tabs[0].edit.text.contains("    calcu\n"), "completion accept is one undo step");
+
+        // Pointer selection also works without stealing editor focus.
+        let after = rt.state.tabs[0].edit.text.find("    calcu\n").unwrap() + "    calcu".len();
+        rt.update(|s, _| s.tabs[0].edit.set_caret(after));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent { key: Key::Text(" ".into()), mods: Mods::CTRL });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let clicked_label = rt.state.completion.as_ref().expect("reopened popup").items[0].label.clone();
+        let (cx, cy) = rt.find("completion-row-0").expect("clickable completion row");
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.completion.is_none(), "clicking a row accepts and closes");
+        assert!(
+            rt.state.tabs[0].edit.text.contains(&format!("    {clicked_label}\n")),
+            "clicked completion inserted: {}",
+            rt.state.tabs[0].edit.text
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snippet_completion_selects_placeholder_and_typing_replaces_it() {
+        let dir = std::env::temp_dir().join(format!("tinta-snippet-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.rs"), "fn main() {\n    \n}\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.rs".to_string()));
+        app.dark_override = Some(true);
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let (ex, ey) = rt.find("editor").expect("editor element");
+        rt.pointer_down(ex + 100.0, ey + 80.0);
+        rt.pointer_up(ex + 100.0, ey + 80.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let pos = rt.state.tabs[0].edit.text.find("    \n").unwrap() + 4;
+        rt.update(|s, _| s.tabs[0].edit.set_caret(pos));
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent { key: Key::Text("f".into()), mods: Mods::default() });
+        rt.key(KeyEvent { key: Key::Text("n".into()), mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent { key: Key::Text(" ".into()), mods: Mods::CTRL });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let state = rt.state.completion.as_ref().expect("completion popup open");
+        assert_eq!(state.prefix, "fn");
+        let idx = state
+            .items
+            .iter()
+            .position(|i| i.label == "fn" && i.kind == app::CompletionKind::Snippet)
+            .expect("snippet candidate present");
+        assert!(rt.find("completion-popup").is_some());
+        let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+        assert!(texts.iter().any(|t| t == "snippet"), "snippet detail rendered: {texts:?}");
+        if idx != 0 {
+            rt.update(|s, _| {
+                s.completion.as_mut().unwrap().selected = idx;
+            });
+            rt.frame(1.0 / 60.0);
+        }
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.completion.is_none());
+        assert_eq!(
+            rt.state.tabs[0].edit.text,
+            "fn main() {\n    fn name() {\n        \n    }\n}\n"
+        );
+        assert_eq!(rt.state.tabs[0].edit.selected(), "name", "placeholder is selected");
+        for ch in "greet".chars() {
+            rt.key(KeyEvent { key: Key::Text(ch.to_string()), mods: Mods::default() });
+        }
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.tabs[0].edit.text,
+            "fn main() {\n    fn greet() {\n        \n    }\n}\n",
+            "typing replaces the selected placeholder"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn signature_popup_tracks_arguments_and_hides_outside_calls() {
+        let dir = std::env::temp_dir().join(format!("tinta-signature-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = "fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\nfn main() {\n    let x = add(1, );\n}\n";
+        std::fs::write(dir.join("s.rs"), src).unwrap();
+        let mut app = App::load(dir.clone(), Some("s.rs".to_string()));
+        app.dark_override = Some(true);
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        let step = 1.0 / 60.0;
+        let pump = |rt: &mut rune::Runtime<App>, frames: usize| {
+            for _ in 0..frames {
+                rt.update(|s, tx| {
+                    app::poll(s, step, tx);
+                });
+                rt.frame(step);
+            }
+        };
+        rt.frame(0.0);
+        pump(&mut rt, 2);
+        let (ex, ey) = rt.find("editor").expect("editor element");
+        rt.pointer_down(ex + 100.0, ey + 100.0);
+        rt.pointer_up(ex + 100.0, ey + 100.0);
+        pump(&mut rt, 2);
+        let second_arg = src.find("add(1, ").unwrap() + "add(1, ".len();
+        rt.update(|s, _| s.tabs[0].edit.set_caret(second_arg));
+        pump(&mut rt, 3);
+        let sig = rt.state.signature.as_ref().expect("signature help active");
+        assert_eq!(sig.name, "add");
+        assert_eq!(sig.params, vec!["a: i32", "b: i32"]);
+        assert_eq!(sig.return_type.as_deref(), Some("i32"));
+        assert_eq!(sig.active_param, 1);
+        assert!(rt.find("signature-popup").is_some(), "signature popup rendered");
+        let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+        assert!(texts.iter().any(|t| t == "a: i32") && texts.iter().any(|t| t == "b: i32"));
+        assert!(texts.iter().any(|t| t.contains("-> i32")));
+
+        let first_arg = src.find("add(1, ").unwrap() + "add(".len();
+        rt.update(|s, _| s.tabs[0].edit.set_caret(first_arg));
+        pump(&mut rt, 3);
+        assert_eq!(rt.state.signature.as_ref().map(|s| s.active_param), Some(0));
+
+        // Opening completion temporarily hides signature help; dismissing restores it.
+        rt.update(|s, _| s.tabs[0].edit.set_caret(second_arg));
+        pump(&mut rt, 3);
+        rt.key(KeyEvent { key: Key::Text(" ".into()), mods: Mods::CTRL });
+        rt.frame(step);
+        rt.frame(step);
+        assert!(rt.state.completion.is_some());
+        assert!(rt.state.signature.is_none(), "completion hides signature popup");
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        pump(&mut rt, 3);
+        assert!(rt.state.completion.is_none());
+        assert!(rt.state.signature.is_some(), "signature returns after completion closes");
+
+        // Moving past the closing parenthesis hides the popup.
+        let after_call = src.find(");\n").unwrap() + 2;
+        rt.update(|s, _| s.tabs[0].edit.set_caret(after_call));
+        pump(&mut rt, 3);
+        assert!(rt.state.signature.is_none());
+        assert!(rt.find("signature-popup").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f2_renames_symbol_and_cmd_shift_o_jumps_to_symbol_from_editor() {
+        let dir = std::env::temp_dir().join(format!("tinta-symbols-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = "fn calculate_total(items: &[i32]) -> i32 {\n    items.iter().sum()\n}\n\nfn main() {\n    let total = calculate_total(&[1, 2]);\n    let other = calculate_totals(1);\n    println!(\"{total} {other}\");\n}\n";
+        std::fs::write(dir.join("symbols.rs"), src).unwrap();
+        let mut app = App::load(dir.clone(), Some("symbols.rs".to_string()));
+        app.dark_override = Some(true);
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let (ex, ey) = rt.find("editor").expect("editor element");
+        rt.pointer_down(ex + 110.0, ey + 90.0);
+        rt.pointer_up(ex + 110.0, ey + 90.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let call = rt.state.tabs[0].edit.text.find("calculate_total(&[1").unwrap() + 4;
+        rt.update(|s, _| s.tabs[0].edit.set_caret(call));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+
+        rt.key(KeyEvent { key: Key::Function(2), mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            matches!(
+                rt.state.prompt.as_ref().map(|p| &p.kind),
+                Some(app::PromptKind::RenameSymbol { old }) if old == "calculate_total"
+            ),
+            "F2 in editor opens the symbol rename prompt: {:?}",
+            rt.state.prompt.as_ref().map(|p| &p.kind as *const _)
+        );
+        rt.update(|s, _| {
+            s.prompt.as_mut().unwrap().input.replace_text("sum");
+        });
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.prompt.is_none(), "Enter submits rename");
+        let text = rt.state.tabs[0].edit.text.clone();
+        assert!(text.contains("fn sum(items"), "definition renamed: {text}");
+        assert_eq!(text.matches(" sum(&[").count(), 1, "call site renamed");
+        assert!(text.contains("calculate_totals(1)"), "substring identifiers untouched");
+
+        // Focus returns to the editor, where Cmd+Shift+O opens the symbol palette.
+        rt.key(KeyEvent { key: Key::Command('o'), mods: Mods { shift: true, ..Mods::CMD } });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.palette.as_ref().map(|p| p.kind),
+            Some(PaletteKind::Symbols),
+            "Cmd+Shift+O opens in-file symbols"
+        );
+        let rows = app::palette_rows(&rt.state);
+        assert!(rows.iter().any(|r| matches!(r, app::PaletteRow::Symbol(s) if s.name == "sum")));
+        assert!(rows.iter().any(|r| matches!(r, app::PaletteRow::Symbol(s) if s.name == "main")));
+        assert!(rt.find("palette-row-0").is_some());
+        rt.key(KeyEvent { key: Key::Down, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.palette.is_none());
+        assert_eq!(rt.state.tabs[0].edit.selected(), "main", "selected symbol jumps and selects its name");
+        assert_eq!(rt.state.tabs[0].edit.line_of_byte(rt.state.tabs[0].edit.focus), 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_window_requests_resolve_file_workspace_and_directory_targets() {
+        let dir = std::env::temp_dir().join(format!("tinta-newwin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.txt"), "alpha\n").unwrap();
+        std::fs::write(dir.join("sub/c.txt"), "gamma\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        let canon = std::fs::canonicalize(&dir).unwrap();
+        app.open_active_in_new_window();
+        let (root, rel) = app.window_request.take().expect("file window request");
+        assert_eq!(root, canon);
+        assert_eq!(rel.as_deref(), Some("a.txt"));
+        let state = secondary_state(root, rel);
+        assert_eq!(state.tabs[0].rel, "a.txt", "new window opens the requested file");
+
+        app.open_new_window(None);
+        let (root, rel) = app.window_request.take().expect("workspace window request");
+        assert_eq!(root, canon);
+        assert_eq!(rel, None);
+
+        app.open_path_in_new_window("sub");
+        let (root, rel) = app.window_request.take().expect("directory window request");
+        assert_eq!(root, canon.join("sub"));
+        assert_eq!(rel, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_groups_render_two_editors_and_route_typing_to_the_focused_group() {
+        let dir = std::env::temp_dir().join(format!("tinta-split-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, body) in [("a.txt", "alpha\n"), ("b.txt", "beta\n"), ("c.txt", "gamma\n")] {
+            std::fs::write(dir.join(name), body).unwrap();
+        }
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.open_file("b.txt");
+        app.open_file("c.txt");
+        app.toggle_split_editor();
+        app.dark_override = Some(true);
+        assert_eq!(app.active_group, app::GroupId::Right);
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("editor").is_some(), "left editor rendered");
+        let (rx, ry) = rt.find("editor-1").expect("right editor rendered");
+        assert!(rt.find("tab-0").is_some() && rt.find("tab-1-0").is_some(), "both tab strips rendered");
+        assert!(rt.find("split-groups").is_some(), "split container keyed");
+        rt.pointer_down(rx + 70.0, ry + 35.0);
+        rt.pointer_up(rx + 70.0, ry + 35.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent { key: Key::Text("X".into()), mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.active_group, app::GroupId::Right);
+        let right_text = rt.state.group_tabs(app::GroupId::Right)[0].edit.text.clone();
+        assert!(right_text.contains('X'), "typing reaches the focused right tab: {right_text:?}");
+        assert_eq!(rt.state.group_tabs(app::GroupId::Left)[0].edit.text, "alpha\n");
+        assert_eq!(rt.state.group_tabs(app::GroupId::Left)[1].edit.text, "beta\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn long_markdown_list_populates_line_level_anchors_and_syncs() {
+        let dir = std::env::temp_dir().join(format!("tinta-longlist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut md = String::from("# Long list\n\n");
+        for i in 0..90 {
+            md.push_str(&format!("- item {i:02} with some wrapping words to make a realistic list entry\n"));
+        }
+        std::fs::write(dir.join("list.md"), md).unwrap();
+        let mut app = App::load(dir.clone(), Some("list.md".to_string()));
+        app.tabs[0].view = app::ViewMode::Split;
+        app.dark_override = Some(true);
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        for _ in 0..12 {
+            rt.update(|s, tx| {
+                app::poll(s, 0.016, tx);
+            });
+            rt.frame(1.0 / 60.0);
+        }
+        let blocks = rt.state.preview_block_count();
+        let lines = rt.state.preview_line_anchor_count();
+        assert!(blocks >= 1 && blocks <= 4, "long list is one/few top-level blocks: {blocks}");
+        assert!(lines > 40, "line-level highlight anchors populated inside the list: {lines}");
+        // Scroll editor to the middle of the list and verify the preview follows.
+        let line_height = (rt.state.font_size * 1.55).round().max(1.0);
+        rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 45.0 * line_height));
+        for _ in 0..20 {
+            rt.update(|s, tx| {
+                app::poll(s, 0.016, tx);
+            });
+            rt.frame(1.0 / 60.0);
+        }
+        let preview_y = rt.scroll_offset_f64("md-scroll").map(|(_, y)| y).unwrap_or(0.0);
+        assert!(preview_y > 20.0, "editor scroll mirrors to the long list preview: {preview_y}");
+        let top = rt.state.tabs[0].layout.read_anchor().map(|a| a.line).unwrap_or(0);
+        assert!(top >= 30, "editor scrolled into the list: {top}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn editor_vertical_multi_cursor_shortcuts_add_carets() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            scene_source(s);
+            if let Some(t) = s.tabs.get_mut(s.active) {
+                let line = t.edit.line_range(4).start + 2;
+                t.edit.set_caret(line);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let (x, y) = rt.find("editor").expect("editor element");
+        rt.pointer_down(x + 80.0, y + 80.0);
+        rt.pointer_up(x + 80.0, y + 80.0);
+        rt.frame(1.0 / 60.0);
+        // Restore a deterministic caret after the click, then use the editor key handler.
+        rt.update(|s, _| {
+            if let Some(t) = s.tabs.get_mut(s.active) {
+                t.edit.set_caret(t.edit.line_range(4).start + 2);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Down,
+            mods: Mods { cmd: true, alt: true, ..Mods::default() },
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let active = rt.state.active;
+        assert!(rt.state.tabs[active].edit.carets().len() >= 2, "Alt+Cmd+Down adds a caret below");
+        rt.key(KeyEvent {
+            key: Key::Up,
+            mods: Mods { cmd: true, alt: true, ..Mods::default() },
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.tabs[active].edit.carets().len() >= 3, "Alt+Cmd+Up adds a caret above");
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.tabs[active].edit.has_extra_carets(), "Esc clears extra carets");
+    }
+
+    #[test]
+    fn gutter_fold_button_toggles_and_collapses_the_block() {
+        let mut rt = runtime();
+        rt.update(|s, _| scene_source(s));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let fold_el = rt
+            .elements()
+            .iter()
+            .find(|e| e.key.as_deref().is_some_and(|k| k.starts_with("fold-")))
+            .map(|e| (e.key.clone().unwrap(), e.rect))
+            .expect("fold disclosure button in gutter");
+        assert!(!rt.state.folds.get("src/main.rs").is_some_and(|f| f.iter().any(|r| r.collapsed)));
+        let (x, y) = (fold_el.1[0] + fold_el.1[2] * 0.5, fold_el.1[1] + fold_el.1[3] * 0.5);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state.folds.get("src/main.rs").is_some_and(|f| f.iter().any(|r| r.collapsed)),
+            "clicking {} collapses its block",
+            fold_el.0
+        );
+    }
+
+    #[test]
+    fn right_clicking_a_tab_opens_its_close_and_reveal_menu() {
+        let mut rt = runtime();
+        let r = rt
+            .elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some("tab-0"))
+            .map(|e| e.rect)
+            .expect("tab-0");
+        let (x, y) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+        rt.button_down(x, y, PointerButton::Secondary);
+        rt.frame(1.0 / 60.0);
+        rt.button_up(x, y, PointerButton::Secondary);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.tab_menu.as_ref().map(|(i, _)| *i), Some(0));
+        let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+        assert!(texts.iter().any(|t| t.contains("Close Other Tabs")), "tab menu rendered: {texts:?}");
+        assert!(texts.iter().any(|t| t.contains("Reveal in Explorer")), "reveal item rendered");
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.tab_menu.is_none(), "Esc closes the tab menu");
+    }
+
+    #[test]
+    fn modifier_shortcuts_open_replace_search_explorer_save_as_and_palette() {
+        let mut rt = runtime();
+        let cmd_alt = |c: char| KeyEvent { key: Key::Command(c), mods: Mods { alt: true, ..Mods::CMD } };
+        let cmd_shift = |c: char| KeyEvent { key: Key::Command(c), mods: Mods { shift: true, ..Mods::CMD } };
+        rt.key(cmd_alt('f'));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.find.as_ref().is_some_and(|f| f.show_replace), "Cmd+Alt+F shows replace");
+        assert!(rt.find("replace-input").is_some());
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        rt.key(cmd_shift('f'));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.sidebar_tab, app::SidebarTab::Search);
+        assert!(rt.find("search-input").is_some());
+        rt.key(cmd_shift('e'));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.sidebar_tab, app::SidebarTab::Files);
+        rt.key(KeyEvent { key: Key::Function(1), mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.palette.as_ref().map(|p| p.kind), Some(PaletteKind::Commands));
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        rt.key(cmd_shift('s'));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(matches!(rt.state.prompt.as_ref().map(|p| &p.kind), Some(app::PromptKind::SaveAs)));
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.prompt.is_none());
+        rt.key(KeyEvent { key: Key::Command('g'), mods: Mods { ctrl: true, ..Mods::default() } });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(matches!(rt.state.prompt.as_ref().map(|p| &p.kind), Some(app::PromptKind::GoToLine)));
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn save_as_reopen_and_single_tab_shortcuts_work() {
+        let dir = std::env::temp_dir().join(format!("tinta-tabs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("one.txt"), "one\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("one.txt".to_string()));
+        app.dark_override = Some(true);
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, _| {
+            s.tabs[0].edit.replace_text("saved as\n".to_string());
+        });
+        rt.update(|s, tx| s.open_save_as_prompt(tx));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, _| {
+            s.prompt.as_mut().unwrap().input.replace_text("copy.txt");
+        });
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.prompt.is_none());
+        assert_eq!(rt.state.tabs[0].rel, "copy.txt");
+        assert!(!rt.state.tabs[0].dirty());
+        assert_eq!(std::fs::read_to_string(dir.join("copy.txt")).unwrap(), "saved as\n");
+        assert_eq!(std::fs::read_to_string(dir.join("one.txt")).unwrap(), "one\n");
+        assert!(rt.state.files.contains(&"copy.txt".to_string()));
+        let close = KeyEvent { key: Key::Command('w'), mods: Mods::CMD };
+        rt.update(|s, tx| {
+            app::on_key(s, &close, tx);
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.tabs.is_empty());
+        let reopen = KeyEvent { key: Key::Command('t'), mods: Mods { shift: true, ..Mods::CMD } };
+        rt.update(|s, tx| {
+            app::on_key(s, &reopen, tx);
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.tabs.len(), 1);
+        assert_eq!(rt.state.tabs[0].rel, "copy.txt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tab_strip_drag_reorders_tabs() {
+        let mut rt = runtime();
+        let before: Vec<String> = rt.state.tabs.iter().map(|t| t.rel.clone()).collect();
+        let r = rt
+            .elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some("tab-0"))
+            .map(|e| e.rect)
+            .expect("tab-0");
+        let (x, y) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+        rt.pointer_move(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_down(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(x + 140.0, y);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(x + 140.0, y);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let after: Vec<String> = rt.state.tabs.iter().map(|t| t.rel.clone()).collect();
+        assert_ne!(before, after, "dragging tab 0 right changes tab order: {after:?}");
+        assert_eq!(after.len(), before.len());
+        assert_eq!(after[1], before[0]);
+        assert_eq!(
+            rt.state.tabs.get(rt.state.active).map(|t| t.rel.clone()).as_deref(),
+            Some(before[0].as_str()),
+            "the dragged tab stays active"
+        );
+    }
+
+    #[test]
+    fn quit_guard_offers_to_save_dirty_buffers() {
+        let dir = std::env::temp_dir().join(format!("tinta-quit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.tabs[0].edit.replace_text("changed by quit test\n".to_string());
+        let mut tx = rune::Tx::default();
+        assert!(matches!(app::on_quit_request(&mut app, &mut tx), rune::QuitResponse::Defer));
+        assert!(matches!(app.prompt.as_ref().map(|p| &p.kind), Some(app::PromptKind::Quit)));
+        app.submit_prompt(&mut tx);
+        assert!(!app.tabs[0].dirty());
+        assert!(app.prompt.is_none());
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "changed by quit test\n");
+        // Clean buffers quit immediately.
+        assert!(matches!(app::on_quit_request(&mut app, &mut tx), rune::QuitResponse::Quit));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn markdown_preview_loads_local_images_and_renders_math() {
+        let dir = std::env::temp_dir().join(format!("tinta-mdmedia-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy("assets/icon.png", dir.join("pic.png")).unwrap();
+        std::fs::write(
+            dir.join("doc.md"),
+            "# Media\n\n![Tinta icon](pic.png)\n\nInline math $x^2 + y^2$.\n\n```math\n\\frac{1}{2}\n```\n",
+        )
+        .unwrap();
+        let mut app = App::load(dir.clone(), Some("doc.md".to_string()));
+        app.tabs[0].view = app::ViewMode::Preview;
+        app.dark_override = Some(true);
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.update(|s, _| s.set_media_waker(std::sync::Arc::new(|| {})));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while std::time::Instant::now() < deadline {
+            rt.update(|s, tx| {
+                app::poll(s, 0.016, tx);
+            });
+            rt.frame(1.0 / 60.0);
+            if rt.state.image_store.ready_count() > 0 && rt.state.math_updates > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(rt.state.image_store.ready_count() > 0, "local PNG decoded");
+        assert!(rt.state.image_updates > 0, "image readiness polled");
+        assert!(rt.state.math_updates > 0, "LaTeX math rendered by the math client");
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        let roles: Vec<_> = rt.elements().iter().map(|e| e.role).collect();
+        assert!(roles.contains(&"image"), "rendered Markdown contains an image element: {roles:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn markdown_task_checkbox_toggles_source_and_undoes() {
+        let dir = std::env::temp_dir().join(format!("tinta-task-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("todo.md"), "- [ ] first\n- [x] second\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("todo.md".to_string()));
+        let offset = app.tabs[0].edit.text.find('[').unwrap();
+        assert!(app.toggle_markdown_task(offset, true));
+        assert_eq!(app.tabs[0].edit.text, "- [x] first\n- [x] second\n");
+        assert!(app.tabs[0].dirty());
+        app.tabs[0].edit.undo();
+        assert_eq!(app.tabs[0].edit.text, "- [ ] first\n- [x] second\n");
+        assert!(!app.toggle_markdown_task(usize::MAX, true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn creating_a_branch_validates_names_and_checks_out() {
+        let dir = std::env::temp_dir().join(format!("tinta-newbranch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().expect("git runs");
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "t@example.com"]);
+        run(&["config", "user.name", "T"]);
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "init"]);
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        assert!(!app.create_branch("bad name"));
+        assert!(!app.create_branch("-evil"));
+        assert!(app.create_branch("feat/polish"));
+        assert_eq!(app.branch, "feat/polish");
+        assert!(app.branches.iter().any(|b| b.name == "feat/polish" && b.current));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1,18 +1,134 @@
 //! Application state and the pure, testable half of Tinta: workspace scanning, git working-tree
 //! diffs built from text pairs, tab management, fuzzy file ranking and the command palette.
 
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::rc::Rc;
+use std::process::{Command, Stdio};
 use std::time::{Instant, SystemTime};
 
-use rune::{Key, KeyEvent, PointerPress, TextEdit, Tx};
-use rune_kit::diff::{DiffMode, DiffState, FileDiff};
+use regex::{Regex, RegexBuilder};
+use rune::{Key, KeyEvent, PointerPress, ScrollPos, ScrollSource, TextEdit, Tx, WakeKey, Waker};
+use rune_kit::code_editor::{toggle_fold as toggle_fold_range, FoldRange};
+use rune_kit::diff::{DiffMode, DiffState, FileDiff, LineKind, LineRef, Side};
 use rune_kit::{CodeLayoutHandle, FileNode, FileTree, SourceAnchor, TreeModel};
+
+use crate::settings::Settings;
 
 pub type FileModel = TreeModel<FileNode<()>>;
 
 const MAX_FILES: usize = 20_000;
+const WS_MAX_FILES: usize = 2000;
+const WS_MAX_BYTES: usize = 128 * 1024;
+const WS_PER_FILE: usize = 300;
+const WS_MAX_HITS: usize = 5000;
 const STATUS_TTL_SECS: f32 = 5.0;
+const SEARCH_DEBOUNCE: f64 = 0.09;
+const SEARCH_WAKE: WakeKey = WakeKey::new(1);
+const AUTO_SAVE_DELAY: f64 = 1.0;
+const AUTO_SAVE_WAKE: WakeKey = WakeKey::new(2);
+
+#[derive(Clone, Debug)]
+struct SearchOutcome {
+    hits: Vec<SearchHit>,
+    files: usize,
+    truncated: bool,
+    error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceSymbolHit {
+    pub rel: String,
+    pub symbol: DocumentSymbol,
+}
+
+struct WorkspaceSymbolOutcome {
+    hits: Vec<WorkspaceSymbolHit>,
+    truncated: bool,
+    error: Option<String>,
+}
+
+/// Local Markdown image handles backed by Rune's async `ImageCache`.
+/// Images are restricted to files inside the workspace and decoded off the UI thread.
+pub struct ImageStore {
+    cache: rune::ImageCache,
+    images: RefCell<HashMap<PathBuf, rune::Image>>,
+    states: RefCell<HashMap<PathBuf, bool>>,
+}
+
+impl ImageStore {
+    pub fn new(waker: Waker) -> ImageStore {
+        ImageStore {
+            cache: rune::ImageCache::new(waker),
+            images: RefCell::new(HashMap::new()),
+            states: RefCell::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn resolve(&self, root: &Path, doc_rel: &str, src: &str) -> Option<rune::Image> {
+        let src = src.trim();
+        let src = src.strip_prefix("file://").unwrap_or(src);
+        if src.is_empty() || src.starts_with("//") || src.contains("://") || src.starts_with("data:") {
+            return None;
+        }
+        let decoded = percent_decode(src);
+        let doc_dir = match doc_rel.rsplit_once('/') {
+            Some((dir, _)) => root.join(dir),
+            None => root.to_path_buf(),
+        };
+        let candidate = doc_dir.join(&decoded);
+        let canon = std::fs::canonicalize(&candidate).ok()?;
+        let root_canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        if !canon.starts_with(&root_canon) || !canon.is_file() {
+            return None;
+        }
+        if let Some(img) = self.images.borrow().get(&canon) {
+            return Some(img.clone());
+        }
+        let img = self.cache.file_scaled(&canon, 720.0, 2.0);
+        self.images.borrow_mut().insert(canon, img.clone());
+        Some(img)
+    }
+
+    /// True once when a decoded image becomes ready (or fails).
+    pub fn changed(&self) -> bool {
+        let mut changed = false;
+        let mut states = self.states.borrow_mut();
+        for (path, img) in self.images.borrow().iter() {
+            let state = img.is_ready() || img.error().is_some();
+            if states.insert(path.clone(), state) != Some(state) {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    #[allow(dead_code)] // used by headless integration tests
+    pub fn ready_count(&self) -> usize {
+        self.images.borrow().values().filter(|img| img.is_ready()).count()
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+            if let Some(v) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DocKind {
@@ -29,6 +145,69 @@ pub enum ViewMode {
     Preview,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupId {
+    Left,
+    Right,
+}
+
+impl GroupId {
+    pub fn index(self) -> usize {
+        match self {
+            GroupId::Left => 0,
+            GroupId::Right => 1,
+        }
+    }
+    pub fn suffix(self) -> &'static str {
+        match self {
+            GroupId::Left => "",
+            GroupId::Right => "-1",
+        }
+    }
+    pub fn editor_key(self) -> &'static str {
+        match self {
+            GroupId::Left => "editor",
+            GroupId::Right => "editor-1",
+        }
+    }
+    pub fn scroll_key(self) -> &'static str {
+        match self {
+            GroupId::Left => "scroll",
+            GroupId::Right => "editor-pane-1/scroll",
+        }
+    }
+    pub fn md_scroll_key(self) -> &'static str {
+        match self {
+            GroupId::Left => "md-scroll",
+            GroupId::Right => "md-scroll-1",
+        }
+    }
+    pub fn md_preview_key(self) -> &'static str {
+        match self {
+            GroupId::Left => "md-preview",
+            GroupId::Right => "md-preview-1",
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct EditorGroup {
+    pub tabs: Vec<Tab>,
+    pub active: usize,
+}
+
+#[derive(Default)]
+struct ScrollSyncState {
+    preview_scroll_max: f32,
+    preview_scroll_y: f32,
+    preview_blocks: Vec<(usize, f32, f32)>,
+    preview_line_keys: Vec<(usize, String)>,
+    preview_line_blocks: Vec<(usize, Vec<(f32, f32)>)>,
+    preview_anchors_rel: String,
+    last_sync_editor_line: Option<usize>,
+    sync_guard_line: Option<usize>,
+}
+
 pub struct Tab {
     /// Path relative to the workspace root, using `/` separators.
     pub rel: String,
@@ -40,6 +219,8 @@ pub struct Tab {
     /// Index into [`crate::theme::DIAGRAM_PRESETS`].
     pub diagram_style: usize,
     pub mtime: Option<SystemTime>,
+    /// The file changed on disk while this tab had unsaved edits.
+    pub disk_conflict: bool,
     /// Layout snapshot handle shared with the CodeEditor, used to scroll the editor to a find hit.
     pub layout: CodeLayoutHandle,
 }
@@ -53,17 +234,84 @@ impl Tab {
 #[derive(Clone, Debug)]
 pub struct ChangedEntry {
     pub rel: String,
-    /// `M` modified, `A` added, `D` deleted, `R` renamed, `C` copied, `U` untracked.
+    /// `M` modified, `A` added, `D` deleted, `R` renamed, `C` copied, `U` untracked,
+    /// `!` unresolved merge conflict.
     pub status: char,
     pub added: usize,
     pub deleted: usize,
     pub binary: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConflictChoice {
+    Ours,
+    Theirs,
+    Both,
+}
+
+impl ConflictChoice {
+    pub fn label(self) -> &'static str {
+        match self {
+            ConflictChoice::Ours => "ours",
+            ConflictChoice::Theirs => "theirs",
+            ConflictChoice::Both => "both",
+        }
+    }
+}
+
+/// One parsed conflict marker block; contents include their original line endings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConflictBlock {
+    pub ours_label: String,
+    pub base_label: Option<String>,
+    pub theirs_label: String,
+    pub ours: String,
+    pub base: Option<String>,
+    pub theirs: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct BranchInfo {
     pub name: String,
     pub current: bool,
+    /// True for remote-tracking branches (`origin/feature`).
+    pub remote: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PullMode {
+    FfOnly,
+    Merge,
+    Rebase,
+}
+
+impl PullMode {
+    pub const ALL: [PullMode; 3] = [PullMode::FfOnly, PullMode::Merge, PullMode::Rebase];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            PullMode::FfOnly => "ff-only",
+            PullMode::Merge => "merge",
+            PullMode::Rebase => "rebase",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PullMode::FfOnly => "fast-forward only",
+            PullMode::Merge => "merge",
+            PullMode::Rebase => "rebase",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Option<PullMode> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ff-only" | "ff" | "fast-forward" => Some(PullMode::FfOnly),
+            "merge" => Some(PullMode::Merge),
+            "rebase" => Some(PullMode::Rebase),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,11 +322,146 @@ pub enum SidebarTab {
 }
 
 #[derive(Clone, Debug)]
+pub enum DiscardRequest {
+    UnstagedFile { rel: String },
+    StagedFile { rel: String },
+    UntrackedFile { rel: String },
+    Hunk { rel: String, hunks: Vec<usize> },
+    Lines { rel: String, lines: Vec<HunkLineRef> },
+    All,
+}
+
+/// A changed line inside a working-tree diff: `hunk` indexes `FileDiff::hunks`, `line` indexes
+/// `Hunk::lines`. Paired removed/added lines are staged/unstaged together for replacements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HunkLineRef {
+    pub hunk: usize,
+    pub line: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct CommitInfo {
+    pub hash: String,
+    pub short: String,
+    pub author: String,
+    pub date: String,
+    pub refs: String,
+    pub subject: String,
+}
+
+#[derive(Clone, Debug)]
+enum GitJob {
+    StageFile(String),
+    UnstageFile(String),
+    StageAll,
+    UnstageAll,
+    Commit { msg: String, amend: bool },
+    Discard(DiscardRequest),
+    ApplyPatch { patch: String, flags: Vec<&'static str>, success: String },
+    ResolveConflict { rel: String, choice: ConflictChoice },
+    Checkout(String),
+    CheckoutRemote(String),
+    CreateBranch(String),
+    RenameBranch { old: String, new: String },
+    DeleteBranch(String),
+    ForceDeleteBranch(String),
+    Fetch,
+    Pull(PullMode),
+    Push,
+}
+
+impl GitJob {
+    fn label(&self) -> String {
+        match self {
+            GitJob::StageFile(rel) => format!("Stage {rel}"),
+            GitJob::UnstageFile(rel) => format!("Unstage {rel}"),
+            GitJob::StageAll => "Stage all".to_string(),
+            GitJob::UnstageAll => "Unstage all".to_string(),
+            GitJob::Commit { amend: true, .. } => "Amend commit".to_string(),
+            GitJob::Commit { .. } => "Commit".to_string(),
+            GitJob::Discard(_) => "Discard changes".to_string(),
+            GitJob::ApplyPatch { .. } => "Apply hunk".to_string(),
+            GitJob::ResolveConflict { rel, .. } => format!("Resolve conflict in {rel}"),
+            GitJob::Checkout(name) => format!("Checkout {name}"),
+            GitJob::CheckoutRemote(name) => format!("Checkout {name}"),
+            GitJob::CreateBranch(name) => format!("Create branch {name}"),
+            GitJob::RenameBranch { old, new } => format!("Rename {old} → {new}"),
+            GitJob::DeleteBranch(name) => format!("Delete branch {name}"),
+            GitJob::ForceDeleteBranch(name) => format!("Force delete branch {name}"),
+            GitJob::Fetch => "Fetch".to_string(),
+            GitJob::Pull(mode) => format!("Pull ({})", mode.label()),
+            GitJob::Push => "Push".to_string(),
+        }
+    }
+
+    fn refresh_workspace(&self) -> bool {
+        matches!(
+            self,
+            GitJob::Checkout(_) | GitJob::CheckoutRemote(_) | GitJob::CreateBranch(_) | GitJob::Pull(_)
+        )
+    }
+
+    fn reload_tabs(&self) -> bool {
+        matches!(
+            self,
+            GitJob::Checkout(_)
+                | GitJob::CheckoutRemote(_)
+                | GitJob::CreateBranch(_)
+                | GitJob::Pull(_)
+                | GitJob::Discard(_)
+                | GitJob::ResolveConflict { .. }
+        ) || matches!(self, GitJob::ApplyPatch { flags, .. } if flags.contains(&"--reverse") && !flags.contains(&"--cached"))
+    }
+
+    fn commit_snapshot(&self) -> Option<(String, bool)> {
+        match self {
+            GitJob::Commit { msg, amend } => Some((msg.clone(), *amend)),
+            _ => None,
+        }
+    }
+}
+
+struct GitSnapshot {
+    is_git: bool,
+    git_sig: String,
+    branch: String,
+    branches: Vec<BranchInfo>,
+    staged: Vec<ChangedEntry>,
+    unstaged: Vec<ChangedEntry>,
+    conflicts: Vec<ChangedEntry>,
+    diff_all: Vec<FileDiff>,
+    diff_staged: Vec<FileDiff>,
+    diff_unstaged: Vec<FileDiff>,
+    history: Option<Vec<CommitInfo>>,
+    files: Vec<String>,
+    merge_in_progress: bool,
+}
+
+struct GitJobDone {
+    generation: u64,
+    result: Result<String, String>,
+    snapshot: GitSnapshot,
+    refresh_workspace: bool,
+    reload_tabs: bool,
+    commit_snapshot: Option<(String, bool)>,
+}
+
+#[derive(Clone, Debug)]
 pub enum PromptKind {
     NewFile,
     NewFolder,
     Rename { path: String },
     Delete { path: String },
+    Discard { request: DiscardRequest },
+    RenameBranch { old: String },
+    DeleteBranch { name: String },
+    ForceDeleteBranch { name: String },
+    RenameSymbol { old: String },
+    SaveAs,
+    GoToLine,
+    NewBranch,
+    CloseTab { index: usize },
+    Quit,
 }
 
 pub struct Prompt {
@@ -89,8 +472,47 @@ pub struct Prompt {
 
 pub struct FindState {
     pub query: TextEdit,
+    pub replace: TextEdit,
     pub matches: Vec<(usize, usize)>,
     pub index: usize,
+    pub show_replace: bool,
+    /// Explicit case sensitivity. When false, smart-case applies (lowercase query ignores case).
+    pub match_case: bool,
+    pub whole_word: bool,
+    pub regex: bool,
+    /// Compile error for an invalid regular expression (shown in the find bar).
+    pub error: Option<String>,
+}
+
+impl FindState {
+    pub fn new(query: TextEdit, replace: Option<TextEdit>, show_replace: bool) -> FindState {
+        FindState {
+            query,
+            replace: replace.unwrap_or_else(|| TextEdit::new("")),
+            matches: Vec::new(),
+            index: 0,
+            show_replace,
+            match_case: false,
+            whole_word: false,
+            regex: false,
+            error: None,
+        }
+    }
+
+    pub fn opts(&self) -> MatchOpts {
+        MatchOpts { match_case: self.match_case, whole_word: self.whole_word, regex: self.regex }
+    }
+}
+
+/// A tab closed by the user, kept so `⌘⇧T` can reopen it (including unsaved text).
+#[derive(Clone, Debug)]
+pub struct ClosedTab {
+    pub rel: String,
+    pub text: String,
+    pub saved: String,
+    pub kind: DocKind,
+    pub view: ViewMode,
+    pub diagram_style: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -107,6 +529,105 @@ pub enum PaletteKind {
     Files,
     Commands,
     Branches,
+    RenameBranch,
+    DeleteBranch,
+    PullMode,
+    Symbols,
+    WorkspaceSymbols,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SymbolKind {
+    Function,
+    Method,
+    Struct,
+    Enum,
+    Trait,
+    Type,
+    Const,
+    Variable,
+    Module,
+    Class,
+    Interface,
+    Heading,
+    Other,
+}
+
+impl SymbolKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            SymbolKind::Function => "fn",
+            SymbolKind::Method => "method",
+            SymbolKind::Struct => "struct",
+            SymbolKind::Enum => "enum",
+            SymbolKind::Trait => "trait",
+            SymbolKind::Type => "type",
+            SymbolKind::Const => "const",
+            SymbolKind::Variable => "var",
+            SymbolKind::Module => "mod",
+            SymbolKind::Class => "class",
+            SymbolKind::Interface => "interface",
+            SymbolKind::Heading => "heading",
+            SymbolKind::Other => "symbol",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocumentSymbol {
+    pub name: String,
+    pub kind: SymbolKind,
+    pub line: usize,
+    pub col: usize,
+    pub byte: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompletionKind {
+    Symbol,
+    Snippet,
+    Keyword,
+    Word,
+}
+
+impl CompletionKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            CompletionKind::Symbol => "symbol",
+            CompletionKind::Snippet => "snippet",
+            CompletionKind::Keyword => "keyword",
+            CompletionKind::Word => "word",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompletionItem {
+    pub label: String,
+    pub detail: String,
+    pub kind: CompletionKind,
+    /// Snippet template for `CompletionKind::Snippet`; normal items insert `label`.
+    pub template: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CompletionState {
+    pub all: Vec<CompletionItem>,
+    pub items: Vec<CompletionItem>,
+    pub selected: usize,
+    pub start: usize,
+    pub end: usize,
+    pub prefix: String,
+    /// Editor-group that owns the popup. Changes in any other group dismiss it.
+    pub group: GroupId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignatureHelp {
+    pub name: String,
+    pub params: Vec<String>,
+    pub return_type: Option<String>,
+    pub active_param: usize,
 }
 
 pub struct Palette {
@@ -119,7 +640,10 @@ pub struct Palette {
 pub enum PaletteRow {
     File { rel: String },
     Command { id: &'static str, label: &'static str, shortcut: &'static str },
-    Branch { name: String, current: bool },
+    Branch { name: String, current: bool, remote: bool },
+    PullMode { mode: PullMode, current: bool },
+    Symbol(DocumentSymbol),
+    WorkspaceSymbol { rel: String, symbol: DocumentSymbol },
 }
 
 pub struct CommandSpec {
@@ -138,28 +662,64 @@ pub const SIDEBAR_MAX: f32 = 560.0;
 
 pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "open-file", label: "Open file…", shortcut: "⌘P" },
+    CommandSpec { id: "new-window", label: "File: New window", shortcut: "" },
+    CommandSpec { id: "new-window-file", label: "File: Open active file in new window", shortcut: "" },
     CommandSpec { id: "find", label: "Find in file", shortcut: "⌘F" },
-    CommandSpec { id: "search", label: "Search in files", shortcut: "" },
+    CommandSpec { id: "replace", label: "Find and replace in file", shortcut: "⌥⌘F" },
+    CommandSpec { id: "goto-line", label: "Go to line…", shortcut: "Ctrl+G" },
+    CommandSpec { id: "go-to-symbol", label: "Go to symbol in file…", shortcut: "⇧⌘O" },
+    CommandSpec { id: "workspace-symbol", label: "Go to symbol in workspace…", shortcut: "⌘T" },
+    CommandSpec { id: "trigger-completion", label: "Editor: Trigger completion", shortcut: "Ctrl+Space" },
+    CommandSpec { id: "rename-symbol", label: "Editor: Rename symbol…", shortcut: "F2" },
+    CommandSpec { id: "search", label: "Search in files", shortcut: "⇧⌘F" },
+    CommandSpec { id: "focus-explorer", label: "Focus file explorer", shortcut: "⇧⌘E" },
     CommandSpec { id: "new-file", label: "File: New file…", shortcut: "⌘N" },
     CommandSpec { id: "new-folder", label: "File: New folder…", shortcut: "⌘⇧N" },
     CommandSpec { id: "rename", label: "File: Rename…", shortcut: "F2" },
     CommandSpec { id: "delete", label: "File: Delete…", shortcut: "⌘⌫" },
     CommandSpec { id: "save", label: "Save file", shortcut: "⌘S" },
+    CommandSpec { id: "save-as", label: "File: Save as…", shortcut: "⇧⌘S" },
+    CommandSpec { id: "save-all", label: "File: Save all", shortcut: "⌥⌘S" },
+    CommandSpec { id: "toggle-auto-save", label: "File: Toggle auto save", shortcut: "" },
     CommandSpec { id: "close-tab", label: "Close tab", shortcut: "⌘W" },
+    CommandSpec { id: "close-other-tabs", label: "Close other tabs", shortcut: "" },
+    CommandSpec { id: "reopen-tab", label: "Reopen closed tab", shortcut: "⇧⌘T" },
     CommandSpec { id: "toggle-sidebar", label: "Toggle sidebar", shortcut: "⌘B" },
+    CommandSpec { id: "toggle-split", label: "View: Toggle split editor", shortcut: "⌘\\" },
+    CommandSpec { id: "move-tab-other-group", label: "View: Move tab to other group", shortcut: "" },
+    CommandSpec { id: "focus-other-group", label: "View: Focus other editor group", shortcut: "" },
     CommandSpec { id: "changes", label: "Show working-tree changes", shortcut: "⌘⇧G" },
     CommandSpec { id: "view-source", label: "View: Source", shortcut: "" },
     CommandSpec { id: "view-split", label: "View: Split", shortcut: "" },
     CommandSpec { id: "view-preview", label: "View: Preview / diagram", shortcut: "" },
+    CommandSpec { id: "toggle-scroll-sync", label: "View: Toggle Markdown scroll sync", shortcut: "" },
+    CommandSpec { id: "toggle-word-wrap", label: "View: Toggle word wrap", shortcut: "" },
+    CommandSpec { id: "add-next-occurrence", label: "Editor: Add next occurrence (multi-cursor)", shortcut: "⌘D" },
+    CommandSpec { id: "add-caret-above", label: "Editor: Add caret above", shortcut: "⌥⌘↑" },
+    CommandSpec { id: "add-caret-below", label: "Editor: Add caret below", shortcut: "⌥⌘↓" },
+    CommandSpec { id: "fold-all", label: "View: Fold all", shortcut: "" },
+    CommandSpec { id: "unfold-all", label: "View: Unfold all", shortcut: "" },
+    CommandSpec { id: "toggle-theme", label: "Toggle light / dark theme", shortcut: "" },
     CommandSpec { id: "git-checkout", label: "Git: Checkout branch…", shortcut: "" },
+    CommandSpec { id: "git-new-branch", label: "Git: Create branch…", shortcut: "" },
+    CommandSpec { id: "git-rename-branch", label: "Git: Rename branch…", shortcut: "" },
+    CommandSpec { id: "git-delete-branch", label: "Git: Delete branch…", shortcut: "" },
+    CommandSpec { id: "git-fetch", label: "Git: Fetch from remote", shortcut: "" },
+    CommandSpec { id: "git-pull", label: "Git: Pull", shortcut: "" },
+    CommandSpec { id: "git-pull-mode", label: "Git: Set pull strategy…", shortcut: "" },
+    CommandSpec { id: "git-push", label: "Git: Push", shortcut: "" },
+    CommandSpec { id: "git-history", label: "Git: Show commit history", shortcut: "" },
     CommandSpec { id: "git-stage-all", label: "Git: Stage all changes", shortcut: "" },
     CommandSpec { id: "git-unstage-all", label: "Git: Unstage all changes", shortcut: "" },
-    CommandSpec { id: "git-commit", label: "Git: Commit staged changes", shortcut: "" },
+    CommandSpec { id: "git-commit", label: "Git: Commit staged changes", shortcut: "⌘⏎" },
+    CommandSpec { id: "git-toggle-amend", label: "Git: Toggle amend commit", shortcut: "" },
+    CommandSpec { id: "git-discard-all", label: "Git: Discard all changes…", shortcut: "" },
     CommandSpec { id: "font-inc", label: "Font size: Increase", shortcut: "⌘+" },
     CommandSpec { id: "font-dec", label: "Font size: Decrease", shortcut: "⌘−" },
     CommandSpec { id: "font-reset", label: "Font size: Reset", shortcut: "⌘0" },
     CommandSpec { id: "reload", label: "Reload workspace and open files", shortcut: "⌘R" },
     CommandSpec { id: "reload-file", label: "Reload current file from disk", shortcut: "" },
+    CommandSpec { id: "shortcuts", label: "Help: Keyboard shortcuts", shortcut: "" },
 ];
 
 pub struct App {
@@ -176,7 +736,26 @@ pub struct App {
     pub sidebar_tab: SidebarTab,
     pub tabs: Vec<Tab>,
     pub active: usize,
+    /// Optional right editor group. When `Some`, both groups are non-empty.
+    pub right: Option<EditorGroup>,
+    pub active_group: GroupId,
     pub show_changes: bool,
+    /// Commit history pane visibility and loaded entries.
+    pub show_history: bool,
+    pub history: Vec<CommitInfo>,
+    /// Selected commit index, its parsed diff view, and optional load error.
+    pub history_selected: Option<usize>,
+    pub history_diff: DiffState,
+    pub history_file_selected: Option<usize>,
+    pub history_error: Option<String>,
+    /// Label of a running background Git mutation (blocks concurrent mutations).
+    pub git_busy: Option<String>,
+    /// Pending request for the host shell to open an independent editor window.
+    pub window_request: Option<(PathBuf, Option<String>)>,
+    git_waker: Option<Waker>,
+    git_gen: u64,
+    git_tx: std::sync::mpsc::Sender<GitJobDone>,
+    git_rx: std::sync::mpsc::Receiver<GitJobDone>,
     pub diff: DiffState,
     pub diff_mode: DiffMode,
     pub diff_all: Vec<FileDiff>,
@@ -186,7 +765,11 @@ pub struct App {
     pub change_filter: Option<(bool, String)>,
     pub staged: Vec<ChangedEntry>,
     pub unstaged: Vec<ChangedEntry>,
+    pub conflicts: Vec<ChangedEntry>,
+    pub merge_in_progress: bool,
     pub commit_msg: TextEdit,
+    /// When enabled, the next commit amends HEAD (`git commit --amend -m …`).
+    pub commit_amend: bool,
     pub font_size: f32,
     pub find: Option<FindState>,
     pub search_query: TextEdit,
@@ -194,19 +777,83 @@ pub struct App {
     pub search_files: usize,
     pub search_truncated: bool,
     pub search_ran: bool,
+    pub search_match_case: bool,
+    pub search_whole_word: bool,
+    pub search_regex: bool,
+    pub search_error: Option<String>,
+    /// True while a debounced or background search is pending.
+    pub search_pending: bool,
+    search_waker: Option<Waker>,
+    search_gen: u64,
+    search_due: Option<f64>,
+    search_tx: std::sync::mpsc::Sender<(u64, SearchOutcome)>,
+    search_rx: std::sync::mpsc::Receiver<(u64, SearchOutcome)>,
     pub prompt: Option<Prompt>,
     pub tree_menu: Option<(String, PointerPress)>,
+    pub tab_menu: Option<(usize, PointerPress)>,
+    pub tab_menu_group: GroupId,
     pub palette: Option<Palette>,
+    pub symbols: Vec<DocumentSymbol>,
+    pub workspace_symbols: Vec<WorkspaceSymbolHit>,
+    pub workspace_symbols_pending: bool,
+    pub workspace_symbols_truncated: bool,
+    pub workspace_symbols_error: Option<String>,
+    workspace_symbols_gen: u64,
+    workspace_symbols_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    workspace_symbols_tx: std::sync::mpsc::Sender<(u64, WorkspaceSymbolOutcome)>,
+    workspace_symbols_rx: std::sync::mpsc::Receiver<(u64, WorkspaceSymbolOutcome)>,
+    pub completion: Option<CompletionState>,
+    pub signature: Option<SignatureHelp>,
+    pub editor_field_focused: bool,
+    signature_cache: Option<((usize, String, usize, usize), Option<SignatureHelp>)>,
+    /// Last laid-out editor pane rect `[x, y, w, h]` per group, used as a completion popup
+    /// fallback before the editor has published its inner text rect.
+    pub editor_rects: [[f32; 4]; 2],
     pub dark_override: Option<bool>,
+    /// Last effective appearance reported by the renderer (used by palette theme toggle).
+    pub system_dark: Cell<bool>,
     pub status: Option<(String, Instant)>,
     pub demo: bool,
     pub git_sig: String,
     pub is_git: bool,
+    /// Keep the Markdown source editor and rendered preview aligned while scrolling in Split.
+    pub scroll_sync: bool,
+    pub word_wrap: bool,
+    /// Save edited buffers automatically after a short idle delay (persisted preference).
+    pub auto_save: bool,
+    pub pull_mode: PullMode,
+    auto_save_due: Option<f64>,
+    auto_save_paused: bool,
+    /// Fold ranges per workspace-relative file, preserving collapsed state across edits.
+    pub folds: std::collections::BTreeMap<String, Vec<FoldRange>>,
+    /// Independent Markdown scroll-sync state per editor group.
+    sync: [ScrollSyncState; 2],
+    /// Async math renderer for Markdown (`$…$`, ```math```).
+    pub math: rune_kit::math::Client,
+    /// Local Markdown image cache (replaced with the setup waker in real runtimes).
+    pub image_store: Rc<ImageStore>,
+    /// Observability counters for async media readiness (used by tests and poll).
+    pub math_updates: usize,
+    pub image_updates: usize,
+
+    /// Whether the help/shortcuts overlay is showing.
+    pub shortcuts_open: bool,
+    /// Most recently closed tabs, newest last, for `⌘⇧T`.
+    pub closed_tabs: Vec<ClosedTab>,
+    /// (original index, current index) while a tab is being dragged in the strip.
+    tab_drag: Option<(usize, usize)>,
+    /// Optional settings file; enabled by the real entry point (tests opt in explicitly).
+    pub persist_path: Option<PathBuf>,
+    settings_dirty: bool,
     poll_acc: f64,
 }
 
 impl App {
     pub(crate) fn skeleton(root: PathBuf, files: Vec<String>, tree: FileModel) -> App {
+        let (search_tx, search_rx) = std::sync::mpsc::channel();
+        let (git_tx, git_rx) = std::sync::mpsc::channel();
+        let (ws_tx, ws_rx) = std::sync::mpsc::channel();
+        let noop_waker: Waker = std::sync::Arc::new(|| {});
         App {
             project_name: root
                 .file_name()
@@ -225,7 +872,21 @@ impl App {
             sidebar_tab: SidebarTab::Files,
             tabs: Vec::new(),
             active: 0,
+            right: None,
+            active_group: GroupId::Left,
             show_changes: false,
+            show_history: false,
+            history: Vec::new(),
+            history_selected: None,
+            history_diff: DiffState::new(Vec::new()),
+            history_file_selected: None,
+            history_error: None,
+            git_busy: None,
+            window_request: None,
+            git_waker: None,
+            git_gen: 0,
+            git_tx,
+            git_rx,
             diff: DiffState::new(Vec::new()),
             diff_mode: DiffMode::Unified,
             diff_all: Vec::new(),
@@ -234,7 +895,10 @@ impl App {
             change_filter: None,
             staged: Vec::new(),
             unstaged: Vec::new(),
+            conflicts: Vec::new(),
+            merge_in_progress: false,
             commit_msg: TextEdit::new(""),
+            commit_amend: false,
             font_size: FONT_DEFAULT,
             find: None,
             search_query: TextEdit::new(""),
@@ -242,16 +906,350 @@ impl App {
             search_files: 0,
             search_truncated: false,
             search_ran: false,
+            search_match_case: false,
+            search_whole_word: false,
+            search_regex: false,
+            search_error: None,
+            search_pending: false,
+            search_waker: None,
+            search_gen: 0,
+            search_due: None,
+            search_tx,
+            search_rx,
             prompt: None,
             tree_menu: None,
+            tab_menu: None,
+            tab_menu_group: GroupId::Left,
             palette: None,
+            symbols: Vec::new(),
+            workspace_symbols: Vec::new(),
+            workspace_symbols_pending: false,
+            workspace_symbols_truncated: false,
+            workspace_symbols_error: None,
+            workspace_symbols_gen: 0,
+            workspace_symbols_cancel: None,
+            workspace_symbols_tx: ws_tx,
+            workspace_symbols_rx: ws_rx,
+            completion: None,
+            signature: None,
+            editor_field_focused: false,
+            signature_cache: None,
+            editor_rects: [[0.0; 4]; 2],
             dark_override: None,
+            system_dark: Cell::new(false),
             status: None,
             demo: false,
             git_sig: String::new(),
             is_git: false,
+            scroll_sync: true,
+            word_wrap: false,
+            auto_save: false,
+            pull_mode: PullMode::FfOnly,
+            auto_save_due: None,
+            auto_save_paused: false,
+            folds: std::collections::BTreeMap::new(),
+            sync: [ScrollSyncState::default(), ScrollSyncState::default()],
+            math: rune_kit::math::Client::default(),
+            image_store: Rc::new(ImageStore::new(noop_waker)),
+            math_updates: 0,
+            image_updates: 0,
+            shortcuts_open: false,
+            closed_tabs: Vec::new(),
+            tab_drag: None,
+            persist_path: None,
+            settings_dirty: false,
             poll_acc: 0.0,
         }
+    }
+
+    /// Logical group tabs. `self.tabs` always stores the focused group's data; `self.right`
+    /// stores the other group when split, so focusing a pane swaps the two storage slots.
+    pub fn group_tabs(&self, g: GroupId) -> &[Tab] {
+        if g == self.active_group {
+            &self.tabs
+        } else {
+            self.right.as_ref().map(|r| r.tabs.as_slice()).unwrap_or(&[])
+        }
+    }
+
+    fn group_tabs_mut(&mut self, g: GroupId) -> Option<&mut Vec<Tab>> {
+        if g == self.active_group {
+            Some(&mut self.tabs)
+        } else {
+            self.right.as_mut().map(|r| &mut r.tabs)
+        }
+    }
+
+    pub fn group_active(&self, g: GroupId) -> usize {
+        if g == self.active_group {
+            self.active.min(self.tabs.len().saturating_sub(1))
+        } else {
+            self.right
+                .as_ref()
+                .map(|r| r.active.min(r.tabs.len().saturating_sub(1)))
+                .unwrap_or(0)
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn set_group_active(&mut self, g: GroupId, i: usize) {
+        if g == self.active_group {
+            self.active = i.min(self.tabs.len().saturating_sub(1));
+        } else if let Some(r) = &mut self.right {
+            r.active = i.min(r.tabs.len().saturating_sub(1));
+        }
+    }
+
+    pub fn active_group_exists(&self, g: GroupId) -> bool {
+        if g == self.active_group {
+            !self.tabs.is_empty()
+        } else {
+            self.right.as_ref().is_some_and(|r| !r.tabs.is_empty())
+        }
+    }
+
+    fn swap_focus_storage(&mut self, to: GroupId) {
+        if to == self.active_group || self.right.is_none() {
+            return;
+        }
+        if let Some(r) = &mut self.right {
+            std::mem::swap(&mut self.tabs, &mut r.tabs);
+            std::mem::swap(&mut self.active, &mut r.active);
+            self.active_group = to;
+        }
+    }
+
+    pub fn tab_in(&self, g: GroupId, idx: usize) -> Option<&Tab> {
+        self.group_tabs(g).get(idx)
+    }
+
+    pub fn tab_mut_in(&mut self, g: GroupId, idx: usize) -> Option<&mut Tab> {
+        self.group_tabs_mut(g).and_then(|tabs| tabs.get_mut(idx))
+    }
+
+    pub fn active_tab(&self) -> Option<&Tab> {
+        self.tab_in(self.active_group, self.group_active(self.active_group))
+    }
+
+    #[allow(dead_code)] // used by tests/public API
+    pub fn active_tab_mut(&mut self) -> Option<&mut Tab> {
+        let g = self.active_group;
+        let i = self.group_active(g);
+        self.tab_mut_in(g, i)
+    }
+
+    pub fn active_tab_in(&self, g: GroupId) -> Option<&Tab> {
+        self.tab_in(g, self.group_active(g))
+    }
+
+    pub fn active_tab_in_mut(&mut self, g: GroupId) -> Option<&mut Tab> {
+        let i = self.group_active(g);
+        self.tab_mut_in(g, i)
+    }
+
+    fn active_rel(&self) -> Option<String> {
+        self.active_tab().map(|t| t.rel.clone())
+    }
+
+    fn find_tab(&self, rel: &str) -> Option<(GroupId, usize)> {
+        if let Some(i) = self.tabs.iter().position(|t| t.rel == rel) {
+            return Some((self.active_group, i));
+        }
+        let other = match self.active_group {
+            GroupId::Left => GroupId::Right,
+            GroupId::Right => GroupId::Left,
+        };
+        self.right
+            .as_ref()
+            .and_then(|r| r.tabs.iter().position(|t| t.rel == rel).map(|i| (other, i)))
+    }
+
+    fn any_tab_dirty(&self) -> bool {
+        self.tabs.iter().any(|t| t.dirty())
+            || self.right.as_ref().is_some_and(|r| r.tabs.iter().any(|t| t.dirty()))
+    }
+
+    pub fn dirty_rels(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.tabs.iter().filter(|t| t.dirty()).map(|t| t.rel.clone()).collect();
+        if let Some(r) = &self.right {
+            v.extend(r.tabs.iter().filter(|t| t.dirty()).map(|t| t.rel.clone()));
+        }
+        v
+    }
+
+    /// Keeps split invariants: the right group exists only when both sides have tabs, and if the
+    /// left side empties the right side is promoted into it.
+    pub fn normalize_groups(&mut self) {
+        if let Some(r) = &mut self.right {
+            r.active = r.active.min(r.tabs.len().saturating_sub(1));
+            if r.tabs.is_empty() {
+                self.right = None;
+            }
+        }
+        if self.tabs.is_empty() {
+            if let Some(r) = self.right.take() {
+                self.tabs = r.tabs;
+                self.active = r.active.min(self.tabs.len().saturating_sub(1));
+            } else {
+                self.active = 0;
+            }
+            self.active_group = GroupId::Left;
+        }
+        self.active = self.active.min(self.tabs.len().saturating_sub(1));
+        if self.right.is_none() {
+            self.active_group = GroupId::Left;
+        }
+    }
+
+    pub fn focus_group(&mut self, g: GroupId) {
+        if !self.active_group_exists(g) {
+            return;
+        }
+        if self.active_group != g {
+            self.swap_focus_storage(g);
+            self.find = None;
+            self.tab_menu = None;
+            self.completion = None;
+            self.mark_settings_dirty();
+        }
+        if let Some(rel) = self.active_rel() {
+            self.tree.expand_to(&rel);
+            self.tree.select(&rel);
+        }
+    }
+
+    /// Called by a pane's focus-within handler; ignores focus changes while a modal is open.
+    pub fn editor_focused(&mut self, g: GroupId) {
+        if self.prompt.is_some() || self.palette.is_some() || self.shortcuts_open {
+            return;
+        }
+        if self.active_group_exists(g) && self.active_group != g {
+            self.focus_group(g);
+        }
+    }
+
+    fn focus_editor_in(&mut self, g: GroupId, tx: &mut Tx) {
+        if !self.active_group_exists(g) {
+            tx.blur();
+            return;
+        }
+        // Clear stale model focus on every tab, then mark the focused group's active buffer.
+        // Rune lets a text field focused through `TextEdit::focused` win over the deferred
+        // composite focus, so this lands on the real CodeEditor input instead of its first
+        // focusable child (the fold gutter button).
+        for tab in self.tabs.iter_mut().chain(self.right.iter_mut().flat_map(|r| r.tabs.iter_mut())) {
+            tab.edit.focused = false;
+        }
+        let idx = self.group_active(g);
+        if let Some(tab) = self.tab_mut_in(g, idx) {
+            tab.edit.focused = true;
+        }
+        tx.focus_when_shown(g.editor_key(), false);
+    }
+
+    pub fn focus_editor(&mut self, tx: &mut Tx) {
+        self.focus_editor_in(self.active_group, tx);
+    }
+
+    /// Toggles a two-group split: unsplit moves the focused tab into a new right group; already
+    /// split merges the right group back into the left.
+    pub fn toggle_split_editor(&mut self) {
+        if self.right.is_none() {
+            if self.tabs.len() < 2 {
+                self.set_status("Open another file before splitting");
+                return;
+            }
+            let idx = self.active.min(self.tabs.len() - 1);
+            let tab = self.tabs.remove(idx);
+            let remaining_active = self.active.min(self.tabs.len().saturating_sub(1));
+            let remaining = std::mem::take(&mut self.tabs);
+            // Storage invariant: `self.tabs` holds the focused group (now the new Right group),
+            // and `self.right` holds the other (Left) group.
+            self.tabs = vec![tab];
+            self.active = 0;
+            self.right = Some(EditorGroup { tabs: remaining, active: remaining_active });
+            self.active_group = GroupId::Right;
+            self.reset_scroll_sync_in(GroupId::Left);
+            self.reset_scroll_sync_in(GroupId::Right);
+            self.find = None;
+            self.tab_menu = None;
+            self.mark_settings_dirty();
+            self.sync_preview_anchors_in(GroupId::Left);
+            self.sync_preview_anchors_in(GroupId::Right);
+        } else {
+            let focused_rel = self.active_rel();
+            if self.active_group == GroupId::Right {
+                self.swap_focus_storage(GroupId::Left);
+                self.active_group = GroupId::Left;
+            }
+            let right = self.right.take().unwrap();
+            for tab in right.tabs {
+                if self.tabs.iter().any(|t| t.rel == tab.rel) {
+                    continue;
+                }
+                self.tabs.push(tab);
+            }
+            if let Some(rel) = focused_rel {
+                if let Some(i) = self.tabs.iter().position(|t| t.rel == rel) {
+                    self.active = i;
+                }
+            }
+            self.active = self.active.min(self.tabs.len().saturating_sub(1));
+            self.active_group = GroupId::Left;
+            self.reset_scroll_sync_in(GroupId::Left);
+            self.find = None;
+            self.tab_menu = None;
+            self.mark_settings_dirty();
+            self.sync_preview_anchors_in(GroupId::Left);
+        }
+        self.normalize_groups();
+    }
+
+    pub fn move_active_to_other_group(&mut self) {
+        if self.right.is_none() {
+            self.toggle_split_editor();
+            return;
+        }
+        let from = self.active_group;
+        let to = match from {
+            GroupId::Left => GroupId::Right,
+            GroupId::Right => GroupId::Left,
+        };
+        let idx = self.active.min(self.tabs.len().saturating_sub(1));
+        if self.tabs.is_empty() {
+            return;
+        }
+        let tab = self.tabs.remove(idx);
+        self.active = self.active.min(self.tabs.len().saturating_sub(1));
+        if let Some(other) = &mut self.right {
+            other.tabs.push(tab);
+            other.active = other.tabs.len() - 1;
+        }
+        if self.tabs.is_empty() {
+            // Source emptied: normalize promotes the destination tabs back to single-left.
+            self.normalize_groups();
+        } else {
+            self.swap_focus_storage(to);
+            self.active = self.active.min(self.tabs.len().saturating_sub(1));
+            self.normalize_groups();
+        }
+        self.find = None;
+        self.tab_menu = None;
+        self.reset_scroll_sync_in(GroupId::Left);
+        self.reset_scroll_sync_in(GroupId::Right);
+        self.mark_settings_dirty();
+    }
+
+    pub fn focus_other_group(&mut self) {
+        if self.right.is_none() {
+            self.set_status("No split editor group");
+            return;
+        }
+        let target = match self.active_group {
+            GroupId::Left => GroupId::Right,
+            GroupId::Right => GroupId::Left,
+        };
+        self.focus_group(target);
     }
 
     /// Loads a real workspace directory.
@@ -281,6 +1279,172 @@ impl App {
         app
     }
 
+    /// Enables state persistence and applies saved preferences. Saved tabs are restored only when
+    /// `restore_tabs` is true and the state belongs to the same workspace.
+    pub fn enable_persistence(&mut self, path: PathBuf, saved: Settings, restore_tabs: bool) {
+        self.persist_path = Some(path);
+        self.apply_settings(&saved, restore_tabs);
+        self.settings_dirty = false;
+    }
+
+    pub fn apply_settings(&mut self, saved: &Settings, restore_tabs: bool) {
+        if let Some(size) = saved.font_size {
+            let size = size.clamp(FONT_MIN, FONT_MAX);
+            if size.is_finite() {
+                self.font_size = size;
+            }
+        }
+        if let Some(w) = saved.sidebar_w {
+            if w.is_finite() {
+                self.sidebar_w = w.clamp(SIDEBAR_MIN, SIDEBAR_MAX);
+            }
+        }
+        if let Some(open) = saved.sidebar_open {
+            self.sidebar_open = open;
+        }
+        if let Some(tab) = &saved.sidebar_tab {
+            self.sidebar_tab = match tab.as_str() {
+                "search" => SidebarTab::Search,
+                "changes" => SidebarTab::Changes,
+                _ => SidebarTab::Files,
+            };
+        }
+        if saved.dark_override.is_some() {
+            self.dark_override = saved.dark_override;
+        }
+        if let Some(sync) = saved.scroll_sync {
+            self.scroll_sync = sync;
+        }
+        if let Some(wrap) = saved.word_wrap {
+            self.word_wrap = wrap;
+        }
+        if let Some(auto_save) = saved.auto_save {
+            self.auto_save = auto_save;
+        }
+        if let Some(mode) = saved.pull_mode.as_deref().and_then(PullMode::from_key) {
+            self.pull_mode = mode;
+        }
+        let same_root = saved.root.as_deref() == Some(self.root.to_string_lossy().as_ref());
+        if restore_tabs && same_root && !saved.open_files.is_empty() {
+            let load_tab = |rel: &String| -> Option<Tab> {
+                let abs = self.root.join(rel);
+                let bytes = std::fs::read(&abs).ok()?;
+                let text = String::from_utf8(bytes).ok()?;
+                let kind = kind_for(rel);
+                let view = match kind {
+                    DocKind::Markdown | DocKind::Mermaid => ViewMode::Split,
+                    _ => ViewMode::Source,
+                };
+                let mtime = std::fs::metadata(&abs).ok().and_then(|m| m.modified().ok());
+                Some(Tab {
+                    rel: rel.to_string(),
+                    edit: TextEdit::new(text.clone()),
+                    saved: text,
+                    kind,
+                    view,
+                    diagram_style: 0,
+                    mtime,
+                    disk_conflict: false,
+                    layout: CodeLayoutHandle::new(),
+                })
+            };
+            let restored: Vec<Tab> = saved.open_files.iter().filter_map(load_tab).collect();
+            if !restored.is_empty() {
+                self.tabs = restored;
+                self.active = saved
+                    .active_file
+                    .as_ref()
+                    .and_then(|a| self.tabs.iter().position(|t| &t.rel == a))
+                    .unwrap_or(0);
+                self.right = None;
+                self.active_group = GroupId::Left;
+                if !saved.right_open_files.is_empty() {
+                    let right_tabs: Vec<Tab> = saved
+                        .right_open_files
+                        .iter()
+                        .filter(|rel| !self.tabs.iter().any(|t| &t.rel == *rel))
+                        .filter_map(load_tab)
+                        .collect();
+                    if !right_tabs.is_empty() {
+                        let right_active = saved
+                            .right_active_file
+                            .as_ref()
+                            .and_then(|a| right_tabs.iter().position(|t| &t.rel == a))
+                            .unwrap_or(0);
+                        self.right = Some(EditorGroup { tabs: right_tabs, active: right_active });
+                        if saved.active_group.as_deref() == Some("right") {
+                            self.swap_focus_storage(GroupId::Right);
+                        }
+                    }
+                }
+                self.show_changes = false;
+                self.show_history = false;
+                if let Some(rel) = self.active_rel() {
+                    self.tree.select(&rel);
+                }
+                self.normalize_groups();
+            }
+        }
+        self.recompute_all_folds();
+    }
+
+    pub fn snapshot_settings(&self) -> Settings {
+        let left = self.group_tabs(GroupId::Left);
+        let right = self.group_tabs(GroupId::Right);
+        let left_active = self.active_tab_in(GroupId::Left);
+        let right_active = self.active_tab_in(GroupId::Right);
+        Settings {
+            font_size: Some(self.font_size),
+            sidebar_w: Some(self.sidebar_w),
+            sidebar_open: Some(self.sidebar_open),
+            sidebar_tab: Some(
+                match self.sidebar_tab {
+                    SidebarTab::Files => "files",
+                    SidebarTab::Search => "search",
+                    SidebarTab::Changes => "changes",
+                }
+                .to_string(),
+            ),
+            dark_override: self.dark_override,
+            scroll_sync: Some(self.scroll_sync),
+            word_wrap: Some(self.word_wrap),
+            auto_save: Some(self.auto_save),
+            pull_mode: Some(self.pull_mode.key().to_string()),
+            open_files: left.iter().map(|t| t.rel.clone()).collect(),
+            active_file: left_active.map(|t| t.rel.clone()),
+            right_open_files: right.iter().map(|t| t.rel.clone()).collect(),
+            right_active_file: right_active.map(|t| t.rel.clone()),
+            active_group: Some(
+                if self.right.is_some() && self.active_group == GroupId::Right {
+                    "right"
+                } else {
+                    "left"
+                }
+                .to_string(),
+            ),
+            root: Some(self.root.to_string_lossy().into_owned()),
+        }
+    }
+
+    pub fn mark_settings_dirty(&mut self) {
+        self.settings_dirty = true;
+    }
+
+    /// Writes pending state now. Called from the periodic poll and by tests.
+    pub fn flush_settings(&mut self) {
+        let Some(path) = self.persist_path.clone() else {
+            self.settings_dirty = false;
+            return;
+        };
+        if !self.settings_dirty || self.demo {
+            return;
+        }
+        let state = self.snapshot_settings();
+        if state.save(&path).is_ok() {
+            self.settings_dirty = false;
+        }
+    }
+
     fn read_branch(&mut self) {
         self.is_git = git(&self.root, &["rev-parse", "--git-dir"]).is_some();
         self.branch = if self.is_git {
@@ -293,7 +1457,7 @@ impl App {
     }
 
     pub fn change_count(&self) -> usize {
-        self.staged.len() + self.unstaged.len()
+        self.staged.len() + self.unstaged.len() + self.conflicts.len()
     }
 
     // ---- workspace tree ----
@@ -310,20 +1474,40 @@ impl App {
     pub fn refresh_files(&mut self) {
         self.files = list_files(&self.root);
         self.tree = build_tree(&self.files);
+        if let Some(rel) = self.active_rel() {
+            if self.files.iter().any(|f| f == &rel) {
+                self.tree.expand_to(&rel);
+                self.tree.select(&rel);
+            }
+        }
         self.apply_tree_filter();
         self.read_branch();
     }
 
     /// Re-reads clean tabs whose files changed on disk, returning how many were reloaded.
+    /// Dirty tabs are never overwritten; they are flagged as conflicting with disk instead.
     pub fn reload_clean_tabs(&mut self) -> usize {
         let mut reloaded = 0usize;
-        for tab in &mut self.tabs {
-            let abs = self.root.join(&tab.rel);
+        let root = self.root.clone();
+        let tabs = self
+            .tabs
+            .iter_mut()
+            .chain(self.right.iter_mut().flat_map(|r| r.tabs.iter_mut()));
+        for tab in tabs {
+            let abs = root.join(&tab.rel);
             let meta = std::fs::metadata(&abs).ok().and_then(|m| m.modified().ok());
-            tab.mtime = meta;
+            if meta != tab.mtime {
+                if tab.dirty() {
+                    tab.disk_conflict = true;
+                    continue;
+                }
+                tab.mtime = meta;
+            } else if tab.dirty() {
+                continue;
+            }
             if let Ok(bytes) = std::fs::read(&abs) {
                 if let Ok(text) = String::from_utf8(bytes) {
-                    if text != tab.saved && !tab.dirty() {
+                    if text != tab.saved {
                         tab.edit.replace_text(text.clone());
                         tab.saved = text;
                         reloaded += 1;
@@ -331,11 +1515,19 @@ impl App {
                 }
             }
         }
+        if reloaded > 0 {
+            self.recompute_all_folds();
+            self.signature_cache = None;
+        }
         reloaded
     }
 
     /// Re-scans the tree, git changes, and reloads clean tabs whose files changed on disk.
     pub fn refresh_all(&mut self) {
+        if self.git_busy.is_some() {
+            self.set_status("Git operation in progress; refresh when it finishes");
+            return;
+        }
         self.refresh_files();
         self.rebuild_changes();
         let reloaded = self.reload_clean_tabs();
@@ -350,20 +1542,62 @@ impl App {
     // ---- tabs ----
 
     /// Switches to a tab (used by the tab strip and shortcuts) and clears any in-file find state.
+    pub fn activate_tab_in(&mut self, g: GroupId, i: usize) {
+        if !self.active_group_exists(g) || i >= self.group_tabs(g).len() {
+            return;
+        }
+        self.focus_group(g);
+        self.activate_tab(i);
+    }
+
     pub fn activate_tab(&mut self, i: usize) {
         if i < self.tabs.len() {
             self.active = i;
             self.show_changes = false;
+            self.show_history = false;
             self.find = None;
+            self.shortcuts_open = false;
+            self.tab_menu = None;
+            self.reset_scroll_sync();
+            self.sync_active_folds();
+            if let Some(rel) = self.tabs.get(i).map(|t| t.rel.clone()) {
+                self.tree.expand_to(&rel);
+                self.tree.select(&rel);
+            }
+            self.mark_settings_dirty();
         }
     }
 
     pub fn open_file(&mut self, rel: &str) {
-        if let Some(i) = self.tabs.iter().position(|t| t.rel == rel) {
-            self.activate_tab(i);
+        if let Some((g, i)) = self.find_tab(rel) {
+            if g != self.active_group {
+                self.swap_focus_storage(g);
+                self.active_group = g;
+            }
+            self.active = i;
+            self.show_changes = false;
+            self.show_history = false;
+            self.find = None;
+            self.tab_menu = None;
+            self.reset_scroll_sync();
+            self.sync_active_folds();
+            let rel = rel.to_string();
+            self.tree.expand_to(&rel);
+            self.tree.select(&rel);
+            self.mark_settings_dirty();
             return;
         }
         let abs = self.root.join(rel);
+        const MAX_OPEN_BYTES: u64 = 8 * 1024 * 1024;
+        if let Ok(meta) = std::fs::metadata(&abs) {
+            if meta.len() > MAX_OPEN_BYTES {
+                let mb = meta.len() as f64 / (1024.0 * 1024.0);
+                self.set_status(format!(
+                    "{rel} is too large to open ({mb:.1} MB; limit 8 MB)"
+                ));
+                return;
+            }
+        }
         let bytes = match std::fs::read(&abs) {
             Ok(b) => b,
             Err(e) => {
@@ -392,23 +1626,72 @@ impl App {
             view,
             diagram_style: 0,
             mtime,
+            disk_conflict: false,
             layout: CodeLayoutHandle::new(),
         });
         self.active = self.tabs.len() - 1;
         self.show_changes = false;
+        self.show_history = false;
         self.find = None;
         self.status = None;
+        self.tab_menu = None;
+        self.reset_scroll_sync();
+        self.tree.expand_to(rel);
         self.tree.select(rel);
+        self.sync_active_folds();
+        self.mark_settings_dirty();
     }
 
+    pub fn request_close_tab_in(&mut self, g: GroupId, idx: usize, tx: &mut Tx) {
+        if !self.active_group_exists(g) || idx >= self.group_tabs(g).len() {
+            return;
+        }
+        if g != self.active_group {
+            self.focus_group(g);
+            self.active = idx;
+        }
+        self.request_close_tab(idx, tx);
+    }
+
+    /// Requests closing a tab. A dirty tab opens a Save / Don't Save / Cancel dialog first.
+    pub fn request_close_tab(&mut self, idx: usize, tx: &mut Tx) {
+        let Some(tab) = self.tabs.get(idx) else { return };
+        if tab.dirty() {
+            self.palette = None;
+            self.tree_menu = None;
+            self.prompt = Some(Prompt {
+                kind: PromptKind::CloseTab { index: idx },
+                input: TextEdit::new(""),
+                error: None,
+            });
+            tx.focus_when_shown("prompt-card", true);
+        } else {
+            self.close_tab(idx);
+        }
+    }
+
+    /// Force-closes a tab without prompting (callers must handle unsaved changes first).
     pub fn close_tab(&mut self, idx: usize) {
         if idx >= self.tabs.len() {
             return;
         }
-        if idx == self.active || self.tabs.len() == 1 {
+        let closing_active = idx == self.active;
+        let only_tab = self.tabs.len() == 1;
+        let removed = self.tabs.remove(idx);
+        self.closed_tabs.push(ClosedTab {
+            rel: removed.rel,
+            text: removed.edit.text.clone(),
+            saved: removed.saved,
+            kind: removed.kind,
+            view: removed.view,
+            diagram_style: removed.diagram_style,
+        });
+        if self.closed_tabs.len() > 30 {
+            self.closed_tabs.remove(0);
+        }
+        if closing_active || only_tab {
             self.find = None;
         }
-        self.tabs.remove(idx);
         if self.tabs.is_empty() {
             self.active = 0;
         } else if self.active > idx {
@@ -416,51 +1699,363 @@ impl App {
         } else if self.active >= self.tabs.len() {
             self.active = self.tabs.len() - 1;
         }
+        self.normalize_groups();
+        if let Some(rel) = self.tabs.get(self.active).map(|t| t.rel.clone()) {
+            self.tree.select(&rel);
+        }
+        self.reset_scroll_sync();
+        self.sync_active_folds();
+        self.mark_settings_dirty();
+    }
+
+    pub fn tab_drag_begin_in(&mut self, g: GroupId, index: usize) {
+        if !self.active_group_exists(g) || index >= self.group_tabs(g).len() {
+            return;
+        }
+        self.focus_group(g);
+        self.tab_drag_begin(index);
+    }
+
+    /// Starts dragging a tab in the strip (pointer position is tracked through `tab_drag_move`).
+    pub fn tab_drag_begin(&mut self, index: usize) {
+        if index < self.tabs.len() {
+            self.tab_drag = Some((index, index));
+        }
+    }
+
+    pub fn tab_drag_move(&mut self, dx: f32) {
+        let Some((origin, current)) = self.tab_drag else { return };
+        if !dx.is_finite() || self.tabs.is_empty() {
+            return;
+        }
+        let delta = (dx / 132.0).round() as isize;
+        let target = (origin as isize + delta).clamp(0, self.tabs.len() as isize - 1) as usize;
+        if target == current || target >= self.tabs.len() {
+            return;
+        }
+        let active_rel = self.tabs.get(self.active).map(|t| t.rel.clone());
+        let tab = self.tabs.remove(current);
+        self.tabs.insert(target, tab);
+        if let Some(rel) = active_rel {
+            if let Some(pos) = self.tabs.iter().position(|t| t.rel == rel) {
+                self.active = pos;
+            }
+        }
+        self.tab_drag = Some((origin, target));
+        self.find = None;
+        self.mark_settings_dirty();
+    }
+
+    pub fn tab_drag_end(&mut self) {
+        self.tab_drag = None;
+    }
+
+    pub fn reveal_tab_in_explorer_in(&mut self, g: GroupId, index: usize) {
+        self.tab_menu = None;
+        if !self.active_group_exists(g) || index >= self.group_tabs(g).len() {
+            return;
+        }
+        self.focus_group(g);
+        self.activate_tab(index);
+        self.sidebar_open = true;
+        self.sidebar_tab = SidebarTab::Files;
+        if let Some(rel) = self.active_rel() {
+            self.tree.expand_to(&rel);
+            self.tree.select(&rel);
+        }
+        self.mark_settings_dirty();
+    }
+
+    /// Selects the tab for `index` and reveals its file in the Explorer tree.
+    #[allow(dead_code)]
+    pub fn reveal_tab_in_explorer(&mut self, index: usize) {
+        self.reveal_tab_in_explorer_in(self.active_group, index);
+    }
+
+    #[allow(dead_code)]
+    pub fn close_other_tabs_in(&mut self, g: GroupId) {
+        self.focus_group(g);
+        self.close_other_tabs();
+    }
+
+    pub fn close_other_tabs(&mut self) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        if self
+            .tabs
+            .iter()
+            .enumerate()
+            .any(|(i, t)| i != self.active && t.dirty())
+        {
+            self.set_status("Save or close other unsaved files before closing them");
+            return;
+        }
+        let keep = self.tabs[self.active].rel.clone();
+        let mut i = self.tabs.len();
+        while i > 0 {
+            i -= 1;
+            if i != self.active {
+                self.close_tab(i);
+            }
+        }
+        if let Some(pos) = self.tabs.iter().position(|t| t.rel == keep) {
+            self.active = pos;
+        }
+        self.find = None;
+        self.mark_settings_dirty();
+    }
+
+    /// Restores the most recently closed tab with its in-memory text (including unsaved edits).
+    pub fn reopen_closed_tab(&mut self, tx: &mut Tx) {
+        let Some(closed) = self.closed_tabs.pop() else {
+            self.set_status("No closed tabs to reopen");
+            return;
+        };
+        if let Some((g, i)) = self.find_tab(&closed.rel) {
+            self.focus_group(g);
+            self.activate_tab(i);
+            self.focus_editor(tx);
+            return;
+        }
+        let abs = self.root.join(&closed.rel);
+        let mtime = std::fs::metadata(&abs).ok().and_then(|m| m.modified().ok());
+        self.tabs.push(Tab {
+            rel: closed.rel,
+            edit: TextEdit::new(closed.text),
+            saved: closed.saved,
+            kind: closed.kind,
+            view: closed.view,
+            diagram_style: closed.diagram_style,
+            mtime,
+            disk_conflict: false,
+            layout: CodeLayoutHandle::new(),
+        });
+        self.active = self.tabs.len() - 1;
+        self.show_changes = false;
+        self.find = None;
+        let rel = self.tabs[self.active].rel.clone();
+        self.tree.select(&rel);
+        self.reset_scroll_sync();
+        self.sync_active_folds();
+        self.mark_settings_dirty();
+        self.focus_editor(tx);
+    }
+
+    fn write_tab(&mut self, idx: usize) -> Result<String, String> {
+        let root = self.root.clone();
+        let Some(tab) = self.tabs.get_mut(idx) else {
+            return Err("No such tab".to_string());
+        };
+        write_tab_to_disk(&root, tab)
     }
 
     pub fn save_active(&mut self) -> bool {
         if self.show_changes {
             return false;
         }
-        let Some(tab) = self.tabs.get_mut(self.active) else { return false };
-        let abs = self.root.join(&tab.rel);
-        match std::fs::write(&abs, tab.edit.text.as_bytes()) {
-            Ok(()) => {
-                tab.saved = tab.edit.text.clone();
-                tab.mtime = std::fs::metadata(&abs).ok().and_then(|m| m.modified().ok());
-                let rel = tab.rel.clone();
+        match self.write_tab(self.active) {
+            Ok(rel) => {
                 self.set_status(format!("Saved {rel}"));
                 let _ = self.git_sig_update();
                 true
             }
             Err(e) => {
-                let rel = tab.rel.clone();
-                self.set_status(format!("Save failed for {rel}: {e}"));
+                self.set_status(e);
                 false
             }
         }
+    }
+
+    /// Saves every dirty tab in both groups, reporting the first failure (if any).
+    pub fn save_all(&mut self) -> bool {
+        let root = self.root.clone();
+        let tabs = self
+            .tabs
+            .iter_mut()
+            .chain(self.right.iter_mut().flat_map(|r| r.tabs.iter_mut()))
+            .filter(|t| t.dirty());
+        let mut saved = 0usize;
+        let mut first_err = None;
+        for tab in tabs {
+            match write_tab_to_disk(&root, tab) {
+                Ok(_) => saved += 1,
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        if saved == 0 && first_err.is_none() {
+            self.set_status("No unsaved files");
+            return true;
+        }
+        if let Some(e) = first_err {
+            self.set_status(e);
+            false
+        } else {
+            self.set_status(format!("Saved {saved} file{}", if saved == 1 { "" } else { "s" }));
+            let _ = self.git_sig_update();
+            true
+        }
+    }
+
+    /// Toggles debounced auto-save for dirty buffer tabs and persists the preference.
+    pub fn toggle_auto_save(&mut self) {
+        self.auto_save = !self.auto_save;
+        self.auto_save_due = None;
+        self.auto_save_paused = false;
+        self.mark_settings_dirty();
+        self.set_status(if self.auto_save {
+            "Auto save enabled (saves after 1s idle)"
+        } else {
+            "Auto save disabled"
+        });
+    }
+
+    /// Called when the editor content changes: restarts the auto-save idle timer.
+    pub fn note_edit(&mut self, tx: &mut Tx) {
+        if !self.auto_save || self.demo {
+            return;
+        }
+        self.auto_save_paused = false;
+        self.signature_cache = None;
+        let due = tx.clock() + AUTO_SAVE_DELAY;
+        self.auto_save_due = Some(due);
+        tx.wake_at_key(AUTO_SAVE_WAKE, due);
+    }
+
+    fn auto_save_dirty(&mut self) -> bool {
+        let root = self.root.clone();
+        let mut saved = 0usize;
+        let mut skipped = 0usize;
+        let mut first_err = None;
+        {
+            let tabs = self
+                .tabs
+                .iter_mut()
+                .chain(self.right.iter_mut().flat_map(|r| r.tabs.iter_mut()));
+            for tab in tabs {
+                if !tab.dirty() {
+                    continue;
+                }
+                if tab.disk_conflict {
+                    skipped += 1;
+                    continue;
+                }
+                // Close the window between an external edit/delete and the next poll scan: do
+                // not silently overwrite an externally changed file or recreate a deleted one.
+                let abs = root.join(&tab.rel);
+                let current_mtime = match std::fs::metadata(&abs) {
+                    Ok(meta) => Some(meta.modified().ok()).flatten(),
+                    Err(_) => None,
+                };
+                if current_mtime.is_none()
+                    || tab.mtime.is_some_and(|saved_mtime| current_mtime != Some(saved_mtime))
+                {
+                    tab.disk_conflict = true;
+                    skipped += 1;
+                    continue;
+                }
+                match write_tab_to_disk(&root, tab) {
+                    Ok(_) => saved += 1,
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+            }
+        }
+        let mut changed = false;
+        if saved > 0 {
+            self.set_status(format!(
+                "Auto-saved {saved} file{}",
+                if saved == 1 { "" } else { "s" }
+            ));
+            let _ = self.git_sig_update();
+            changed = true;
+        }
+        if let Some(e) = first_err {
+            self.set_status(e);
+            self.auto_save_paused = true;
+            changed = true;
+        } else if skipped > 0 {
+            self.set_status(format!(
+                "Auto-save skipped {skipped} conflicting file{}",
+                if skipped == 1 { "" } else { "s" }
+            ));
+            self.auto_save_paused = true;
+            changed = true;
+        }
+        changed
+    }
+
+    fn poll_auto_save(&mut self, now: f64, tx: &mut Tx) -> bool {
+        if !self.auto_save || self.demo {
+            self.auto_save_due = None;
+            return false;
+        }
+        if !self.any_tab_dirty() {
+            self.auto_save_due = None;
+            return false;
+        }
+        if self.auto_save_paused || self.prompt.is_some() || self.git_busy.is_some() {
+            return false;
+        }
+        match self.auto_save_due {
+            None => {
+                let due = now + AUTO_SAVE_DELAY;
+                self.auto_save_due = Some(due);
+                tx.wake_at_key(AUTO_SAVE_WAKE, due);
+                false
+            }
+            Some(due) if now + 1e-9 >= due => {
+                self.auto_save_due = None;
+                self.auto_save_dirty()
+            }
+            _ => false,
+        }
+    }
+
+    pub fn open_save_as_prompt(&mut self, tx: &mut Tx) {
+        if self.show_changes {
+            return;
+        }
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let rel = tab.rel.clone();
+        let mut input = TextEdit::new(rel.clone());
+        input.focused = true;
+        input.set_selection(0, rel.len());
+        self.open_prompt(Prompt { kind: PromptKind::SaveAs, input, error: None }, tx);
     }
 
     pub fn reload_active(&mut self) {
         if self.show_changes {
             return;
         }
-        let root = self.root.clone();
-        let Some(tab) = self.tabs.get_mut(self.active) else { return };
-        let abs = root.join(&tab.rel);
-        match std::fs::read(&abs).ok().and_then(|b| String::from_utf8(b).ok()) {
-            Some(text) => {
-                tab.edit.replace_text(text.clone());
-                tab.saved = text;
-                tab.mtime = std::fs::metadata(&abs).ok().and_then(|m| m.modified().ok());
-                let rel = tab.rel.clone();
-                self.set_status(format!("Reloaded {rel} from disk"));
-            }
-            None => {
-                let rel = tab.rel.clone();
-                self.set_status(format!("Could not reload {rel}"));
-            }
+        if self.tabs.get(self.active).is_some_and(|t| t.dirty()) {
+            self.set_status("Save or undo your changes before reloading from disk");
+            return;
         }
+        let root = self.root.clone();
+        let msg = {
+            let Some(tab) = self.tabs.get_mut(self.active) else { return };
+            let abs = root.join(&tab.rel);
+            match std::fs::read(&abs).ok().and_then(|b| String::from_utf8(b).ok()) {
+                Some(text) => {
+                    tab.edit.replace_text(text.clone());
+                    tab.saved = text;
+                    tab.mtime = std::fs::metadata(&abs).ok().and_then(|m| m.modified().ok());
+                    format!("Reloaded {} from disk", tab.rel)
+                }
+                None => format!("Could not reload {}", tab.rel),
+            }
+        };
+        self.sync_active_folds();
+        self.signature_cache = None;
+        self.set_status(msg);
     }
 
     pub fn set_status(&mut self, msg: impl Into<String>) {
@@ -470,9 +2065,12 @@ impl App {
     pub fn toggle_changes(&mut self) {
         self.show_changes = !self.show_changes;
         if self.show_changes {
+            self.show_history = false;
             self.sidebar_open = true;
             self.sidebar_tab = SidebarTab::Changes;
             self.palette = None;
+            self.find = None;
+            self.shortcuts_open = false;
             self.change_filter = None;
             if !self.demo {
                 self.refresh_changes_if_stale();
@@ -486,24 +2084,31 @@ impl App {
     /// Shows the working-tree diff for every changed file.
     pub fn show_changes_view(&mut self) {
         self.show_changes = true;
+        self.show_history = false;
         self.sidebar_open = true;
         self.sidebar_tab = SidebarTab::Changes;
         self.palette = None;
+        self.find = None;
+        self.shortcuts_open = false;
         self.change_filter = None;
-        if !self.demo {
+        if !self.demo && self.git_busy.is_none() {
             self.rebuild_changes();
         } else {
             self.apply_change_filter();
         }
+        self.reset_scroll_sync();
     }
 
     /// Opens the diff for one Source Control row: staged rows show index vs HEAD, unstaged rows
     /// show worktree vs index.
     pub fn open_change(&mut self, rel: &str, staged: bool) {
         self.show_changes = true;
+        self.show_history = false;
         self.sidebar_open = true;
         self.sidebar_tab = SidebarTab::Changes;
         self.palette = None;
+        self.find = None;
+        self.shortcuts_open = false;
         self.change_filter = Some((staged, rel.to_string()));
         self.apply_change_filter();
     }
@@ -529,11 +2134,117 @@ impl App {
         self.diff.set_mode(self.diff_mode);
     }
 
+    /// Requests a new independent window for this workspace (or a specific workspace-relative file).
+    pub fn open_new_window(&mut self, rel: Option<String>) {
+        let target = match rel {
+            Some(rel) => self.root.join(&rel),
+            None => self.root.clone(),
+        };
+        let (root, open_rel) = if target.is_file() {
+            let parent = target.parent().map(PathBuf::from).unwrap_or_else(|| self.root.clone());
+            let name = target.file_name().map(|n| n.to_string_lossy().into_owned());
+            (parent, name)
+        } else {
+            (target, None)
+        };
+        self.window_request = Some((root, open_rel));
+        self.set_status("Opening new window…");
+    }
+
+    pub fn open_path_in_new_window(&mut self, rel: &str) {
+        self.open_new_window(Some(rel.to_string()));
+    }
+
+    pub fn open_active_in_new_window(&mut self) {
+        let rel = self.tabs.get(self.active).map(|t| t.rel.clone());
+        self.open_new_window(rel);
+    }
+
+    /// Opens the commit history pane and reloads the log.
+    pub fn show_history_view(&mut self) {
+        if let Some(busy) = self.git_busy.clone() {
+            self.set_status(format!("Git busy: {busy}"));
+            return;
+        }
+        self.show_history = true;
+        self.show_changes = false;
+        self.palette = None;
+        self.find = None;
+        self.shortcuts_open = false;
+        self.tab_menu = None;
+        self.tree_menu = None;
+        self.load_history();
+    }
+
+    pub fn close_history_view(&mut self) {
+        self.show_history = false;
+        if self.tabs.get(self.active).is_some() && !self.show_changes {
+            self.set_status("Closed history");
+        }
+    }
+
+    pub fn load_history(&mut self) {
+        let selected_hash = self
+            .history_selected
+            .and_then(|i| self.history.get(i).map(|c| c.hash.clone()));
+        if !self.demo {
+            self.history = if self.is_git { git_log(&self.root) } else { Vec::new() };
+        }
+        self.revalidate_history_selection(selected_hash);
+    }
+
+    fn revalidate_history_selection(&mut self, selected_hash: Option<String>) {
+        let idx = selected_hash
+            .and_then(|hash| self.history.iter().position(|c| c.hash == hash))
+            .or_else(|| (!self.history.is_empty()).then_some(0));
+        if let Some(idx) = idx {
+            self.select_history_commit(idx);
+        } else {
+            self.history_selected = None;
+            self.history_file_selected = None;
+            self.history_error = None;
+            self.history_diff = DiffState::new(Vec::new());
+        }
+    }
+
+    /// Loads the selected commit's first-parent patch into the read-only history diff view.
+    pub fn select_history_commit(&mut self, idx: usize) {
+        let Some(commit) = self.history.get(idx).cloned() else { return };
+        self.history_selected = Some(idx);
+        self.history_file_selected = None;
+        self.history_error = None;
+        if self.demo {
+            let files = match idx {
+                0 => self.diff_staged.clone(),
+                1 => self.diff_unstaged.clone(),
+                _ => self.diff_all.clone(),
+            };
+            self.history_diff = DiffState::new(files);
+            self.history_diff.set_mode(self.diff_mode);
+            return;
+        }
+        match commit_patch(&self.root, &commit.hash) {
+            Ok(patch) => {
+                self.history_diff = DiffState::new(rune_kit::diff::parse(&patch));
+                self.history_diff.set_mode(self.diff_mode);
+            }
+            Err(e) => {
+                self.history_diff = DiffState::new(Vec::new());
+                self.history_error = Some(e.clone());
+                self.set_status(format!("Could not load commit {}: {e}", commit.short));
+            }
+        }
+    }
+
     pub fn set_sidebar_tab(&mut self, tab: SidebarTab) {
         self.sidebar_tab = tab;
+        if tab != SidebarTab::Files {
+            self.tree_menu = None;
+        }
         if tab == SidebarTab::Changes && self.is_git {
             self.git_sig_update();
         }
+        self.mark_settings_dirty();
     }
 
     // ---- resizable sidebar ----
@@ -545,11 +2256,523 @@ impl App {
     pub fn sidebar_drag_to(&mut self, dx: f32) {
         if dx.is_finite() {
             self.sidebar_w = (self.sidebar_drag_from + dx).clamp(SIDEBAR_MIN, SIDEBAR_MAX);
+            self.mark_settings_dirty();
         }
     }
 
     pub fn reset_sidebar_width(&mut self) {
         self.sidebar_w = SIDEBAR_DEFAULT;
+        self.mark_settings_dirty();
+    }
+
+    pub fn toggle_sidebar(&mut self) {
+        self.sidebar_open = !self.sidebar_open;
+        self.mark_settings_dirty();
+    }
+
+    pub fn toggle_theme(&mut self, dark_now: bool) {
+        self.dark_override = Some(!dark_now);
+        self.mark_settings_dirty();
+    }
+
+    pub fn toggle_scroll_sync(&mut self) {
+        self.scroll_sync = !self.scroll_sync;
+        self.set_status(if self.scroll_sync {
+            "Markdown scroll sync on"
+        } else {
+            "Markdown scroll sync off"
+        });
+        if self.scroll_sync {
+            self.reset_scroll_sync_in(GroupId::Left);
+            self.reset_scroll_sync_in(GroupId::Right);
+        }
+        self.mark_settings_dirty();
+    }
+
+    /// Adds the next occurrence of the selection/caret word as an extra multi-caret.
+    pub fn add_next_occurrence(&mut self) -> bool {
+        let Some(tab) = self.tabs.get_mut(self.active) else { return false };
+        let changed = tab.edit.add_next_occurrence();
+        if changed {
+            self.set_status("Added next occurrence · Esc clears extra carets");
+        } else {
+            self.set_status("No further occurrence");
+        }
+        changed
+    }
+
+    /// Adds a caret one logical line above the primary caret (multi-cursor).
+    pub fn add_caret_above(&mut self) -> bool {
+        let Some(tab) = self.tabs.get_mut(self.active) else { return false };
+        tab.edit.add_caret_above(None)
+    }
+
+    /// Adds a caret one logical line below the primary caret (multi-cursor).
+    pub fn add_caret_below(&mut self) -> bool {
+        let Some(tab) = self.tabs.get_mut(self.active) else { return false };
+        tab.edit.add_caret_below(None)
+    }
+
+    pub fn clear_extra_carets(&mut self) -> bool {
+        let Some(tab) = self.tabs.get_mut(self.active) else { return false };
+        tab.edit.clear_extra_carets()
+    }
+
+    /// Recomputes active-tab folds, preserving the collapsed state of matching ranges.
+    pub fn sync_active_folds(&mut self) {
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let rel = tab.rel.clone();
+        let mut new = compute_folds(&tab.edit.text, tab.kind);
+        if let Some(prev) = self.folds.get(&rel) {
+            for f in &mut new {
+                if let Some(p) = prev
+                    .iter()
+                    .find(|p| p.start_line == f.start_line && p.end_line == f.end_line)
+                {
+                    f.collapsed = p.collapsed;
+                }
+            }
+        }
+        self.folds.insert(rel, new);
+        self.sync_preview_anchors();
+    }
+
+    pub fn recompute_all_folds(&mut self) {
+        let tabs: Vec<(String, String, DocKind)> = self
+            .tabs
+            .iter()
+            .chain(self.right.iter().flat_map(|r| r.tabs.iter()))
+            .map(|t| (t.rel.clone(), t.edit.text.clone(), t.kind))
+            .collect();
+        for (rel, text, kind) in tabs {
+            let mut new = compute_folds(&text, kind);
+            if let Some(prev) = self.folds.get(&rel) {
+                for f in &mut new {
+                    if let Some(p) = prev
+                        .iter()
+                        .find(|p| p.start_line == f.start_line && p.end_line == f.end_line)
+                    {
+                        f.collapsed = p.collapsed;
+                    }
+                }
+            }
+            self.folds.insert(rel, new);
+        }
+        self.sync_preview_anchors_in(GroupId::Left);
+        self.sync_preview_anchors_in(GroupId::Right);
+    }
+
+    pub fn sync_folds_in(&mut self, g: GroupId) {
+        let Some(tab) = self.active_tab_in(g) else { return };
+        let rel = tab.rel.clone();
+        let mut new = compute_folds(&tab.edit.text, tab.kind);
+        if let Some(prev) = self.folds.get(&rel) {
+            for f in &mut new {
+                if let Some(p) = prev
+                    .iter()
+                    .find(|p| p.start_line == f.start_line && p.end_line == f.end_line)
+                {
+                    f.collapsed = p.collapsed;
+                }
+            }
+        }
+        self.folds.insert(rel, new);
+        self.sync_preview_anchors_in(g);
+    }
+
+    pub fn toggle_fold_in(&mut self, g: GroupId, start_line: usize) {
+        let Some(tab) = self.active_tab_in(g) else { return };
+        let rel = tab.rel.clone();
+        if let Some(list) = self.folds.get_mut(&rel) {
+            toggle_fold_range(list, start_line);
+        }
+    }
+
+    #[allow(dead_code)] // used by tests/public API
+    pub fn toggle_fold(&mut self, start_line: usize) {
+        self.toggle_fold_in(self.active_group, start_line);
+    }
+
+    pub fn fold_all(&mut self, collapsed: bool) {
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let rel = tab.rel.clone();
+        if let Some(list) = self.folds.get_mut(&rel) {
+            for f in list.iter_mut() {
+                f.collapsed = collapsed;
+            }
+        }
+        self.set_status(if collapsed { "Folded all ranges" } else { "Unfolded all ranges" });
+    }
+
+    pub fn toggle_word_wrap(&mut self) {
+        self.word_wrap = !self.word_wrap;
+        self.set_status(if self.word_wrap { "Word wrap on" } else { "Word wrap off" });
+        self.mark_settings_dirty();
+    }
+
+    pub fn reset_scroll_sync(&mut self) {
+        self.reset_scroll_sync_in(self.active_group);
+    }
+
+    pub fn reset_scroll_sync_in(&mut self, g: GroupId) {
+        self.sync[g.index()] = ScrollSyncState::default();
+    }
+
+    /// Rebuilds the transparent line-highlight keys for the focused Markdown tab.
+    pub fn sync_preview_anchors(&mut self) {
+        self.sync_preview_anchors_in(self.active_group);
+    }
+
+    pub fn sync_preview_anchors_in(&mut self, g: GroupId) {
+        let Some(tab) = self.active_tab_in(g) else {
+            let st = &mut self.sync[g.index()];
+            st.preview_line_keys.clear();
+            st.preview_anchors_rel.clear();
+            return;
+        };
+        if tab.kind != DocKind::Markdown {
+            let st = &mut self.sync[g.index()];
+            st.preview_line_keys.clear();
+            st.preview_anchors_rel.clear();
+            return;
+        }
+        let keys: Vec<(usize, String)> = markdown_line_anchors_g(&tab.edit.text, g)
+            .into_iter()
+            .map(|(line, _, key)| (line, key))
+            .collect();
+        let rel = tab.rel.clone();
+        let st = &mut self.sync[g.index()];
+        st.preview_line_keys = keys;
+        st.preview_anchors_rel = rel;
+    }
+
+    fn update_preview_lines(&mut self, g: GroupId, tx: &mut Tx) {
+        let Some(tab) = self.active_tab_in(g) else { return };
+        if tab.kind != DocKind::Markdown || self.sync[g.index()].preview_anchors_rel != tab.rel {
+            self.sync_preview_anchors_in(g);
+            return;
+        }
+        if self.sync[g.index()].preview_line_keys.is_empty() {
+            return;
+        }
+        let keys: Vec<String> =
+            self.sync[g.index()].preview_line_keys.iter().map(|(_, key)| key.clone()).collect();
+        let viewport = g.md_scroll_key();
+        tx.read_highlights_after_layout(viewport, keys, move |s: &mut App, batch, tx| {
+            let offset_y = batch.scroll_offset[1];
+            let st = &mut s.sync[g.index()];
+            let mut lines: Vec<(usize, Vec<(f32, f32)>)> = Vec::new();
+            for ((line, _), hl) in st.preview_line_keys.iter().zip(batch.highlights.iter()) {
+                let Some(hl) = hl else { continue };
+                let mut rows: Vec<(f32, f32)> = hl
+                    .lines
+                    .iter()
+                    .filter(|r| r[3] > 0.5)
+                    .map(|r| {
+                        let top = r[1] + offset_y;
+                        (top, top + r[3])
+                    })
+                    .collect();
+                if rows.is_empty() {
+                    let rect = hl.content_rect(batch.scroll_offset);
+                    if rect[3] > 0.5 {
+                        rows.push((rect[1], rect[1] + rect[3]));
+                    }
+                }
+                if rows.is_empty() {
+                    continue;
+                }
+                rows.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                lines.push((*line, rows));
+            }
+            lines.sort_by_key(|l| l.0);
+            if let Some(top) = lines
+                .iter()
+                .flat_map(|(_, rows)| rows.iter().map(|r| r.0))
+                .fold(None, |acc: Option<f32>, v| Some(acc.map_or(v, |a| a.min(v))))
+            {
+                for (_, rows) in &mut lines {
+                    for r in rows {
+                        r.0 -= top;
+                        r.1 -= top;
+                    }
+                }
+            }
+            if lines != st.preview_line_blocks {
+                st.preview_line_blocks = lines;
+            }
+            tx.live_only();
+        });
+    }
+
+    fn line_anchor_top(blocks: &[(usize, Vec<(f32, f32)>)], idx: usize) -> f32 {
+        blocks[idx]
+            .1
+            .iter()
+            .map(|r| r.0)
+            .fold(f32::INFINITY, f32::min)
+    }
+
+    /// Preview content Y for a 0-based source line using line-level highlights, interpolating
+    /// across blank/unmapped lines and clipping to the first/last anchored line.
+    fn preview_y_for_line(&self, g: GroupId, line: usize) -> Option<f32> {
+        let blocks = &self.sync[g.index()].preview_line_blocks;
+        if blocks.is_empty() {
+            return None;
+        }
+        if let Some(idx) = blocks.iter().position(|(l, _)| *l == line) {
+            return Some(Self::line_anchor_top(blocks, idx));
+        }
+        let prev = blocks.iter().rposition(|(l, _)| *l < line);
+        let next = blocks.iter().position(|(l, _)| *l > line);
+        match (prev, next) {
+            (Some(p), Some(n)) => {
+                let (pl, nl) = (blocks[p].0, blocks[n].0);
+                let (pt, nt) = (Self::line_anchor_top(blocks, p), Self::line_anchor_top(blocks, n));
+                let span = (nl - pl).max(1) as f32;
+                let frac = (line - pl) as f32 / span;
+                Some(pt + frac * (nt - pt))
+            }
+            (Some(p), None) => Some(Self::line_anchor_top(blocks, p)),
+            (None, Some(n)) => Some(Self::line_anchor_top(blocks, n).min(0.0)),
+            (None, None) => None,
+        }
+    }
+
+    fn source_line_for_preview_y(&self, g: GroupId, y: f32) -> Option<usize> {
+        let blocks = &self.sync[g.index()].preview_line_blocks;
+        let mut spans: Vec<(f32, f32, usize)> = Vec::new();
+        for (line, rows) in blocks {
+            for &(top, bottom) in rows {
+                spans.push((top, bottom, *line));
+            }
+        }
+        if spans.is_empty() {
+            return None;
+        }
+        spans.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        // Inside a rendered visual row (including wrapped rows and table cells).
+        if let Some(&(_, _, line)) = spans.iter().find(|(top, bottom, _)| *top <= y && y <= *bottom) {
+            return Some(line);
+        }
+        // In a gap between rows: interpolate by source line between surrounding anchors.
+        let prev = spans.iter().rposition(|(top, _, _)| *top <= y);
+        let next = spans.iter().position(|(top, _, _)| *top > y);
+        match (prev, next) {
+            (Some(p), Some(n)) => {
+                let (pt, _, pl) = spans[p];
+                let (nt, _, nl) = spans[n];
+                if pl == nl {
+                    return Some(pl);
+                }
+                if nt - pt <= 0.5 {
+                    return Some(pl);
+                }
+                let frac = ((y - pt) / (nt - pt)).clamp(0.0, 1.0);
+                let line_span = (nl.saturating_sub(pl)).max(1) as f32;
+                Some(pl + (frac * line_span).round() as usize)
+            }
+            (Some(p), None) => Some(spans[p].2),
+            (None, Some(n)) => Some(spans[n].2),
+            (None, None) => None,
+        }
+    }
+
+    fn update_preview_blocks(&mut self, g: GroupId, tx: &mut Tx) {
+        let viewport_key = g.md_scroll_key();
+        let preview_key = g.md_preview_key();
+        let block_prefix = match g {
+            GroupId::Left => "md-l",
+            GroupId::Right => "md-l1-",
+        };
+        tx.read_elements(move |s: &mut App, els, _tx| {
+            let Some(vp) = els
+                .iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some(viewport_key))
+            else {
+                s.sync[g.index()].preview_blocks.clear();
+                return;
+            };
+            let vp_top = vp.rect[1] + vp.scrolled[1];
+            let mut blocks: Vec<(usize, f32, f32)> = Vec::new();
+            for e in els.iter().filter(|e| !e.exiting && !e.virtual_extent) {
+                let Some(key) = e.key.as_deref() else { continue };
+                let Some(rest) = key.strip_prefix(block_prefix) else { continue };
+                let Ok(line) = rest.parse::<usize>() else { continue };
+                if !e.path.split('/').any(|seg| seg == preview_key) {
+                    continue;
+                }
+                let rel_y = (e.rect[1] + e.scrolled[1]) - vp_top;
+                blocks.push((line, rel_y, e.rect[3].max(1.0)));
+            }
+            blocks.sort_by_key(|b| b.0);
+            if let Some(top) = blocks.first().map(|b| b.1) {
+                for b in &mut blocks {
+                    b.1 -= top;
+                }
+            }
+            s.sync[g.index()].preview_blocks = blocks;
+        });
+    }
+
+    #[allow(dead_code)] // used by headless integration tests
+    pub fn preview_block_count(&self) -> usize {
+        self.sync[self.active_group.index()].preview_blocks.len()
+    }
+
+    #[allow(dead_code)] // used by tests/public API
+    pub fn preview_line_anchor_count(&self) -> usize {
+        self.sync[self.active_group.index()].preview_line_blocks.len()
+    }
+
+    fn line_span_for_block(&self, g: GroupId, index: usize) -> usize {
+        let blocks = &self.sync[g.index()].preview_blocks;
+        let tab_lines = self
+            .active_tab_in(g)
+            .map(|t| t.edit.text.split('\n').count().max(1))
+            .unwrap_or(1);
+        let start = blocks[index].0;
+        let next = blocks.get(index + 1).map(|b| b.0).unwrap_or(tab_lines);
+        next.saturating_sub(start).max(1)
+    }
+
+    pub fn is_markdown_split(&self, g: GroupId) -> bool {
+        !self.show_changes
+            && !self.show_history
+            && self
+                .active_tab_in(g)
+                .is_some_and(|t| t.kind == DocKind::Markdown && t.view == ViewMode::Split)
+    }
+
+    fn sync_line_bounds(&self, g: GroupId) -> Option<(usize, usize)> {
+        let tab = self.active_tab_in(g)?;
+        let lines = tab.edit.text.split('\n').count().max(1);
+        // Progress is measured across top-line positions (0 … last line). This is stable
+        // regardless of folds/wrapping and maps the end of the preview to the end of the file.
+        Some(((lines - 1).max(1), lines))
+    }
+
+    /// Scroll callback for a Markdown preview viewport. Preview scrolls drive that group's editor;
+    /// editor changes are mirrored back from `poll_scroll_sync`, so programmatic callbacks are
+    /// ignored to avoid feedback loops.
+    pub fn on_preview_scroll(&mut self, g: GroupId, pos: ScrollPos, tx: &mut Tx) {
+        {
+            let st = &mut self.sync[g.index()];
+            st.preview_scroll_y = pos.offset[1];
+            st.preview_scroll_max = pos.max[1];
+        }
+        match pos.source {
+            ScrollSource::None => {
+                // Fresh layout/mount: align the preview to wherever the editor currently is.
+                self.sync[g.index()].last_sync_editor_line = None;
+            }
+            ScrollSource::Direct | ScrollSource::Momentum => {
+                if !self.scroll_sync || !self.is_markdown_split(g) || pos.max[1] <= 0.0 {
+                    return;
+                }
+                let max_scroll = pos.max[1];
+                let blocks = self.sync[g.index()].preview_blocks.clone();
+                let target = if let Some(line) =
+                    self.source_line_for_preview_y(g, pos.offset[1].max(0.0))
+                {
+                    line
+                } else if !blocks.is_empty() {
+                    let y = pos.offset[1].max(0.0);
+                    let i = blocks.iter().rposition(|b| b.1 <= y).unwrap_or(0);
+                    let (start, top, height) = blocks[i];
+                    let span = self.line_span_for_block(g, i) as f32;
+                    let within = ((y - top) / height.max(1.0)).clamp(0.0, 1.0);
+                    (start as f32 + within * span).round() as usize
+                } else {
+                    let Some((max_top, _)) = self.sync_line_bounds(g) else { return };
+                    let ratio = (pos.offset[1] / max_scroll).clamp(0.0, 1.0);
+                    (ratio * max_top as f32).round() as usize
+                };
+                let scroll_key = g.scroll_key();
+                let Some(tab) = self.active_tab_in_mut(g) else { return };
+                let anchor = SourceAnchor::at_line(target);
+                if tab.layout.scroll_to_anchor(tx, scroll_key, anchor).is_none() {
+                    let line_height = (self.font_size * 1.55).round().max(1.0);
+                    tx.scroll_to_instant(scroll_key, 0.0, target as f32 * line_height);
+                }
+                let st = &mut self.sync[g.index()];
+                st.last_sync_editor_line = Some(target);
+                st.sync_guard_line = Some(target);
+            }
+            _ => {}
+        }
+    }
+
+    fn mirror_editor_to_preview(&mut self, g: GroupId, tx: &mut Tx) -> bool {
+        let max_scroll = self.sync[g.index()].preview_scroll_max;
+        if !self.scroll_sync || !self.is_markdown_split(g) || max_scroll <= 0.0 {
+            return false;
+        }
+        let Some(tab) = self.active_tab_in(g) else { return false };
+        let Some(anchor) = tab.layout.read_anchor() else { return false };
+        if let Some(target) = self.sync[g.index()].sync_guard_line.take() {
+            if anchor.line.abs_diff(target) <= 2 {
+                self.sync[g.index()].last_sync_editor_line = Some(anchor.line);
+                return false;
+            }
+        }
+        if self.sync[g.index()].last_sync_editor_line == Some(anchor.line) {
+            return false;
+        }
+        let blocks = self.sync[g.index()].preview_blocks.clone();
+        let target_y = if let Some(y) = self.preview_y_for_line(g, anchor.line) {
+            y.clamp(0.0, max_scroll)
+        } else if !blocks.is_empty() {
+            let i = blocks.iter().rposition(|b| b.0 <= anchor.line).unwrap_or(0);
+            let (start, top, height) = blocks[i];
+            let span = self.line_span_for_block(g, i) as f32;
+            let within = ((anchor.line.saturating_sub(start)) as f32 / span).clamp(0.0, 1.0);
+            (top + within * height).clamp(0.0, max_scroll)
+        } else {
+            let Some((max_top, _)) = self.sync_line_bounds(g) else { return false };
+            let progress = (anchor.line.min(max_top) as f32 / max_top as f32).clamp(0.0, 1.0);
+            progress * max_scroll
+        };
+        tx.scroll_to_y(g.md_scroll_key(), target_y);
+        self.sync[g.index()].last_sync_editor_line = Some(anchor.line);
+        true
+    }
+
+    /// Mirrors editor scrolling into each split Markdown preview (called every frame from `poll`).
+    fn poll_scroll_sync(&mut self, tx: &mut Tx) -> bool {
+        if !self.scroll_sync {
+            return false;
+        }
+        let mut changed = false;
+        let groups: Vec<GroupId> = match &self.right {
+            Some(_) => vec![GroupId::Left, GroupId::Right],
+            None => vec![GroupId::Left],
+        };
+        for g in groups {
+            if !self.is_markdown_split(g) {
+                continue;
+            }
+            self.update_preview_blocks(g, tx);
+            self.update_preview_lines(g, tx);
+            if self.sync[g.index()].preview_scroll_max <= 0.0 {
+                // Layout observers can be quiet until the first user scroll in headless/initial
+                // frames, so read the viewport's range directly and seed the preview maximum.
+                let key = g.md_scroll_key();
+                tx.read_scroll_offset(key, move |s: &mut App, pos: Option<ScrollPos>, tx: &mut Tx| {
+                    if let Some(pos) = pos {
+                        let st = &mut s.sync[g.index()];
+                        st.preview_scroll_max = pos.max[1];
+                        st.preview_scroll_y = pos.offset[1];
+                        if st.preview_scroll_max > 0.0 {
+                            s.mirror_editor_to_preview(g, tx);
+                        }
+                    }
+                });
+            } else if self.mirror_editor_to_preview(g, tx) {
+                changed = true;
+            }
+        }
+        changed
     }
 
     // ---- font size ----
@@ -565,6 +2788,7 @@ impl App {
             format!("{:.1}", self.font_size)
         };
         self.set_status(format!("Font size {shown} pt"));
+        self.mark_settings_dirty();
     }
 
     pub fn adjust_font(&mut self, delta: f32) {
@@ -622,6 +2846,14 @@ impl App {
     // ---- in-file find ----
 
     pub fn open_find(&mut self, tx: &mut Tx) {
+        self.open_find_with_replace(false, tx);
+    }
+
+    pub fn open_replace(&mut self, tx: &mut Tx) {
+        self.open_find_with_replace(true, tx);
+    }
+
+    fn open_find_with_replace(&mut self, show_replace: bool, tx: &mut Tx) {
         if self.show_changes {
             return;
         }
@@ -629,13 +2861,20 @@ impl App {
         if tab.view == ViewMode::Preview {
             tab.view = ViewMode::Split;
         }
-        if self.find.is_some() {
+        self.tab_menu = None;
+        self.tree_menu = None;
+        if let Some(f) = &mut self.find {
+            if show_replace {
+                f.show_replace = true;
+            }
+            self.prompt = None;
+            self.palette = None;
             tx.focus_when_shown("find-input", true);
             return;
         }
         let mut query = TextEdit::new("");
         query.focused = true;
-        self.find = Some(FindState { query, matches: Vec::new(), index: 0 });
+        self.find = Some(FindState::new(query, None, show_replace));
         self.prompt = None;
         self.palette = None;
         tx.focus_when_shown("find-input", true);
@@ -644,9 +2883,30 @@ impl App {
     pub fn close_find(&mut self, tx: &mut Tx) {
         self.find = None;
         if !self.show_changes && self.tabs.get(self.active).is_some() {
-            tx.focus_when_shown("editor", false);
+            self.focus_editor(tx);
         } else {
             tx.blur();
+        }
+    }
+
+    /// Refreshes find match offsets after the editor buffer changes (typing, paste, undo, redo)
+    /// without moving the caret or stealing focus from the editor.
+    pub fn sync_find_after_edit(&mut self) {
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let text = tab.edit.text.clone();
+        let Some(f) = self.find.as_mut() else { return };
+        let old_index = f.index;
+        match find_matches_with(&text, &f.query.text, f.opts()) {
+            Ok(matches) => {
+                f.matches = matches;
+                f.error = None;
+                f.index = old_index.min(f.matches.len().saturating_sub(1));
+            }
+            Err(e) => {
+                f.matches.clear();
+                f.error = Some(e);
+                f.index = 0;
+            }
         }
     }
 
@@ -655,9 +2915,48 @@ impl App {
         let Some(tab) = self.tabs.get(self.active) else { return };
         let text = tab.edit.text.clone();
         let Some(f) = self.find.as_mut() else { return };
-        f.matches = find_matches(&text, &f.query.text);
+        match find_matches_with(&text, &f.query.text, f.opts()) {
+            Ok(matches) => {
+                f.matches = matches;
+                f.error = None;
+            }
+            Err(e) => {
+                f.matches.clear();
+                f.error = Some(e);
+            }
+        }
         f.index = 0;
         self.jump_to_find_match(tx);
+    }
+
+    pub fn toggle_find_case(&mut self, tx: &mut Tx) {
+        if let Some(f) = &mut self.find {
+            f.match_case = !f.match_case;
+        }
+        self.update_find(tx);
+    }
+
+    pub fn toggle_find_whole_word(&mut self, tx: &mut Tx) {
+        if let Some(f) = &mut self.find {
+            f.whole_word = !f.whole_word;
+        }
+        self.update_find(tx);
+    }
+
+    pub fn toggle_find_regex(&mut self, tx: &mut Tx) {
+        if let Some(f) = &mut self.find {
+            f.regex = !f.regex;
+        }
+        self.update_find(tx);
+    }
+
+    pub fn set_find_replace_shown(&mut self, show: bool, tx: &mut Tx) {
+        if let Some(f) = &mut self.find {
+            f.show_replace = show;
+        }
+        if show {
+            tx.focus_when_shown("replace-input", true);
+        }
     }
 
     pub fn find_step(&mut self, forward: bool, tx: &mut Tx) {
@@ -670,6 +2969,646 @@ impl App {
         self.jump_to_find_match(tx);
     }
 
+    fn recompute_find_at(&mut self, prefer_byte: Option<usize>) {
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let text = tab.edit.text.clone();
+        let Some(f) = &mut self.find else { return };
+        match find_matches_with(&text, &f.query.text, f.opts()) {
+            Ok(matches) => {
+                f.matches = matches;
+                f.error = None;
+            }
+            Err(e) => {
+                f.matches.clear();
+                f.error = Some(e);
+                f.index = 0;
+                return;
+            }
+        }
+        if f.matches.is_empty() {
+            f.index = 0;
+        } else if let Some(at) = prefer_byte {
+            f.index = f.matches.iter().position(|&(a, _)| a >= at).unwrap_or(0);
+        } else {
+            f.index = f.index.min(f.matches.len() - 1);
+        }
+    }
+
+    /// Replaces the currently selected match and advances to the next one. Undoable in one step.
+    pub fn replace_current(&mut self, tx: &mut Tx) -> bool {
+        let Some(f) = self.find.as_ref() else { return false };
+        let Some(&(start, end)) = f.matches.get(f.index) else {
+            self.set_status("No matches to replace");
+            return false;
+        };
+        let query = f.query.text.clone();
+        let opts = f.opts();
+        let template = f.replace.text.clone();
+        let Some(tab) = self.tabs.get(self.active) else { return false };
+        let len = tab.edit.text.len();
+        let (start, end) = (start.min(len), end.min(len));
+        let replacement = match expand_replacement(&tab.edit.text, &query, opts, start, end, &template) {
+            Ok(r) => r,
+            Err(e) => {
+                self.set_status(format!("Replace failed: {e}"));
+                return false;
+            }
+        };
+        let Some(tab) = self.tabs.get_mut(self.active) else { return false };
+        tab.edit.undo_group(|edit| {
+            edit.set_selection(start, end);
+            edit.insert(&replacement);
+        });
+        let next_at = start + replacement.len();
+        self.recompute_find_at(Some(next_at));
+        self.sync_active_folds();
+        self.jump_to_find_match(tx);
+        tx.focus_when_shown("replace-input", true);
+        true
+    }
+
+    /// Replaces every current match in one undo step. Returns how many were replaced.
+    pub fn replace_all(&mut self, tx: &mut Tx) -> usize {
+        let Some(f) = self.find.as_ref() else { return 0 };
+        let matches = f.matches.clone();
+        if matches.is_empty() {
+            self.set_status("No matches to replace");
+            return 0;
+        }
+        let query = f.query.text.clone();
+        let opts = f.opts();
+        let template = f.replace.text.clone();
+        let count = matches.len();
+        let Some(tab) = self.tabs.get(self.active) else { return 0 };
+        let original = tab.edit.text.clone();
+        if opts.regex {
+            let replaced = match replace_all_regex(&original, &query, opts, &template) {
+                Ok(r) => r,
+                Err(e) => {
+                    self.set_status(format!("Replace failed: {e}"));
+                    return 0;
+                }
+            };
+            let Some(tab) = self.tabs.get_mut(self.active) else { return 0 };
+            tab.edit.undo_group(|edit| {
+                edit.set_selection(0, original.len());
+                edit.insert(&replaced);
+            });
+        } else {
+            let Some(tab) = self.tabs.get_mut(self.active) else { return 0 };
+            tab.edit.undo_group(|edit| {
+                for &(start, end) in matches.iter().rev() {
+                    let len = edit.text.len();
+                    edit.set_selection(start.min(len), end.min(len));
+                    edit.insert(&template);
+                }
+            });
+        }
+        self.recompute_find_at(None);
+        self.sync_active_folds();
+        self.jump_to_find_match(tx);
+        self.set_status(format!("Replaced {count} occurrence{}", if count == 1 { "" } else { "s" }));
+        tx.focus_when_shown("replace-input", true);
+        count
+    }
+
+    /// Opens the go-to-line prompt (`line` or `line:column`).
+    pub fn open_goto_line_prompt(&mut self, tx: &mut Tx) {
+        if self.show_changes || self.tabs.get(self.active).is_none() {
+            return;
+        }
+        let mut input = TextEdit::new("");
+        input.focused = true;
+        self.open_prompt(Prompt { kind: PromptKind::GoToLine, input, error: None }, tx);
+    }
+
+    // ---- lean code intelligence: symbols, completion, rename ----
+
+    /// Opens the in-file symbol palette using heuristic document symbols for the active tab.
+    pub fn open_symbol_palette(&mut self, tx: &mut Tx) {
+        if self.show_changes || self.show_history {
+            return;
+        }
+        let Some(tab) = self.active_tab() else { return };
+        let symbols = document_symbols(&tab.edit.text, &tab.rel);
+        if symbols.is_empty() {
+            self.set_status("No symbols found in this file");
+            return;
+        }
+        self.symbols = symbols;
+        self.open_palette(PaletteKind::Symbols, tx);
+    }
+
+    /// Jumps to a document symbol, selecting its name and scrolling it into view.
+    pub fn go_to_symbol(&mut self, symbol: DocumentSymbol, tx: &mut Tx) {
+        let g = self.active_group;
+        let Some(tab) = self.active_tab_in_mut(g) else { return };
+        let len = tab.edit.text.len();
+        let byte = symbol.byte.min(len);
+        let end = (byte + symbol.name.len()).min(len);
+        tab.edit.set_selection(byte, end);
+        let anchor = SourceAnchor::at_line(symbol.line.saturating_sub(2));
+        let key = g.scroll_key();
+        if tab.layout.scroll_to_anchor(tx, key, anchor).is_none() {
+            let line_height = (self.font_size * 1.55).round().max(1.0);
+            tx.scroll_to_instant(key, 0.0, (symbol.line as f32 * line_height).max(0.0));
+        }
+        self.focus_editor(tx);
+        self.set_status(format!("{} {} · Ln {}", symbol.kind.label(), symbol.name, symbol.line + 1));
+    }
+
+    fn invalidate_workspace_symbols(&mut self) {
+        self.workspace_symbols_gen = self.workspace_symbols_gen.wrapping_add(1);
+        self.workspace_symbols_pending = false;
+        if let Some(cancel) = self.workspace_symbols_cancel.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Opens the workspace-symbol palette and starts a bounded background index of workspace
+    /// files plus unsaved open buffers (or indexes synchronously without a setup waker).
+    pub fn open_workspace_symbol_palette(&mut self, tx: &mut Tx) {
+        self.invalidate_workspace_symbols();
+        self.workspace_symbols.clear();
+        self.workspace_symbols_truncated = false;
+        self.workspace_symbols_error = None;
+        let generation = self.workspace_symbols_gen;
+        self.workspace_symbols_pending = true;
+        let files: Vec<String> = self.files.iter().take(WS_MAX_FILES).cloned().collect();
+        let open: HashMap<String, String> = self
+            .tabs
+            .iter()
+            .chain(self.right.iter().flat_map(|r| r.tabs.iter()))
+            .filter(|t| t.edit.text.len() <= WS_MAX_BYTES)
+            .map(|t| (t.rel.clone(), t.edit.text.clone()))
+            .collect();
+        let root = self.root.clone();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.workspace_symbols_cancel = Some(cancel.clone());
+        if let Some(waker) = self.search_waker.clone() {
+            let sender = self.workspace_symbols_tx.clone();
+            let spawned = std::thread::Builder::new()
+                .name("tinta-symbols".into())
+                .spawn(move || {
+                    let outcome = workspace_symbols_scan(&root, &files, &open, &cancel);
+                    if sender.send((generation, outcome)).is_ok() {
+                        waker();
+                    }
+                });
+            if spawned.is_ok() {
+                self.open_palette(PaletteKind::WorkspaceSymbols, tx);
+                return;
+            }
+            self.workspace_symbols_cancel = None;
+            self.workspace_symbols_pending = false;
+            self.workspace_symbols_error = Some("Could not start workspace symbol indexer".to_string());
+        } else {
+            let never = std::sync::atomic::AtomicBool::new(false);
+            let outcome = workspace_symbols_scan(&root, &files, &open, &never);
+            self.workspace_symbols_cancel = None;
+            self.apply_workspace_symbol_outcome(generation, outcome);
+        }
+        self.open_palette(PaletteKind::WorkspaceSymbols, tx);
+    }
+
+    fn apply_workspace_symbol_outcome(
+        &mut self,
+        generation: u64,
+        outcome: WorkspaceSymbolOutcome,
+    ) -> bool {
+        if generation != self.workspace_symbols_gen {
+            return false;
+        }
+        self.workspace_symbols_pending = false;
+        self.workspace_symbols_cancel = None;
+        self.workspace_symbols = outcome.hits;
+        self.workspace_symbols_truncated = outcome.truncated;
+        self.workspace_symbols_error = outcome.error;
+        true
+    }
+
+    fn drain_workspace_symbol_results(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok((generation, outcome)) = self.workspace_symbols_rx.try_recv() {
+            if generation != self.workspace_symbols_gen {
+                continue;
+            }
+            let active = self
+                .palette
+                .as_ref()
+                .is_some_and(|p| p.kind == PaletteKind::WorkspaceSymbols);
+            if !active {
+                self.workspace_symbols_pending = false;
+                self.workspace_symbols_cancel = None;
+                continue;
+            }
+            if self.apply_workspace_symbol_outcome(generation, outcome) {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Opens `rel` and jumps to a cached workspace symbol, revalidating its byte offset against
+    /// the current buffer (stale indexes fall back to a fresh symbol match or the remembered line).
+    pub fn go_to_workspace_symbol(&mut self, rel: String, symbol: DocumentSymbol, tx: &mut Tx) {
+        self.open_file(&rel);
+        let g = self.active_group;
+        if self.active_tab_in(g).map(|t| t.rel.as_str()) != Some(rel.as_str()) {
+            return;
+        }
+        let target: Option<(usize, usize, usize)> = {
+            let Some(tab) = self.active_tab_in(g) else { return };
+            let text = &tab.edit.text;
+            let valid = symbol.byte <= text.len()
+                && text.is_char_boundary(symbol.byte)
+                && symbol
+                    .byte
+                    .checked_add(symbol.name.len())
+                    .is_some_and(|end| end <= text.len() && &text[symbol.byte..end] == symbol.name);
+            if valid {
+                Some((symbol.byte, symbol.byte + symbol.name.len(), symbol.line))
+            } else {
+                let syms = document_symbols(text, &rel);
+                syms.into_iter()
+                    .filter(|s| s.name == symbol.name)
+                    .min_by_key(|s| (u8::from(s.kind != symbol.kind), s.line.abs_diff(symbol.line)))
+                    .map(|s| (s.byte, s.byte + s.name.len(), s.line))
+            }
+        };
+        let line_height = (self.font_size * 1.55).round().max(1.0);
+        if let Some((start, end, line)) = target {
+            let len = self.active_tab_in(g).map(|t| t.edit.text.len()).unwrap_or(0);
+            let (start, end) = (start.min(len), end.min(len));
+            if let Some(tab) = self.active_tab_in_mut(g) {
+                tab.edit.set_selection(start, end);
+                let anchor = SourceAnchor::at_line(line.saturating_sub(2));
+                let key = g.scroll_key();
+                if tab.layout.scroll_to_anchor(tx, key, anchor).is_none() {
+                    tx.scroll_to_instant(key, 0.0, (line as f32 * line_height).max(0.0));
+                }
+            }
+            self.focus_editor(tx);
+            self.set_status(format!("{} {} · {rel}:{}", symbol.kind.label(), symbol.name, line + 1));
+        } else {
+            let line_count = self
+                .active_tab_in(g)
+                .map(|t| t.edit.text.split('\n').count().max(1))
+                .unwrap_or(1);
+            let line = symbol.line.min(line_count.saturating_sub(1));
+            self.go_to_line(line + 1, 1, tx);
+            self.set_status(format!("Opened {rel}:{} — symbol {} no longer present", line + 1, symbol.name));
+        }
+    }
+
+    /// Starts the rename-symbol prompt using the selected identifier or the word at the caret.
+    pub fn open_rename_symbol_prompt(&mut self, tx: &mut Tx) {
+        if self.show_changes || self.show_history {
+            return;
+        }
+        let Some(tab) = self.active_tab() else { return };
+        let text = &tab.edit.text;
+        let rel = tab.rel.clone();
+        let selected = tab.edit.selected();
+        if is_in_masked_region(text, &rel, tab.edit.focus)
+            || (!selected.is_empty() && is_in_masked_region(text, &rel, tab.edit.anchor))
+        {
+            self.set_status("Cannot rename inside a string or comment");
+            return;
+        }
+        let old = if valid_identifier(selected) {
+            selected.to_string()
+        } else {
+            match identifier_at_caret(text, tab.edit.focus) {
+                Some((_, _, name)) => name,
+                None => {
+                    self.set_status("Place the caret on an identifier to rename");
+                    return;
+                }
+            }
+        };
+        let mut input = TextEdit::new(old.clone());
+        input.focused = true;
+        input.set_selection(0, old.len());
+        self.open_prompt(Prompt { kind: PromptKind::RenameSymbol { old }, input, error: None }, tx);
+    }
+
+    /// Renames every whole-word occurrence of `old` in the focused tab as one undoable edit.
+    pub fn rename_symbol_in_active(&mut self, old: &str, new: &str) -> Result<usize, String> {
+        if !valid_identifier(new) {
+            return Err("Enter a valid identifier (letters, digits, _ or $, not starting with a digit)".into());
+        }
+        if new == old {
+            return Ok(0);
+        }
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return Err("No active editor".into());
+        };
+        let rel = tab.rel.clone();
+        let hits = find_code_occurrences(&tab.edit.text, &rel, old);
+        if hits.is_empty() {
+            return Err(format!("No occurrences of {old} in code"));
+        }
+        let old_caret = tab.edit.focus;
+        let mut new_caret = old_caret;
+        for &(start, end) in &hits {
+            let delta = new.len() as isize - (end - start) as isize;
+            if end <= old_caret {
+                new_caret = (new_caret as isize + delta).max(0) as usize;
+            } else if start < old_caret {
+                new_caret = start + new.len();
+                break;
+            }
+        }
+        tab.edit.undo_group(|edit| {
+            for (start, end) in hits.iter().rev() {
+                edit.set_selection(*start, *end);
+                edit.insert(new);
+            }
+            edit.set_caret(new_caret);
+        });
+        Ok(hits.len())
+    }
+
+    /// Recomputes completion candidates and prefix for the focused editor at its current caret.
+    /// Returns false when there is no prefix/candidate to show.
+    pub fn open_completion(&mut self, tx: &mut Tx) -> bool {
+        if self.show_changes || self.show_history || self.prompt.is_some() || self.palette.is_some() {
+            return false;
+        }
+        let g = self.active_group;
+        let Some(tab) = self.active_tab_in(g) else { return false };
+        if is_in_masked_region(&tab.edit.text, &tab.rel, tab.edit.focus) {
+            self.set_status("No completions inside strings or comments");
+            return false;
+        }
+        let (start, end, prefix) = completion_context(&tab.edit.text, tab.edit.anchor, tab.edit.focus);
+        let all = completion_candidates(&tab.edit.text, &tab.rel);
+        let items = visible_completion_items(&all, &prefix);
+        if items.is_empty() {
+            self.set_status("No completions");
+            return false;
+        }
+        self.completion = Some(CompletionState {
+            all,
+            items,
+            selected: 0,
+            start,
+            end,
+            prefix,
+            group: g,
+        });
+        self.signature = None;
+        let _ = tx;
+        true
+    }
+
+    /// Re-filters the open completion list after typing; dismisses it once the caret leaves the
+    /// identifier or the list is empty.
+    pub fn refresh_completion(&mut self) {
+        let g = self.active_group;
+        let Some(state) = &self.completion else { return };
+        if state.group != g {
+            self.completion = None;
+            return;
+        }
+        let Some(tab) = self.active_tab_in(g) else {
+            self.completion = None;
+            return;
+        };
+        let (start, end, prefix) = completion_context(&tab.edit.text, tab.edit.anchor, tab.edit.focus);
+        let items = visible_completion_items(&state.all, &prefix);
+        if items.is_empty() {
+            self.completion = None;
+            return;
+        }
+        let prefix_changed = state.prefix != prefix;
+        if let Some(state) = &mut self.completion {
+            state.start = start;
+            state.end = end;
+            state.prefix = prefix;
+            state.items = items;
+            if prefix_changed {
+                state.selected = 0;
+            } else {
+                state.selected = state.selected.min(state.items.len().saturating_sub(1));
+            }
+        }
+    }
+
+    pub fn move_completion(&mut self, delta: isize) -> bool {
+        let Some(state) = &mut self.completion else { return false };
+        let len = state.items.len();
+        if len == 0 {
+            return false;
+        }
+        let cur = state.selected as isize;
+        state.selected = (cur + delta).rem_euclid(len as isize) as usize;
+        true
+    }
+
+    /// Accepts the selected completion, replacing the typed prefix in one undo step.
+    pub fn accept_completion(&mut self) -> bool {
+        let Some(state) = self.completion.take() else { return false };
+        if state.group != self.active_group {
+            return false;
+        }
+        let Some(item) = state.items.get(state.selected).cloned() else { return false };
+        let Some(tab) = self.tabs.get_mut(self.active) else { return false };
+        let (start, end, prefix) = completion_context(&tab.edit.text, tab.edit.anchor, tab.edit.focus);
+        if prefix != state.prefix {
+            return false;
+        }
+        let len = tab.edit.text.len();
+        let (start, end) = (start.min(len), end.min(len));
+        let line_start = tab.edit.text[..start].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let base_indent: String = tab.edit.text[line_start..start]
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+        let eol = if tab.edit.text.contains("\r\n") { "\r\n" } else { "\n" };
+        let (insert_text, placeholder, final_caret) = match &item.template {
+            Some(template) => {
+                let (rendered, placeholder, final_caret) = render_snippet(template, &base_indent, eol);
+                (rendered, placeholder, final_caret)
+            }
+            None => (item.label.clone(), None, None),
+        };
+        tab.edit.undo_group(|edit| {
+            edit.set_selection(start, end);
+            edit.insert(&insert_text);
+            if let Some((a, b)) = placeholder {
+                edit.set_selection(start + a, start + b);
+            } else if let Some(caret) = final_caret {
+                edit.set_caret(start + caret);
+            }
+        });
+        self.signature_cache = None;
+        self.sync_find_after_edit();
+        self.sync_active_folds();
+        true
+    }
+
+    pub fn accept_completion_at(&mut self, index: usize) -> bool {
+        let Some(state) = &mut self.completion else { return false };
+        if index >= state.items.len() {
+            return false;
+        }
+        state.selected = index;
+        self.accept_completion()
+    }
+
+    pub fn dismiss_completion(&mut self) {
+        self.completion = None;
+    }
+
+    /// Dismisses parameter hints and drops the cached caret snapshot (used on editor blur).
+    pub fn clear_signature(&mut self) {
+        self.signature = None;
+        self.signature_cache = None;
+    }
+
+    /// Keeps the open completion list consistent with caret moves/clicks between frames.
+    pub fn sync_completion(&mut self) -> bool {
+        let Some(state) = &self.completion else { return false };
+        let g = state.group;
+        let Some(tab) = self.active_tab_in(g) else {
+            self.completion = None;
+            return true;
+        };
+        let (start, end, prefix) = completion_context(&tab.edit.text, tab.edit.anchor, tab.edit.focus);
+        if prefix != state.prefix || start != state.start || end != state.end {
+            self.refresh_completion();
+            return true;
+        }
+        false
+    }
+
+    /// Recomputes parameter hints for the focused editor; hidden while completion, palettes,
+    /// prompts or non-editor views own the screen.
+    pub fn sync_signature_help(&mut self) -> bool {
+        if self.show_changes
+            || self.show_history
+            || self.prompt.is_some()
+            || self.palette.is_some()
+            || self.shortcuts_open
+            || self.completion.is_some()
+            || !self.editor_field_focused
+        {
+            if self.signature.is_some() {
+                self.signature = None;
+                return true;
+            }
+            return false;
+        }
+        let g = self.active_group;
+        let next = if let Some(tab) = self.active_tab_in(g) {
+            let key = (g.index(), tab.rel.clone(), tab.edit.anchor, tab.edit.focus);
+            if let Some((cached_key, cached)) = &self.signature_cache {
+                if cached_key == &key {
+                    cached.clone()
+                } else {
+                    let value = signature_help_at(&tab.edit.text, &tab.rel, tab.edit.focus);
+                    self.signature_cache = Some((key, value.clone()));
+                    value
+                }
+            } else {
+                let value = signature_help_at(&tab.edit.text, &tab.rel, tab.edit.focus);
+                self.signature_cache = Some((key, value.clone()));
+                value
+            }
+        } else {
+            None
+        };
+        if self.signature != next {
+            self.signature = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Toggles a GFM task-list checkbox clicked in the Markdown preview. `marker_offset` is the
+    /// byte offset of `[` in the source's task marker.
+    pub fn set_view_for_group(&mut self, g: GroupId, view: ViewMode) {
+        self.focus_group(g);
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.view = view;
+        }
+        self.reset_scroll_sync_in(g);
+        self.sync_preview_anchors_in(g);
+    }
+
+    pub fn set_diagram_style_for_group(&mut self, g: GroupId, style: usize) {
+        if g != self.active_group {
+            self.focus_group(g);
+        }
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.diagram_style = style;
+        }
+    }
+
+    /// Exports a Mermaid tab in any group to `<name>.svg` beside it.
+    pub fn export_diagram_svg_in(&mut self, g: GroupId, k: &rune_kit::Kit) -> bool {
+        if self.show_changes || self.show_history {
+            return false;
+        }
+        self.focus_group(g);
+        self.export_active_diagram_svg(k)
+    }
+
+    pub fn toggle_markdown_task_in(&mut self, g: GroupId, marker_offset: usize, checked: bool) -> bool {
+        if g != self.active_group {
+            self.focus_group(g);
+        }
+        self.toggle_markdown_task(marker_offset, checked)
+    }
+
+    pub fn toggle_markdown_task(&mut self, marker_offset: usize, checked: bool) -> bool {
+        let Some(tab) = self.tabs.get_mut(self.active) else { return false };
+        let text = &tab.edit.text;
+        let Some(next) = marker_offset.checked_add(1) else { return false };
+        if next >= text.len() || text.as_bytes()[marker_offset] != b'[' {
+            return false;
+        }
+        let marker = text.as_bytes()[marker_offset + 1];
+        if !matches!(marker, b' ' | b'x' | b'X' | b'~') {
+            return false;
+        }
+        let replacement = if checked { "x" } else { " " };
+        tab.edit.undo_group(|edit| {
+            edit.set_selection(marker_offset + 1, marker_offset + 2);
+            edit.insert(replacement);
+        });
+        true
+    }
+
+    /// Moves the active editor caret to 1-based `line` / `col` and scrolls it into view.
+    pub fn go_to_line(&mut self, line: usize, col: usize, tx: &mut Tx) {
+        let Some(tab) = self.tabs.get_mut(self.active) else { return };
+        let line_count = tab.edit.text.split('\n').count().max(1);
+        let line0 = line.saturating_sub(1).min(line_count - 1);
+        let range = tab.edit.line_range(line0);
+        let line_text = &tab.edit.text[range.clone()];
+        let col_chars = col.saturating_sub(1);
+        let offset = line_text
+            .char_indices()
+            .nth(col_chars)
+            .map(|(i, _)| i)
+            .unwrap_or(line_text.len());
+        let pos = range.start + offset;
+        tab.edit.set_caret(pos);
+        let anchor = SourceAnchor::at_line(line0.saturating_sub(2));
+        let key = self.active_group.scroll_key();
+        let scrolled = tab.layout.scroll_to_anchor(tx, key, anchor);
+        if scrolled.is_none() {
+            let line_height = (self.font_size * 1.55).round().max(1.0);
+            tx.scroll_to_instant(key, 0.0, (line0 as f32 * line_height).max(0.0));
+        }
+        self.focus_editor(tx);
+        self.set_status(format!("Ln {}, Col {}", line0 + 1, col.max(1)));
+    }
+
     fn jump_to_find_match(&mut self, tx: &mut Tx) {
         let Some(f) = self.find.as_ref() else { return };
         let Some(&(start, end)) = f.matches.get(f.index) else { return };
@@ -679,9 +3618,10 @@ impl App {
         tab.edit.set_selection(start, end);
         let line = tab.edit.text[..start].bytes().filter(|b| *b == b'\n').count();
         let anchor = SourceAnchor::at_line(line.saturating_sub(2));
-        // The viewport's element key is `scroll` (a direct key match survives the scroll-bar
-        // wrapper, which inserts a `scroll-scroll-area` ancestor between it and `editor`).
-        let _ = tab.layout.scroll_to_anchor(tx, "scroll", anchor);
+        // The viewport's element key is the focused group's scroll viewport key (a direct key
+        // match survives the scroll-bar wrapper's `scroll-scroll-area` ancestor).
+        let key = self.active_group.scroll_key();
+        let _ = tab.layout.scroll_to_anchor(tx, key, anchor);
     }
 
     // ---- workspace text search ----
@@ -692,48 +3632,159 @@ impl App {
         self.search_query.focused = true;
         self.prompt = None;
         self.palette = None;
+        self.shortcuts_open = false;
+        self.tree_menu = None;
         tx.focus_when_shown("search-input", true);
     }
 
-    /// Scans workspace text files for the query (smart-case, capped at 200 hits).
-    pub fn run_search(&mut self) {
+    pub fn set_search_waker(&mut self, waker: Waker) {
+        self.search_waker = Some(waker);
+    }
+
+    /// Wires the setup waker into all async workers (search fallback, images, math).
+    pub fn set_media_waker(&mut self, waker: Waker) {
+        self.image_store = Rc::new(ImageStore::new(waker.clone()));
+        self.math.set_waker(waker);
+    }
+
+    pub fn set_git_waker(&mut self, waker: Waker) {
+        self.git_waker = Some(waker);
+    }
+
+    fn search_opts(&self) -> MatchOpts {
+        MatchOpts {
+            match_case: self.search_match_case,
+            whole_word: self.search_whole_word,
+            regex: self.search_regex,
+        }
+    }
+
+    pub fn toggle_search_case(&mut self, tx: &mut Tx) {
+        self.search_match_case = !self.search_match_case;
+        self.search_query_changed(tx);
+    }
+
+    pub fn toggle_search_whole_word(&mut self, tx: &mut Tx) {
+        self.search_whole_word = !self.search_whole_word;
+        self.search_query_changed(tx);
+    }
+
+    pub fn toggle_search_regex(&mut self, tx: &mut Tx) {
+        self.search_regex = !self.search_regex;
+        self.search_query_changed(tx);
+    }
+
+    /// Called when the search query or a search option changes. Invalidates older background jobs
+    /// immediately, validates regexes, and arms a short logical-clock debounce when a polled
+    /// runtime is available (tests with a bare `Runtime::new` fall back to running synchronously).
+    pub fn search_query_changed(&mut self, tx: &mut Tx) {
+        self.search_gen = self.search_gen.wrapping_add(1);
+        self.search_due = None;
+        self.search_pending = false;
         self.search_hits.clear();
         self.search_files = 0;
         self.search_truncated = false;
-        let query = self.search_query.text.trim().to_string();
-        self.search_ran = !query.is_empty();
-        if query.is_empty() {
+        self.search_error = None;
+        let query = self.search_query.text.clone();
+        self.search_ran = !query.trim().is_empty();
+        if !self.search_ran {
+            tx.cancel_wake(SEARCH_WAKE);
             return;
         }
-        const MAX_HITS: usize = 200;
-        const MAX_FILE_BYTES: u64 = 512 * 1024;
-        const MAX_FILES: usize = 3000;
-        let mut file_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        'files: for rel in self.files.iter().take(MAX_FILES) {
-            let abs = self.root.join(rel);
-            let Ok(meta) = std::fs::metadata(&abs) else { continue };
-            if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
-                continue;
-            }
-            let Ok(bytes) = std::fs::read(&abs) else { continue };
-            let Ok(text) = String::from_utf8(bytes) else { continue };
-            if find_matches(&text, &query).is_empty() {
-                continue;
-            }
-            for (start, end) in find_matches(&text, &query) {
-                if self.search_hits.len() >= MAX_HITS {
-                    self.search_truncated = true;
-                    break 'files;
-                }
-                let line = text[..start].bytes().filter(|b| *b == b'\n').count() + 1;
-                let line_start = text[..start].rfind('\n').map(|p| p + 1).unwrap_or(0);
-                let line_end = text[start..].find('\n').map(|p| start + p).unwrap_or(text.len());
-                let preview: String = text[line_start..line_end].trim().chars().take(140).collect();
-                file_set.insert(rel.clone());
-                self.search_hits.push(SearchHit { rel: rel.clone(), line, start, end, preview });
-            }
+        let opts = self.search_opts();
+        if let Err(e) = compile_query(&query, opts) {
+            self.search_error = Some(e);
+            tx.cancel_wake(SEARCH_WAKE);
+            return;
         }
-        self.search_files = file_set.len();
+        if self.search_waker.is_none() {
+            self.run_search();
+            return;
+        }
+        let due = tx.clock() + SEARCH_DEBOUNCE;
+        self.search_due = Some(due);
+        self.search_pending = true;
+        tx.wake_at_key(SEARCH_WAKE, due);
+    }
+
+    fn apply_search_outcome(&mut self, out: SearchOutcome) {
+        self.search_hits = out.hits;
+        self.search_files = out.files;
+        self.search_truncated = out.truncated;
+        self.search_error = out.error;
+        self.search_pending = false;
+        self.search_due = None;
+    }
+
+    fn drain_search_results(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok((generation, out)) = self.search_rx.try_recv() {
+            if generation != self.search_gen {
+                continue;
+            }
+            self.apply_search_outcome(out);
+            changed = true;
+        }
+        changed
+    }
+
+    fn spawn_search_job(&mut self) {
+        let Some(waker) = self.search_waker.clone() else {
+            self.run_search();
+            return;
+        };
+        let generation = self.search_gen;
+        let root = self.root.clone();
+        let files: Vec<String> = self.files.iter().take(3000).cloned().collect();
+        let open: std::collections::BTreeMap<String, String> = self
+            .tabs
+            .iter()
+            .chain(self.right.iter().flat_map(|r| r.tabs.iter()))
+            .map(|t| (t.rel.clone(), t.edit.text.clone()))
+            .collect();
+        let query = self.search_query.text.clone();
+        let opts = self.search_opts();
+        let sender = self.search_tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("tinta-search".into())
+            .spawn(move || {
+                let out = search_workspace(&root, &files, &open, &query, opts);
+                if sender.send((generation, out)).is_ok() {
+                    waker();
+                }
+            });
+        if spawned.is_err() {
+            self.run_search();
+        }
+    }
+
+    /// Runs the workspace scan synchronously (used by scenes/tests and as the no-waker fallback).
+    pub fn run_search(&mut self) {
+        self.search_gen = self.search_gen.wrapping_add(1);
+        self.search_due = None;
+        self.search_pending = false;
+        self.search_hits.clear();
+        self.search_files = 0;
+        self.search_truncated = false;
+        self.search_error = None;
+        let query = self.search_query.text.clone();
+        self.search_ran = !query.trim().is_empty();
+        if !self.search_ran {
+            return;
+        }
+        let opts = self.search_opts();
+        if let Err(e) = compile_query(&query, opts) {
+            self.search_error = Some(e);
+            return;
+        }
+        let open: std::collections::BTreeMap<String, String> = self
+            .tabs
+            .iter()
+            .chain(self.right.iter().flat_map(|r| r.tabs.iter()))
+            .map(|t| (t.rel.clone(), t.edit.text.clone()))
+            .collect();
+        let out = search_workspace(&self.root, &self.files, &open, &query, opts);
+        self.apply_search_outcome(out);
     }
 
     pub fn open_search_hit(&mut self, index: usize, tx: &mut Tx) {
@@ -745,14 +3796,16 @@ impl App {
             tab.edit.set_selection(hit.start.min(len), hit.end.min(len));
             // If the editor is already laid out, land exactly on the matched line.
             let anchor = SourceAnchor::at_line(line.saturating_sub(2));
-            let _ = tab.layout.scroll_to_anchor(tx, "scroll", anchor);
+            let key = self.active_group.scroll_key();
+            let _ = tab.layout.scroll_to_anchor(tx, key, anchor);
         }
         // A freshly opened tab has no layout snapshot yet: queue an approximate jump (line height
         // matches the editor style in ui.rs) so the first rendered frame is already at the hit.
         let line_height = (self.font_size * 1.55).round().max(1.0);
         let y = (line as f32 * line_height).max(0.0);
-        tx.scroll_to_instant("scroll", 0.0, y);
-        tx.focus_when_shown("editor", false);
+        let key = self.active_group.scroll_key();
+        tx.scroll_to_instant(key, 0.0, y);
+        self.focus_editor(tx);
         self.set_status(format!("{}:{}", hit.rel, hit.line));
     }
 
@@ -760,9 +3813,74 @@ impl App {
 
     fn open_prompt(&mut self, prompt: Prompt, tx: &mut Tx) {
         self.palette = None;
+        self.completion = None;
         self.tree_menu = None;
+        self.tab_menu = None;
+        self.shortcuts_open = false;
+        let focus_card = matches!(
+            prompt.kind,
+            PromptKind::Delete { .. }
+                | PromptKind::Discard { .. }
+                | PromptKind::DeleteBranch { .. }
+                | PromptKind::ForceDeleteBranch { .. }
+                | PromptKind::CloseTab { .. }
+                | PromptKind::Quit
+        );
         self.prompt = Some(prompt);
-        tx.focus_when_shown("prompt-input", true);
+        if focus_card {
+            tx.focus_when_shown("prompt-card", true);
+        } else {
+            tx.focus_when_shown("prompt-input", true);
+        }
+    }
+
+    pub fn open_new_branch_prompt(&mut self, tx: &mut Tx) {
+        if !self.is_git {
+            self.set_status("This folder is not a git repository");
+            return;
+        }
+        let mut input = TextEdit::new("");
+        input.focused = true;
+        self.open_prompt(Prompt { kind: PromptKind::NewBranch, input, error: None }, tx);
+    }
+
+    pub fn open_rename_branch_prompt(&mut self, old: String, tx: &mut Tx) {
+        let mut input = TextEdit::new(old.clone());
+        input.focused = true;
+        input.set_selection(0, old.len());
+        self.open_prompt(Prompt { kind: PromptKind::RenameBranch { old }, input, error: None }, tx);
+    }
+
+    pub fn open_delete_branch_prompt(&mut self, name: String, tx: &mut Tx) {
+        self.open_prompt(
+            Prompt { kind: PromptKind::DeleteBranch { name }, input: TextEdit::new(""), error: None },
+            tx,
+        );
+    }
+
+    /// Dismisses the quit dialog and exits, discarding unsaved buffers intentionally.
+    pub fn discard_quit(&mut self, tx: &mut Tx) {
+        if !matches!(self.prompt.as_ref().map(|p| &p.kind), Some(PromptKind::Quit)) {
+            return;
+        }
+        self.prompt = None;
+        self.flush_settings();
+        tx.quit();
+    }
+
+    /// Dismisses the close-tab save dialog without touching the tab.
+    pub fn discard_close_prompt(&mut self, tx: &mut Tx) {
+        let idx = match self.prompt.as_ref().map(|p| &p.kind) {
+            Some(PromptKind::CloseTab { index }) => *index,
+            _ => return,
+        };
+        self.prompt = None;
+        self.close_tab(idx);
+        if self.tabs.get(self.active).is_some() {
+            self.focus_editor(tx);
+        } else {
+            tx.blur();
+        }
     }
 
     pub fn open_new_file_prompt(&mut self, dir_hint: Option<&str>, tx: &mut Tx) {
@@ -795,20 +3913,16 @@ impl App {
     }
 
     pub fn open_delete_prompt(&mut self, path: String, tx: &mut Tx) {
-        self.palette = None;
-        self.tree_menu = None;
-        self.prompt = Some(Prompt {
-            kind: PromptKind::Delete { path },
-            input: TextEdit::new(""),
-            error: None,
-        });
-        tx.focus_when_shown("prompt-card", false);
+        self.open_prompt(
+            Prompt { kind: PromptKind::Delete { path }, input: TextEdit::new(""), error: None },
+            tx,
+        );
     }
 
     pub fn cancel_prompt(&mut self, tx: &mut Tx) {
         self.prompt = None;
         if !self.show_changes && self.tabs.get(self.active).is_some() {
-            tx.focus_when_shown("editor", false);
+            self.focus_editor(tx);
         } else {
             tx.blur();
         }
@@ -838,6 +3952,10 @@ impl App {
         let Some(prompt) = self.prompt.as_ref() else { return };
         let kind = prompt.kind.clone();
         let input_text = prompt.input.text.clone();
+        if let Some(busy) = self.git_busy.clone() {
+            self.prompt_error(format!("Git operation in progress: {busy}"));
+            return;
+        }
         match kind {
             PromptKind::NewFile => {
                 let rel = match normalize_rel(&input_text, false) {
@@ -866,7 +3984,7 @@ impl App {
                 self.sidebar_tab = SidebarTab::Files;
                 self.refresh_files();
                 self.open_file(&rel);
-                tx.focus_when_shown("editor", false);
+                self.focus_editor(tx);
                 self.set_status(format!("Created {rel}"));
             }
             PromptKind::NewFolder => {
@@ -889,6 +4007,9 @@ impl App {
                 self.prompt = None;
                 self.sidebar_tab = SidebarTab::Files;
                 self.refresh_files();
+                if self.tabs.get(self.active).is_some() && !self.show_changes {
+                    self.focus_editor(tx);
+                }
                 self.set_status(format!("Created folder {rel}"));
             }
             PromptKind::Rename { path } => {
@@ -906,6 +4027,10 @@ impl App {
                 };
                 if new_rel == path {
                     self.prompt = None;
+                    return;
+                }
+                if is_dir && new_rel.starts_with(&format!("{path}/")) {
+                    self.prompt_error(format!("Cannot move {path} inside itself"));
                     return;
                 }
                 let old_abs = self.root.join(&path);
@@ -927,7 +4052,11 @@ impl App {
                     return;
                 }
                 let prefix = format!("{path}/");
-                for tab in &mut self.tabs {
+                for tab in self
+                    .tabs
+                    .iter_mut()
+                    .chain(self.right.iter_mut().flat_map(|r| r.tabs.iter_mut()))
+                {
                     if tab.rel == path {
                         tab.rel = new_rel.clone();
                     } else if let Some(rest) = tab.rel.strip_prefix(&prefix) {
@@ -940,9 +4069,23 @@ impl App {
                 if !self.demo {
                     self.rebuild_changes();
                 }
+                self.mark_settings_dirty();
+                if !self.show_changes && self.tabs.get(self.active).is_some() {
+                    self.focus_editor(tx);
+                }
                 self.set_status(format!("Renamed {path} → {new_rel}"));
             }
             PromptKind::Delete { path } => {
+                let prefix = format!("{path}/");
+                if self
+                    .tabs
+                    .iter()
+                    .chain(self.right.iter().flat_map(|r| r.tabs.iter()))
+                    .any(|t| (t.rel == path || t.rel.starts_with(&prefix)) && t.dirty())
+                {
+                    self.prompt_error("Save or close the unsaved file before deleting it");
+                    return;
+                }
                 let abs = self.root.join(&path);
                 let is_dir = abs.is_dir();
                 let res = if is_dir { std::fs::remove_dir_all(&abs) } else { std::fs::remove_file(&abs) };
@@ -951,33 +4094,253 @@ impl App {
                     return;
                 }
                 self.prompt = None;
-                let prefix = format!("{path}/");
-                let mut i = 0;
-                while i < self.tabs.len() {
-                    let rel = self.tabs[i].rel.clone();
-                    if rel == path || rel.starts_with(&prefix) {
-                        if i == self.active {
-                            self.find = None;
-                        }
-                        self.tabs.remove(i);
-                        if self.active > i {
-                            self.active -= 1;
-                        }
-                    } else {
-                        i += 1;
-                    }
+                let active_removed = self
+                    .active_rel()
+                    .is_some_and(|rel| rel == path || rel.starts_with(&prefix));
+                remove_matching_tabs(&mut self.tabs, &mut self.active, &path, &prefix);
+                if let Some(r) = &mut self.right {
+                    remove_matching_tabs(&mut r.tabs, &mut r.active, &path, &prefix);
                 }
-                if self.tabs.is_empty() {
-                    self.active = 0;
-                } else if self.active >= self.tabs.len() {
-                    self.active = self.tabs.len() - 1;
+                if active_removed {
+                    self.find = None;
                 }
+                self.normalize_groups();
                 self.refresh_files();
                 if !self.demo {
                     self.rebuild_changes();
                 }
                 let what = if is_dir { format!("folder {path}") } else { path.clone() };
+                self.mark_settings_dirty();
+                if !self.show_changes && self.active_tab().is_some() {
+                    self.focus_editor(tx);
+                }
                 self.set_status(format!("Deleted {what}"));
+            }
+            PromptKind::Discard { request } => {
+                let job = match self.build_discard_job(&request) {
+                    Ok(job) => job,
+                    Err(e) => {
+                        self.prompt_error(e);
+                        return;
+                    }
+                };
+                match self.enqueue_or_run_git(job) {
+                    None | Some(Ok(_)) => {
+                        self.prompt = None;
+                        if !self.show_changes && self.tabs.get(self.active).is_some() {
+                            self.focus_editor(tx);
+                        }
+                    }
+                    Some(Err(e)) => self.prompt_error(e),
+                }
+            }
+            PromptKind::RenameSymbol { old } => {
+                let new = input_text.trim().to_string();
+                if new == old {
+                    self.prompt = None;
+                    self.focus_editor(tx);
+                    return;
+                }
+                match self.rename_symbol_in_active(&old, &new) {
+                    Ok(count) => {
+                        self.prompt = None;
+                        self.completion = None;
+                        self.sync_find_after_edit();
+                        self.sync_active_folds();
+                        let rel = self.active_rel().unwrap_or_default();
+                        self.set_status(format!(
+                            "Renamed {old} → {new} in {count} occurrence{} of {rel}",
+                            if count == 1 { "" } else { "s" }
+                        ));
+                        self.focus_editor(tx);
+                    }
+                    Err(e) => self.prompt_error(e),
+                }
+            }
+            PromptKind::SaveAs => {
+                let Some(tab) = self.tabs.get(self.active) else {
+                    self.prompt = None;
+                    return;
+                };
+                let new_rel = match normalize_rel(&input_text, false) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.prompt_error(e);
+                        return;
+                    }
+                };
+                let old_rel = tab.rel.clone();
+                if new_rel == old_rel {
+                    self.prompt = None;
+                    return;
+                }
+                if self
+                    .tabs
+                    .iter()
+                    .chain(self.right.iter().flat_map(|r| r.tabs.iter()))
+                    .any(|t| t.rel == new_rel)
+                {
+                    self.prompt_error(format!("{new_rel} is already open in another tab"));
+                    return;
+                }
+                let abs = self.root.join(&new_rel);
+                if abs.is_dir() {
+                    self.prompt_error(format!("{new_rel} is a folder"));
+                    return;
+                }
+                if abs.exists() {
+                    self.prompt_error(format!("{new_rel} already exists"));
+                    return;
+                }
+                if let Some(parent) = abs.parent() {
+                    if let Err(e) = std::fs::create_dir_all(parent) {
+                        self.prompt_error(format!("Could not create folder: {e}"));
+                        return;
+                    }
+                }
+                let text = tab.edit.text.clone();
+                if let Err(e) = std::fs::write(&abs, text.as_bytes()) {
+                    self.prompt_error(format!("Could not save {new_rel}: {e}"));
+                    return;
+                }
+                let mtime = std::fs::metadata(&abs).ok().and_then(|m| m.modified().ok());
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    tab.rel = new_rel.clone();
+                    tab.kind = kind_for(&new_rel);
+                    tab.saved = text;
+                    tab.mtime = mtime;
+                    tab.disk_conflict = false;
+                }
+                self.prompt = None;
+                self.refresh_files();
+                if !self.demo {
+                    self.rebuild_changes();
+                }
+                self.mark_settings_dirty();
+                self.focus_editor(tx);
+                self.set_status(format!("Saved {old_rel} as {new_rel}"));
+            }
+            PromptKind::GoToLine => {
+                let raw = input_text.trim();
+                let (line_s, col_s) = raw.split_once(':').unwrap_or((raw, "1"));
+                let line = match line_s.trim().parse::<usize>() {
+                    Ok(n) if n >= 1 => n,
+                    _ => {
+                        self.prompt_error("Enter a line number (for example 42 or 42:7)");
+                        return;
+                    }
+                };
+                let col = match col_s.trim().parse::<usize>() {
+                    Ok(n) if n >= 1 => n,
+                    _ => {
+                        self.prompt_error("Column must be a positive number");
+                        return;
+                    }
+                };
+                self.prompt = None;
+                self.go_to_line(line, col, tx);
+            }
+            PromptKind::NewBranch => {
+                let name = match normalize_branch(&input_text) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        self.prompt_error(e);
+                        return;
+                    }
+                };
+                if !self.create_branch(&name) {
+                    self.prompt_error(self.status.as_ref().map(|(m, _)| m.clone()).unwrap_or_default());
+                    return;
+                }
+                self.prompt = None;
+                self.focus_editor(tx);
+            }
+            PromptKind::RenameBranch { old } => {
+                let new = match normalize_branch(&input_text) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        self.prompt_error(e);
+                        return;
+                    }
+                };
+                if new == old {
+                    self.prompt = None;
+                    return;
+                }
+                self.prompt = None;
+                self.rename_branch(&old, &new);
+                if self.tabs.get(self.active).is_some() && !self.show_changes {
+                    self.focus_editor(tx);
+                } else {
+                    tx.blur();
+                }
+            }
+            PromptKind::DeleteBranch { name } => {
+                self.prompt = None;
+                let local = self.branches.iter().any(|b| !b.remote && b.name == name)
+                    || is_local_branch(&self.root, &name);
+                if local
+                    && name != self.branch
+                    && !branch_is_merged_into_head(&self.root, &name)
+                {
+                    self.open_prompt(
+                        Prompt {
+                            kind: PromptKind::ForceDeleteBranch { name },
+                            input: TextEdit::new(""),
+                            error: None,
+                        },
+                        tx,
+                    );
+                    return;
+                }
+                self.delete_branch(&name);
+                if self.tabs.get(self.active).is_some() && !self.show_changes {
+                    self.focus_editor(tx);
+                } else {
+                    tx.blur();
+                }
+            }
+            PromptKind::ForceDeleteBranch { name } => {
+                self.prompt = None;
+                self.force_delete_branch(&name);
+                if self.tabs.get(self.active).is_some() && !self.show_changes {
+                    self.focus_editor(tx);
+                } else {
+                    tx.blur();
+                }
+            }
+            PromptKind::CloseTab { index } => {
+                if index >= self.tabs.len() {
+                    self.prompt = None;
+                    return;
+                }
+                match self.write_tab(index) {
+                    Ok(rel) => {
+                        self.prompt = None;
+                        self.close_tab(index);
+                        self.set_status(format!("Saved and closed {rel}"));
+                        if self.tabs.get(self.active).is_some() {
+                            self.focus_editor(tx);
+                        } else {
+                            tx.blur();
+                        }
+                    }
+                    Err(e) => self.prompt_error(e),
+                }
+            }
+            PromptKind::Quit => {
+                if !self.save_all() {
+                    let msg = self
+                        .status
+                        .as_ref()
+                        .map(|(m, _)| m.clone())
+                        .unwrap_or_else(|| "Could not save all files".to_string());
+                    self.prompt_error(msg);
+                    return;
+                }
+                self.prompt = None;
+                self.flush_settings();
+                tx.quit();
             }
         }
     }
@@ -991,12 +4354,15 @@ impl App {
                 }
             }
         }
-        self.tabs.get(self.active).map(|t| t.rel.clone())
+        self.active_rel()
     }
 
     // ---- git: working tree, staging, commits and branches ----
 
     fn git_sig_update(&mut self) -> bool {
+        if self.git_busy.is_some() {
+            return false;
+        }
         if !self.is_git {
             self.is_git = git(&self.root, &["rev-parse", "--git-dir"]).is_some();
             if !self.is_git {
@@ -1026,6 +4392,7 @@ impl App {
         self.is_git = git(&self.root, &["rev-parse", "--git-dir"]).is_some();
         self.git_sig = status_sig(&self.root);
         self.read_branch();
+        self.merge_in_progress = merge_in_progress(&self.root);
         self.rebuild_changes_inner();
     }
 
@@ -1033,93 +4400,221 @@ impl App {
         let set = working_tree_changes(&self.root);
         self.staged = set.staged;
         self.unstaged = set.unstaged;
+        self.conflicts = set.conflicts;
+        self.merge_in_progress = merge_in_progress(&self.root);
         self.diff_all = set.all_diffs;
         self.diff_staged = set.staged_diffs;
         self.diff_unstaged = set.unstaged_diffs;
         self.apply_change_filter();
     }
 
-    fn after_git_change(&mut self, msg: String, _ok: bool) {
-        self.git_sig = status_sig(&self.root);
-        self.read_branch();
-        self.load_branches();
-        self.rebuild_changes_inner();
-        self.set_status(msg);
+    fn apply_git_snapshot(&mut self, snapshot: GitSnapshot) {
+        self.is_git = snapshot.is_git;
+        self.git_sig = snapshot.git_sig;
+        self.branch = snapshot.branch;
+        self.branches = snapshot.branches;
+        self.staged = snapshot.staged;
+        self.unstaged = snapshot.unstaged;
+        self.conflicts = snapshot.conflicts;
+        self.merge_in_progress = snapshot.merge_in_progress;
+        self.diff_all = snapshot.diff_all;
+        self.diff_staged = snapshot.diff_staged;
+        self.diff_unstaged = snapshot.diff_unstaged;
+        let history_updated = snapshot.history.is_some();
+        let selected_hash = self
+            .history_selected
+            .and_then(|i| self.history.get(i).map(|c| c.hash.clone()));
+        if let Some(history) = snapshot.history {
+            self.history = history;
+        }
+        self.apply_change_filter();
+        if history_updated && self.show_history {
+            self.revalidate_history_selection(selected_hash);
+        }
+    }
+
+    fn apply_file_snapshot(&mut self, files: Vec<String>) {
+        self.files = files;
+        self.tree = build_tree(&self.files);
+        if let Some(rel) = self.tabs.get(self.active).map(|t| t.rel.clone()) {
+            if self.files.iter().any(|f| f == &rel) {
+                self.tree.expand_to(&rel);
+                self.tree.select(&rel);
+            }
+        }
+        self.apply_tree_filter();
+    }
+
+    fn finish_git_done(&mut self, done: GitJobDone) {
+        self.git_busy = None;
+        let GitJobDone {
+            result,
+            snapshot,
+            refresh_workspace,
+            reload_tabs,
+            commit_snapshot,
+            ..
+        } = done;
+        let had_history = snapshot.history.is_some();
+        let ok = result.is_ok();
+        let new_files = (ok && refresh_workspace).then(|| snapshot.files.clone());
+        self.apply_git_snapshot(snapshot);
+        if ok {
+            if let Some((submitted, amend)) = commit_snapshot {
+                if self.commit_msg.text.trim() == submitted && self.commit_amend == amend {
+                    self.commit_msg = TextEdit::new("");
+                    self.commit_amend = false;
+                }
+            }
+            if let Some(files) = new_files {
+                self.apply_file_snapshot(files);
+            }
+        }
+        match result {
+            Ok(mut msg) => {
+                if ok && reload_tabs {
+                    let reloaded = self.reload_clean_tabs();
+                    if reloaded > 0 {
+                        msg.push_str(&format!(" · reloaded {reloaded} file(s)"));
+                    }
+                }
+                if self.show_history && !had_history {
+                    self.load_history();
+                }
+                self.set_status(msg);
+            }
+            Err(e) => self.set_status(e),
+        }
+    }
+
+    fn drain_git_results(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(done) = self.git_rx.try_recv() {
+            if done.generation != self.git_gen {
+                continue;
+            }
+            self.finish_git_done(done);
+            changed = true;
+        }
+        changed
+    }
+
+    /// Runs a mutating Git job on a worker when a waker is installed (real app/headless
+    /// `AppSpec`), or synchronously for direct `App::load` tests. Returns `None` when queued.
+    fn enqueue_or_run_git(&mut self, job: GitJob) -> Option<Result<String, String>> {
+        if let Some(busy) = self.git_busy.clone() {
+            let msg = format!("Git busy: {busy}");
+            self.set_status(msg.clone());
+            return Some(Err(msg));
+        }
+        let label = job.label();
+        let include_history = self.show_history;
+        if let Some(waker) = self.git_waker.clone() {
+            self.git_gen = self.git_gen.wrapping_add(1);
+            let generation = self.git_gen;
+            let root = self.root.clone();
+            let sender = self.git_tx.clone();
+            let worker_job = job.clone();
+            self.git_busy = Some(label.clone());
+            let spawned = std::thread::Builder::new()
+                .name("tinta-git".into())
+                .spawn(move || {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run_git_job(&root, &worker_job)
+                    }))
+                    .unwrap_or_else(|_| Err(format!("Git job failed: {}", worker_job.label())));
+                    let snapshot = capture_git_snapshot(&root, include_history);
+                    let done = GitJobDone {
+                        generation,
+                        result,
+                        snapshot,
+                        refresh_workspace: worker_job.refresh_workspace(),
+                        reload_tabs: worker_job.reload_tabs(),
+                        commit_snapshot: worker_job.commit_snapshot(),
+                    };
+                    if sender.send(done).is_ok() {
+                        waker();
+                    }
+                });
+            if spawned.is_ok() {
+                self.set_status(format!("Git: {label}…"));
+                return None;
+            }
+            self.git_busy = None;
+        }
+        let result = run_git_job(&self.root, &job);
+        let snapshot = capture_git_snapshot(&self.root, include_history);
+        let done = GitJobDone {
+            generation: self.git_gen,
+            result: result.clone(),
+            snapshot,
+            refresh_workspace: job.refresh_workspace(),
+            reload_tabs: job.reload_tabs(),
+            commit_snapshot: job.commit_snapshot(),
+        };
+        self.finish_git_done(done);
+        Some(result)
     }
 
     pub fn stage_file(&mut self, rel: &str) {
-        match git_run(&self.root, &["add", "--", rel]) {
-            Ok(_) => self.after_git_change(format!("Staged {rel}"), true),
-            Err(e) => self.set_status(format!("Could not stage {rel}: {e}")),
-        }
+        self.enqueue_or_run_git(GitJob::StageFile(rel.to_string()));
     }
 
     pub fn unstage_file(&mut self, rel: &str) {
-        let attempts: [&[&str]; 3] = [
-            &["restore", "--staged", "--", rel],
-            &["reset", "-q", "HEAD", "--", rel],
-            &["rm", "--cached", "-q", "--", rel],
-        ];
-        let mut last_err = String::new();
-        for args in attempts {
-            match git_run(&self.root, args) {
-                Ok(_) => {
-                    self.after_git_change(format!("Unstaged {rel}"), true);
-                    return;
-                }
-                Err(e) => last_err = e,
-            }
-        }
-        self.set_status(format!("Could not unstage {rel}: {last_err}"));
+        self.enqueue_or_run_git(GitJob::UnstageFile(rel.to_string()));
     }
 
     pub fn stage_all(&mut self) {
-        match git_run(&self.root, &["add", "-A"]) {
-            Ok(_) => self.after_git_change("Staged all changes".to_string(), true),
-            Err(e) => self.set_status(format!("Stage all failed: {e}")),
-        }
+        self.enqueue_or_run_git(GitJob::StageAll);
     }
 
     pub fn unstage_all(&mut self) {
-        let attempts: [&[&str]; 3] = [
-            &["restore", "--staged", "."],
-            &["reset", "-q"],
-            &["rm", "-r", "--cached", "-q", "--", "."],
-        ];
-        let mut last_err = String::new();
-        for args in attempts {
-            match git_run(&self.root, args) {
-                Ok(_) => {
-                    self.after_git_change("Unstaged all changes".to_string(), true);
-                    return;
+        self.enqueue_or_run_git(GitJob::UnstageAll);
+    }
+
+    pub fn toggle_commit_amend(&mut self) {
+        if let Some(busy) = self.git_busy.clone() {
+            self.set_status(format!("Git busy: {busy}"));
+            return;
+        }
+        self.commit_amend = !self.commit_amend;
+        if self.commit_amend {
+            if let Some(head) = git(&self.root, &["log", "-1", "--pretty=%s"]) {
+                let subject = head.trim_end_matches('\n');
+                if !subject.is_empty() && self.commit_msg.text.trim().is_empty() {
+                    self.commit_msg = TextEdit::new(subject);
                 }
-                Err(e) => last_err = e,
             }
         }
-        self.set_status(format!("Unstage all failed: {last_err}"));
+        self.set_status(if self.commit_amend { "Amend commit enabled" } else { "Amend commit off" });
     }
 
     pub fn commit_staged(&mut self) -> bool {
+        if let Some(busy) = self.git_busy.clone() {
+            self.set_status(format!("Git busy: {busy}"));
+            return false;
+        }
+        if !self.conflicts.is_empty() {
+            self.set_status(format!(
+                "Resolve {} conflict{} before committing",
+                self.conflicts.len(),
+                if self.conflicts.len() == 1 { "" } else { "s" }
+            ));
+            return false;
+        }
         let msg = self.commit_msg.text.trim().to_string();
         if msg.is_empty() {
             self.set_status("Write a commit message first");
             return false;
         }
-        if self.staged.is_empty() {
+        if self.staged.is_empty() && !self.commit_amend && !self.merge_in_progress {
             self.set_status("Stage changes before committing");
             return false;
         }
-        match git_run(&self.root, &["commit", "-m", &msg]) {
-            Ok(_) => {
-                self.commit_msg = TextEdit::new("");
-                let shown: String = msg.chars().take(60).collect();
-                self.after_git_change(format!("Committed: {shown}"), true);
-                true
-            }
-            Err(e) => {
-                self.set_status(format!("Commit failed: {e}"));
-                false
-            }
+        match self.enqueue_or_run_git(GitJob::Commit { msg, amend: self.commit_amend }) {
+            None => true,
+            Some(Ok(_)) => true,
+            Some(Err(_)) => false,
         }
     }
 
@@ -1128,81 +4623,633 @@ impl App {
             self.branches.clear();
             return;
         }
-        let out = git(
-            &self.root,
-            &["branch", "--sort=-committerdate", "--format=%(HEAD)\t%(refname:short)"],
-        )
-        .unwrap_or_default();
-        self.branches = out
-            .lines()
-            .filter_map(|line| {
-                let (head, name) = line.split_once('\t')?;
-                let name = name.trim();
-                if name.is_empty() {
-                    return None;
-                }
-                Some(BranchInfo { name: name.to_string(), current: head.trim() == "*" })
-            })
-            .collect();
+        self.branches = list_branches_at(&self.root);
     }
 
     pub fn open_branches_palette(&mut self, tx: &mut Tx) {
+        self.open_branch_palette(PaletteKind::Branches, tx);
+    }
+
+    fn open_branch_palette(&mut self, kind: PaletteKind, tx: &mut Tx) {
+        if let Some(busy) = self.git_busy.clone() {
+            self.set_status(format!("Git busy: {busy}"));
+            return;
+        }
         if !self.is_git {
             self.set_status("This folder is not a git repository");
             return;
         }
         self.load_branches();
-        self.open_palette(PaletteKind::Branches, tx);
+        self.open_palette(kind, tx);
     }
 
+    pub fn open_rename_branch_palette(&mut self, tx: &mut Tx) {
+        self.open_branch_palette(PaletteKind::RenameBranch, tx);
+    }
+
+    pub fn open_delete_branch_palette(&mut self, tx: &mut Tx) {
+        self.open_branch_palette(PaletteKind::DeleteBranch, tx);
+    }
+
+    #[allow(dead_code)] // public helper used by tests; palette rows carry the remote flag explicitly
     pub fn checkout_branch(&mut self, name: &str) -> bool {
+        let remote = is_remote_ref(&self.root, name)
+            || self.branches.iter().any(|b| b.name == name && b.remote);
+        self.checkout_branch_target(name, remote)
+    }
+
+    pub fn checkout_branch_target(&mut self, name: &str, remote: bool) -> bool {
+        if let Some(busy) = self.git_busy.clone() {
+            self.set_status(format!("Git busy: {busy}"));
+            return false;
+        }
         if name.is_empty() {
             return false;
         }
-        if name == self.branch {
+        if !remote && name == self.branch {
             self.load_branches();
             self.set_status(format!("Already on branch {name}"));
             return true;
         }
-        match git_run(&self.root, &["checkout", name]) {
-            Ok(_) => {
-                self.load_branches();
-                self.refresh_files();
-                self.rebuild_changes();
-                let reloaded = self.reload_clean_tabs();
-                let msg = if reloaded > 0 {
-                    format!("Switched to branch {name} · reloaded {reloaded} file(s)")
-                } else {
-                    format!("Switched to branch {name}")
-                };
-                self.set_status(msg);
-                true
-            }
+        let job = if remote {
+            GitJob::CheckoutRemote(name.to_string())
+        } else {
+            GitJob::Checkout(name.to_string())
+        };
+        match self.enqueue_or_run_git(job) {
+            None => true,
+            Some(Ok(_)) => true,
+            Some(Err(_)) => false,
+        }
+    }
+
+    /// Creates a new local branch at HEAD and checks it out.
+    pub fn create_branch(&mut self, name: &str) -> bool {
+        if let Some(busy) = self.git_busy.clone() {
+            self.set_status(format!("Git busy: {busy}"));
+            return false;
+        }
+        let name = match normalize_branch(name) {
+            Ok(n) => n,
             Err(e) => {
-                self.set_status(format!("Checkout failed: {e}"));
+                self.set_status(e);
+                return false;
+            }
+        };
+        if !self.is_git {
+            self.set_status("This folder is not a git repository");
+            return false;
+        }
+        if self.branches.iter().any(|b| !b.remote && b.name == name) || is_local_branch(&self.root, &name) {
+            self.set_status(format!("Branch {name} already exists"));
+            return false;
+        }
+        match self.enqueue_or_run_git(GitJob::CreateBranch(name)) {
+            None => true,
+            Some(Ok(_)) => true,
+            Some(Err(_)) => false,
+        }
+    }
+
+    pub fn rename_branch(&mut self, old: &str, new: &str) -> bool {
+        if let Some(busy) = self.git_busy.clone() {
+            self.set_status(format!("Git busy: {busy}"));
+            return false;
+        }
+        let new = match normalize_branch(new) {
+            Ok(n) => n,
+            Err(e) => {
+                self.set_status(e);
+                return false;
+            }
+        };
+        if old.trim().is_empty() {
+            self.set_status("No branch selected to rename");
+            return false;
+        }
+        if self.branches.iter().any(|b| b.remote && b.name == old) || is_remote_ref(&self.root, old) {
+            self.set_status(format!("Cannot rename remote-tracking branch {old}"));
+            return false;
+        }
+        if old == new {
+            self.set_status(format!("Branch is already named {new}"));
+            return true;
+        }
+        match self.enqueue_or_run_git(GitJob::RenameBranch { old: old.to_string(), new }) {
+            None => true,
+            Some(Ok(_)) => true,
+            Some(Err(_)) => false,
+        }
+    }
+
+    pub fn delete_branch(&mut self, name: &str) -> bool {
+        if let Some(busy) = self.git_busy.clone() {
+            self.set_status(format!("Git busy: {busy}"));
+            return false;
+        }
+        if name.is_empty() {
+            return false;
+        }
+        if self.branches.iter().any(|b| b.remote && b.name == name) || is_remote_ref(&self.root, name) {
+            self.set_status(format!("Cannot delete remote-tracking branch {name}"));
+            return false;
+        }
+        if name == self.branch {
+            self.set_status(format!("Cannot delete the current branch {name}"));
+            return false;
+        }
+        match self.enqueue_or_run_git(GitJob::DeleteBranch(name.to_string())) {
+            None => true,
+            Some(Ok(_)) => true,
+            Some(Err(_)) => false,
+        }
+    }
+
+    pub fn force_delete_branch(&mut self, name: &str) -> bool {
+        if let Some(busy) = self.git_busy.clone() {
+            self.set_status(format!("Git busy: {busy}"));
+            return false;
+        }
+        if name.is_empty() {
+            return false;
+        }
+        if self.branches.iter().any(|b| b.remote && b.name == name) || is_remote_ref(&self.root, name) {
+            self.set_status(format!("Cannot delete remote-tracking branch {name}"));
+            return false;
+        }
+        if name == self.branch {
+            self.set_status(format!("Cannot delete the current branch {name}"));
+            return false;
+        }
+        if !is_local_branch(&self.root, name) {
+            self.set_status(format!("No local branch named {name}"));
+            return false;
+        }
+        match self.enqueue_or_run_git(GitJob::ForceDeleteBranch(name.to_string())) {
+            None => true,
+            Some(Ok(_)) => true,
+            Some(Err(_)) => false,
+        }
+    }
+
+    pub fn set_pull_mode(&mut self, mode: PullMode) {
+        self.pull_mode = mode;
+        self.mark_settings_dirty();
+        self.set_status(format!("Pull strategy: {}", mode.label()));
+    }
+
+    pub fn open_pull_mode_palette(&mut self, tx: &mut Tx) {
+        if let Some(busy) = self.git_busy.clone() {
+            self.set_status(format!("Git busy: {busy}"));
+            return;
+        }
+        self.open_palette(PaletteKind::PullMode, tx);
+        if let Some(p) = &mut self.palette {
+            p.sel = match self.pull_mode {
+                PullMode::FfOnly => 0,
+                PullMode::Merge => 1,
+                PullMode::Rebase => 2,
+            };
+        }
+    }
+
+    pub fn fetch_remote(&mut self) -> bool {
+        match self.enqueue_or_run_git(GitJob::Fetch) {
+            None => true,
+            Some(Ok(_)) => true,
+            Some(Err(_)) => false,
+        }
+    }
+
+    pub fn pull_remote(&mut self) -> bool {
+        match self.enqueue_or_run_git(GitJob::Pull(self.pull_mode)) {
+            None => true,
+            Some(Ok(_)) => true,
+            Some(Err(_)) => false,
+        }
+    }
+
+    pub fn push_remote(&mut self) -> bool {
+        match self.enqueue_or_run_git(GitJob::Push) {
+            None => true,
+            Some(Ok(_)) => true,
+            Some(Err(_)) => false,
+        }
+    }
+
+    // ---- discard changes and hunk-level stage / unstage / discard ----
+
+    pub fn request_discard_file(&mut self, rel: &str, staged: bool, tx: &mut Tx) {
+        let entry = if staged {
+            self.staged.iter().find(|e| e.rel == rel)
+        } else {
+            self.unstaged.iter().find(|e| e.rel == rel)
+        };
+        let Some(entry) = entry else {
+            self.set_status(format!("No {} change for {rel}", if staged { "staged" } else { "unstaged" }));
+            return;
+        };
+        let request = if !staged && entry.status == 'U' {
+            DiscardRequest::UntrackedFile { rel: rel.to_string() }
+        } else if staged {
+            DiscardRequest::StagedFile { rel: rel.to_string() }
+        } else {
+            DiscardRequest::UnstagedFile { rel: rel.to_string() }
+        };
+        self.open_prompt(
+            Prompt { kind: PromptKind::Discard { request }, input: TextEdit::new(""), error: None },
+            tx,
+        );
+    }
+
+    pub fn request_discard_all(&mut self, tx: &mut Tx) {
+        if self.change_count() == 0 {
+            self.set_status("Working tree clean");
+            return;
+        }
+        self.open_prompt(
+            Prompt {
+                kind: PromptKind::Discard { request: DiscardRequest::All },
+                input: TextEdit::new(""),
+                error: None,
+            },
+            tx,
+        );
+    }
+
+    /// The staged flag, path and hunk indices covering the diff view's selection/cursor.
+    pub fn selected_hunk_target(&self) -> Option<(bool, String, Vec<usize>)> {
+        let (staged, rel) = self.change_filter.as_ref()?;
+        let file = self.diff.files().first()?;
+        let hunk_for = |at: LineRef| -> Option<usize> {
+            file.hunks.iter().position(|h| {
+                let start = h.first(at.side) as u64;
+                let end = h.end_u64(at.side);
+                end > start && (start..end).contains(&(at.line as u64))
+            })
+        };
+        let mut hunks: Vec<usize> = Vec::new();
+        if let Some(sel) = self.diff.selection() {
+            let a = hunk_for(sel.start);
+            let b = hunk_for(sel.end);
+            match (a, b) {
+                (Some(a), Some(b)) => hunks.extend(a.min(b)..=a.max(b)),
+                (Some(a), None) => hunks.push(a),
+                (None, Some(b)) => hunks.push(b),
+                (None, None) => {}
+            }
+        } else if let Some(cur) = self.diff.cursor() {
+            if let Some(h) = hunk_for(cur.at) {
+                hunks.push(h);
+            }
+        }
+        if hunks.is_empty() {
+            None
+        } else {
+            Some((*staged, rel.clone(), hunks))
+        }
+    }
+
+    /// The staged flag, path and changed-line references covering the diff view's selection or
+    /// cursor. Context lines map endpoints but are never included; a paired removed/added line is
+    /// included so a modified line stages/unstages as one replacement.
+    pub fn selected_line_target(&self) -> Option<(bool, String, Vec<HunkLineRef>)> {
+        let (staged, rel) = self.change_filter.as_ref()?;
+        let file = self.diff.files().first()?;
+        let mut flat: Vec<(HunkLineRef, LineKind, Option<u32>, Option<u32>)> = Vec::new();
+        for (hi, hunk) in file.hunks.iter().enumerate() {
+            for (li, line) in hunk.lines.iter().enumerate() {
+                flat.push((HunkLineRef { hunk: hi, line: li }, line.kind, line.old, line.new));
+            }
+        }
+        let find_pos = |at: LineRef| -> Option<usize> {
+            flat.iter().position(|(_, _, old, new)| match at.side {
+                Side::Old => *old == Some(at.line),
+                Side::New => *new == Some(at.line),
+            })
+        };
+        let mut raw: Vec<HunkLineRef> = Vec::new();
+        if let Some(sel) = self.diff.selection() {
+            if sel.file != 0 {
+                return None;
+            }
+            let a = find_pos(sel.start)?;
+            let b = find_pos(sel.end)?;
+            for item in &flat[a.min(b)..=a.max(b)] {
+                if item.1 != LineKind::Context {
+                    raw.push(item.0);
+                }
+            }
+        } else if let Some(cur) = self.diff.cursor() {
+            if cur.file != 0 {
+                return None;
+            }
+            let pos = find_pos(cur.at)?;
+            if flat[pos].1 != LineKind::Context {
+                raw.push(flat[pos].0);
+            }
+        }
+        if raw.is_empty() {
+            return None;
+        }
+        let lines = expand_line_picks(file, &raw).ok()?;
+        Some((*staged, rel.clone(), lines))
+    }
+
+    pub fn request_discard_selected_lines(&mut self, tx: &mut Tx) {
+        let Some((staged, rel, lines)) = self.selected_line_target() else {
+            self.set_status("Select an added or removed line in the diff first");
+            return;
+        };
+        if staged {
+            self.set_status("Switch to CHANGES to discard an unstaged line");
+            return;
+        }
+        self.open_prompt(
+            Prompt { kind: PromptKind::Discard { request: DiscardRequest::Lines { rel, lines } }, input: TextEdit::new(""), error: None },
+            tx,
+        );
+    }
+
+    pub fn stage_selected_lines(&mut self) -> bool {
+        let Some((staged, rel, lines)) = self.selected_line_target() else {
+            self.set_status("Select an added or removed line in the diff first");
+            return false;
+        };
+        if staged {
+            self.set_status("This line is already staged; use Unstage");
+            return false;
+        }
+        match self.stage_lines(&rel, &lines) {
+            Ok(()) => true,
+            Err(e) => {
+                self.set_status(e);
                 false
             }
+        }
+    }
+
+    pub fn unstage_selected_lines(&mut self) -> bool {
+        let Some((staged, rel, lines)) = self.selected_line_target() else {
+            self.set_status("Select an added or removed line in the diff first");
+            return false;
+        };
+        if !staged {
+            self.set_status("Select a changed line in STAGED CHANGES to unstage it");
+            return false;
+        }
+        match self.unstage_lines(&rel, &lines) {
+            Ok(()) => true,
+            Err(e) => {
+                self.set_status(e);
+                false
+            }
+        }
+    }
+
+    pub fn request_discard_selected_hunk(&mut self, tx: &mut Tx) {
+        let Some((staged, rel, hunks)) = self.selected_hunk_target() else {
+            self.set_status("Select a line in a hunk first");
+            return;
+        };
+        if staged {
+            self.set_status("Switch to CHANGES to discard an unstaged hunk");
+            return;
+        }
+        self.open_prompt(
+            Prompt {
+                kind: PromptKind::Discard { request: DiscardRequest::Hunk { rel, hunks } },
+                input: TextEdit::new(""),
+                error: None,
+            },
+            tx,
+        );
+    }
+
+    pub fn stage_selected_hunk(&mut self) -> bool {
+        let Some((staged, rel, hunks)) = self.selected_hunk_target() else {
+            self.set_status("Select a line in a hunk first");
+            return false;
+        };
+        if staged {
+            self.set_status("This hunk is already staged; use Unstage");
+            return false;
+        }
+        match self.stage_hunk(&rel, &hunks) {
+            Ok(()) => true,
+            Err(e) => {
+                self.set_status(e);
+                false
+            }
+        }
+    }
+
+    pub fn unstage_selected_hunk(&mut self) -> bool {
+        let Some((staged, rel, hunks)) = self.selected_hunk_target() else {
+            self.set_status("Select a line in a hunk first");
+            return false;
+        };
+        if !staged {
+            self.set_status("Select a hunk in STAGED CHANGES to unstage it");
+            return false;
+        }
+        match self.unstage_hunk(&rel, &hunks) {
+            Ok(()) => true,
+            Err(e) => {
+                self.set_status(e);
+                false
+            }
+        }
+    }
+
+    fn build_hunk_job(
+        &self,
+        rel: &str,
+        picked: &[usize],
+        staged: bool,
+        flags: Vec<&'static str>,
+        success: String,
+    ) -> Result<GitJob, String> {
+        let diffs = if staged { &self.diff_staged } else { &self.diff_unstaged };
+        let diff = diffs
+            .iter()
+            .find(|d| d.path() == rel)
+            .ok_or_else(|| format!("No {} text diff for {rel}", if staged { "staged" } else { "unstaged" }))?;
+        let patch = subset_patch(diff, picked)
+            .map_err(|e| format!("Could not {} hunk in {rel}: {e}", if flags.contains(&"--reverse") && flags.contains(&"--cached") { "unstage" } else if flags.contains(&"--reverse") { "discard" } else { "stage" }))?;
+        Ok(GitJob::ApplyPatch { patch, flags, success })
+    }
+
+    pub fn stage_hunk(&mut self, rel: &str, picked: &[usize]) -> Result<(), String> {
+        let job = self.build_hunk_job(
+            rel,
+            picked,
+            false,
+            vec!["--cached"],
+            format!("Staged hunk in {rel}"),
+        )?;
+        match self.enqueue_or_run_git(job) {
+            None => Ok(()),
+            Some(Ok(_)) => Ok(()),
+            Some(Err(e)) => Err(e),
+        }
+    }
+
+    pub fn unstage_hunk(&mut self, rel: &str, picked: &[usize]) -> Result<(), String> {
+        let job = self.build_hunk_job(
+            rel,
+            picked,
+            true,
+            vec!["--cached", "--reverse"],
+            format!("Unstaged hunk in {rel}"),
+        )?;
+        match self.enqueue_or_run_git(job) {
+            None => Ok(()),
+            Some(Ok(_)) => Ok(()),
+            Some(Err(e)) => Err(e),
+        }
+    }
+
+    fn build_line_patch_job(
+        &self,
+        rel: &str,
+        picked: &[HunkLineRef],
+        staged: bool,
+        success: String,
+    ) -> Result<GitJob, String> {
+        let diffs = if staged { &self.diff_staged } else { &self.diff_unstaged };
+        let diff = diffs
+            .iter()
+            .find(|d| d.path() == rel)
+            .ok_or_else(|| format!("No {} text diff for {rel}", if staged { "staged" } else { "unstaged" }))?;
+        let apply = if staged { LineApply::Unstage } else { LineApply::Stage };
+        let patch = selected_lines_patch(diff, rel, picked, apply)?;
+        Ok(GitJob::ApplyPatch { patch, flags: vec!["--cached"], success })
+    }
+
+    pub fn stage_lines(&mut self, rel: &str, picked: &[HunkLineRef]) -> Result<(), String> {
+        let job = self.build_line_patch_job(rel, picked, false, format!("Staged lines in {rel}"))?;
+        match self.enqueue_or_run_git(job) {
+            None => Ok(()),
+            Some(Ok(_)) => Ok(()),
+            Some(Err(e)) => Err(e),
+        }
+    }
+
+    pub fn unstage_lines(&mut self, rel: &str, picked: &[HunkLineRef]) -> Result<(), String> {
+        let job = self.build_line_patch_job(rel, picked, true, format!("Unstaged lines in {rel}"))?;
+        match self.enqueue_or_run_git(job) {
+            None => Ok(()),
+            Some(Ok(_)) => Ok(()),
+            Some(Err(e)) => Err(e),
+        }
+    }
+
+    /// True when an open tab for `rel` has unsaved edits that would make conflict resolution unsafe.
+    pub fn conflict_dirty_open(&self, rel: &str) -> bool {
+        self.tabs
+            .iter()
+            .chain(self.right.iter().flat_map(|r| r.tabs.iter()))
+            .any(|t| t.rel == rel && t.dirty())
+    }
+
+    /// Resolves a conflicted file with ours/theirs/both. Marker files are rewritten atomically
+    /// from the current worktree and staged; marker-less delete conflicts fall back to Git's
+    /// stage checkout/removal. Refuses dirty open tabs, stale conflicts and malformed markers.
+    pub fn resolve_conflict(&mut self, rel: &str, choice: ConflictChoice) -> Result<(), String> {
+        if self.conflict_dirty_open(rel) {
+            let msg = format!("Save or discard changes in {rel} before resolving the conflict");
+            self.set_status(msg.clone());
+            return Err(msg);
+        }
+        if !self.conflicts.iter().any(|e| e.rel == rel) {
+            let msg = format!("{rel} has no unresolved conflict");
+            self.set_status(msg.clone());
+            return Err(msg);
+        }
+        let job = GitJob::ResolveConflict { rel: rel.to_string(), choice };
+        match self.enqueue_or_run_git(job) {
+            None | Some(Ok(_)) => Ok(()),
+            Some(Err(e)) => {
+                self.set_status(e.clone());
+                Err(e)
+            }
+        }
+    }
+
+    #[allow(dead_code)] // public helper; UI discard-line goes through the confirmed prompt path
+    pub fn discard_lines(&mut self, rel: &str, picked: &[HunkLineRef]) -> Result<(), String> {
+        let job = self.build_discard_job(&DiscardRequest::Lines { rel: rel.to_string(), lines: picked.to_vec() })?;
+        match self.enqueue_or_run_git(job) {
+            None => Ok(()),
+            Some(Ok(_)) => Ok(()),
+            Some(Err(e)) => Err(e),
+        }
+    }
+
+    #[allow(dead_code)] // public helper; UI discard-hunk goes through the confirmed prompt path
+    pub fn discard_hunk(&mut self, rel: &str, picked: &[usize]) -> Result<(), String> {
+        let job = self.build_hunk_job(
+            rel,
+            picked,
+            false,
+            vec!["--reverse"],
+            format!("Discarded hunk in {rel}"),
+        )?;
+        match self.enqueue_or_run_git(job) {
+            None => Ok(()),
+            Some(Ok(_)) => Ok(()),
+            Some(Err(e)) => Err(e),
+        }
+    }
+
+    fn build_discard_job(&self, request: &DiscardRequest) -> Result<GitJob, String> {
+        match request {
+            DiscardRequest::Hunk { rel, hunks } => {
+                self.build_hunk_job(rel, hunks, false, vec!["--reverse"], format!("Discarded hunk in {rel}"))
+            }
+            DiscardRequest::Lines { rel, lines } => {
+                let diff = self
+                    .diff_unstaged
+                    .iter()
+                    .find(|d| d.path() == rel)
+                    .ok_or_else(|| format!("No unstaged text diff for {rel}"))?;
+                selected_lines_patch(diff, rel, lines, LineApply::Discard)?;
+                Ok(GitJob::Discard(request.clone()))
+            }
+            other => Ok(GitJob::Discard(other.clone())),
         }
     }
 
     pub fn set_diff_mode(&mut self, mode: DiffMode) {
         self.diff_mode = mode;
         self.diff.set_mode(mode);
+        self.history_diff.set_mode(mode);
     }
 
     // ---- command palette ----
 
     pub fn open_palette(&mut self, kind: PaletteKind, tx: &mut Tx) {
+        if kind != PaletteKind::WorkspaceSymbols {
+            self.invalidate_workspace_symbols();
+        }
+        self.completion = None;
         let mut query = TextEdit::new("");
         query.focused = true;
+        self.tree_menu = None;
+        self.tab_menu = None;
+        self.shortcuts_open = false;
         self.palette = Some(Palette { kind, query, sel: 0 });
         tx.focus_when_shown("palette-input", true);
     }
 
     pub fn close_palette(&mut self, tx: &mut Tx) {
+        if self.palette.as_ref().is_some_and(|p| p.kind == PaletteKind::WorkspaceSymbols) {
+            self.invalidate_workspace_symbols();
+        }
         self.palette = None;
         if !self.show_changes && self.tabs.get(self.active).is_some() {
-            tx.focus_when_shown("editor", false);
+            self.focus_editor(tx);
         } else {
             tx.blur();
         }
@@ -1240,6 +5287,1376 @@ pub fn swap_ext(rel: &str, ext: &str) -> String {
 
 pub fn file_name(rel: &str) -> &str {
     rel.rsplit('/').next().unwrap_or(rel)
+}
+
+/// Transparent per-line source anchors for line-level Markdown preview scroll sync.
+/// Blank lines are skipped; documents are capped to keep layout/paint work bounded.
+fn remove_matching_tabs(tabs: &mut Vec<Tab>, active: &mut usize, path: &str, prefix: &str) {
+    let active_rel = tabs.get(*active).map(|t| t.rel.clone());
+    tabs.retain(|t| !(t.rel == path || t.rel.starts_with(prefix)));
+    if let Some(rel) = active_rel {
+        if let Some(i) = tabs.iter().position(|t| t.rel == rel) {
+            *active = i;
+        } else {
+            *active = (*active).min(tabs.len().saturating_sub(1));
+        }
+    } else {
+        *active = 0;
+    }
+}
+
+pub fn is_identifier_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$' || is_combining_mark(c)
+}
+
+fn is_combining_mark(c: char) -> bool {
+    matches!(c as u32, 0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F)
+}
+
+/// Identifier-like word immediately before `caret` (byte offset), used for completion filtering.
+pub fn identifier_prefix_at(text: &str, caret: usize) -> (usize, usize, String) {
+    let mut end = caret.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut start = end;
+    for (idx, ch) in text[..end].char_indices().rev() {
+        if is_identifier_char(ch) {
+            start = idx;
+        } else {
+            break;
+        }
+    }
+    (start, end, text[start..end].to_string())
+}
+
+/// Replacement range for completion: an explicit identifier selection, else the whole identifier
+/// touching the caret (so accepting mid-word never leaves a duplicated suffix), plus typed prefix.
+pub fn completion_context(text: &str, anchor: usize, focus: usize) -> (usize, usize, String) {
+    let len = text.len();
+    let a = anchor.min(len);
+    let f = focus.min(len);
+    let (sel_start, sel_end) = (a.min(f), a.max(f));
+    if sel_start < sel_end && text[sel_start..sel_end].chars().all(is_identifier_char) {
+        return (sel_start, sel_end, text[sel_start..sel_end].to_string());
+    }
+    let (start, _, prefix) = identifier_prefix_at(text, f);
+    let mut end = f;
+    while end < len {
+        let Some(ch) = text[end..].chars().next() else { break };
+        if is_identifier_char(ch) {
+            end += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (start, end, prefix)
+}
+
+/// Identifier word containing or immediately adjacent to `caret` (for symbol rename).
+pub fn identifier_at_caret(text: &str, caret: usize) -> Option<(usize, usize, String)> {
+    let mut pos = caret.min(text.len());
+    while pos > 0 && !text.is_char_boundary(pos) {
+        pos -= 1;
+    }
+    if pos == text.len() || !text[pos..].chars().next().is_some_and(is_identifier_char) {
+        if pos == 0 {
+            return None;
+        }
+        let prev = text[..pos].chars().next_back()?;
+        if !is_identifier_char(prev) {
+            return None;
+        }
+        pos -= prev.len_utf8();
+    }
+    let mut start = pos;
+    for (idx, ch) in text[..pos].char_indices().rev() {
+        if is_identifier_char(ch) {
+            start = idx;
+        } else {
+            break;
+        }
+    }
+    let mut end = pos;
+    for (idx, ch) in text[pos..].char_indices() {
+        if is_identifier_char(ch) {
+            end = pos + idx + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if end > start {
+        Some((start, end, text[start..end].to_string()))
+    } else {
+        None
+    }
+}
+
+pub fn valid_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else { return false };
+    (first.is_alphabetic() || first == '_' || first == '$')
+        && chars.all(is_identifier_char)
+}
+
+/// Whole-word identifier occurrences (UTF-8 byte ranges) for symbol rename.
+pub fn find_identifier_occurrences(text: &str, ident: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    if ident.is_empty() {
+        return out;
+    }
+    for (start, m) in text.match_indices(ident) {
+        let end = start + m.len();
+        let before_ok = text[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_identifier_char(c));
+        let after_ok = text[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !is_identifier_char(c));
+        if before_ok && after_ok {
+            out.push((start, end));
+        }
+    }
+    out
+}
+
+fn blank_bytes(out: &mut [u8], start: usize, end: usize) {
+    let end = end.min(out.len());
+    for b in &mut out[start.min(end)..end] {
+        if *b != b'\n' && *b != b'\r' {
+            *b = b' ';
+        }
+    }
+}
+
+/// Replaces strings and comments with spaces while keeping byte length and line breaks intact,
+/// so symbol extraction, completion words and rename never see fakes inside prose or literals.
+pub fn mask_source(text: &str, lang: &str) -> String {
+    if lang.is_empty() || lang == "markdown" {
+        return text.to_string();
+    }
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    let mut out = bytes.to_vec();
+    let hash_comment = matches!(lang, "python" | "ruby" | "bash");
+    let slash_comment = !matches!(
+        lang,
+        "python" | "ruby" | "bash" | "toml" | "yaml" | "lua" | "haskell" | "xml" | "html" | "csv" | "diff"
+    );
+    let block_comment = slash_comment || matches!(lang, "css" | "scss" | "sql" | "jsonc");
+    let mut i = 0usize;
+    while i < n {
+        let b = bytes[i];
+        if b == b'\n' || b == b'\r' {
+            i += 1;
+            continue;
+        }
+        if slash_comment && b == b'/' && i + 1 < n {
+            if bytes[i + 1] == b'/' {
+                let start = i;
+                while i < n && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                blank_bytes(&mut out, start, i);
+                continue;
+            }
+            if block_comment && bytes[i + 1] == b'*' {
+                let start = i;
+                let nested = matches!(lang, "rust" | "swift");
+                let mut depth = 0usize;
+                while i < n {
+                    if nested && bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+                        depth += 1;
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'*' && i + 1 < n && bytes[i + 1] == b'/' {
+                        depth = depth.saturating_sub(1);
+                        i += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                        continue;
+                    }
+                    i += 1;
+                }
+                blank_bytes(&mut out, start, i);
+                continue;
+            }
+        }
+        if lang == "sql" && b == b'-' && i + 1 < n && bytes[i + 1] == b'-' {
+            let start = i;
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            blank_bytes(&mut out, start, i);
+            continue;
+        }
+        if hash_comment && b == b'#' {
+            let start = i;
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            blank_bytes(&mut out, start, i);
+            continue;
+        }
+        if lang == "rust" {
+            let raw_start = if b == b'r' {
+                Some(i + 1)
+            } else if b == b'b' && bytes.get(i + 1) == Some(&b'r') {
+                Some(i + 2)
+            } else {
+                None
+            };
+            if let Some(mut j) = raw_start {
+                let mut hashes = 0usize;
+                while j < n && bytes[j] == b'#' {
+                    hashes += 1;
+                    j += 1;
+                }
+                if j < n && bytes[j] == b'"' {
+                    let start = i;
+                    j += 1;
+                    while j < n {
+                        if bytes[j] == b'"' {
+                            let mut k = j + 1;
+                            let mut cnt = 0usize;
+                            while k < n && cnt < hashes && bytes[k] == b'#' {
+                                cnt += 1;
+                                k += 1;
+                            }
+                            if cnt == hashes {
+                                j = k;
+                                break;
+                            }
+                        }
+                        j += 1;
+                    }
+                    blank_bytes(&mut out, start, j);
+                    i = j;
+                    continue;
+                }
+            }
+            if b == b'\'' {
+                let mut j = i + 1;
+                if j < n {
+                    if bytes[j] == b'\\' {
+                        j += 1;
+                        if j < n {
+                            j += 1;
+                        }
+                    } else if let Some(ch) = text[j..].chars().next() {
+                        j += ch.len_utf8();
+                    }
+                    if j < n && bytes[j] == b'\'' {
+                        blank_bytes(&mut out, i, j + 1);
+                        i = j + 1;
+                        continue;
+                    }
+                }
+                // A lifetime tick is code, not a string.
+                i += 1;
+                continue;
+            }
+        }
+        if lang == "python" && (b == b'"' || b == b'\'') {
+            if i + 2 < n && bytes[i + 1] == b && bytes[i + 2] == b {
+                let start = i;
+                let mut j = i + 3;
+                while j < n {
+                    if bytes[j] == b'\\' {
+                        j += 2;
+                        continue;
+                    }
+                    if bytes[j] == b && j + 2 < n && bytes[j + 1] == b && bytes[j + 2] == b {
+                        j += 3;
+                        break;
+                    }
+                    j += 1;
+                }
+                blank_bytes(&mut out, start, j);
+                i = j;
+                continue;
+            }
+        }
+        if b == b'`' && matches!(lang, "go" | "javascript" | "typescript" | "tsx" | "jsx" | "vue" | "svelte") {
+            let start = i;
+            let mut j = i + 1;
+            while j < n {
+                if lang != "go" && bytes[j] == b'\\' {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == b'`' {
+                    j += 1;
+                    break;
+                }
+                j += 1;
+            }
+            blank_bytes(&mut out, start, j);
+            i = j;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            let start = i;
+            let mut j = i + 1;
+            let mut closed = false;
+            while j < n {
+                if bytes[j] == b'\\' {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == b {
+                    j += 1;
+                    closed = true;
+                    break;
+                }
+                if bytes[j] == b'\n' {
+                    break;
+                }
+                j += 1;
+            }
+            if closed || j > i + 1 {
+                blank_bytes(&mut out, start, j);
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
+}
+
+/// True when `byte` sits inside a masked string/comment region for a code file.
+pub fn is_in_masked_region(text: &str, rel: &str, byte: usize) -> bool {
+    let Some(lang) = language_for(rel) else { return false };
+    if lang == "markdown" {
+        return false;
+    }
+    let masked = mask_source(text, lang);
+    let orig = text.as_bytes();
+    let mask = masked.as_bytes();
+    let at = |i: usize| -> bool {
+        i < orig.len()
+            && !orig[i].is_ascii_whitespace()
+            && orig[i] != b' '
+            && mask.get(i) == Some(&b' ')
+            && orig[i] != b' '
+    };
+    let idx = byte.min(orig.len());
+    if at(idx) {
+        return true;
+    }
+    idx > 0 && at(idx - 1)
+}
+
+/// Whole-word occurrences that lie in code (never inside strings or comments).
+pub fn find_code_occurrences(text: &str, rel: &str, ident: &str) -> Vec<(usize, usize)> {
+    let lang = language_for(rel).unwrap_or("");
+    let masked = mask_source(text, lang);
+    find_identifier_occurrences(&masked, ident)
+}
+
+fn push_symbol(
+    out: &mut Vec<DocumentSymbol>,
+    name: String,
+    kind: SymbolKind,
+    line: usize,
+    line_start: usize,
+    source_line: &str,
+    match_start: usize,
+) {
+    if name.is_empty() || out.len() >= 2000 {
+        return;
+    }
+    let ms = match_start.min(source_line.len());
+    let byte = line_start + ms;
+    let col = source_line[..ms].chars().count();
+    if !out.iter().any(|s| s.line == line && s.byte == byte && s.name == name) {
+        out.push(DocumentSymbol { name, kind, line, col, byte });
+    }
+}
+
+fn indent_width(s: &str) -> usize {
+    s.chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .map(|c| if c == '\t' { 4 } else { 1 })
+        .sum()
+}
+
+/// Lean document symbol extraction for common languages (plus Markdown headings). Strings and
+/// comments are masked out first; Markdown skips frontmatter, fences and HTML comments.
+pub fn document_symbols(text: &str, rel: &str) -> Vec<DocumentSymbol> {
+    let lang = language_for(rel).unwrap_or("");
+    let is_markdown = lang == "markdown";
+    let masked = if is_markdown || lang.is_empty() { String::new() } else { mask_source(text, lang) };
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    let mut mask_lines = (!masked.is_empty()).then(|| masked.split('\n'));
+    static RUST: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static RUST_IMPL: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static PY: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static JS_DECL: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static JS_VAR: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static JS_METHOD: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static GO_FUNC: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static GO_TYPE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static GO_VAR: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static GENERIC: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static SHELL_FN: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static DEFINE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let mut md_fence: Option<(u8, usize)> = None;
+    let mut md_frontmatter = false;
+    let mut md_html_comment = false;
+    let mut py_stack: Vec<(usize, bool)> = Vec::new();
+    let mut rust_depth = 0usize;
+    let mut rust_impl_depths: Vec<usize> = Vec::new();
+    let mut rust_pending_impl = false;
+    for (line_idx, raw_line) in text.split('\n').enumerate() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let masked_raw = mask_lines.as_mut().and_then(|it| it.next()).unwrap_or(raw_line);
+        let code = masked_raw.strip_suffix('\r').unwrap_or(masked_raw);
+        let line_start = offset;
+        offset += raw_line.len() + 1;
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !is_markdown {
+            let code_trimmed = code.trim_start();
+            if code_trimmed.is_empty() {
+                continue;
+            }
+        }
+        let t = code.trim_start();
+        let col_ws = code.len().saturating_sub(t.len());
+        let indent = indent_width(code);
+        match lang {
+            "rust" => {
+                rust_impl_depths.retain(|d| rust_depth >= *d);
+                let re_impl = RUST_IMPL.get_or_init(|| {
+                    Regex::new(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:(?:unsafe|default)\s+)*(?:impl|trait)\b").unwrap()
+                });
+                let impl_header = re_impl.is_match(code);
+                let re = RUST.get_or_init(|| {
+                    Regex::new(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:(?:const|async|unsafe|extern)\s+)*(fn|struct|enum|trait|type|const|static|mod|macro_rules!)\s+([\p{Alphabetic}_][\p{Alphabetic}\p{Nd}_]*)").unwrap()
+                });
+                if let Some(c) = re.captures(code) {
+                    let kw = &c[1];
+                    let name = c[2].to_string();
+                    let kind = match kw {
+                        "fn" => {
+                            if rust_impl_depths.is_empty() {
+                                SymbolKind::Function
+                            } else {
+                                SymbolKind::Method
+                            }
+                        }
+                        "struct" => SymbolKind::Struct,
+                        "enum" => SymbolKind::Enum,
+                        "trait" => SymbolKind::Trait,
+                        "type" => SymbolKind::Type,
+                        "const" | "static" => SymbolKind::Const,
+                        "mod" => SymbolKind::Module,
+                        _ => SymbolKind::Other,
+                    };
+                    let m = c.get(2).unwrap();
+                    push_symbol(&mut out, name, kind, line_idx, line_start, line, m.start());
+                }
+                if impl_header {
+                    if code.contains('{') {
+                        rust_impl_depths.push(rust_depth + 1);
+                        rust_pending_impl = false;
+                    } else {
+                        rust_pending_impl = true;
+                    }
+                } else if rust_pending_impl && code.contains('{') {
+                    rust_impl_depths.push(rust_depth + 1);
+                    rust_pending_impl = false;
+                }
+                let opens = code.bytes().filter(|b| *b == b'{').count();
+                let closes = code.bytes().filter(|b| *b == b'}').count();
+                rust_depth = rust_depth.saturating_add(opens).saturating_sub(closes);
+            }
+            "python" => {
+                while py_stack.last().is_some_and(|(ind, _)| *ind >= indent) {
+                    py_stack.pop();
+                }
+                let re = PY.get_or_init(|| {
+                    Regex::new(r"^\s*(?:async\s+)?(def|class)\s+([\p{Alphabetic}_][\p{Alphabetic}\p{Nd}_]*)").unwrap()
+                });
+                if let Some(c) = re.captures(code) {
+                    let is_class = &c[1] == "class";
+                    let kind = if is_class {
+                        SymbolKind::Class
+                    } else if py_stack.last().is_some_and(|(_, cls)| *cls) {
+                        SymbolKind::Method
+                    } else {
+                        SymbolKind::Function
+                    };
+                    let m = c.get(2).unwrap();
+                    push_symbol(&mut out, c[2].to_string(), kind, line_idx, line_start, line, m.start());
+                    py_stack.push((indent, is_class));
+                }
+            }
+            "javascript" | "typescript" | "tsx" | "jsx" | "vue" | "svelte" => {
+                let re = JS_DECL.get_or_init(|| {
+                    Regex::new(r"^\s*(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(function\*?|class|interface|type|enum|namespace|module)\s+([\p{Alphabetic}_$][\p{Alphabetic}\p{Nd}_$]*)").unwrap()
+                });
+                let re_var = JS_VAR.get_or_init(|| {
+                    Regex::new(r"^\s*(?:export\s+)?(?:declare\s+)?(const|let|var)\s+([\p{Alphabetic}_$][\p{Alphabetic}\p{Nd}_$]*)\s*(?::[^=;\n]+)?=").unwrap()
+                });
+                let mut matched = false;
+                if let Some(c) = re.captures(code) {
+                    let kind = match &c[1] {
+                        k if k.starts_with("function") => SymbolKind::Function,
+                        "class" => SymbolKind::Class,
+                        "interface" => SymbolKind::Interface,
+                        "type" => SymbolKind::Type,
+                        "enum" => SymbolKind::Enum,
+                        _ => SymbolKind::Module,
+                    };
+                    let m = c.get(2).unwrap();
+                    push_symbol(&mut out, c[2].to_string(), kind, line_idx, line_start, line, m.start());
+                    matched = true;
+                }
+                if !matched && col_ws == 0 {
+                    if let Some(c) = re_var.captures(code) {
+                        let kind = if &c[1] == "const" { SymbolKind::Const } else { SymbolKind::Variable };
+                        let m = c.get(2).unwrap();
+                        push_symbol(&mut out, c[2].to_string(), kind, line_idx, line_start, line, m.start());
+                        matched = true;
+                    }
+                }
+                if !matched && col_ws > 0 {
+                    let re_m = JS_METHOD.get_or_init(|| {
+                        Regex::new(r"^\s*(?:(?:public|private|protected|static|async|readonly|override|abstract|declare|get|set)\s+)*\*?\s*#?([\p{Alphabetic}_$][\p{Alphabetic}\p{Nd}_$]*)\s*(?:<[^>{}]*>)?\s*\([^)]*\)\s*(?::[^;{]*)?(?:\{|;)").unwrap()
+                    });
+                    if let Some(c) = re_m.captures(code) {
+                        let name = &c[1];
+                        if !matches!(
+                            name,
+                            "if" | "for" | "while" | "switch" | "catch" | "with" | "function" | "return"
+                                | "do" | "try" | "else" | "finally" | "await" | "yield" | "super" | "new"
+                                | "class" | "interface" | "type" | "enum"
+                        ) {
+                            let m = c.get(1).unwrap();
+                            push_symbol(&mut out, name.to_string(), SymbolKind::Method, line_idx, line_start, line, m.start());
+                        }
+                    }
+                }
+            }
+            "go" => {
+                let re_f = GO_FUNC.get_or_init(|| {
+                    Regex::new(r"^\s*func\s+(?:\([^)]*\)\s*)?([\p{Alphabetic}_][\p{Alphabetic}\p{Nd}_]*)\s*(?:\[[^\]]*\])?\s*\(").unwrap()
+                });
+                if let Some(c) = re_f.captures(code) {
+                    let kind = if code.trim_start().starts_with("func (") { SymbolKind::Method } else { SymbolKind::Function };
+                    let m = c.get(1).unwrap();
+                    push_symbol(&mut out, c[1].to_string(), kind, line_idx, line_start, line, m.start());
+                } else {
+                    let re_t = GO_TYPE.get_or_init(|| {
+                        Regex::new(r"^\s*type\s+([\p{Alphabetic}_][\p{Alphabetic}\p{Nd}_]*)\s*(?:\[[^\]]*\])?\s*(struct|interface)?\b").unwrap()
+                    });
+                    if let Some(c) = re_t.captures(code) {
+                        let kind = match c.get(2).map(|m| m.as_str()) {
+                            Some("struct") => SymbolKind::Struct,
+                            Some("interface") => SymbolKind::Interface,
+                            _ => SymbolKind::Type,
+                        };
+                        let m = c.get(1).unwrap();
+                        push_symbol(&mut out, c[1].to_string(), kind, line_idx, line_start, line, m.start());
+                    } else if col_ws == 0 {
+                        let re_v = GO_VAR.get_or_init(|| {
+                            Regex::new(r"^\s*(const|var)\s+([\p{Alphabetic}_][\p{Alphabetic}\p{Nd}_]*)").unwrap()
+                        });
+                        if let Some(c) = re_v.captures(code) {
+                            let kind = if &c[1] == "const" { SymbolKind::Const } else { SymbolKind::Variable };
+                            let m = c.get(2).unwrap();
+                            push_symbol(&mut out, c[2].to_string(), kind, line_idx, line_start, line, m.start());
+                        }
+                    }
+                }
+            }
+            "markdown" => {
+                let t = line.trim_start();
+                if line_idx == 0 && (t == "---" || t == "+++") {
+                    md_frontmatter = true;
+                    continue;
+                }
+                if md_frontmatter {
+                    if t == "---" || t == "..." || t == "+++" {
+                        md_frontmatter = false;
+                    }
+                    continue;
+                }
+                if md_html_comment {
+                    if t.contains("-->") {
+                        md_html_comment = false;
+                    }
+                    continue;
+                }
+                if let Some((fch, flen)) = md_fence {
+                    let cnt = t.bytes().take_while(|b| *b == fch).count();
+                    if cnt >= flen && t[cnt..].trim().is_empty() {
+                        md_fence = None;
+                    }
+                    continue;
+                }
+                if t.starts_with("```") || t.starts_with("~~~") {
+                    let fch = t.as_bytes()[0];
+                    let flen = t.bytes().take_while(|b| *b == fch).count();
+                    md_fence = Some((fch, flen));
+                    continue;
+                }
+                if t.starts_with("<!--") {
+                    if !t.contains("-->") {
+                        md_html_comment = true;
+                    }
+                    continue;
+                }
+                if t.starts_with('#') {
+                    let hashes = t.bytes().take_while(|b| *b == b'#').count();
+                    if (1..=6).contains(&hashes)
+                        && t.as_bytes().get(hashes).is_some_and(|b| *b == b' ' || *b == b'\t')
+                    {
+                        let after = &t[hashes..];
+                        let lead = after.len() - after.trim_start().len();
+                        let mut name = after.trim().trim_end_matches('#').trim_end().to_string();
+                        if name.is_empty() {
+                            continue;
+                        }
+                        let _ = &mut name;
+                        let match_start = col_ws + hashes + lead;
+                        push_symbol(&mut out, name, SymbolKind::Heading, line_idx, line_start, line, match_start);
+                    }
+                }
+            }
+            "" => {}
+            _ => {
+                if let Some(c) = DEFINE.get_or_init(|| {
+                    Regex::new(r"^\s*#\s*define\s+([\p{Alphabetic}_][\p{Alphabetic}\p{Nd}_]*)").unwrap()
+                }).captures(code)
+                {
+                    let m = c.get(1).unwrap();
+                    push_symbol(&mut out, c[1].to_string(), SymbolKind::Const, line_idx, line_start, line, m.start());
+                    continue;
+                }
+                if lang == "bash" {
+                    if let Some(c) = SHELL_FN.get_or_init(|| {
+                        Regex::new(r"^\s*(?:function\s+)?([\p{Alphabetic}_][\p{Alphabetic}\p{Nd}_]*)\s*\(\s*\)\s*\{").unwrap()
+                    }).captures(code)
+                    {
+                        let m = c.get(1).unwrap();
+                        push_symbol(&mut out, c[1].to_string(), SymbolKind::Function, line_idx, line_start, line, m.start());
+                        continue;
+                    }
+                }
+                let re = GENERIC.get_or_init(|| {
+                    Regex::new(r"^\s*(?:(?:export|public|private|protected|static|final|abstract|async|pub|local|declare)\s+)*(fn|func|fun|def|function|sub|proc|class|struct|interface|trait|enum|record|object|protocol|union|const|let|var|val|type|module|namespace)\s+([\p{Alphabetic}_][\p{Alphabetic}\p{Nd}_]*)").unwrap()
+                });
+                if let Some(c) = re.captures(code) {
+                    let kind = match &c[1] {
+                        "fn" | "func" | "fun" | "def" | "function" | "sub" | "proc" => SymbolKind::Function,
+                        "class" => SymbolKind::Class,
+                        "struct" | "record" | "union" => SymbolKind::Struct,
+                        "interface" | "protocol" => SymbolKind::Interface,
+                        "trait" => SymbolKind::Trait,
+                        "enum" => SymbolKind::Enum,
+                        "const" | "val" => SymbolKind::Const,
+                        "let" | "var" => SymbolKind::Variable,
+                        "type" => SymbolKind::Type,
+                        _ => SymbolKind::Module,
+                    };
+                    let m = c.get(2).unwrap();
+                    push_symbol(&mut out, c[2].to_string(), kind, line_idx, line_start, line, m.start());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn language_keywords(lang: &str) -> &'static [&'static str] {
+    match lang {
+        "rust" => &[
+            "fn", "let", "mut", "pub", "struct", "enum", "impl", "trait", "match", "if", "else", "for",
+            "while", "loop", "return", "use", "mod", "const", "static", "async", "await", "where",
+            "Some", "None", "Ok", "Err", "self", "Self", "String", "Vec", "Option", "Result",
+        ],
+        "python" => &[
+            "def", "class", "return", "import", "from", "as", "if", "elif", "else", "for", "while",
+            "in", "not", "and", "or", "None", "True", "False", "try", "except", "finally", "with",
+            "lambda", "yield", "async", "await", "self", "pass", "break", "continue", "list", "dict",
+            "str", "int", "float", "bool",
+        ],
+        "javascript" | "typescript" | "tsx" | "jsx" | "vue" | "svelte" => &[
+            "function", "const", "let", "var", "return", "if", "else", "for", "while", "class",
+            "interface", "type", "import", "export", "from", "await", "async", "new", "this",
+            "null", "undefined", "true", "false", "try", "catch", "finally", "switch", "case",
+            "break", "continue", "throw", "extends", "implements", "public", "private", "protected",
+            "readonly", "string", "number", "boolean", "Promise", "Array", "Object",
+        ],
+        "go" => &[
+            "func", "package", "import", "var", "const", "type", "struct", "interface", "return",
+            "if", "else", "for", "range", "switch", "case", "default", "go", "defer", "chan",
+            "map", "select", "break", "continue", "nil", "true", "false", "string", "int", "error",
+        ],
+        "markdown" => &[],
+        _ => &[
+            "if", "else", "for", "while", "return", "function", "class", "struct", "const", "let",
+            "var", "true", "false", "null", "None", "import", "export", "type", "interface",
+        ],
+    }
+}
+
+/// Built-in completion candidates: document symbols, language keywords and frequent code words.
+pub fn completion_candidates(text: &str, rel: &str) -> Vec<CompletionItem> {
+    let lang = language_for(rel).unwrap_or("");
+    let is_markdown = lang == "markdown";
+    let mut items: Vec<CompletionItem> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for sym in document_symbols(text, rel) {
+        if sym.name.chars().all(is_identifier_char) && seen.insert(sym.name.clone()) {
+            items.push(CompletionItem {
+                label: sym.name,
+                detail: sym.kind.label().to_string(),
+                kind: CompletionKind::Symbol,
+                template: None,
+            });
+        }
+    }
+    for (label, template) in language_snippets(lang) {
+        if seen.insert(label.to_string()) {
+            items.push(CompletionItem {
+                label: label.to_string(),
+                detail: String::new(),
+                kind: CompletionKind::Snippet,
+                template: Some(template.to_string()),
+            });
+        }
+    }
+    for kw in language_keywords(lang) {
+        if seen.insert((*kw).to_string()) {
+            items.push(CompletionItem {
+                label: (*kw).to_string(),
+                detail: lang.to_string(),
+                kind: CompletionKind::Keyword,
+                template: None,
+            });
+        }
+    }
+    if !is_markdown {
+        let masked = if lang.is_empty() { None } else { Some(mask_source(text, lang)) };
+        let source = masked.as_deref().unwrap_or(text);
+        static WORD: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+        let re = WORD.get_or_init(|| {
+            Regex::new(r"[\p{Alphabetic}_$][\p{Alphabetic}\p{Nd}_$]*").unwrap()
+        });
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for m in re.find_iter(source) {
+            let w = m.as_str();
+            if w.chars().count() >= 2 {
+                *counts.entry(w.to_string()).or_insert(0) += 1;
+            }
+        }
+        let mut words: Vec<(String, usize)> = counts.into_iter().collect();
+        words.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for (w, count) in words {
+            if items.len() >= 220 {
+                break;
+            }
+            if seen.insert(w.clone()) {
+                items.push(CompletionItem {
+                    label: w,
+                    detail: format!("word ×{count}"),
+                    kind: CompletionKind::Word,
+                    template: None,
+                });
+            }
+        }
+    }
+    items.truncate(220);
+    items
+}
+
+fn completion_match_score(query: &str, label: &str) -> Option<i32> {
+    let q: Vec<char> = query.chars().flat_map(|c| c.to_lowercase()).collect();
+    if q.is_empty() {
+        return Some(0);
+    }
+    let l: Vec<char> = label.chars().flat_map(|c| c.to_lowercase()).collect();
+    let mut qi = 0usize;
+    let mut score = 0i32;
+    let mut last: Option<usize> = None;
+    for (i, ch) in l.iter().enumerate() {
+        if qi < q.len() && *ch == q[qi] {
+            score += 1;
+            if last.is_some_and(|p| i == p + 1) {
+                score += 4;
+            }
+            if i == 0 {
+                score += 6;
+            } else if matches!(l[i - 1], '_' | '-' | ' ') {
+                score += 6;
+            } else if l[i - 1].is_lowercase() && ch.is_uppercase() {
+                score += 3;
+            }
+            last = Some(i);
+            qi += 1;
+        }
+    }
+    (qi == q.len()).then_some(score)
+}
+
+fn filter_completion_items(all: &[CompletionItem], prefix: &str) -> Vec<CompletionItem> {
+    let p = prefix.to_lowercase();
+    let mut scored: Vec<(i32, CompletionItem)> = all
+        .iter()
+        .filter_map(|item| {
+            let score = completion_match_score(&p, &item.label)?;
+            Some((score, item.clone()))
+        })
+        .collect();
+    scored.sort_by(|a, b| {
+        let la = a.1.label.to_lowercase();
+        let lb = b.1.label.to_lowercase();
+        let sa = if p.is_empty() || la.starts_with(&p) { 0 } else { 1 };
+        let sb = if p.is_empty() || lb.starts_with(&p) { 0 } else { 1 };
+        let ka = match a.1.kind {
+            CompletionKind::Symbol => 0,
+            CompletionKind::Snippet => 1,
+            CompletionKind::Keyword => 2,
+            CompletionKind::Word => 3,
+        };
+        let kb = match b.1.kind {
+            CompletionKind::Symbol => 0,
+            CompletionKind::Snippet => 1,
+            CompletionKind::Keyword => 2,
+            CompletionKind::Word => 3,
+        };
+        sa.cmp(&sb)
+            .then(ka.cmp(&kb))
+            .then(b.0.cmp(&a.0))
+            .then(a.1.label.chars().count().cmp(&b.1.label.chars().count()))
+            .then(la.cmp(&lb))
+    });
+    scored.into_iter().take(50).map(|(_, item)| item).collect()
+}
+
+fn visible_completion_items(all: &[CompletionItem], prefix: &str) -> Vec<CompletionItem> {
+    let mut items = filter_completion_items(all, prefix);
+    if !prefix.is_empty() {
+        items.retain(|item| item.label != prefix || item.kind == CompletionKind::Snippet);
+    }
+    items
+}
+
+/// Language snippet table: `(trigger, template)`; templates use `${n:default}`, `${n}`, `$n`
+/// and `$0` for the final caret.
+fn language_snippets(lang: &str) -> Vec<(&'static str, &'static str)> {
+    match lang {
+        "rust" => vec![
+            ("fn", "fn ${1:name}(${2}) {\n    $0\n}"),
+            ("test", "#[test]\nfn ${1:name}() {\n    $0\n}"),
+            ("struct", "struct ${1:Name} {\n    $0\n}"),
+            ("impl", "impl ${1:Type} {\n    $0\n}"),
+            ("match", "match ${1:value} {\n    ${2:_} => ${0},\n}"),
+            ("for", "for ${1:item} in ${2:iter} {\n    $0\n}"),
+            ("main", "fn main() {\n    $0\n}"),
+            ("println", "println!(\"${1}\");"),
+        ],
+        "python" => vec![
+            ("def", "def ${1:name}(${2}):\n    $0"),
+            ("class", "class ${1:Name}:\n    $0"),
+            ("if", "if ${1:condition}:\n    $0"),
+            ("for", "for ${1:item} in ${2:iterable}:\n    $0"),
+            ("with", "with ${1:expr} as ${2:value}:\n    $0"),
+            ("try", "try:\n    $0\nexcept ${1:Exception} as e:\n    ${2:pass}"),
+            ("main", "if __name__ == \"__main__\":\n    $0"),
+            ("dataclass", "@dataclass\nclass ${1:Name}:\n    $0"),
+        ],
+        "javascript" | "typescript" | "tsx" | "jsx" | "vue" | "svelte" => {
+            let mut snippets = vec![
+                ("function", "function ${1:name}(${2}) {\n    $0\n}"),
+                ("class", "class ${1:Name} {\n    constructor(${2}) {\n        $0\n    }\n}"),
+                ("if", "if (${1:condition}) {\n    $0\n}"),
+                ("forof", "for (const ${1:item} of ${2:items}) {\n    $0\n}"),
+                ("log", "console.log(${1});"),
+                ("import", "import { ${1:name} } from \"${2:module}\";"),
+                ("try", "try {\n    ${1}\n} catch (${2:err}) {\n    ${3}\n}"),
+            ];
+            if matches!(lang, "typescript" | "tsx") {
+                snippets.push(("interface", "interface ${1:Name} {\n    $0\n}"));
+                snippets.push(("type", "type ${1:Name} = ${0};"));
+            }
+            snippets
+        }
+        "go" => vec![
+            ("func", "func ${1:name}(${2}) ${3} {\n    $0\n}"),
+            ("iferr", "if err != nil {\n    return ${1:err}\n}"),
+            ("forrange", "for ${1:i}, ${2:v} := range ${3:xs} {\n    $0\n}"),
+            ("struct", "type ${1:Name} struct {\n    $0\n}"),
+            ("interface", "type ${1:Name} interface {\n    $0\n}"),
+            ("test", "func Test${1:Name}(t *testing.T) {\n    $0\n}"),
+            ("main", "func main() {\n    $0\n}"),
+        ],
+        "markdown" => vec![
+            ("h1", "# ${1:Title}\n\n${0}"),
+            ("h2", "## ${1:Title}\n\n${0}"),
+            ("h3", "### ${1:Title}\n\n${0}"),
+            ("link", "[${1:text}](${2:url})"),
+            ("img", "![${1:alt}](${2:path})"),
+            ("code", "```${1:lang}\n${0}\n```"),
+            ("table", "| ${1:Col} | ${2:Col} |\n| --- | --- |\n| ${0} |  |"),
+            ("task", "- [ ] ${1:item}"),
+            ("mermaid", "```mermaid\n${1:flowchart LR}\n${0}\n```"),
+            ("frontmatter", "---\ntitle: ${1:Title}\n---\n${0}"),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+/// Renders a snippet template, choosing the lowest numbered placeholder (or `$0` caret when no
+/// numbered placeholder exists). Multi-line templates get the current line's indentation.
+pub fn render_snippet(
+    template: &str,
+    base_indent: &str,
+    eol: &str,
+) -> (String, Option<(usize, usize)>, Option<usize>) {
+    let mut out = String::new();
+    let mut chosen: Option<(usize, usize)> = None;
+    let mut chosen_num = usize::MAX;
+    let mut final_caret: Option<usize> = None;
+    let bytes = template.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'$' {
+            out.push('$');
+            i += 2;
+            continue;
+        }
+        if b == b'$' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                if let Some(rel) = template[i + 2..].find('}') {
+                    let close = i + 2 + rel;
+                    let inside = &template[i + 2..close];
+                    let (num_part, default) = match inside.split_once(':') {
+                        Some((n, d)) => (n, d),
+                        None => (inside, ""),
+                    };
+                    if let Ok(num) = num_part.trim().parse::<usize>() {
+                        let start = out.len();
+                        out.push_str(&default.replace("\\$", "$"));
+                        let end = out.len();
+                        if num == 0 {
+                            final_caret = Some(start);
+                        } else if num < chosen_num {
+                            chosen_num = num;
+                            chosen = Some((start, end));
+                        }
+                        i = close + 1;
+                        continue;
+                    }
+                }
+            } else if i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+                let start_i = i + 1;
+                let mut j = start_i;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if let Ok(num) = template[start_i..j].parse::<usize>() {
+                    let pos = out.len();
+                    if num == 0 {
+                        final_caret = Some(pos);
+                    } else if num < chosen_num {
+                        chosen_num = num;
+                        chosen = Some((pos, pos));
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        if b == b'\n' {
+            out.push_str(eol);
+            i += 1;
+            if i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                out.push_str(base_indent);
+            }
+            continue;
+        }
+        if b == b'\r' {
+            i += 1;
+            continue;
+        }
+        let ch = template[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    (out, chosen, final_caret)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SignatureInfo {
+    name: String,
+    params: Vec<String>,
+    return_type: Option<String>,
+}
+
+fn split_signature_params(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0i32;
+    for (idx, ch) in raw.char_indices() {
+        match ch {
+            '(' | '[' | '{' | '<' => depth += 1,
+            ')' | ']' | '}' | '>' => depth = (depth - 1).max(0),
+            ',' if depth == 0 => {
+                let part = raw[start..idx].split_whitespace().collect::<Vec<_>>().join(" ");
+                if !part.is_empty() {
+                    out.push(part);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = raw[start..].split_whitespace().collect::<Vec<_>>().join(" ");
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+fn clean_signature_return(raw: Option<regex::Match<'_>>) -> Option<String> {
+    let raw = raw?.as_str();
+    let raw = raw.split(" where ").next().unwrap_or(raw).trim();
+    let raw = raw.trim_end_matches(|c| c == '{' || c == ';').trim();
+    if raw.is_empty() {
+        None
+    } else {
+        Some(raw.split_whitespace().collect::<Vec<_>>().join(" "))
+    }
+}
+
+fn push_signature(
+    out: &mut Vec<SignatureInfo>,
+    caps: &regex::Captures<'_>,
+    params_group: usize,
+    return_group: usize,
+) {
+    let Some(name) = caps.get(1).map(|m| m.as_str().to_string()) else { return };
+    let params = caps
+        .get(params_group)
+        .map(|m| split_signature_params(m.as_str()))
+        .unwrap_or_default();
+    let return_type = clean_signature_return(caps.get(return_group));
+    if !out.iter().any(|s| s.name == name && s.params == params) {
+        out.push(SignatureInfo { name, params, return_type });
+    }
+}
+
+fn document_signatures(text: &str, lang: &str) -> Vec<SignatureInfo> {
+    if lang.is_empty() || lang == "markdown" {
+        return Vec::new();
+    }
+    let masked = mask_source(text, lang);
+    let mut out = Vec::new();
+    static RUST: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static PY: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static JS_FN: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static JS_METHOD: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static GO: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static GENERIC: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    match lang {
+        "rust" => {
+            let re = RUST.get_or_init(|| {
+                Regex::new(r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?(?:(?:const|async|unsafe|extern)\s+)*fn\s+([\p{Alphabetic}_][\p{Alphabetic}\p{Nd}_]*)\s*(?:<[^>{}]*>)?\s*\(([^)]*)\)\s*(?:->\s*([^\n{]+))?").unwrap()
+            });
+            for caps in re.captures_iter(&masked) {
+                push_signature(&mut out, &caps, 2, 3);
+            }
+        }
+        "python" => {
+            let re = PY.get_or_init(|| {
+                Regex::new(r"(?m)^\s*(?:async\s+)?def\s+([\p{Alphabetic}_][\p{Alphabetic}\p{Nd}_]*)\s*\(([^)]*)\)\s*(?:->\s*([^:\n]+))?").unwrap()
+            });
+            for caps in re.captures_iter(&masked) {
+                push_signature(&mut out, &caps, 2, 3);
+            }
+        }
+        "javascript" | "typescript" | "tsx" | "jsx" | "vue" | "svelte" => {
+            let re = JS_FN.get_or_init(|| {
+                Regex::new(r"(?m)^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\*?\s+([\p{Alphabetic}_$][\p{Alphabetic}\p{Nd}_$]*)\s*\(([^)]*)\)\s*(?::\s*([^\n{]+))?").unwrap()
+            });
+            for caps in re.captures_iter(&masked) {
+                push_signature(&mut out, &caps, 2, 3);
+            }
+            let re_m = JS_METHOD.get_or_init(|| {
+                Regex::new(r"(?m)^\s*(?:(?:public|private|protected|static|async|readonly|override|abstract|get|set)\s+)*([\p{Alphabetic}_$][\p{Alphabetic}\p{Nd}_$]*)\s*\(([^)]*)\)\s*(?::\s*([^\n{]+))?\s*\{").unwrap()
+            });
+            for caps in re_m.captures_iter(&masked) {
+                let name = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                if matches!(
+                    name,
+                    "if" | "for" | "while" | "switch" | "catch" | "with" | "function" | "return"
+                        | "do" | "try" | "else" | "finally" | "await" | "yield" | "super" | "new"
+                        | "class" | "interface" | "type" | "enum"
+                ) {
+                    continue;
+                }
+                push_signature(&mut out, &caps, 2, 3);
+            }
+        }
+        "go" => {
+            let re = GO.get_or_init(|| {
+                Regex::new(r"(?m)^\s*func\s+(?:\([^)]*\)\s*)?([\p{Alphabetic}_][\p{Alphabetic}\p{Nd}_]*)\s*(?:\[[^\]]*\])?\s*\(([^)]*)\)\s*([^\n{]*)\{?").unwrap()
+            });
+            for caps in re.captures_iter(&masked) {
+                push_signature(&mut out, &caps, 2, 3);
+            }
+        }
+        _ => {
+            let re = GENERIC.get_or_init(|| {
+                Regex::new(r"(?m)^\s*(?:(?:export|public|private|protected|static|async|pub)\s+)*(?:fn|fun|def|function|func|sub|proc)\s+([\p{Alphabetic}_][\p{Alphabetic}\p{Nd}_]*)\s*\(([^)]*)\)\s*(?::|->)?\s*([^\n{]*)\{?").unwrap()
+            });
+            for caps in re.captures_iter(&masked) {
+                push_signature(&mut out, &caps, 2, 3);
+            }
+        }
+    }
+    out
+}
+
+/// Finds the call whose argument list contains `caret` and resolves its signature and active
+/// parameter (comma count at the innermost call depth). String/comment text is masked out.
+pub fn signature_help_at(text: &str, rel: &str, caret: usize) -> Option<SignatureHelp> {
+    let lang = language_for(rel)?;
+    if lang == "markdown" {
+        return None;
+    }
+    let mut end = caret.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    if !text[..end].contains('(') {
+        return None;
+    }
+    if is_in_masked_region(text, rel, caret) {
+        return None;
+    }
+    let masked = mask_source(text, lang);
+    let mut end = caret.min(masked.len());
+    while end > 0 && !masked.is_char_boundary(end) {
+        end -= 1;
+    }
+    let prefix = &masked[..end];
+    let lower = prefix.len().saturating_sub(4096);
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut brace = 0i32;
+    let mut open = None;
+    let mut commas = 0usize;
+    for (idx, ch) in prefix.char_indices().rev() {
+        if idx < lower && paren == 0 && bracket == 0 && brace == 0 {
+            break;
+        }
+        match ch {
+            ')' => paren += 1,
+            '(' => {
+                if paren == 0 && bracket == 0 && brace == 0 {
+                    open = Some(idx);
+                    break;
+                }
+                if paren > 0 {
+                    paren -= 1;
+                }
+            }
+            ']' => bracket += 1,
+            '[' => {
+                if bracket > 0 {
+                    bracket -= 1;
+                }
+            }
+            '}' => brace += 1,
+            '{' => {
+                if brace > 0 {
+                    brace -= 1;
+                } else if paren == 0 && bracket == 0 {
+                    break;
+                }
+            }
+            ',' if paren == 0 && bracket == 0 && brace == 0 => commas += 1,
+            ';' if paren == 0 && bracket == 0 && brace == 0 => break,
+            _ => {}
+        }
+    }
+    let open = open?;
+    let before = masked[..open].trim_end();
+    let name_end = before.len();
+    let mut name_start = name_end;
+    for (idx, ch) in before.char_indices().rev() {
+        if is_identifier_char(ch) || ch == '$' {
+            name_start = idx;
+        } else {
+            break;
+        }
+    }
+    if name_start == name_end {
+        return None;
+    }
+    let name = &before[name_start..name_end];
+    let sigs = document_signatures(text, lang);
+    let sig = sigs.into_iter().find(|s| s.name == name)?;
+    let active_param = if sig.params.is_empty() {
+        0
+    } else {
+        commas.min(sig.params.len() - 1)
+    };
+    Some(SignatureHelp {
+        name: sig.name,
+        params: sig.params,
+        return_type: sig.return_type,
+        active_param,
+    })
+}
+
+fn write_tab_to_disk(root: &Path, tab: &mut Tab) -> Result<String, String> {
+    let abs = root.join(&tab.rel);
+    match std::fs::write(&abs, tab.edit.text.as_bytes()) {
+        Ok(()) => {
+            tab.saved = tab.edit.text.clone();
+            tab.mtime = std::fs::metadata(&abs).ok().and_then(|m| m.modified().ok());
+            tab.disk_conflict = false;
+            Ok(tab.rel.clone())
+        }
+        Err(e) => Err(format!("Save failed for {}: {e}", tab.rel)),
+    }
+}
+
+#[allow(dead_code)]
+pub fn markdown_line_anchors(text: &str) -> Vec<(usize, std::ops::Range<usize>, String)> {
+    markdown_line_anchors_g(text, GroupId::Left)
+}
+
+pub fn markdown_line_anchors_g(
+    text: &str,
+    g: GroupId,
+) -> Vec<(usize, std::ops::Range<usize>, String)> {
+    const MAX_LINES: usize = 800;
+    let prefix = match g {
+        GroupId::Left => "mll",
+        GroupId::Right => "mll1",
+    };
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    for (line, part) in text.split('\n').enumerate() {
+        if line >= MAX_LINES {
+            break;
+        }
+        let content = part.strip_suffix('\r').unwrap_or(part);
+        let end = start + content.len();
+        if end > start {
+            out.push((line, start..end, format!("{prefix}-{line}")));
+        }
+        start += part.len() + 1;
+    }
+    out
+}
+
+/// Computes lean fold ranges from indentation, brace closers and Markdown headings.
+/// Header lines stay visible; bodies are hidden by `CodeEditor` when collapsed.
+pub fn compute_folds(text: &str, kind: DocKind) -> Vec<FoldRange> {
+    let lines: Vec<&str> = text.split('\n').collect();
+    if lines.len() < 2 {
+        return Vec::new();
+    }
+    let indent_of = |line: &str| -> usize {
+        line.chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .map(|c| if c == '\t' { 4 } else { 1 })
+            .sum()
+    };
+    let blank = |line: &str| line.trim().is_empty();
+    let mut ranges: Vec<FoldRange> = Vec::new();
+
+    // Indentation blocks (works across languages with conventional formatting).
+    for i in 0..lines.len() {
+        if blank(lines[i]) {
+            continue;
+        }
+        let base = indent_of(lines[i]);
+        let Some(mut j) = (i + 1..lines.len()).find(|&j| !blank(lines[j])) else { continue };
+        if indent_of(lines[j]) <= base {
+            continue;
+        }
+        let mut end = j;
+        let mut closing: Option<usize> = None;
+        while j < lines.len() {
+            if blank(lines[j]) {
+                j += 1;
+                continue;
+            }
+            let ind = indent_of(lines[j]);
+            if ind <= base {
+                let t = lines[j].trim_start();
+                if ind == base && (t.starts_with('}') || t.starts_with(']') || t.starts_with(')')) {
+                    closing = Some(j);
+                }
+                break;
+            }
+            end = j;
+            j += 1;
+        }
+        if let Some(c) = closing {
+            if c > end {
+                end = c;
+            }
+        }
+        if end > i {
+            ranges.push(FoldRange::expanded(i, end));
+        }
+    }
+
+    // Markdown heading sections.
+    if kind == DocKind::Markdown {
+        let heading = |line: &str| -> Option<usize> {
+            let t = line.trim_start();
+            let hashes = t.chars().take_while(|c| *c == '#').count();
+            if (1..=6).contains(&hashes)
+                && t.chars().nth(hashes).is_some_and(|c| c == ' ' || c == '\t')
+            {
+                Some(hashes)
+            } else {
+                None
+            }
+        };
+        for i in 0..lines.len() {
+            let Some(level) = heading(lines[i]) else { continue };
+            let mut end = None;
+            for j in i + 1..lines.len() {
+                if let Some(next_level) = heading(lines[j]) {
+                    if next_level <= level {
+                        end = Some(j.saturating_sub(1));
+                        break;
+                    }
+                }
+            }
+            let end = end.unwrap_or(lines.len().saturating_sub(1));
+            if end > i {
+                ranges.push(FoldRange::expanded(i, end));
+            }
+        }
+    }
+
+    // Stable order and one widest range per header line (FoldMap ignores duplicates too).
+    ranges.sort_by_key(|r| (r.start_line, std::cmp::Reverse(r.end_line)));
+    ranges.dedup_by_key(|r| r.start_line);
+    ranges
 }
 
 pub fn kind_for(rel: &str) -> DocKind {
@@ -1315,24 +6732,1142 @@ fn git_bytes(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
     Some(out.stdout)
 }
 
+fn first_stderr_line(stderr: &[u8]) -> String {
+    let err = String::from_utf8_lossy(stderr);
+    let line = err
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("git command failed");
+    line.strip_prefix("fatal: ")
+        .or_else(|| line.strip_prefix("error: "))
+        .unwrap_or(line)
+        .to_string()
+}
+
 /// Runs a git command and returns stdout, or a human-readable first line of stderr.
 fn git_run(root: &Path, args: &[&str]) -> Result<String, String> {
     match Command::new("git").arg("-C").arg(root).args(args).output() {
         Ok(out) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
-        Ok(out) => {
-            let err = String::from_utf8_lossy(&out.stderr);
-            let line = err
-                .lines()
-                .map(str::trim)
-                .find(|l| !l.is_empty())
-                .unwrap_or("git command failed");
-            let line = line
-                .strip_prefix("fatal: ")
-                .or_else(|| line.strip_prefix("error: "))
-                .unwrap_or(line);
-            Err(line.to_string())
-        }
+        Ok(out) => Err(first_stderr_line(&out.stderr)),
         Err(e) => Err(format!("could not run git: {e}")),
+    }
+}
+
+/// Runs `git apply --unidiff-zero --whitespace=nowarn <flags> -` with `patch` on stdin.
+fn git_apply(root: &Path, flags: &[&str], patch: &str) -> Result<String, String> {
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["apply", "--unidiff-zero", "--whitespace=nowarn"])
+        .args(flags)
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("could not run git: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(patch.as_bytes())
+            .map_err(|e| format!("could not write patch: {e}"))?;
+    }
+    let out = child.wait_with_output().map_err(|e| format!("git apply failed: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(first_stderr_line(&out.stderr))
+    }
+}
+
+/// Extracts the file header and only the picked hunk blocks from a `FileDiff` patch.
+fn subset_patch(diff: &FileDiff, picked: &[usize]) -> Result<String, String> {
+    if diff.binary || diff.old_path.is_none() || diff.new_path.is_none() {
+        return Err(
+            "Hunk actions need a modified text file; use the file action for added, deleted or binary files"
+                .to_string(),
+        );
+    }
+    if picked.is_empty() {
+        return Err("No hunk selected".to_string());
+    }
+    let mut wanted = std::collections::BTreeSet::new();
+    for &i in picked {
+        if i >= diff.hunks.len() {
+            return Err("That hunk is no longer available; refresh and try again".to_string());
+        }
+        wanted.insert(i);
+    }
+    let full = diff.patch();
+    let mut header = String::new();
+    let mut blocks: Vec<String> = Vec::new();
+    let mut in_hunks = false;
+    for line in full.split_inclusive('\n') {
+        if line.starts_with("@@ ") {
+            in_hunks = true;
+            blocks.push(line.to_string());
+        } else if in_hunks {
+            if let Some(block) = blocks.last_mut() {
+                block.push_str(line);
+            }
+        } else {
+            header.push_str(line);
+        }
+    }
+    let mut out = header;
+    for i in wanted {
+        if let Some(block) = blocks.get(i) {
+            out.push_str(block);
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LineApply {
+    Stage,
+    Unstage,
+    Discard,
+}
+
+fn split_segments(text: &str) -> Vec<&str> {
+    if text.is_empty() {
+        Vec::new()
+    } else {
+        text.split_inclusive('\n').collect()
+    }
+}
+
+/// Validates picked changed lines and expands a paired removed/added line so staging one side of
+/// a modified line replaces the line instead of leaving a duplicate.
+fn expand_line_picks(diff: &FileDiff, picked: &[HunkLineRef]) -> Result<Vec<HunkLineRef>, String> {
+    if picked.is_empty() {
+        return Err("No changed lines selected".to_string());
+    }
+    let mut set = std::collections::BTreeSet::new();
+    for p in picked {
+        let hunk = diff
+            .hunks
+            .get(p.hunk)
+            .ok_or_else(|| "That hunk is no longer available; refresh and try again".to_string())?;
+        let line = hunk
+            .lines
+            .get(p.line)
+            .ok_or_else(|| "That line is no longer available; refresh and try again".to_string())?;
+        if line.kind == LineKind::Context {
+            return Err("Selected line is unchanged; select an added or removed line".to_string());
+        }
+        set.insert((p.hunk, p.line));
+        if let Some(pair) = line.pair {
+            if let Some(paired) = hunk.lines.get(pair) {
+                if paired.kind != LineKind::Context {
+                    set.insert((p.hunk, pair));
+                }
+            }
+        }
+    }
+    Ok(set.into_iter().map(|(hunk, line)| HunkLineRef { hunk, line }).collect())
+}
+
+/// Rebuilds the file from the old text while keeping only the changes accepted by
+/// `include_change(hunk_index, line_index)`. Segments keep their original CR/LF endings.
+fn build_line_target(
+    diff: &FileDiff,
+    old_text: &str,
+    new_text: &str,
+    include_change: impl Fn(usize, usize) -> bool,
+) -> String {
+    let old_lines = split_segments(old_text);
+    let new_lines = split_segments(new_text);
+    let mut out = String::with_capacity(old_text.len().max(new_text.len()));
+    let mut old_pos = 0usize;
+    for (hi, hunk) in diff.hunks.iter().enumerate() {
+        let first_old = hunk
+            .lines
+            .iter()
+            .find_map(|l| l.old)
+            .unwrap_or_else(|| hunk.old_start.saturating_add(1));
+        let before = first_old.saturating_sub(1) as usize;
+        while old_pos < before.min(old_lines.len()) {
+            out.push_str(old_lines[old_pos]);
+            old_pos += 1;
+        }
+        for (li, line) in hunk.lines.iter().enumerate() {
+            let keep = include_change(hi, li);
+            match line.kind {
+                LineKind::Context => {
+                    if let Some(n) = line.old {
+                        let idx = n.saturating_sub(1) as usize;
+                        if let Some(seg) = old_lines.get(idx) {
+                            out.push_str(seg);
+                            old_pos = old_pos.max(idx + 1);
+                        }
+                    }
+                }
+                LineKind::Removed => {
+                    if !keep {
+                        if let Some(n) = line.old {
+                            if let Some(seg) = old_lines.get(n.saturating_sub(1) as usize) {
+                                out.push_str(seg);
+                            }
+                        }
+                    }
+                    if let Some(n) = line.old {
+                        old_pos = old_pos.max(n as usize);
+                    }
+                }
+                LineKind::Added => {
+                    if keep {
+                        if let Some(n) = line.new {
+                            if let Some(seg) = new_lines.get(n.saturating_sub(1) as usize) {
+                                out.push_str(seg);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    while old_pos < old_lines.len() {
+        out.push_str(old_lines[old_pos]);
+        old_pos += 1;
+    }
+    out
+}
+
+/// Writes a unified patch from a generated `FileDiff` while restoring raw line endings from the
+/// source texts (Rune's `FileDiff::patch()` strips `\r`, which breaks CRLF repositories).
+fn raw_patch_from_diff(diff: &FileDiff, old_text: &str, new_text: &str) -> Result<String, String> {
+    if diff.hunks.is_empty() {
+        return Err("No changed lines selected".to_string());
+    }
+    let full = diff.patch();
+    let mut header_end = full.len();
+    let mut offset = 0usize;
+    for line in full.split_inclusive('\n') {
+        if line.starts_with("@@ ") {
+            header_end = offset;
+            break;
+        }
+        offset += line.len();
+    }
+    let mut out = full[..header_end].to_string();
+    let old_segs = split_segments(old_text);
+    let new_segs = split_segments(new_text);
+    let line_body = |segs: &[&str], n: Option<u32>, fallback: &str| -> String {
+        let raw = n
+            .and_then(|n| segs.get(n.saturating_sub(1) as usize).copied())
+            .unwrap_or(fallback);
+        raw.strip_suffix('\n').unwrap_or(raw).to_string()
+    };
+    for hunk in &diff.hunks {
+        out.push_str(&hunk.header());
+        out.push('\n');
+        for line in &hunk.lines {
+            let (prefix, body) = match line.kind {
+                LineKind::Context => (' ', line_body(&old_segs, line.old, &line.text)),
+                LineKind::Removed => ('-', line_body(&old_segs, line.old, &line.text)),
+                LineKind::Added => ('+', line_body(&new_segs, line.new, &line.text)),
+            };
+            out.push(prefix);
+            out.push_str(&body);
+            out.push('\n');
+            if line.no_newline {
+                out.push_str("\\ No newline at end of file\n");
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Builds a forward patch for exactly the picked changed lines. Staging applies old→target to
+/// the index; unstaging/discarding applies current→target forward as well (a reverse patch of
+/// only the selected lines would conflict with unselected edits in the same hunk).
+fn selected_lines_patch(
+    diff: &FileDiff,
+    rel: &str,
+    picked: &[HunkLineRef],
+    apply: LineApply,
+) -> Result<String, String> {
+    if diff.binary || diff.old_path.is_none() || diff.new_path.is_none() {
+        return Err(
+            "Line actions need a modified text file; use the file action for added, deleted or binary files"
+                .to_string(),
+        );
+    }
+    let picks = expand_line_picks(diff, picked)?;
+    let picked_set: std::collections::BTreeSet<(usize, usize)> =
+        picks.iter().map(|p| (p.hunk, p.line)).collect();
+    let old_text = diff
+        .text(Side::Old)
+        .ok_or_else(|| format!("No source text for {rel}; refresh and try again"))?;
+    let new_text = diff
+        .text(Side::New)
+        .ok_or_else(|| format!("No source text for {rel}; refresh and try again"))?;
+    let (base, target) = match apply {
+        LineApply::Stage => {
+            let target = build_line_target(diff, old_text, new_text, |h, l| picked_set.contains(&(h, l)));
+            if target == old_text {
+                return Err("No changed lines selected".to_string());
+            }
+            (old_text.to_string(), target)
+        }
+        LineApply::Unstage | LineApply::Discard => {
+            let target = build_line_target(diff, old_text, new_text, |h, l| !picked_set.contains(&(h, l)));
+            if target == new_text {
+                return Err("No changed lines selected".to_string());
+            }
+            (new_text.to_string(), target)
+        }
+    };
+    let generated = FileDiff::between(Some(rel.to_string()), Some(rel.to_string()), &base, &target);
+    if generated.hunks.is_empty() {
+        return Err("No effective line change (the file may have changed on disk)".to_string());
+    }
+    raw_patch_from_diff(&generated, &base, &target)
+}
+
+fn run_discard_lines(root: &Path, rel: &str, lines: &[HunkLineRef]) -> Result<String, String> {
+    let set = working_tree_changes(root);
+    let diff = set
+        .unstaged_diffs
+        .iter()
+        .find(|d| d.path() == rel)
+        .cloned()
+        .ok_or_else(|| format!("No unstaged text diff for {rel}"))?;
+    let patch = selected_lines_patch(&diff, rel, lines, LineApply::Discard)?;
+    git_apply(root, &[], &patch)
+        .map_err(|e| format!("Could not discard lines in {rel}: {e}"))?;
+    Ok(format!("Discarded lines in {rel}"))
+}
+
+#[derive(Clone, Debug)]
+enum ConflictMarker {
+    Start(usize, String),
+    Base(usize, String),
+    Separator(usize),
+    End(usize, String),
+}
+
+fn conflict_marker(line: &str) -> Option<ConflictMarker> {
+    let bytes = line.as_bytes();
+    let first = *bytes.first()?;
+    if !matches!(first, b'<' | b'|' | b'=' | b'>') {
+        return None;
+    }
+    let count = bytes.iter().take_while(|b| **b == first).count();
+    if count < 7 {
+        return None;
+    }
+    let rest = &line[count..];
+    if !(rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t')) {
+        return None;
+    }
+    let label = rest.trim().to_string();
+    match first {
+        b'<' => Some(ConflictMarker::Start(count, label)),
+        b'|' => Some(ConflictMarker::Base(count, label)),
+        b'=' if label.is_empty() => Some(ConflictMarker::Separator(count)),
+        b'>' => Some(ConflictMarker::End(count, label)),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ConflictSpan {
+    start: usize,
+    end: usize,
+    block: ConflictBlock,
+}
+
+fn conflict_spans(text: &str) -> Result<Vec<ConflictSpan>, String> {
+    let mut spans = Vec::new();
+    let mut offset = 0usize;
+    let mut line_no = 0usize;
+    let mut state = 0u8; // 0 outside, 1 ours, 2 base (diff3), 3 theirs
+    let mut start = 0usize;
+    let mut ours = String::new();
+    let mut base: Option<String> = None;
+    let mut theirs = String::new();
+    let mut ours_label = String::new();
+    let mut base_label: Option<String> = None;
+    let mut marker_len = 0usize;
+    for raw in text.split_inclusive('\n') {
+        line_no += 1;
+        let line_offset = offset;
+        offset += raw.len();
+        let no_nl = raw.strip_suffix('\n').unwrap_or(raw);
+        let marker_line = no_nl.strip_suffix('\r').unwrap_or(no_nl);
+        if let Some(marker) = conflict_marker(marker_line) {
+            match state {
+                0 => match marker {
+                    ConflictMarker::Start(len, label) => {
+                        state = 1;
+                        start = line_offset;
+                        marker_len = len;
+                        ours.clear();
+                        base = None;
+                        theirs.clear();
+                        ours_label = label;
+                        base_label = None;
+                    }
+                    _ => return Err(format!("Unexpected conflict marker at line {line_no}")),
+                },
+                1 => match marker {
+                    ConflictMarker::Start(_, _) => {
+                        return Err(format!("Nested conflict marker at line {line_no}"))
+                    }
+                    ConflictMarker::Base(len, label) => {
+                        if len != marker_len {
+                            return Err(format!(
+                                "Conflict marker length mismatch at line {line_no}"
+                            ));
+                        }
+                        state = 2;
+                        base = Some(String::new());
+                        base_label = Some(label);
+                    }
+                    ConflictMarker::Separator(len) => {
+                        if len != marker_len {
+                            return Err(format!(
+                                "Conflict marker length mismatch at line {line_no}"
+                            ));
+                        }
+                        state = 3;
+                    }
+                    ConflictMarker::End(_, _) => {
+                        return Err(format!(
+                            "Conflict block is missing ======= separator before line {line_no}"
+                        ))
+                    }
+                },
+                2 => match marker {
+                    ConflictMarker::Separator(len) => {
+                        if len != marker_len {
+                            return Err(format!(
+                                "Conflict marker length mismatch at line {line_no}"
+                            ));
+                        }
+                        state = 3;
+                    }
+                    ConflictMarker::Start(_, _) => {
+                        return Err(format!("Nested conflict marker at line {line_no}"))
+                    }
+                    _ => {
+                        return Err(format!(
+                            "Unexpected marker inside diff3 base section at line {line_no}"
+                        ))
+                    }
+                },
+                _ => match marker {
+                    ConflictMarker::End(len, label) => {
+                        if len != marker_len {
+                            return Err(format!(
+                                "Conflict marker length mismatch at line {line_no}"
+                            ));
+                        }
+                        spans.push(ConflictSpan {
+                            start,
+                            end: line_offset + raw.len(),
+                            block: ConflictBlock {
+                                ours_label: std::mem::take(&mut ours_label),
+                                base_label: base_label.take(),
+                                theirs_label: label,
+                                ours: std::mem::take(&mut ours),
+                                base: base.take(),
+                                theirs: std::mem::take(&mut theirs),
+                            },
+                        });
+                        state = 0;
+                    }
+                    ConflictMarker::Start(_, _) => {
+                        return Err(format!("Nested conflict marker at line {line_no}"))
+                    }
+                    _ => {
+                        return Err(format!(
+                            "Unexpected conflict marker inside an open block at line {line_no}"
+                        ))
+                    }
+                },
+            }
+        } else {
+            match state {
+                1 => ours.push_str(raw),
+                2 => {
+                    if let Some(b) = base.as_mut() {
+                        b.push_str(raw);
+                    }
+                }
+                3 => theirs.push_str(raw),
+                _ => {}
+            }
+        }
+    }
+    if state != 0 {
+        return Err("Unclosed conflict marker at end of file".to_string());
+    }
+    Ok(spans)
+}
+
+/// Parses standard Git conflict markers (`<<<<<<<`, optional diff3 `|||||||`, `=======`,
+/// `>>>>>>>`) into blocks. Returns an error for malformed/nested/unclosed markers.
+pub fn parse_conflict_blocks(text: &str) -> Result<Vec<ConflictBlock>, String> {
+    Ok(conflict_spans(text)?.into_iter().map(|s| s.block).collect())
+}
+
+fn resolve_conflict_spans(text: &str, spans: &[ConflictSpan], choice: ConflictChoice) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0usize;
+    for span in spans {
+        out.push_str(&text[last..span.start]);
+        match choice {
+            ConflictChoice::Ours => out.push_str(&span.block.ours),
+            ConflictChoice::Theirs => out.push_str(&span.block.theirs),
+            ConflictChoice::Both => {
+                out.push_str(&span.block.ours);
+                out.push_str(&span.block.theirs);
+            }
+        }
+        last = span.end;
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+/// Resolves every conflict marker block in `text` with `choice`, preserving surrounding text and
+/// non-conflict line endings. Returns `(resolved_text, block_count)`.
+#[allow(dead_code)] // public helper used by tests and available to callers
+pub fn resolve_conflict_text(text: &str, choice: ConflictChoice) -> Result<(String, usize), String> {
+    let spans = conflict_spans(text)?;
+    if spans.is_empty() {
+        return Err("No conflict markers found".to_string());
+    }
+    let resolved = resolve_conflict_spans(text, &spans, choice);
+    Ok((resolved, spans.len()))
+}
+
+fn unmerged_stages(root: &Path, rel: &str) -> Result<(bool, bool), String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["ls-files", "-u", "--", rel])
+        .output()
+        .map_err(|e| format!("could not run git: {e}"))?;
+    if !out.status.success() {
+        return Err(first_stderr_line(&out.stderr));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut any = false;
+    let mut ours = false;
+    let mut theirs = false;
+    for line in text.lines() {
+        let Some((meta, _)) = line.split_once('\t') else { continue };
+        let mut parts = meta.split_whitespace();
+        let _mode = parts.next();
+        let _hash = parts.next();
+        match parts.next() {
+            Some("2") => {
+                any = true;
+                ours = true;
+            }
+            Some("3") => {
+                any = true;
+                theirs = true;
+            }
+            Some(_) => any = true,
+            None => {}
+        }
+    }
+    if !any {
+        return Err(format!("No unresolved conflict for {rel}"));
+    }
+    Ok((ours, theirs))
+}
+
+fn run_resolve_conflict(root: &Path, rel: &str, choice: ConflictChoice) -> Result<String, String> {
+    let (has_ours, has_theirs) = unmerged_stages(root, rel)?;
+    let abs = root.join(rel);
+    let original = std::fs::read(&abs).ok();
+    if let Some(bytes) = &original {
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            let spans = conflict_spans(text)
+                .map_err(|e| format!("Could not parse conflict markers in {rel}: {e}"))?;
+            if !spans.is_empty() {
+                let resolved = resolve_conflict_spans(text, &spans, choice);
+                std::fs::write(&abs, resolved.as_bytes())
+                    .map_err(|e| format!("Could not write resolved {rel}: {e}"))?;
+                if let Err(e) = git_run(root, &["add", "--", rel]) {
+                    let restored = std::fs::write(&abs, bytes).is_ok();
+                    return Err(if restored {
+                        format!("Could not stage resolved {rel}: {e}")
+                    } else {
+                        format!("Could not stage resolved {rel}: {e} (resolved content left in file)")
+                    });
+                }
+                let count = spans.len();
+                return Ok(format!(
+                    "Resolved {rel} ({}, {count} block{})",
+                    choice.label(),
+                    if count == 1 { "" } else { "s" }
+                ));
+            }
+        }
+    }
+    match choice {
+        ConflictChoice::Ours | ConflictChoice::Theirs => {
+            let take_ours = matches!(choice, ConflictChoice::Ours);
+            let exists = if take_ours { has_ours } else { has_theirs };
+            let side = if take_ours { "our" } else { "their" };
+            if exists {
+                let flag = if take_ours { "--ours" } else { "--theirs" };
+                git_run(root, &["checkout", flag, "--", rel])
+                    .map_err(|e| format!("Could not take {side} version of {rel}: {e}"))?;
+                git_run(root, &["add", "--", rel])
+                    .map_err(|e| format!("Could not stage resolved {rel}: {e}"))?;
+            } else {
+                git_run(root, &["rm", "-f", "-q", "--", rel])
+                    .map_err(|e| format!("Could not delete {rel} for {side} resolution: {e}"))?;
+            }
+            Ok(format!("Resolved {rel} ({})", choice.label()))
+        }
+        ConflictChoice::Both => {
+            if has_ours && has_theirs {
+                Err(format!(
+                    "No conflict markers found in {rel}; resolve manually or choose Ours/Theirs"
+                ))
+            } else if has_ours || has_theirs {
+                let flag = if has_ours { "--ours" } else { "--theirs" };
+                git_run(root, &["checkout", flag, "--", rel])
+                    .map_err(|e| format!("Could not take remaining version of {rel}: {e}"))?;
+                git_run(root, &["add", "--", rel])
+                    .map_err(|e| format!("Could not stage resolved {rel}: {e}"))?;
+                Ok(format!("Resolved {rel} (kept the only remaining side)"))
+            } else {
+                git_run(root, &["rm", "-f", "-q", "--", rel])
+                    .map_err(|e| format!("Could not delete {rel}: {e}"))?;
+                Ok(format!("Resolved {rel} (both sides deleted)"))
+            }
+        }
+    }
+}
+
+fn git_network(root: &Path, args: &[&str]) -> Result<String, String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .arg("-c")
+        .arg("credential.interactive=false")
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .env_remove("GIT_PREFIX")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
+        .env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("could not run git: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(first_stderr_line(&out.stderr))
+    }
+}
+
+fn read_branch_at(root: &Path) -> String {
+    git(root, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .map(|s| s.trim().trim_end_matches('\n').to_string())
+        .unwrap_or_default()
+}
+
+fn list_branches_at(root: &Path) -> Vec<BranchInfo> {
+    let mut out = Vec::new();
+    let locals = git(root, &["branch", "--sort=-committerdate", "--format=%(HEAD)\t%(refname:short)"])
+        .unwrap_or_default();
+    for line in locals.lines() {
+        let Some((head, name)) = line.split_once('\t') else { continue };
+        let name = name.trim();
+        if !name.is_empty() {
+            out.push(BranchInfo { name: name.to_string(), current: head.trim() == "*", remote: false });
+        }
+    }
+    let remotes = git(
+        root,
+        &["for-each-ref", "--sort=-committerdate", "--format=%(refname)%00%(symref)", "refs/remotes"],
+    )
+    .unwrap_or_default();
+    for line in remotes.lines() {
+        let (full, symref) = line.split_once('\0').unwrap_or((line, ""));
+        if !symref.trim().is_empty() {
+            continue; // skip symbolic refs such as origin/HEAD
+        }
+        let Some(name) = full.trim().strip_prefix("refs/remotes/") else { continue };
+        if name.is_empty() {
+            continue;
+        }
+        out.push(BranchInfo { name: name.to_string(), current: false, remote: true });
+    }
+    out
+}
+
+/// Splits `origin/feature/x` into `(remote, local branch)` using configured remote names
+/// (longest-prefix match), so remotes containing `/` still map to the right local branch.
+fn split_remote_ref(root: &Path, remote_ref: &str) -> (String, String) {
+    let remotes = git(root, &["remote"]).unwrap_or_default();
+    let mut best: Option<&str> = None;
+    for line in remotes.lines() {
+        let name = line.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if remote_ref
+            .strip_prefix(name)
+            .is_some_and(|rest| rest.starts_with('/') && rest.len() > 1)
+            && best.is_none_or(|b| name.len() > b.len())
+        {
+            best = Some(name);
+        }
+    }
+    if let Some(remote) = best {
+        (remote.to_string(), remote_ref[remote.len() + 1..].to_string())
+    } else if let Some((remote, branch)) = remote_ref.split_once('/') {
+        (remote.to_string(), branch.to_string())
+    } else {
+        (String::new(), remote_ref.to_string())
+    }
+}
+
+fn branch_is_merged_into_head(root: &Path, name: &str) -> bool {
+    git(root, &["merge-base", "--is-ancestor", name, "HEAD"]).is_some()
+}
+
+fn is_local_branch(root: &Path, name: &str) -> bool {
+    git(root, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{name}")]).is_some()
+}
+
+fn is_remote_ref(root: &Path, name: &str) -> bool {
+    git(root, &["show-ref", "--verify", "--quiet", &format!("refs/remotes/{name}")]).is_some()
+}
+
+/// First-parent patch for a commit (normal unified diff even for merges; root commits use
+/// `show --root` so added files are included).
+fn commit_patch(root: &Path, hash: &str) -> Result<String, String> {
+    let parent = git(root, &["rev-parse", "--verify", "-q", &format!("{hash}^1")])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    match parent {
+        Some(parent) => git_run(
+            root,
+            &["diff", "--no-color", "--no-ext-diff", "--find-renames", &parent, hash, "--"],
+        ),
+        None => git_run(
+            root,
+            &["show", "--format=", "--no-color", "--no-ext-diff", "--root", "--patch", "--find-renames", hash, "--"],
+        ),
+    }
+}
+
+fn git_log(root: &Path) -> Vec<CommitInfo> {
+    const FORMAT: &str = "%H%x00%h%x00%an%x00%ad%x00%D%x00%s";
+    let out = git_bytes(
+        root,
+        &[
+            "log",
+            "-z",
+            "--no-color",
+            "--no-show-signature",
+            "--decorate=short",
+            "--date-order",
+            "-n",
+            "100",
+            "--date=short",
+            &format!("--pretty=format:{FORMAT}"),
+            "HEAD",
+            "--",
+        ],
+    )
+    .unwrap_or_default();
+    let mut fields: Vec<String> = out
+        .split(|b| *b == 0)
+        .map(|f| String::from_utf8_lossy(f).into_owned())
+        .collect();
+    if fields.last().is_some_and(|f| f.is_empty()) {
+        fields.pop();
+    }
+    fields
+        .chunks_exact(6)
+        .filter_map(|c| {
+            let hash = c[0].trim().to_string();
+            if hash.is_empty() {
+                return None;
+            }
+            Some(CommitInfo {
+                hash,
+                short: c[1].trim().to_string(),
+                author: c[2].trim().to_string(),
+                date: c[3].trim().to_string(),
+                refs: c[4].trim().to_string(),
+                subject: c[5].trim().to_string(),
+            })
+        })
+        .collect()
+}
+
+fn capture_git_snapshot(root: &Path, include_history: bool) -> GitSnapshot {
+    let is_git = git(root, &["rev-parse", "--git-dir"]).is_some();
+    if !is_git {
+        return GitSnapshot {
+            is_git: false,
+            git_sig: String::new(),
+            branch: String::new(),
+            branches: Vec::new(),
+            staged: Vec::new(),
+            unstaged: Vec::new(),
+            conflicts: Vec::new(),
+            diff_all: Vec::new(),
+            diff_staged: Vec::new(),
+            diff_unstaged: Vec::new(),
+            history: include_history.then(Vec::new),
+            files: Vec::new(),
+            merge_in_progress: false,
+        };
+    }
+    let set = working_tree_changes(root);
+    GitSnapshot {
+        is_git: true,
+        git_sig: status_sig(root),
+        branch: read_branch_at(root),
+        branches: list_branches_at(root),
+        staged: set.staged,
+        unstaged: set.unstaged,
+        conflicts: set.conflicts,
+        diff_all: set.all_diffs,
+        diff_staged: set.staged_diffs,
+        diff_unstaged: set.unstaged_diffs,
+        history: include_history.then(|| git_log(root)),
+        files: list_files(root),
+        merge_in_progress: merge_in_progress(root),
+    }
+}
+
+fn run_discard_hunk(root: &Path, rel: &str, hunks: &[usize]) -> Result<String, String> {
+    let set = working_tree_changes(root);
+    let diff = set
+        .unstaged_diffs
+        .iter()
+        .find(|d| d.path() == rel)
+        .cloned()
+        .ok_or_else(|| format!("No unstaged text diff for {rel}"))?;
+    let patch = subset_patch(&diff, hunks)?;
+    git_apply(root, &["--reverse"], &patch)
+        .map_err(|e| format!("Could not discard hunk in {rel}: {e}"))?;
+    Ok(format!("Discarded hunk in {rel}"))
+}
+
+fn run_discard(root: &Path, request: &DiscardRequest) -> Result<String, String> {
+    match request {
+        DiscardRequest::UnstagedFile { rel } => {
+            if git(root, &["ls-files", "-u", "--", rel]).is_some_and(|s| !s.trim().is_empty()) {
+                return Err(format!("Resolve conflict in {rel} with Ours/Theirs/Both first"));
+            }
+            git_run(root, &["restore", "--worktree", "--", rel])
+                .or_else(|_| git_run(root, &["checkout", "--", rel]))?;
+            Ok(format!("Discarded changes in {rel}"))
+        }
+        DiscardRequest::UntrackedFile { rel } => {
+            let abs = root.join(rel);
+            if abs.is_dir() {
+                std::fs::remove_dir_all(&abs).map_err(|e| format!("Could not delete {rel}: {e}"))?;
+            } else {
+                std::fs::remove_file(&abs).map_err(|e| format!("Could not delete {rel}: {e}"))?;
+            }
+            Ok(format!("Deleted untracked {rel}"))
+        }
+        DiscardRequest::StagedFile { rel } => {
+            if git(root, &["ls-files", "-u", "--", rel]).is_some_and(|s| !s.trim().is_empty()) {
+                return Err(format!("Resolve conflict in {rel} with Ours/Theirs/Both first"));
+            }
+            let status = status_sig(root);
+            let entries = parse_status(&status);
+            let entry = entries
+                .iter()
+                .find(|e| &e.rel == rel && e.x != ' ' && e.x != '?' && e.x != '!')
+                .ok_or_else(|| format!("{rel} is no longer staged"))?;
+            let old_path = entry.orig.clone().unwrap_or_else(|| rel.clone());
+            let in_head = git_bytes(root, &["show", &format!("HEAD:{old_path}")]).is_some();
+            if in_head {
+                let mut args: Vec<&str> =
+                    vec!["restore", "--source=HEAD", "--staged", "--worktree", "--", rel.as_str()];
+                if old_path != *rel {
+                    args.push(old_path.as_str());
+                }
+                git_run(root, &args)?;
+            } else {
+                git_run(root, &["rm", "--cached", "-q", "--", rel])?;
+                let abs = root.join(rel);
+                if abs.exists() {
+                    if abs.is_dir() {
+                        let _ = std::fs::remove_dir_all(&abs);
+                    } else {
+                        let _ = std::fs::remove_file(&abs);
+                    }
+                }
+            }
+            Ok(format!("Discarded staged changes in {rel}"))
+        }
+        DiscardRequest::Hunk { rel, hunks } => run_discard_hunk(root, rel, hunks),
+        DiscardRequest::Lines { rel, lines } => run_discard_lines(root, rel, lines),
+        DiscardRequest::All => {
+            if merge_in_progress(root) {
+                let _ = git_run(root, &["merge", "--abort"]);
+            }
+            let entries = parse_status(&status_sig(root));
+            let head = git(root, &["rev-parse", "--verify", "-q", "HEAD"]).is_some();
+            if head {
+                git_run(root, &["reset", "--hard", "-q", "HEAD"])?;
+                let _ = git_run(root, &["clean", "-fd", "-q"]);
+            } else {
+                for e in &entries {
+                    let abs = root.join(&e.rel);
+                    if abs.is_dir() {
+                        let _ = std::fs::remove_dir_all(&abs);
+                    } else {
+                        let _ = std::fs::remove_file(&abs);
+                    }
+                }
+                let _ = git_run(root, &["rm", "-r", "--cached", "-q", "--", "."]);
+            }
+            Ok("Discarded all changes".to_string())
+        }
+    }
+}
+
+fn run_git_job(root: &Path, job: &GitJob) -> Result<String, String> {
+    match job {
+        GitJob::StageFile(rel) => {
+            if unmerged_paths_count(root) > 0
+                && git(root, &["ls-files", "-u", "--", rel]).is_some_and(|s| !s.trim().is_empty())
+            {
+                let abs = root.join(rel);
+                let Ok(bytes) = std::fs::read(&abs) else {
+                    return Err(format!("Resolve conflict in {rel} with Ours/Theirs/Both first"));
+                };
+                let Ok(text) = std::str::from_utf8(&bytes) else {
+                    return Err(format!("Resolve binary conflict in {rel} with Ours/Theirs first"));
+                };
+                match parse_conflict_blocks(text) {
+                    Ok(blocks) if !blocks.is_empty() => {
+                        return Err(format!("Resolve conflict markers in {rel} first"));
+                    }
+                    Ok(_) => {}
+                    Err(e) => return Err(format!("Could not parse conflict markers in {rel}: {e}")),
+                }
+            }
+            git_run(root, &["add", "--", rel])
+                .map(|_| format!("Staged {rel}"))
+                .map_err(|e| format!("Could not stage {rel}: {e}"))
+        }
+        GitJob::UnstageFile(rel) => {
+            let attempts: [&[&str]; 3] = [
+                &["restore", "--staged", "--", rel],
+                &["reset", "-q", "HEAD", "--", rel],
+                &["rm", "--cached", "-q", "--", rel],
+            ];
+            let mut last_err = String::new();
+            for args in attempts {
+                match git_run(root, args) {
+                    Ok(_) => return Ok(format!("Unstaged {rel}")),
+                    Err(e) => last_err = e,
+                }
+            }
+            Err(format!("Could not unstage {rel}: {last_err}"))
+        }
+        GitJob::StageAll => {
+            let conflicts = unmerged_paths_count(root);
+            if conflicts > 0 {
+                return Err(format!(
+                    "Resolve {conflicts} conflict{} before staging all",
+                    if conflicts == 1 { "" } else { "s" }
+                ));
+            }
+            git_run(root, &["add", "-A"])
+                .map(|_| "Staged all changes".to_string())
+                .map_err(|e| format!("Stage all failed: {e}"))
+        }
+        GitJob::UnstageAll => {
+            let attempts: [&[&str]; 3] = [
+                &["restore", "--staged", "."],
+                &["reset", "-q"],
+                &["rm", "-r", "--cached", "-q", "--", "."],
+            ];
+            let mut last_err = String::new();
+            for args in attempts {
+                match git_run(root, args) {
+                    Ok(_) => return Ok("Unstaged all changes".to_string()),
+                    Err(e) => last_err = e,
+                }
+            }
+            Err(format!("Unstage all failed: {last_err}"))
+        }
+        GitJob::Commit { msg, amend } => {
+            let conflicts = unmerged_paths_count(root);
+            if conflicts > 0 {
+                return Err(format!(
+                    "Resolve {conflicts} conflict{} before committing",
+                    if conflicts == 1 { "" } else { "s" }
+                ));
+            }
+            let mut args: Vec<&str> = vec!["commit"];
+            if *amend {
+                args.push("--amend");
+            }
+            args.extend(["-m", msg]);
+            match git_run(root, &args) {
+                Ok(_) => {
+                    let shown: String = msg.chars().take(60).collect();
+                    Ok(if *amend {
+                        format!("Amended commit: {shown}")
+                    } else {
+                        format!("Committed: {shown}")
+                    })
+                }
+                Err(e) => Err(format!("Commit failed: {e}")),
+            }
+        }
+        GitJob::Discard(request) => run_discard(root, request),
+        GitJob::ApplyPatch { patch, flags, success } => {
+            git_apply(root, flags, patch).map(|_| success.clone())
+        }
+        GitJob::ResolveConflict { rel, choice } => run_resolve_conflict(root, rel, *choice),
+        GitJob::Checkout(name) => git_run(root, &["checkout", name])
+            .map(|_| format!("Switched to branch {name}"))
+            .map_err(|e| format!("Checkout failed: {e}")),
+        GitJob::CheckoutRemote(remote) => {
+            let (_, local) = split_remote_ref(root, remote);
+            if local.is_empty() {
+                return Err(format!("Could not derive a local branch name from {remote}"));
+            }
+            let remote_ref = format!("refs/remotes/{remote}");
+            if is_local_branch(root, &local) {
+                let upstream = git(
+                    root,
+                    &["for-each-ref", "--format=%(upstream)", &format!("refs/heads/{local}")],
+                )
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+                if upstream != remote_ref {
+                    return Err(format!(
+                        "Local branch {local} already exists but does not track {remote}"
+                    ));
+                }
+                git_run(root, &["checkout", &local])
+                    .map(|_| format!("Switched to branch {local}"))
+                    .map_err(|e| format!("Checkout failed: {e}"))
+            } else {
+                git_run(root, &["checkout", "-b", &local, "--track", &remote_ref])
+                    .map(|_| format!("Checked out {remote} as {local}"))
+                    .map_err(|e| format!("Could not check out {remote}: {e}"))
+            }
+        }
+        GitJob::CreateBranch(name) => git_run(root, &["checkout", "-b", name])
+            .map(|_| format!("Created and switched to branch {name}"))
+            .map_err(|e| format!("Could not create branch {name}: {e}")),
+        GitJob::RenameBranch { old, new } => git_run(root, &["branch", "-m", "--", old, new])
+            .map(|_| format!("Renamed branch {old} → {new}"))
+            .map_err(|e| format!("Could not rename branch {old}: {e}")),
+        GitJob::DeleteBranch(name) => {
+            if read_branch_at(root) == *name {
+                return Err(format!("Cannot delete the current branch {name}"));
+            }
+            git_run(root, &["branch", "-d", "--", name])
+                .map(|_| format!("Deleted branch {name}"))
+                .map_err(|e| format!("Could not delete branch {name}: {e}"))
+        }
+        GitJob::ForceDeleteBranch(name) => {
+            if read_branch_at(root) == *name {
+                return Err(format!("Cannot delete the current branch {name}"));
+            }
+            if !is_local_branch(root, name) {
+                return Err(format!("No local branch named {name}"));
+            }
+            git_run(root, &["branch", "-D", "--", name])
+                .map(|_| format!("Force deleted branch {name}"))
+                .map_err(|e| format!("Could not force-delete branch {name}: {e}"))
+        }
+        GitJob::Fetch => {
+            let remotes_raw = git(root, &["remote"]).unwrap_or_default();
+            let remotes: Vec<&str> = remotes_raw.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+            if remotes.is_empty() {
+                return Err("Fetch failed: no remote configured".to_string());
+            }
+            let remote = if let Some(origin) = remotes.iter().find(|r| **r == "origin") {
+                (*origin).to_string()
+            } else if let Some((remote, _)) = git(
+                root,
+                &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+            )
+            .and_then(|u| {
+                let u = u.trim().to_string();
+                u.split_once('/').map(|(r, b)| (r.to_string(), b.to_string()))
+            })
+            .filter(|(r, _)| remotes.contains(&r.as_str()))
+            {
+                remote
+            } else if remotes.len() == 1 {
+                remotes[0].to_string()
+            } else {
+                return Err("Fetch failed: multiple remotes; configure origin or an upstream".to_string());
+            };
+            git_network(root, &["fetch", "--prune", &remote])
+                .map(|_| format!("Fetched {remote}"))
+                .map_err(|e| format!("Fetch failed: {e}"))
+        }
+        GitJob::Pull(mode) => {
+            let (args, summary): (&[&str], &str) = match mode {
+                PullMode::FfOnly => (
+                    &["pull", "--ff-only", "--no-rebase", "--no-autostash", "--no-edit"],
+                    "Pulled (fast-forward)",
+                ),
+                PullMode::Merge => (
+                    &["pull", "--no-rebase", "--ff", "--no-autostash", "--no-edit"],
+                    "Pulled (merge)",
+                ),
+                PullMode::Rebase => (&["pull", "--rebase", "--no-autostash"], "Pulled (rebase)"),
+            };
+            git_network(root, args)
+                .map(|_| summary.to_string())
+                .map_err(|e| format!("Pull failed: {e}"))
+        }
+        GitJob::Push => {
+            let has_upstream = git(
+                root,
+                &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+            )
+            .is_some();
+            if has_upstream {
+                git_network(root, &["push", "--no-follow-tags"])
+                    .map(|_| "Pushed changes".to_string())
+                    .map_err(|e| format!("Push failed: {e}"))
+            } else {
+                let remotes = git(root, &["remote"]).unwrap_or_default();
+                let remote = remotes.lines().map(str::trim).find(|l| !l.is_empty());
+                let Some(remote) = remote else {
+                    return Err("Push failed: no remote configured".to_string());
+                };
+                let branch = read_branch_at(root);
+                if branch.is_empty() || branch == "HEAD" {
+                    return Err("Push failed: detached HEAD".to_string());
+                }
+                git_network(root, &["push", "--no-follow-tags", "--set-upstream", remote, &branch])
+                    .map(|_| format!("Pushed to {remote}/{branch}"))
+                    .map_err(|e| format!("Push failed: {e}"))
+            }
+        }
     }
 }
 
@@ -1404,12 +7939,31 @@ fn status_sig(root: &Path) -> String {
     git(root, &["status", "--porcelain=v1", "-z", "--untracked-files=all"]).unwrap_or_default()
 }
 
+fn merge_in_progress(root: &Path) -> bool {
+    git(root, &["rev-parse", "--verify", "-q", "MERGE_HEAD"]).is_some()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StatusEntry {
     pub x: char,
     pub y: char,
     pub rel: String,
     pub orig: Option<String>,
+}
+
+/// Porcelain v1 unmerged status pairs (UU, AA, DD, AU, UA, DU, UD).
+pub fn is_conflict_status(x: char, y: char) -> bool {
+    matches!(
+        (x, y),
+        ('D', 'D') | ('A', 'U') | ('U', 'D') | ('U', 'A') | ('D', 'U') | ('A', 'A') | ('U', 'U')
+    )
+}
+
+fn unmerged_paths_count(root: &Path) -> usize {
+    parse_status(&status_sig(root))
+        .iter()
+        .filter(|e| is_conflict_status(e.x, e.y))
+        .count()
 }
 
 fn parse_status(out: &str) -> Vec<StatusEntry> {
@@ -1446,10 +8000,16 @@ impl FileText {
     fn from_bytes(bytes: Option<Vec<u8>>) -> FileText {
         match bytes {
             None => FileText::Missing,
-            Some(b) => match String::from_utf8(b) {
-                Ok(t) => FileText::Text(t),
-                Err(_) => FileText::Binary,
-            },
+            Some(b) => {
+                if b.contains(&0) {
+                    FileText::Binary
+                } else {
+                    match String::from_utf8(b) {
+                        Ok(t) => FileText::Text(t),
+                        Err(_) => FileText::Binary,
+                    }
+                }
+            }
         }
     }
     fn text(&self) -> Option<&str> {
@@ -1506,6 +8066,7 @@ fn build_entry(rel: &str, status: char, old: &FileText, new: &FileText) -> (Chan
 pub struct ChangeSet {
     pub staged: Vec<ChangedEntry>,
     pub unstaged: Vec<ChangedEntry>,
+    pub conflicts: Vec<ChangedEntry>,
     /// One diff per changed path: worktree vs HEAD.
     pub all_diffs: Vec<FileDiff>,
     /// Staged diffs: index vs HEAD.
@@ -1526,7 +8087,9 @@ pub fn working_tree_changes(root: &Path) -> ChangeSet {
         std::collections::BTreeMap::new();
     for e in &entries {
         cache.entry(e.rel.clone()).or_insert_with(|| {
-            let head = FileText::from_bytes(git_bytes(root, &["show", &format!("HEAD:{}", e.rel)]));
+            // Renames/copies: HEAD holds the old path, the index/worktree hold the new path.
+            let head_rel = e.orig.as_deref().unwrap_or(&e.rel);
+            let head = FileText::from_bytes(git_bytes(root, &["show", &format!("HEAD:{}", head_rel)]));
             let index = FileText::from_bytes(git_bytes(root, &["show", &format!(":{}", e.rel)]));
             let work = read_worktree(root, &e.rel);
             (head, index, work)
@@ -1546,6 +8109,17 @@ pub fn working_tree_changes(root: &Path) -> ChangeSet {
 
     for e in &entries {
         let Some((head, index, work)) = cache.get(&e.rel) else { continue };
+        if is_conflict_status(e.x, e.y) {
+            let binary = head.binary() || index.binary() || work.binary();
+            set.conflicts.push(ChangedEntry {
+                rel: e.rel.clone(),
+                status: '!',
+                added: 0,
+                deleted: 0,
+                binary,
+            });
+            continue;
+        }
         // Staged side: X column, HEAD -> index.
         if e.x != ' ' && e.x != '?' && e.x != '!' {
             let status = match e.x {
@@ -1595,14 +8169,95 @@ fn char_eq_fold(hay: char, needle: char, case_sensitive: bool) -> bool {
     }
 }
 
+/// Shared find/search options for in-file find, replace and workspace search.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MatchOpts {
+    pub match_case: bool,
+    pub whole_word: bool,
+    pub regex: bool,
+}
+
 /// Non-overlapping smart-case matches: case-insensitive unless the query contains an uppercase
 /// letter. Returns UTF-8 byte ranges into `text`.
 pub fn find_matches(text: &str, query: &str) -> Vec<(usize, usize)> {
+    find_matches_opts(text, query, false, false)
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Find options used by the in-file find/replace bar and workspace search.
+/// `match_case` forces exact case; otherwise smart-case applies. `whole_word` requires word
+/// boundaries around each match.
+pub fn find_matches_opts(
+    text: &str,
+    query: &str,
+    match_case: bool,
+    whole_word: bool,
+) -> Vec<(usize, usize)> {
+    find_matches_with(
+        text,
+        query,
+        MatchOpts { match_case, whole_word, regex: false },
+    )
+    .unwrap_or_default()
+}
+
+/// Compiles the shared query (literal or regex) with smart-case unless Match Case is on.
+fn compile_query(query: &str, opts: MatchOpts) -> Result<Option<regex::Regex>, String> {
+    if query.is_empty() {
+        return Ok(None);
+    }
+    let case_sensitive = opts.match_case || query.chars().any(|c| c.is_uppercase());
+    if opts.regex {
+        let re = RegexBuilder::new(query)
+            .case_insensitive(!case_sensitive)
+            .multi_line(true)
+            .size_limit(8 * 1024 * 1024)
+            .build()
+            .map_err(|e| {
+                let msg = e.to_string();
+                // regex errors append multi-line source context; keep the first line.
+                msg.lines().next().unwrap_or("Invalid regular expression").to_string()
+            })?;
+        Ok(Some(re))
+    } else {
+        Ok(None)
+    }
+}
+
+fn match_passes_word(text: &str, start: usize, end: usize) -> bool {
+    let before_word = text[..start].chars().next_back().is_some_and(is_word_char);
+    let after_word = text[end..].chars().next().is_some_and(is_word_char);
+    !(before_word || after_word)
+}
+
+/// The shared matcher: literal subsequence (smart/exact case, optional whole-word) or Unicode
+/// regex (with `^`/`$` per line). Returns UTF-8 byte ranges or a compile error for bad regex.
+pub fn find_matches_with(
+    text: &str,
+    query: &str,
+    opts: MatchOpts,
+) -> Result<Vec<(usize, usize)>, String> {
     let mut out = Vec::new();
     if query.is_empty() {
-        return out;
+        return Ok(out);
     }
-    let case_sensitive = query.chars().any(|c| c.is_uppercase());
+    if let Some(re) = compile_query(query, opts)? {
+        for m in re.find_iter(text) {
+            let (start, end) = (m.start(), m.end());
+            if opts.whole_word && start < end && !match_passes_word(text, start, end) {
+                continue;
+            }
+            out.push((start, end));
+            if out.len() >= 20_000 {
+                break;
+            }
+        }
+        return Ok(out);
+    }
+    let case_sensitive = opts.match_case || query.chars().any(|c| c.is_uppercase());
     let q_chars: Vec<char> = query.chars().collect();
     let t_chars: Vec<(usize, char)> = text.char_indices().collect();
     let mut i = 0usize;
@@ -1612,6 +8267,13 @@ pub fn find_matches(text: &str, query: &str) -> Vec<(usize, usize)> {
             if !char_eq_fold(t_chars[i + k].1, qc, case_sensitive) {
                 matched = false;
                 break;
+            }
+        }
+        if matched && opts.whole_word {
+            let before_word = i > 0 && is_word_char(t_chars[i - 1].1);
+            let after_word = t_chars.get(i + q_chars.len()).is_some_and(|&(_, c)| is_word_char(c));
+            if before_word || after_word {
+                matched = false;
             }
         }
         if matched {
@@ -1626,7 +8288,189 @@ pub fn find_matches(text: &str, query: &str) -> Vec<(usize, usize)> {
             i += 1;
         }
     }
-    out
+    Ok(out)
+}
+
+/// Expands a regex replacement template (`$1`, `${name}`, `$$`) for one exact match range.
+/// Literal search returns the template unchanged.
+pub fn expand_replacement(
+    text: &str,
+    query: &str,
+    opts: MatchOpts,
+    start: usize,
+    end: usize,
+    template: &str,
+) -> Result<String, String> {
+    if !opts.regex {
+        return Ok(template.to_string());
+    }
+    let Some(re) = compile_query(query, opts)? else {
+        return Ok(template.to_string());
+    };
+    for caps in re.captures_iter(text) {
+        let Some(m) = caps.get(0) else { continue };
+        if m.start() == start && m.end() == end {
+            let mut out = String::new();
+            caps.expand(template, &mut out);
+            return Ok(out);
+        }
+        if m.start() > start {
+            break;
+        }
+    }
+    Ok(template.to_string())
+}
+
+/// Pure workspace scan used by both the sync path and the background worker.
+fn workspace_symbols_scan(
+    root: &Path,
+    files: &[String],
+    open: &HashMap<String, String>,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> WorkspaceSymbolOutcome {
+    let mut hits: Vec<WorkspaceSymbolHit> = Vec::new();
+    let mut truncated = files.len() > WS_MAX_FILES;
+    for rel in files.iter().take(WS_MAX_FILES) {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return WorkspaceSymbolOutcome { hits: Vec::new(), truncated: false, error: None };
+        }
+        if language_for(rel).is_none() {
+            continue;
+        }
+        let text = if let Some(open_text) = open.get(rel) {
+            if open_text.len() > WS_MAX_BYTES {
+                truncated = true;
+                continue;
+            }
+            open_text.clone()
+        } else {
+            let abs = root.join(rel);
+            let Ok(meta) = std::fs::metadata(&abs) else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            if meta.len() as usize > WS_MAX_BYTES {
+                truncated = true;
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&abs) else { continue };
+            let Ok(text) = String::from_utf8(bytes) else { continue };
+            text
+        };
+        let syms = document_symbols(&text, rel);
+        if syms.len() > WS_PER_FILE {
+            truncated = true;
+        }
+        for sym in syms.into_iter().take(WS_PER_FILE) {
+            if hits.len() >= WS_MAX_HITS {
+                truncated = true;
+                break;
+            }
+            hits.push(WorkspaceSymbolHit { rel: rel.clone(), symbol: sym });
+        }
+        if hits.len() >= WS_MAX_HITS {
+            truncated = true;
+            break;
+        }
+    }
+    WorkspaceSymbolOutcome { hits, truncated, error: None }
+}
+
+fn search_workspace(
+    root: &Path,
+    files: &[String],
+    open: &std::collections::BTreeMap<String, String>,
+    query: &str,
+    opts: MatchOpts,
+) -> SearchOutcome {
+    const MAX_HITS: usize = 200;
+    const MAX_FILE_BYTES: u64 = 512 * 1024;
+    const MAX_FILES: usize = 3000;
+    let mut hits: Vec<SearchHit> = Vec::new();
+    let mut file_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut truncated = false;
+    'files: for rel in files.iter().take(MAX_FILES) {
+        let text: String = if let Some(text) = open.get(rel) {
+            text.clone()
+        } else {
+            let abs = root.join(rel);
+            let Ok(meta) = std::fs::metadata(&abs) else { continue };
+            if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&abs) else { continue };
+            let Ok(text) = String::from_utf8(bytes) else { continue };
+            text
+        };
+        let matches = match find_matches_with(&text, query, opts) {
+            Ok(m) => m,
+            Err(e) => {
+                return SearchOutcome { hits: Vec::new(), files: 0, truncated: false, error: Some(e) };
+            }
+        };
+        if matches.is_empty() {
+            continue;
+        }
+        for (start, end) in matches {
+            if hits.len() >= MAX_HITS {
+                truncated = true;
+                break 'files;
+            }
+            let line = text[..start].bytes().filter(|b| *b == b'\n').count() + 1;
+            let line_start = text[..start].rfind('\n').map(|p| p + 1).unwrap_or(0);
+            let line_end = text[start..].find('\n').map(|p| start + p).unwrap_or(text.len());
+            let preview: String = text[line_start..line_end].trim().chars().take(140).collect();
+            file_set.insert(rel.clone());
+            hits.push(SearchHit { rel: rel.clone(), line, start, end, preview });
+        }
+    }
+    SearchOutcome { hits, files: file_set.len(), truncated, error: None }
+}
+
+/// Replaces all regex matches in `text` using capture-aware `$n` expansion.
+pub fn replace_all_regex(
+    text: &str,
+    query: &str,
+    opts: MatchOpts,
+    template: &str,
+) -> Result<String, String> {
+    let Some(re) = compile_query(query, opts)? else {
+        return Ok(text.to_string());
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0usize;
+    for caps in re.captures_iter(text) {
+        let Some(m) = caps.get(0) else { continue };
+        if opts.whole_word && m.start() < m.end() && !match_passes_word(text, m.start(), m.end()) {
+            continue;
+        }
+        out.push_str(&text[last..m.start()]);
+        caps.expand(template, &mut out);
+        last = m.end();
+    }
+    out.push_str(&text[last..]);
+    Ok(out)
+}
+
+/// Validates a git branch name before it is passed to `git checkout -b`.
+pub fn normalize_branch(input: &str) -> Result<String, String> {
+    let name = input.trim();
+    if name.is_empty() {
+        return Err("Enter a branch name".into());
+    }
+    if name.starts_with('-') || name.starts_with('/') || name.ends_with('/') || name.ends_with('.') {
+        return Err("Invalid branch name".into());
+    }
+    if name == "HEAD" || name == "@" || name.contains("..") || name.contains("@{") || name.contains("//") {
+        return Err("Invalid branch name".into());
+    }
+    if name.ends_with(".lock") || name.split('/').any(|p| p.is_empty() || p.starts_with('.')) {
+        return Err("Invalid branch name".into());
+    }
+    if name.chars().any(|c| c.is_whitespace() || c.is_control() || "~^:?*[\\".contains(c)) {
+        return Err("Branch names cannot contain spaces or ~ ^ : ? * [ \\".into());
+    }
+    Ok(name.to_string())
 }
 
 /// Validates a workspace-relative path for creating/renaming files and folders.
@@ -1748,17 +8592,88 @@ pub fn palette_rows(s: &App) -> Vec<PaletteRow> {
                 .map(|c| PaletteRow::Command { id: c.id, label: c.label, shortcut: c.shortcut })
                 .collect()
         }
-        PaletteKind::Branches => {
+        PaletteKind::Branches | PaletteKind::RenameBranch | PaletteKind::DeleteBranch => {
             let qt = q.trim().to_lowercase();
             s.branches
                 .iter()
+                .filter(|b| match p.kind {
+                    PaletteKind::DeleteBranch => !b.current && !b.remote,
+                    PaletteKind::RenameBranch => !b.remote,
+                    _ => true,
+                })
                 .filter(|b| {
                     qt.is_empty()
                         || qt
                             .split_whitespace()
                             .all(|tok| b.name.to_lowercase().contains(tok))
                 })
-                .map(|b| PaletteRow::Branch { name: b.name.clone(), current: b.current })
+                .map(|b| PaletteRow::Branch {
+                    name: b.name.clone(),
+                    current: b.current,
+                    remote: b.remote,
+                })
+                .collect()
+        }
+        PaletteKind::PullMode => {
+            let qt = q.trim().to_lowercase();
+            PullMode::ALL
+                .iter()
+                .filter(|mode| {
+                    qt.is_empty()
+                        || qt.split_whitespace().all(|tok| {
+                            format!("{} {}", mode.label(), mode.key()).to_lowercase().contains(tok)
+                        })
+                })
+                .map(|&mode| PaletteRow::PullMode { mode, current: mode == s.pull_mode })
+                .collect()
+        }
+        PaletteKind::Symbols => {
+            let mut scored: Vec<(i32, DocumentSymbol)> = s
+                .symbols
+                .iter()
+                .filter_map(|sym| {
+                    let hay = format!("{} {}", sym.kind.label(), sym.name);
+                    fuzzy_score(q, &hay).map(|score| (score, sym.clone()))
+                })
+                .collect();
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.line.cmp(&b.1.line)));
+            scored.into_iter().map(|(_, sym)| PaletteRow::Symbol(sym)).collect()
+        }
+        PaletteKind::WorkspaceSymbols => {
+            let qt = q.trim();
+            if qt.is_empty() {
+                return s
+                    .workspace_symbols
+                    .iter()
+                    .take(100)
+                    .map(|hit| PaletteRow::WorkspaceSymbol {
+                        rel: hit.rel.clone(),
+                        symbol: hit.symbol.clone(),
+                    })
+                    .collect();
+            }
+            let mut scored: Vec<(i32, &WorkspaceSymbolHit)> = s
+                .workspace_symbols
+                .iter()
+                .filter_map(|hit| {
+                    let sym = &hit.symbol;
+                    let hay = format!("{} {} {}", sym.kind.label(), sym.name, hit.rel);
+                    fuzzy_score(qt, &hay).map(|score| (score, hit))
+                })
+                .collect();
+            scored.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then(a.1.rel.cmp(&b.1.rel))
+                    .then(a.1.symbol.line.cmp(&b.1.symbol.line))
+                    .then(a.1.symbol.name.cmp(&b.1.symbol.name))
+            });
+            scored
+                .into_iter()
+                .take(100)
+                .map(|(_, hit)| PaletteRow::WorkspaceSymbol {
+                    rel: hit.rel.clone(),
+                    symbol: hit.symbol.clone(),
+                })
                 .collect()
         }
     }
@@ -1785,6 +8700,36 @@ pub fn palette_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             true
         }
+        Key::PageDown => {
+            let n = palette_rows(s).len();
+            if let Some(p) = &mut s.palette {
+                if n > 0 {
+                    p.sel = (p.sel + 10).min(n - 1);
+                }
+            }
+            true
+        }
+        Key::PageUp => {
+            if let Some(p) = &mut s.palette {
+                p.sel = p.sel.saturating_sub(10);
+            }
+            true
+        }
+        Key::Home => {
+            if let Some(p) = &mut s.palette {
+                p.sel = 0;
+            }
+            true
+        }
+        Key::End => {
+            let n = palette_rows(s).len();
+            if let Some(p) = &mut s.palette {
+                if n > 0 {
+                    p.sel = n - 1;
+                }
+            }
+            true
+        }
         Key::Enter => {
             run_palette_selection(s, tx);
             true
@@ -1795,8 +8740,8 @@ pub fn palette_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 pub fn run_palette_selection(s: &mut App, tx: &mut Tx) {
     let Some(p) = &s.palette else { return };
-    let sel = p.sel;
     let rows = palette_rows(s);
+    let sel = p.sel.min(rows.len().saturating_sub(1));
     let Some(row) = rows.get(sel).cloned() else {
         s.close_palette(tx);
         return;
@@ -1805,22 +8750,58 @@ pub fn run_palette_selection(s: &mut App, tx: &mut Tx) {
 }
 
 pub fn run_palette_row(s: &mut App, row: PaletteRow, tx: &mut Tx) {
+    let palette_kind = s.palette.as_ref().map(|p| p.kind);
     s.palette = None;
     match row {
         PaletteRow::File { rel } => {
             s.open_file(&rel);
-            tx.focus_when_shown("editor", false);
+            s.focus_editor(tx);
         }
-        PaletteRow::Branch { name, .. } => {
-            s.checkout_branch(&name);
-            if s.tabs.get(s.active).is_some() {
-                tx.focus_when_shown("editor", false);
+        PaletteRow::Symbol(symbol) => {
+            s.go_to_symbol(symbol, tx);
+        }
+        PaletteRow::WorkspaceSymbol { rel, symbol } => {
+            s.go_to_workspace_symbol(rel, symbol, tx);
+        }
+        PaletteRow::Branch { name, remote, .. } => match palette_kind {
+            Some(PaletteKind::RenameBranch) => s.open_rename_branch_prompt(name, tx),
+            Some(PaletteKind::DeleteBranch) => s.open_delete_branch_prompt(name, tx),
+            _ => {
+                s.checkout_branch_target(&name, remote);
+                if s.tabs.get(s.active).is_some() {
+                    s.focus_editor(tx);
+                }
+            }
+        },
+        PaletteRow::PullMode { mode, .. } => {
+            s.set_pull_mode(mode);
+            if s.tabs.get(s.active).is_some() && !s.show_changes {
+                s.focus_editor(tx);
             }
         }
         PaletteRow::Command { id, .. } => match id {
             "open-file" => s.open_palette(PaletteKind::Files, tx),
+            "new-window" => s.open_new_window(None),
+            "new-window-file" => s.open_active_in_new_window(),
             "find" => s.open_find(tx),
+            "replace" => s.open_replace(tx),
+            "goto-line" => s.open_goto_line_prompt(tx),
+            "go-to-symbol" => s.open_symbol_palette(tx),
+            "workspace-symbol" => s.open_workspace_symbol_palette(tx),
+            "trigger-completion" => {
+                if s.open_completion(tx) {
+                    s.focus_editor(tx);
+                }
+            }
+            "rename-symbol" => s.open_rename_symbol_prompt(tx),
             "search" => s.focus_search(tx),
+            "focus-explorer" => {
+                s.sidebar_open = true;
+                s.sidebar_tab = SidebarTab::Files;
+                s.tree_menu = None;
+                s.mark_settings_dirty();
+                tx.focus_when_shown("files-filter", true);
+            }
             "new-file" => s.open_new_file_prompt(None, tx),
             "new-folder" => s.open_new_folder_prompt(None, tx),
             "rename" => match s.target_path() {
@@ -1833,30 +8814,71 @@ pub fn run_palette_row(s: &mut App, row: PaletteRow, tx: &mut Tx) {
             },
             "save" => {
                 s.save_active();
-                tx.focus_when_shown("editor", false);
+                s.focus_editor(tx);
             }
-            "close-tab" => {
-                s.close_tab(s.active);
-                if !s.show_changes && s.tabs.get(s.active).is_some() {
-                    tx.focus_when_shown("editor", false);
-                }
+            "save-as" => s.open_save_as_prompt(tx),
+            "save-all" => {
+                s.save_all();
             }
-            "toggle-sidebar" => s.sidebar_open = !s.sidebar_open,
+            "toggle-auto-save" => s.toggle_auto_save(),
+            "close-tab" => s.request_close_tab(s.active, tx),
+            "close-other-tabs" => s.close_other_tabs(),
+            "reopen-tab" => s.reopen_closed_tab(tx),
+            "toggle-sidebar" => s.toggle_sidebar(),
+            "toggle-split" => s.toggle_split_editor(),
+            "move-tab-other-group" => s.move_active_to_other_group(),
+            "focus-other-group" => s.focus_other_group(),
             "changes" => s.show_changes_view(),
             "view-source" => set_active_view(s, ViewMode::Source),
             "view-split" => set_active_view(s, ViewMode::Split),
             "view-preview" => set_active_view(s, ViewMode::Preview),
+            "toggle-scroll-sync" => s.toggle_scroll_sync(),
+            "toggle-word-wrap" => s.toggle_word_wrap(),
+            "add-next-occurrence" => {
+                s.add_next_occurrence();
+            }
+            "add-caret-above" => {
+                s.add_caret_above();
+            }
+            "add-caret-below" => {
+                s.add_caret_below();
+            }
+            "fold-all" => s.fold_all(true),
+            "unfold-all" => s.fold_all(false),
+            "toggle-theme" => {
+                let dark_now = s.dark_override.unwrap_or_else(|| s.system_dark.get());
+                s.toggle_theme(dark_now);
+            }
             "git-checkout" => s.open_branches_palette(tx),
+            "git-new-branch" => s.open_new_branch_prompt(tx),
+            "git-rename-branch" => s.open_rename_branch_palette(tx),
+            "git-delete-branch" => s.open_delete_branch_palette(tx),
+            "git-fetch" => {
+                s.fetch_remote();
+            }
+            "git-pull" => {
+                s.pull_remote();
+            }
+            "git-pull-mode" => s.open_pull_mode_palette(tx),
+            "git-push" => {
+                s.push_remote();
+            }
+            "git-history" => s.show_history_view(),
             "git-stage-all" => s.stage_all(),
             "git-unstage-all" => s.unstage_all(),
             "git-commit" => {
                 s.commit_staged();
             }
+            "git-toggle-amend" => s.toggle_commit_amend(),
+            "git-discard-all" => s.request_discard_all(tx),
             "font-inc" => s.adjust_font(1.0),
             "font-dec" => s.adjust_font(-1.0),
             "font-reset" => s.reset_font(),
             "reload" => s.refresh_all(),
             "reload-file" => s.reload_active(),
+            "shortcuts" => {
+                s.shortcuts_open = true;
+            }
             _ => {}
         },
     }
@@ -1870,24 +8892,70 @@ fn set_active_view(s: &mut App, view: ViewMode) {
 
 // ---- global key handling ----
 
+fn tree_has_focus(tx: &Tx) -> bool {
+    tx.focused().is_some_and(|k| k.contains("tree") || k == "files-filter" || k == "files-panel")
+}
+
+/// Quit guard: stops an interactive quit while unsaved buffers exist and offers
+/// Save All / Don't Save / Cancel instead of silently dropping edits.
+pub fn on_quit_request(s: &mut App, tx: &mut Tx) -> rune::QuitResponse {
+    if s.demo || !s.any_tab_dirty() {
+        s.flush_settings();
+        return rune::QuitResponse::Quit;
+    }
+    s.palette = None;
+    s.tree_menu = None;
+    s.shortcuts_open = false;
+    s.prompt = Some(Prompt { kind: PromptKind::Quit, input: TextEdit::new(""), error: None });
+    tx.focus_when_shown("prompt-card", true);
+    rune::QuitResponse::Defer
+}
+
+/// Ctrl+Space arrives as `Text(" ")`; Windows/Linux also set `mods.cmd` for Ctrl.
+pub fn is_ctrl_space(ev: &KeyEvent) -> bool {
+    let space = matches!(&ev.key, Key::Text(t) if t == " ") || matches!(ev.key, Key::Command(' '));
+    space
+        && ev.mods.ctrl
+        && !ev.mods.alt
+        && !ev.mods.shift
+        && !ev.mods.logo
+        && if cfg!(target_os = "macos") { !ev.mods.cmd } else { ev.mods.cmd }
+}
+
 pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.shortcuts_open {
+        if matches!(ev.key, Key::Escape | Key::Enter) || ev.is_command('p') {
+            s.shortcuts_open = false;
+            if s.tabs.get(s.active).is_some() && !s.show_changes {
+                s.focus_editor(tx);
+            }
+            return true;
+        }
+        return true;
+    }
     if let Some(prompt) = &s.prompt {
-        // Delete is a confirmation dialog with no text field: Enter confirms, Esc cancels.
-        if matches!(prompt.kind, PromptKind::Delete { .. }) && matches!(ev.key, Key::Enter | Key::Escape) {
+        // Confirmation dialogs with no text field handle Enter/Esc globally.
+        if matches!(
+            prompt.kind,
+            PromptKind::Delete { .. }
+                | PromptKind::Discard { .. }
+                | PromptKind::DeleteBranch { .. }
+                | PromptKind::ForceDeleteBranch { .. }
+                | PromptKind::CloseTab { .. }
+                | PromptKind::Quit
+        ) && matches!(ev.key, Key::Enter | Key::Escape)
+        {
             return s.prompt_key(ev, tx);
         }
         return false;
     }
     if s.palette.is_some() {
         if ev.is_command('p') {
-            if ev.mods.shift {
-                if matches!(s.palette.as_ref().map(|p| p.kind), Some(PaletteKind::Commands)) {
-                    s.close_palette(tx);
-                } else {
-                    s.open_palette(PaletteKind::Commands, tx);
-                }
-            } else {
+            let want = if ev.mods.shift { PaletteKind::Commands } else { PaletteKind::Files };
+            if s.palette.as_ref().map(|p| p.kind) == Some(want) {
                 s.close_palette(tx);
+            } else {
+                s.open_palette(want, tx);
             }
             return true;
         }
@@ -1898,8 +8966,35 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.open_palette(kind, tx);
         return true;
     }
+    if matches!(ev.key, Key::Function(1)) && !ev.mods.alt {
+        s.open_palette(PaletteKind::Commands, tx);
+        return true;
+    }
+    if ev.is_command('o') && ev.mods.shift && !ev.mods.alt {
+        s.open_symbol_palette(tx);
+        return true;
+    }
+    if is_ctrl_space(ev) {
+        s.open_completion(tx);
+        return true;
+    }
+    // Find/replace family. Test replace before find because it carries the Alt modifier.
     if ev.is_command('f') {
-        s.open_find(tx);
+        if ev.mods.shift {
+            s.focus_search(tx);
+        } else if ev.mods.alt {
+            s.open_replace(tx);
+        } else {
+            s.open_find(tx);
+        }
+        return true;
+    }
+    if ev.is_command('e') && ev.mods.shift {
+        s.sidebar_open = true;
+        s.sidebar_tab = SidebarTab::Files;
+        s.tree_menu = None;
+        s.mark_settings_dirty();
+        tx.focus_when_shown("files-filter", true);
         return true;
     }
     if ev.is_command('n') {
@@ -1910,32 +9005,65 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
+    // File operations only target the tree when the tree itself owns focus; while typing in the
+    // editor, F2 and Cmd+Backspace belong to the editor (rename symbol, delete to line start).
+    let tree_focus = s.sidebar_open && s.sidebar_tab == SidebarTab::Files && tree_has_focus(tx);
+    let editor_focus = tx.focus_within("editor") || tx.focus_within("editor-1");
+    let file_target = |s: &App| -> Option<String> {
+        if tree_focus {
+            s.target_path()
+        } else {
+            s.active_rel().or_else(|| s.target_path())
+        }
+    };
     if matches!(ev.key, Key::Function(2)) && !ev.mods.cmd && !ev.mods.alt {
-        match s.target_path() {
-            Some(path) => s.open_rename_prompt(path, tx),
-            None => s.set_status("Select a file or folder to rename"),
+        if editor_focus {
+            s.open_rename_symbol_prompt(tx);
+        } else {
+            match file_target(s) {
+                Some(path) => s.open_rename_prompt(path, tx),
+                None => s.set_status("Select a file or folder to rename"),
+            }
         }
         return true;
     }
-    if ev.mods.cmd && matches!(ev.key, Key::Backspace) {
-        match s.target_path() {
+    if ev.mods.cmd && matches!(ev.key, Key::Backspace) && !editor_focus {
+        match file_target(s) {
             Some(path) => s.open_delete_prompt(path, tx),
             None => s.set_status("Select a file or folder to delete"),
         }
         return true;
     }
     if ev.is_command('s') {
-        s.save_active();
+        if ev.mods.shift {
+            s.open_save_as_prompt(tx);
+        } else if ev.mods.alt {
+            s.save_all();
+        } else {
+            s.save_active();
+        }
         return true;
     }
     if ev.is_command('w') {
         if !s.show_changes {
-            s.close_tab(s.active);
+            s.request_close_tab(s.active, tx);
         }
         return true;
     }
+    if ev.is_command('t') && ev.mods.shift {
+        s.reopen_closed_tab(tx);
+        return true;
+    }
+    if ev.is_command('t') && !ev.mods.shift && !ev.mods.alt {
+        s.open_workspace_symbol_palette(tx);
+        return true;
+    }
     if ev.is_command('b') {
-        s.sidebar_open = !s.sidebar_open;
+        s.toggle_sidebar();
+        return true;
+    }
+    if ev.is_command('\\') && !ev.mods.shift && !ev.mods.alt {
+        s.toggle_split_editor();
         return true;
     }
     if ev.is_command('g') && ev.mods.shift {
@@ -1944,6 +9072,16 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if ev.is_command('r') {
         s.refresh_all();
+        return true;
+    }
+    // Go to line: Ctrl+G on macOS (⌘G is reserved for future find-next), primary+G elsewhere.
+    let goto_line = if cfg!(target_os = "macos") {
+        matches!(ev.key, Key::Command('g')) && ev.mods.ctrl && !ev.mods.cmd
+    } else {
+        ev.is_command('g') && !ev.mods.shift
+    };
+    if goto_line {
+        s.open_goto_line_prompt(tx);
         return true;
     }
     // Font size: ⌘+ / ⌘= grows, ⌘− shrinks, ⌘0 resets.
@@ -1972,16 +9110,28 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.close_find(tx);
         return true;
     }
+    if s.show_history && s.history_diff.key(ev, tx) {
+        return true;
+    }
+    if matches!(ev.key, Key::Escape) && s.show_history {
+        s.close_history_view();
+        return true;
+    }
     if let Key::Command(c) = &ev.key {
         if let Some(d) = c.to_digit(10) {
             if d >= 1 && !ev.mods.shift {
                 let idx = (d as usize) - 1;
                 if idx < s.tabs.len() {
                     s.activate_tab(idx);
+                    s.focus_editor(tx);
                     return true;
                 }
             }
         }
+    }
+    if s.show_changes && matches!(ev.key, Key::Escape) && s.change_filter.is_some() {
+        s.show_changes_view();
+        return true;
     }
     if s.show_changes && s.diff.key(ev, tx) {
         return true;
@@ -1990,13 +9140,62 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 /// Called from the app poll with the seconds since the last poll.
-pub fn poll(s: &mut App, dt: f64, _tx: &mut Tx) -> bool {
+pub fn poll(s: &mut App, dt: f64, tx: &mut Tx) -> bool {
+    let mut changed = false;
+    if s.drain_git_results() {
+        tx.instant();
+        changed = true;
+    }
+    // Background workspace search + symbol indexing: deliver matching generations only.
+    if s.drain_search_results() {
+        tx.instant();
+        changed = true;
+    }
+    if s.drain_workspace_symbol_results() {
+        tx.instant();
+        changed = true;
+    }
+    // Async Markdown math and image decoding wake-ups.
+    if s.math.changed() {
+        s.math_updates += 1;
+        changed = true;
+    }
+    if s.image_store.changed() {
+        s.image_updates += 1;
+        changed = true;
+    }
+    let now = tx.clock();
+    if s.poll_auto_save(now, tx) {
+        changed = true;
+    }
+    if s.search_due.is_some_and(|due| now + 1e-9 >= due) {
+        s.search_due = None;
+        s.spawn_search_job();
+        changed = true;
+    }
+    // Per-frame work: keep Markdown split scroll positions in sync and the completion popup
+    // consistent with caret moves/clicks that do not fire an editor change.
+    if s.poll_scroll_sync(tx) {
+        changed = true;
+    }
+    if s.sync_completion() {
+        changed = true;
+    }
+    if s.sync_signature_help() {
+        changed = true;
+    }
     s.poll_acc += dt.max(0.0);
     if s.poll_acc < 1.0 {
-        return false;
+        return changed;
     }
     s.poll_acc = 0.0;
-    let mut changed = false;
+    s.flush_settings();
+    // Poll is also the only guaranteed clock tick for the logical-clock search debounce.
+    if s.search_due.is_some_and(|due| tx.clock() + 1e-9 >= due) {
+        s.search_due = None;
+        s.spawn_search_job();
+        changed = true;
+    }
     if let Some((_, at)) = &s.status {
         if at.elapsed().as_secs_f32() > STATUS_TTL_SECS {
             s.status = None;
@@ -2006,14 +9205,38 @@ pub fn poll(s: &mut App, dt: f64, _tx: &mut Tx) -> bool {
     if s.demo {
         return changed;
     }
+    // Do not inspect intermediate worktree/index state while a mutating Git job is running.
+    if s.git_busy.is_some() {
+        return changed;
+    }
     // Pick up external edits (an agent, a terminal) without disturbing dirty tabs.
     let mut reloaded = 0usize;
-    for tab in &mut s.tabs {
-        let abs = s.root.join(&tab.rel);
+    let mut conflicts = 0usize;
+    let mut deleted = 0usize;
+    let root = s.root.clone();
+    let tabs_iter = s
+        .tabs
+        .iter_mut()
+        .chain(s.right.iter_mut().flat_map(|r| r.tabs.iter_mut()));
+    for tab in tabs_iter {
+        let abs = root.join(&tab.rel);
         let m = std::fs::metadata(&abs).ok().and_then(|m| m.modified().ok());
-        if m.is_some() && m != tab.mtime {
-            tab.mtime = m;
-            if !tab.dirty() {
+        if m == tab.mtime {
+            continue;
+        }
+        if tab.dirty() {
+            if !tab.disk_conflict {
+                tab.disk_conflict = true;
+                conflicts += 1;
+            }
+            continue;
+        }
+        tab.mtime = m;
+        match m {
+            None => {
+                deleted += 1;
+            }
+            Some(_) => {
                 if let Ok(bytes) = std::fs::read(&abs) {
                     if let Ok(text) = String::from_utf8(bytes) {
                         if text != tab.saved {
@@ -2027,7 +9250,18 @@ pub fn poll(s: &mut App, dt: f64, _tx: &mut Tx) -> bool {
         }
     }
     if reloaded > 0 {
+        s.recompute_all_folds();
         s.set_status(format!("Reloaded {reloaded} changed file(s) from disk"));
+        changed = true;
+    }
+    if conflicts > 0 {
+        s.set_status(format!(
+            "{conflicts} unsaved file{} also changed on disk — saving will overwrite it",
+            if conflicts == 1 { "" } else { "s" }
+        ));
+        changed = true;
+    } else if deleted > 0 {
+        s.set_status(format!("{deleted} open file{} deleted on disk", if deleted == 1 { "" } else { "s" }));
         changed = true;
     }
     if s.git_sig_update() {
@@ -2294,7 +9528,11 @@ mod tests {
         let rows = palette_rows(&app);
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().any(|r| matches!(r, PaletteRow::Branch { name, .. } if name == "feature")));
-        run_palette_row(&mut app, PaletteRow::Branch { name: "feature".to_string(), current: false }, &mut tx);
+        run_palette_row(
+            &mut app,
+            PaletteRow::Branch { name: "feature".to_string(), current: false, remote: false },
+            &mut tx,
+        );
         assert_eq!(app.branch, "feature");
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -2339,6 +9577,184 @@ mod tests {
         assert_eq!(app.tabs[0].edit.text, "local unsaved edit");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folds_cover_indented_blocks_and_markdown_headings_and_preserve_state() {
+        let dir = temp_repo("folds");
+        let code = "fn main() {\n    let x = 1;\n    if x > 0 {\n        println!(\"hi\");\n    }\n}\n";
+        std::fs::write(dir.join("a.rs"), code).unwrap();
+        let mut app = App::load(dir.clone(), Some("a.rs".to_string()));
+        let folds = app.folds.get("a.rs").cloned().unwrap_or_default();
+        assert!(folds.iter().any(|f| f.start_line == 0 && f.end_line == 5), "fn fold includes closing brace: {folds:?}");
+        assert!(folds.iter().any(|f| f.start_line == 2 && f.end_line == 4), "nested if fold: {folds:?}");
+        app.toggle_fold(0);
+        assert!(app.folds["a.rs"].iter().any(|f| f.start_line == 0 && f.collapsed));
+        // Editing inside the file keeps the matching fold collapsed.
+        app.tabs[0].edit.replace_text(format!("{code}// edited\n"));
+        app.sync_active_folds();
+        assert!(app.folds["a.rs"].iter().any(|f| f.start_line == 0 && f.collapsed));
+        app.fold_all(true);
+        assert!(app.folds["a.rs"].iter().all(|f| f.collapsed));
+        app.fold_all(false);
+        assert!(app.folds["a.rs"].iter().all(|f| !f.collapsed));
+
+        let md = "# One\ntext\n\n## Two\nmore\n# Three\nend\n";
+        let mf = compute_folds(md, DocKind::Markdown);
+        assert!(mf.iter().any(|f| f.start_line == 0 && f.end_line == 4), "heading fold: {mf:?}");
+        assert!(mf.iter().any(|f| f.start_line == 3 && f.end_line == 4), "subheading fold: {mf:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn add_next_occurrence_builds_and_clears_multi_cursor() {
+        let dir = temp_repo("multicursor");
+        std::fs::write(dir.join("a.txt"), "foo bar foo baz foo\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.tabs[0].edit.set_selection(0, 3);
+        assert!(app.add_next_occurrence());
+        assert_eq!(app.tabs[0].edit.carets().len(), 2, "second occurrence added as caret");
+        assert!(app.add_next_occurrence());
+        assert_eq!(app.tabs[0].edit.carets().len(), 3);
+        app.tabs[0].edit.insert_user("X");
+        assert_eq!(app.tabs[0].edit.text, "X bar X baz X\n", "typing replaces every caret selection");
+        assert!(app.tabs[0].edit.has_extra_carets());
+        assert!(app.clear_extra_carets());
+        assert!(!app.tabs[0].edit.has_extra_carets());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_editor_groups_move_merge_close_and_persist() {
+        let dir = temp_repo("splitgroups");
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+            std::fs::write(dir.join(name), format!("{name} content\n")).unwrap();
+        }
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.open_file("b.txt");
+        app.open_file("c.txt");
+        app.toggle_split_editor();
+        assert!(app.right.is_some(), "split created");
+        assert_eq!(app.active_group, GroupId::Right);
+        let left_rels: Vec<_> = app.group_tabs(GroupId::Left).iter().map(|t| t.rel.clone()).collect();
+        assert_eq!(left_rels, vec!["a.txt", "b.txt"]);
+        let right_rels: Vec<_> = app.group_tabs(GroupId::Right).iter().map(|t| t.rel.clone()).collect();
+        assert_eq!(right_rels, vec!["c.txt"]);
+        assert_eq!(app.active_tab().map(|t| t.rel.as_str()), Some("c.txt"));
+
+        // Opening a file in the focused right group lands there; opening an existing file focuses
+        // its owning group instead of duplicating.
+        app.open_file("d.txt");
+        assert_eq!(app.group_tabs(GroupId::Right).len(), 2);
+        assert_eq!(app.group_tabs(GroupId::Left).len(), 2);
+        app.open_file("a.txt");
+        assert_eq!(app.active_group, GroupId::Left);
+        assert_eq!(app.active_tab().map(|t| t.rel.as_str()), Some("a.txt"));
+        assert_eq!(app.group_tabs(GroupId::Left).len() + app.group_tabs(GroupId::Right).len(), 4);
+
+        // Move the dirty active tab to the other group; text and dirty state travel together.
+        app.active_tab_mut().unwrap().edit.replace_text("a dirty\n".to_string());
+        app.move_active_to_other_group();
+        assert_eq!(app.active_group, GroupId::Right);
+        assert_eq!(app.group_tabs(GroupId::Left).len(), 1);
+        assert_eq!(app.group_tabs(GroupId::Left)[0].rel, "b.txt");
+        let moved = app.active_tab().unwrap();
+        assert_eq!(moved.rel, "a.txt");
+        assert_eq!(moved.edit.text, "a dirty\n");
+        assert!(moved.dirty());
+
+        // Persistence stores logical left/right groups and focused group.
+        let path = dir.join("state.conf");
+        app.enable_persistence(path.clone(), Settings::default(), false);
+        app.mark_settings_dirty();
+        app.flush_settings();
+        let saved = Settings::load(&path);
+        assert_eq!(saved.open_files, vec!["b.txt".to_string()]);
+        assert_eq!(saved.right_open_files, vec!["c.txt".to_string(), "d.txt".to_string(), "a.txt".to_string()]);
+        assert_eq!(saved.active_group.as_deref(), Some("right"));
+        assert_eq!(saved.right_active_file.as_deref(), Some("a.txt"));
+
+        let mut restored = App::load(dir.clone(), None);
+        restored.enable_persistence(path.clone(), saved, true);
+        assert_eq!(restored.active_group, GroupId::Right);
+        assert!(restored.right.is_some());
+        let restored_left: Vec<_> = restored.group_tabs(GroupId::Left).iter().map(|t| t.rel.clone()).collect();
+        assert_eq!(restored_left, vec!["b.txt"]);
+        let restored_right: Vec<_> = restored.group_tabs(GroupId::Right).iter().map(|t| t.rel.clone()).collect();
+        assert_eq!(restored_right, vec!["c.txt", "d.txt", "a.txt"]);
+        assert_eq!(restored.active_tab().map(|t| t.rel.as_str()), Some("a.txt"));
+
+        // Closing the only tab in the focused group collapses/promotes the split.
+        let right_count = restored.group_tabs(GroupId::Right).len();
+        for _ in 0..right_count {
+            restored.close_tab(restored.active);
+        }
+        assert!(restored.right.is_none(), "closing a group's last tab collapses split");
+        assert!(!restored.tabs.is_empty(), "other group promoted into single left");
+        assert_eq!(restored.active_group, GroupId::Left);
+
+        // Toggle split merges right back into left and keeps the focused tab active.
+        let mut app2 = App::load(dir.clone(), Some("a.txt".to_string()));
+        app2.open_file("b.txt");
+        app2.toggle_split_editor();
+        assert_eq!(app2.active_group, GroupId::Right);
+        app2.toggle_split_editor();
+        assert!(app2.right.is_none());
+        assert_eq!(app2.active_group, GroupId::Left);
+        let rels: Vec<_> = app2.tabs.iter().map(|t| t.rel.clone()).collect();
+        assert_eq!(rels, vec!["a.txt", "b.txt"]);
+        assert_eq!(app2.active_tab().map(|t| t.rel.as_str()), Some("b.txt"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn add_caret_above_and_below_build_vertical_multi_cursor() {
+        let dir = temp_repo("vertical-caret");
+        std::fs::write(dir.join("a.txt"), "alpha\nbeta\ngamma\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        let line1 = app.tabs[0].edit.line_range(1).start + 2;
+        app.tabs[0].edit.set_caret(line1);
+        assert!(app.add_caret_above(), "caret added on line above");
+        assert_eq!(app.tabs[0].edit.carets().len(), 2);
+        assert!(app.add_caret_below(), "caret added on line below");
+        assert_eq!(app.tabs[0].edit.carets().len(), 3);
+        app.tabs[0].edit.insert_user("X");
+        assert!(app.tabs[0].edit.text.contains("alXpha"), "above line edited: {:?}", app.tabs[0].edit.text);
+        assert!(app.tabs[0].edit.text.contains("beXta"), "primary line edited");
+        assert!(app.tabs[0].edit.text.contains("gaXmma"), "below line edited");
+        // At the top edge adding above fails gracefully without changing carets.
+        app.clear_extra_carets();
+        app.tabs[0].edit.set_caret(0);
+        assert!(!app.add_caret_above());
+        assert!(app.add_caret_below());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regex_find_and_capture_replace_share_options() {
+        let text = "abc 123 def 456\nABC 789";
+        let opts = MatchOpts { regex: true, ..MatchOpts::default() };
+        let nums: Vec<_> = find_matches_with(text, r"\d+", opts)
+            .unwrap()
+            .into_iter()
+            .map(|(a, b)| &text[a..b])
+            .collect();
+        assert_eq!(nums, vec!["123", "456", "789"]);
+        let lines = find_matches_with(text, r"^abc", opts).unwrap();
+        assert_eq!(lines.len(), 2, "multi-line ^ matches both lines, smart-case");
+        let exact = MatchOpts { regex: true, match_case: true, ..MatchOpts::default() };
+        assert_eq!(find_matches_with(text, "^ABC", exact).unwrap().len(), 1);
+        assert_eq!(find_matches_with(text, "^abc", exact).unwrap().len(), 1);
+        let whole = MatchOpts { regex: true, whole_word: true, ..MatchOpts::default() };
+        assert_eq!(find_matches_with("cat category cat", r"cat", whole).unwrap().len(), 2);
+        assert!(find_matches_with(text, "(", opts).is_err(), "invalid regex reports an error");
+
+        let swapped = replace_all_regex("foo_bar baz_qux", r"(\w+)_(\w+)", opts, "$2-$1").unwrap();
+        assert_eq!(swapped, "bar-foo qux-baz");
+        assert_eq!(
+            expand_replacement("foo_bar", r"(\w+)_(\w+)", opts, 0, 7, "$2:$1").unwrap(),
+            "bar:foo"
+        );
     }
 
     #[test]
@@ -2444,6 +9860,14 @@ mod tests {
         std::fs::write(dir.join("src/sub/a.txt"), "nested\n").unwrap();
         app.refresh_files();
         app.open_file("src/sub/a.txt");
+        // Moving a folder inside itself is rejected before any directories are created.
+        app.open_rename_prompt("src".to_string(), &mut tx);
+        app.prompt.as_mut().unwrap().input.replace_text("src/sub/new");
+        app.submit_prompt(&mut tx);
+        assert!(app.prompt.as_ref().is_some_and(|p| p.error.is_some()));
+        assert!(dir.join("src/sub/a.txt").is_file());
+        assert!(!dir.join("src/sub/new").exists());
+        app.cancel_prompt(&mut tx);
         app.open_rename_prompt("src".to_string(), &mut tx);
         app.prompt.as_mut().unwrap().input.replace_text("lib");
         app.submit_prompt(&mut tx);
@@ -2504,6 +9928,1755 @@ mod tests {
         assert!(!app.search_ran);
         assert!(app.search_hits.is_empty());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn git_repo(tag: &str, files: &[(&str, &str)]) -> PathBuf {
+        let dir = temp_repo(tag);
+        let run = |args: &[&str]| -> String {
+            let out = Command::new("git").arg("-C").arg(&dir).args(args).output().expect("git runs");
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "t@example.com"]);
+        run(&["config", "user.name", "T"]);
+        for (rel, body) in files {
+            let abs = dir.join(rel);
+            if let Some(parent) = abs.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(abs, body).unwrap();
+        }
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "init"]);
+        dir
+    }
+
+    #[test]
+    fn stale_background_search_results_are_dropped() {
+        let mut app = App::skeleton(PathBuf::from("/tmp"), Vec::new(), build_tree(&[]));
+        let hit = SearchHit {
+            rel: "a.txt".into(),
+            line: 1,
+            start: 0,
+            end: 3,
+            preview: "old".into(),
+        };
+        let old = SearchOutcome {
+            hits: vec![hit.clone()],
+            files: 1,
+            truncated: false,
+            error: None,
+        };
+        app.search_gen = 12;
+        app.search_pending = true;
+        app.search_tx.send((11, old)).unwrap();
+        assert!(!app.drain_search_results(), "stale generation is ignored");
+        assert!(app.search_pending, "still waiting for the latest query");
+        assert!(app.search_hits.is_empty());
+
+        let fresh = SearchOutcome {
+            hits: vec![SearchHit { preview: "new".into(), ..hit }],
+            files: 1,
+            truncated: false,
+            error: None,
+        };
+        app.search_tx.send((12, fresh)).unwrap();
+        assert!(app.drain_search_results());
+        assert!(!app.search_pending);
+        assert_eq!(app.search_hits.len(), 1);
+        assert_eq!(app.search_hits[0].preview, "new");
+    }
+
+    fn hunk_line_pick(diff: &FileDiff, kind: LineKind, text: &str) -> HunkLineRef {
+        for (hi, hunk) in diff.hunks.iter().enumerate() {
+            for (li, line) in hunk.lines.iter().enumerate() {
+                if line.kind == kind && line.text == text {
+                    return HunkLineRef { hunk: hi, line: li };
+                }
+            }
+        }
+        panic!("line {kind:?} {text:?} not found in diff");
+    }
+
+    #[test]
+    fn auto_save_preference_round_trips_and_skips_conflicting_tabs() {
+        let dir = temp_repo("autosave");
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        assert!(!app.auto_save, "auto save is off by default");
+        app.toggle_auto_save();
+        assert!(app.auto_save);
+        assert_eq!(app.snapshot_settings().auto_save, Some(true));
+        app.tabs[0].edit.replace_text("edited\n".to_string());
+        assert!(app.auto_save_dirty());
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "edited\n");
+        assert!(!app.tabs[0].dirty());
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("Auto-saved 1 file")));
+
+        // A dirty tab with an external disk conflict is skipped rather than overwritten.
+        std::fs::write(dir.join("a.txt"), "external\n").unwrap();
+        app.tabs[0].edit.replace_text("local dirty\n".to_string());
+        app.tabs[0].disk_conflict = true;
+        assert!(app.auto_save_dirty());
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "external\n");
+        assert!(app.tabs[0].dirty(), "skipped tab remains dirty");
+        assert!(app.auto_save_paused);
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("skipped 1 conflicting file")));
+
+        // A file deleted on disk while dirty is never silently recreated by auto-save.
+        std::fs::remove_file(dir.join("a.txt")).unwrap();
+        app.tabs[0].disk_conflict = false;
+        app.tabs[0].edit.replace_text("recreated?\n".to_string());
+        assert!(app.auto_save_dirty());
+        assert!(!dir.join("a.txt").exists(), "deleted file is not recreated");
+        assert!(app.tabs[0].dirty() && app.tabs[0].disk_conflict);
+        assert!(app.auto_save_paused);
+
+        // apply_settings restores the persisted preference and command palette exposes the toggle.
+        app.apply_settings(&Settings { auto_save: Some(false), ..Settings::default() }, false);
+        assert!(!app.auto_save);
+        assert!(COMMANDS.iter().any(|c| c.id == "toggle-auto-save"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn merge_conflict_repo(tag: &str, rel: &str, base: &str, ours: &str, theirs: &str) -> PathBuf {
+        let dir = git_repo(tag, &[(rel, base)]);
+        let branch = run_in(&dir, &["rev-parse", "--abbrev-ref", "HEAD"]).trim().to_string();
+        run_in(&dir, &["checkout", "-q", "-b", "feature"]);
+        std::fs::write(dir.join(rel), theirs).unwrap();
+        run_in(&dir, &["add", "."]);
+        run_in(&dir, &["commit", "-q", "-m", "feature change"]);
+        run_in(&dir, &["checkout", "-q", &branch]);
+        std::fs::write(dir.join(rel), ours).unwrap();
+        run_in(&dir, &["add", "."]);
+        run_in(&dir, &["commit", "-q", "-m", "main change"]);
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["merge", "--no-edit", "feature"])
+            .output()
+            .expect("git merge runs");
+        assert!(!out.status.success(), "merge must conflict for the fixture");
+        dir
+    }
+
+    #[test]
+    fn conflict_marker_parser_handles_blocks_diff3_crlf_and_rejects_malformed() {
+        let text = "before\n<<<<<<< HEAD\nours 1\nours 2\n=======\ntheirs 1\n>>>>>>> feature\nafter\n";
+        let blocks = parse_conflict_blocks(text).unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].ours_label, "HEAD");
+        assert_eq!(blocks[0].theirs_label, "feature");
+        assert_eq!(blocks[0].base_label, None);
+        assert_eq!(blocks[0].ours, "ours 1\nours 2\n");
+        assert_eq!(blocks[0].theirs, "theirs 1\n");
+        assert_eq!(resolve_conflict_text(text, ConflictChoice::Ours).unwrap(), ("before\nours 1\nours 2\nafter\n".to_string(), 1));
+        assert_eq!(resolve_conflict_text(text, ConflictChoice::Theirs).unwrap().0, "before\ntheirs 1\nafter\n");
+        assert_eq!(
+            resolve_conflict_text(text, ConflictChoice::Both).unwrap().0,
+            "before\nours 1\nours 2\ntheirs 1\nafter\n"
+        );
+
+        // diff3 base section is parsed but never emitted by any choice.
+        let diff3 = "A\n<<<<<<< HEAD\nour\n||||||| base\nbase\n=======\ntheir\n>>>>>>> other\nB\n";
+        let blocks = parse_conflict_blocks(diff3).unwrap();
+        assert_eq!(blocks[0].base_label.as_deref(), Some("base"));
+        assert_eq!(blocks[0].base.as_deref(), Some("base\n"));
+        for choice in [ConflictChoice::Ours, ConflictChoice::Theirs, ConflictChoice::Both] {
+            let resolved = resolve_conflict_text(diff3, choice).unwrap().0;
+            assert!(!resolved.contains("|||||||") && !resolved.contains("base"));
+        }
+        assert_eq!(resolve_conflict_text(diff3, ConflictChoice::Both).unwrap().0, "A\nour\ntheir\nB\n");
+
+        // Multiple blocks, empty sections, CRLF preservation.
+        let crlf = "top\r\n<<<<<<< HEAD\r\n=======\r\ntheir\r\n>>>>>>> x\r\nmid\r\n<<<<<<< HEAD\r\nour\r\n=======\r\n>>>>>>> x\r\nend\r\n";
+        let blocks = parse_conflict_blocks(crlf).unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].ours, "");
+        assert_eq!(blocks[1].theirs, "");
+        let resolved = resolve_conflict_text(crlf, ConflictChoice::Both).unwrap().0;
+        assert_eq!(resolved, "top\r\ntheir\r\nmid\r\nour\r\nend\r\n");
+        assert!(!resolved.replace("\r\n", "").contains('\n'), "CRLF stays CRLF");
+
+        // Missing final newline after closing marker is accepted; surrounding text stays intact.
+        let no_eol = "pre\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> theirs";
+        assert_eq!(resolve_conflict_text(no_eol, ConflictChoice::Theirs).unwrap().0, "pre\ntheirs\n");
+        assert!(parse_conflict_blocks("plain text\n").unwrap().is_empty());
+        assert!(resolve_conflict_text("plain text\n", ConflictChoice::Ours).is_err());
+
+        for bad in [
+            "<<<<<<< HEAD\nours\n",
+            "<<<<<<< HEAD\nours\n>>>>>>> x\n",
+            "=======\n",
+            "<<<<<<< HEAD\n<<<<<<< nested\nours\n=======\nt\n>>>>>>> x\n",
+            "<<<<<<< HEAD\nours\n||||||| base\nb\n||||||| again\n=======\nt\n>>>>>>> x\n",
+            "<<<<<<< HEAD\nours\n=======\nt\n>>>>>>> x\n>>>>>>> extra\n",
+            "<<<<<<< HEAD\nours\n=======\nt\n>>>>>>>> x\n",
+            "<<<<<<< HEAD\nours\n||||||| base\nb\n>>>>>>> x\n",
+        ] {
+            assert!(parse_conflict_blocks(bad).is_err(), "malformed markers must be rejected: {bad:?}");
+            assert!(resolve_conflict_text(bad, ConflictChoice::Ours).is_err());
+        }
+    }
+
+    #[test]
+    fn merge_conflict_detection_resolution_and_guards_are_safe() {
+        let base = "line 1\ncommon\nline 3\n";
+        let ours = "line 1\nOURS\nline 3\n";
+        let theirs = "line 1\nTHEIRS\nline 3\n";
+        let everything = |dir: &Path| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["ls-files", "-u", "--", "a.txt"])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+
+        // Detection + resolve with ours, dirty-tab refusal, clean tab reload, commit afterwards.
+        let dir = merge_conflict_repo("conflict-ours", "a.txt", base, ours, theirs);
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.rebuild_changes();
+        assert_eq!(app.conflicts.len(), 1);
+        assert_eq!(app.conflicts[0].rel, "a.txt");
+        assert_eq!(app.conflicts[0].status, '!');
+        assert!(app.staged.is_empty() && app.unstaged.is_empty(), "conflict is not duplicated in normal lists");
+        assert_eq!(app.change_count(), 1);
+        assert!(app.diff_unstaged.is_empty() && app.diff_staged.is_empty());
+        assert!(app.diff_all.iter().any(|d| d.path() == "a.txt"), "combined diff can still show conflict markers");
+        assert!(app.tabs[0].edit.text.contains("<<<<<<<"));
+        app.tabs[0].edit.replace_text("local edit\n".to_string());
+        let err = app.resolve_conflict("a.txt", ConflictChoice::Ours).unwrap_err();
+        assert!(err.contains("Save or discard"), "dirty tab refused: {err}");
+        assert!(app.tabs[0].edit.text == "local edit\n");
+        assert!(std::fs::read_to_string(dir.join("a.txt")).unwrap().contains("<<<<<<<"));
+        let saved = app.tabs[0].saved.clone();
+        app.tabs[0].edit.replace_text(saved);
+        assert!(!app.conflict_dirty_open("a.txt"));
+        assert!(app.resolve_conflict("a.txt", ConflictChoice::Ours).is_ok());
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), ours);
+        assert_eq!(git(&dir, &["show", ":a.txt"]).unwrap(), ours, "resolution is staged");
+        assert!(everything(&dir).is_empty(), "unmerged stages cleared");
+        assert!(app.conflicts.is_empty());
+        assert!(app.merge_in_progress, "merge still needs a commit after taking ours");
+        assert_eq!(app.tabs[0].edit.text, ours, "clean open tab reloaded");
+        assert!(!app.tabs[0].dirty());
+        assert!(app.resolve_conflict("a.txt", ConflictChoice::Ours).is_err(), "stale conflict rejected");
+        app.commit_msg = TextEdit::new("resolved");
+        assert!(app.commit_staged(), "resolved conflict commits normally");
+        assert!(!app.merge_in_progress, "merge commit concludes the merge");
+        assert_eq!(app.change_count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Theirs and Both choices on fresh conflicts.
+        let dir = merge_conflict_repo("conflict-theirs", "a.txt", base, ours, theirs);
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.rebuild_changes();
+        app.resolve_conflict("a.txt", ConflictChoice::Theirs).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), theirs);
+        assert!(app.conflicts.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dir = merge_conflict_repo("conflict-both", "a.txt", base, ours, theirs);
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.rebuild_changes();
+        app.resolve_conflict("a.txt", ConflictChoice::Both).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "line 1\nOURS\nTHEIRS\nline 3\n"
+        );
+        assert!(app.conflicts.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Malformed markers and stage/commit/discard guards leave files and index untouched.
+        let dir = merge_conflict_repo("conflict-guards", "a.txt", base, ours, theirs);
+        std::fs::write(dir.join("a.txt"), "<<<<<<< HEAD\nunclosed\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.rebuild_changes();
+        let err = app.resolve_conflict("a.txt", ConflictChoice::Ours).unwrap_err();
+        assert!(err.contains("parse conflict markers"), "malformed markers rejected: {err}");
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "<<<<<<< HEAD\nunclosed\n");
+        assert_eq!(app.conflicts.len(), 1);
+        app.stage_file("a.txt");
+        assert!(app.conflicts.len() == 1 && !everything(&dir).is_empty(), "staging markers is refused");
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("conflict")));
+        app.stage_all();
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("before staging all")));
+        app.commit_msg = TextEdit::new("nope");
+        assert!(!app.commit_staged());
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("before committing")));
+        assert!(run_discard(&dir, &DiscardRequest::UnstagedFile { rel: "a.txt".into() }).is_err());
+        assert!(run_discard(&dir, &DiscardRequest::StagedFile { rel: "a.txt".into() }).is_err());
+        assert!(std::fs::read_to_string(dir.join("a.txt")).unwrap().contains("unclosed"));
+        // Manually resolving markers (no markers left) then Stage marks it resolved.
+        std::fs::write(dir.join("a.txt"), ours).unwrap();
+        app.stage_file("a.txt");
+        assert!(everything(&dir).is_empty());
+        app.rebuild_changes();
+        assert!(app.conflicts.is_empty() && app.merge_in_progress);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Modify/delete conflict: Theirs resolves to deletion; Ours/Both keep our modified file.
+        let dir = temp_repo("conflict-delete");
+        run_in(&dir, &["init", "-q"]);
+        run_in(&dir, &["config", "user.email", "t@example.com"]);
+        run_in(&dir, &["config", "user.name", "T"]);
+        std::fs::write(dir.join("gone.txt"), "base\n").unwrap();
+        run_in(&dir, &["add", "."]);
+        run_in(&dir, &["commit", "-q", "-m", "base"]);
+        let branch = run_in(&dir, &["rev-parse", "--abbrev-ref", "HEAD"]).trim().to_string();
+        run_in(&dir, &["checkout", "-q", "-b", "remove"]);
+        std::fs::remove_file(dir.join("gone.txt")).unwrap();
+        run_in(&dir, &["add", "-A"]);
+        run_in(&dir, &["commit", "-q", "-m", "delete file"]);
+        run_in(&dir, &["checkout", "-q", &branch]);
+        std::fs::write(dir.join("gone.txt"), "modified by us\n").unwrap();
+        run_in(&dir, &["add", "."]);
+        run_in(&dir, &["commit", "-q", "-m", "modify file"]);
+        let out = Command::new("git").arg("-C").arg(&dir).args(["merge", "--no-edit", "remove"]).output().unwrap();
+        assert!(!out.status.success(), "modify/delete merge conflicts");
+        let mut app = App::load(dir.clone(), None);
+        app.rebuild_changes();
+        assert_eq!(app.conflicts.len(), 1);
+        app.resolve_conflict("gone.txt", ConflictChoice::Theirs).unwrap();
+        assert!(!dir.join("gone.txt").exists(), "taking deleted side removes the file");
+        assert!(app.conflicts.is_empty());
+        assert!(app.staged.iter().any(|e| e.rel == "gone.txt" && e.status == 'D'));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn line_stage_unstage_and_discard_only_selected_changes() {
+        use rune_kit::diff::{DiffLine, LineRef, Side};
+        let base: String = (0..30).map(|i| format!("line {i:02}\n")).collect();
+        let dir = git_repo("lines", &[("a.txt", &base)]);
+        let mut changed: Vec<String> = (0..30).map(|i| format!("line {i:02}\n")).collect();
+        changed[10] = "line 10 CHANGED\n".to_string();
+        changed[12] = "line 12 CHANGED\n".to_string();
+        let changed = changed.concat();
+        std::fs::write(dir.join("a.txt"), &changed).unwrap();
+        std::fs::write(dir.join("u.txt"), "fresh\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.rebuild_changes();
+        app.open_change("a.txt", false);
+        let diff = app.diff.files()[0].clone();
+        assert_eq!(diff.hunks.len(), 1, "both edits sit in one hunk");
+        let add10 = hunk_line_pick(&diff, LineKind::Added, "line 10 CHANGED");
+        let new_line = diff.hunks[add10.hunk].lines[add10.line].new.unwrap();
+        app.diff.set_cursor(Some(DiffLine { file: 0, at: LineRef::new(Side::New, new_line) }));
+        let (staged, rel, picks) = app.selected_line_target().expect("selected added line maps to a target");
+        assert!(!staged);
+        assert_eq!(rel, "a.txt");
+        assert_eq!(picks.len(), 2, "paired removed line travels with the replacement line: {picks:?}");
+        assert!(app.stage_selected_lines(), "stage only the selected replacement line");
+        let index = git(&dir, &["show", ":a.txt"]).unwrap();
+        assert!(index.contains("line 10 CHANGED"));
+        assert!(!index.contains("line 12 CHANGED"), "unselected edit in the same hunk stays unstaged");
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), changed, "worktree is untouched");
+
+        // Stage the remaining line from the refreshed unstaged diff.
+        app.open_change("a.txt", false);
+        let diff = app.diff.files()[0].clone();
+        let add12 = hunk_line_pick(&diff, LineKind::Added, "line 12 CHANGED");
+        let new_line = diff.hunks[add12.hunk].lines[add12.line].new.unwrap();
+        app.diff.set_cursor(Some(DiffLine { file: 0, at: LineRef::new(Side::New, new_line) }));
+        assert!(app.stage_selected_lines());
+        assert_eq!(git(&dir, &["show", ":a.txt"]).unwrap(), changed, "both selected lines are staged");
+
+        // Unstage only line 10 from the staged diff; line 12 stays in the index.
+        app.open_change("a.txt", true);
+        let diff = app.diff.files()[0].clone();
+        let add10 = hunk_line_pick(&diff, LineKind::Added, "line 10 CHANGED");
+        let new_line = diff.hunks[add10.hunk].lines[add10.line].new.unwrap();
+        app.diff.set_cursor(Some(DiffLine { file: 0, at: LineRef::new(Side::New, new_line) }));
+        assert!(app.unstage_selected_lines());
+        let index = git(&dir, &["show", ":a.txt"]).unwrap();
+        assert!(index.contains("line 10\n") && !index.contains("line 10 CHANGED"), "line 10 restored in index");
+        assert!(index.contains("line 12 CHANGED"), "line 12 remains staged");
+
+        // Discard line 10 in the working tree through the confirmation prompt.
+        app.open_change("a.txt", false);
+        let diff = app.diff.files()[0].clone();
+        let add10 = hunk_line_pick(&diff, LineKind::Added, "line 10 CHANGED");
+        let new_line = diff.hunks[add10.hunk].lines[add10.line].new.unwrap();
+        app.diff.set_cursor(Some(DiffLine { file: 0, at: LineRef::new(Side::New, new_line) }));
+        let mut tx = Tx::default();
+        app.request_discard_selected_lines(&mut tx);
+        assert!(matches!(
+            app.prompt.as_ref().map(|p| &p.kind),
+            Some(PromptKind::Discard { request: DiscardRequest::Lines { rel, .. } }) if rel == "a.txt"
+        ));
+        app.submit_prompt(&mut tx);
+        assert!(app.prompt.is_none());
+        let work = std::fs::read_to_string(dir.join("a.txt")).unwrap();
+        assert!(work.contains("line 10\n") && !work.contains("line 10 CHANGED"), "selected line reverted in worktree");
+        assert!(work.contains("line 12 CHANGED"), "staged line 12 stays in worktree");
+
+        // Context-only selection, added/deleted files and stale line refs fail clearly.
+        app.open_change("a.txt", false);
+        let ctx = app
+            .diff
+            .files()
+            .first()
+            .and_then(|d| d.hunks.first())
+            .and_then(|h| h.lines.iter().find(|l| l.kind == LineKind::Context))
+            .expect("a context line remains");
+        let ctx_line = ctx.old.or(ctx.new).unwrap();
+        let ctx_side = if ctx.old.is_some() { Side::Old } else { Side::New };
+        app.diff.set_cursor(Some(DiffLine { file: 0, at: LineRef::new(ctx_side, ctx_line) }));
+        assert!(app.selected_line_target().is_none(), "context lines are not stageable");
+        let untracked = app.diff_unstaged.iter().find(|d| d.path() == "u.txt").expect("untracked diff");
+        assert!(selected_lines_patch(untracked, "u.txt", &[HunkLineRef { hunk: 0, line: 0 }], LineApply::Stage)
+            .unwrap_err()
+            .contains("modified text file"));
+        let diff = app.diff.files()[0].clone();
+        let first_changed = diff.hunks[0]
+            .lines
+            .iter()
+            .position(|l| l.kind != LineKind::Context)
+            .unwrap();
+        assert!(selected_lines_patch(&diff, "a.txt", &[HunkLineRef { hunk: 99, line: first_changed }], LineApply::Stage).is_err());
+        assert!(selected_lines_patch(&diff, "a.txt", &[HunkLineRef { hunk: 0, line: first_changed - 1 }], LineApply::Stage).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn line_staging_preserves_crlf_and_missing_final_newline() {
+        let crlf = "one\r\ntwo\r\nthree\r\n";
+        let dir = git_repo("crlf", &[("crlf.txt", crlf), ("eof.txt", "a\nb")]);
+        std::fs::write(dir.join("crlf.txt"), "one\r\nTWO\r\nthree\r\n").unwrap();
+        std::fs::write(dir.join("eof.txt"), "a\nB").unwrap();
+        let mut app = App::load(dir.clone(), Some("crlf.txt".to_string()));
+        app.rebuild_changes();
+        app.open_change("crlf.txt", false);
+        let diff = app.diff.files()[0].clone();
+        let pick = hunk_line_pick(&diff, LineKind::Added, "TWO");
+        app.stage_lines("crlf.txt", &[pick]).unwrap();
+        let index = git_bytes(&dir, &["show", ":crlf.txt"]).unwrap();
+        assert_eq!(index, b"one\r\nTWO\r\nthree\r\n", "CRLF endings are preserved in the index patch");
+
+        app.open_change("crlf.txt", true);
+        let diff = app.diff.files()[0].clone();
+        let pick = hunk_line_pick(&diff, LineKind::Added, "TWO");
+        app.unstage_lines("crlf.txt", &[pick]).unwrap();
+        let index = git_bytes(&dir, &["show", ":crlf.txt"]).unwrap();
+        assert_eq!(index, crlf.as_bytes(), "unstage also preserves CRLF");
+
+        app.open_change("eof.txt", false);
+        let diff = app.diff.files()[0].clone();
+        let pick = hunk_line_pick(&diff, LineKind::Added, "B");
+        app.stage_lines("eof.txt", &[pick]).unwrap();
+        let index = git_bytes(&dir, &["show", ":eof.txt"]).unwrap();
+        assert_eq!(index, b"a\nB", "missing final newline is preserved");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hunk_stage_unstage_and_discard_work_without_clobbering_other_changes() {
+        use rune_kit::diff::{DiffLine, LineRef, LineRange, Side};
+        let base: String = (0..40).map(|i| format!("line {i:02}\n")).collect();
+        let dir = git_repo("hunks", &[("a.txt", &base), ("z.txt", "z\n")]);
+        let mut changed: Vec<String> = (0..40).map(|i| format!("line {i:02}\n")).collect();
+        changed[2] = "line 02 CHANGED\n".to_string();
+        changed[35] = "line 35 CHANGED\n".to_string();
+        let changed = changed.concat();
+        std::fs::write(dir.join("a.txt"), &changed).unwrap();
+        std::fs::write(dir.join("z.txt"), "z staged\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.stage_file("z.txt");
+        app.rebuild_changes();
+        let diff = app.diff_unstaged.iter().find(|d| d.path() == "a.txt").unwrap().clone();
+        assert_eq!(diff.hunks.len(), 2, "two far-apart edits produce two hunks");
+
+        // The diff view's cursor/selection selects the containing hunk(s) for header actions.
+        app.open_change("a.txt", false);
+        let at = |line| LineRef::new(Side::New, line);
+        app.diff.set_cursor(Some(DiffLine { file: 0, at: at(3) }));
+        assert_eq!(app.selected_hunk_target(), Some((false, "a.txt".to_string(), vec![0])));
+        app.diff.set_selection(Some(LineRange { file: 0, start: at(3), end: at(36) }));
+        assert_eq!(app.selected_hunk_target(), Some((false, "a.txt".to_string(), vec![0, 1])));
+        app.diff.set_selection(None);
+        app.diff.set_cursor(Some(DiffLine { file: 0, at: at(20) }));
+        assert_eq!(app.selected_hunk_target(), None, "unchanged gap has no hunk");
+        app.diff.set_cursor(None);
+        app.show_changes_view();
+
+        // Stage only the first hunk.
+        app.stage_hunk("a.txt", &[0]).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), changed, "worktree keeps both edits");
+        let index = git(&dir, &["show", ":a.txt"]).unwrap();
+        assert!(index.contains("line 02 CHANGED"));
+        assert!(!index.contains("line 35 CHANGED"));
+        assert_eq!(
+            app.diff_unstaged.iter().find(|d| d.path() == "a.txt").map(|d| d.hunks.len()),
+            Some(1),
+            "one unstaged hunk remains"
+        );
+        assert!(app.diff_staged.iter().any(|d| d.path() == "a.txt"));
+        assert!(app.staged.iter().any(|e| e.rel == "z.txt"), "unrelated staged file untouched");
+
+        // Unstage that hunk back out of the index.
+        app.unstage_hunk("a.txt", &[0]).unwrap();
+        let index = git(&dir, &["show", ":a.txt"]).unwrap();
+        assert!(index.contains("line 02"));
+        assert!(!index.contains("line 02 CHANGED"));
+        assert_eq!(
+            app.diff_unstaged.iter().find(|d| d.path() == "a.txt").map(|d| d.hunks.len()),
+            Some(2),
+            "both edits are unstaged again"
+        );
+
+        // Stage both hunks, then unstage only the second one.
+        app.stage_file("a.txt");
+        app.rebuild_changes();
+        let staged_diff = app.diff_staged.iter().find(|d| d.path() == "a.txt").unwrap().clone();
+        assert_eq!(staged_diff.hunks.len(), 2);
+        app.unstage_hunk("a.txt", &[1]).unwrap();
+        let index = git(&dir, &["show", ":a.txt"]).unwrap();
+        assert!(index.contains("line 02 CHANGED"));
+        assert!(!index.contains("line 35 CHANGED"));
+
+        // Discard the remaining unstaged hunk in the worktree: line 35 returns to the index
+        // version, while the staged line 02 edit stays staged and present.
+        let diff = app.diff_unstaged.iter().find(|d| d.path() == "a.txt").unwrap().clone();
+        assert_eq!(diff.hunks.len(), 1);
+        app.discard_hunk("a.txt", &[0]).unwrap();
+        let work = std::fs::read_to_string(dir.join("a.txt")).unwrap();
+        assert!(work.contains("line 02 CHANGED"));
+        assert!(work.contains("line 35\n"));
+        assert_eq!(
+            app.diff_unstaged.iter().find(|d| d.path() == "a.txt").map(|d| d.hunks.len()),
+            None,
+            "no unstaged diff remains for a.txt"
+        );
+        assert!(app.staged.iter().any(|e| e.rel == "a.txt"));
+
+        // Unsupported hunk targets fail cleanly.
+        std::fs::write(dir.join("untracked.txt"), "new\n").unwrap();
+        app.rebuild_changes();
+        assert!(app.stage_hunk("untracked.txt", &[0]).is_err());
+        assert!(app.stage_hunk("a.txt", &[99]).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discard_changes_requires_confirmation_and_respects_scope() {
+        let dir = git_repo("discard", &[("a.txt", "one\ntwo\n"), ("b.txt", "b\n")]);
+        std::fs::write(dir.join("a.txt"), "one\ntwo\nstaged\n").unwrap();
+        let run = |args: &[&str]| -> String {
+            let out = Command::new("git").arg("-C").arg(&dir).args(args).output().expect("git runs");
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        run(&["add", "a.txt"]);
+        std::fs::write(dir.join("a.txt"), "one\ntwo\nstaged\nunstaged\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "b changed\n").unwrap();
+        std::fs::write(dir.join("u.txt"), "untracked\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        let mut tx = Tx::default();
+
+        // Cancel leaves the file untouched.
+        app.request_discard_file("a.txt", false, &mut tx);
+        assert!(matches!(
+            app.prompt.as_ref().map(|p| &p.kind),
+            Some(PromptKind::Discard { request: DiscardRequest::UnstagedFile { .. } })
+        ));
+        app.cancel_prompt(&mut tx);
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "one\ntwo\nstaged\nunstaged\n");
+
+        // Discard unstaged only: staged edit remains in index and worktree base.
+        app.request_discard_file("a.txt", false, &mut tx);
+        app.submit_prompt(&mut tx);
+        assert!(app.prompt.is_none());
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "one\ntwo\nstaged\n");
+        assert_eq!(run(&["show", ":a.txt"]), "one\ntwo\nstaged\n");
+        assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "b changed\n");
+        assert!(app.staged.iter().any(|e| e.rel == "a.txt"));
+
+        // Untracked discard deletes only the untracked file after confirmation.
+        app.request_discard_file("u.txt", false, &mut tx);
+        assert!(matches!(
+            app.prompt.as_ref().map(|p| &p.kind),
+            Some(PromptKind::Discard { request: DiscardRequest::UntrackedFile { .. } })
+        ));
+        app.submit_prompt(&mut tx);
+        assert!(!dir.join("u.txt").exists());
+        assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "b changed\n");
+
+        // Staged discard restores HEAD for that file only; b.txt stays modified.
+        app.request_discard_file("a.txt", true, &mut tx);
+        app.submit_prompt(&mut tx);
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "one\ntwo\n");
+        assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "b changed\n");
+        assert!(app.staged.is_empty());
+        assert!(app.unstaged.iter().any(|e| e.rel == "b.txt"));
+
+        // Discard all clears tracked and untracked changes, but keeps ignored files.
+        std::fs::write(dir.join(".gitignore"), "ignored/\n").unwrap();
+        std::fs::create_dir_all(dir.join("ignored")).unwrap();
+        std::fs::write(dir.join("ignored/keep.bin"), "keep\n").unwrap();
+        run(&["add", ".gitignore"]);
+        run(&["commit", "-q", "-m", "ignore"]);
+        std::fs::write(dir.join("new-untracked.txt"), "x\n").unwrap();
+        app.rebuild_changes();
+        app.request_discard_all(&mut tx);
+        assert!(matches!(
+            app.prompt.as_ref().map(|p| &p.kind),
+            Some(PromptKind::Discard { request: DiscardRequest::All })
+        ));
+        app.submit_prompt(&mut tx);
+        assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "b\n");
+        assert!(!dir.join("new-untracked.txt").exists());
+        assert_eq!(std::fs::read_to_string(dir.join("ignored/keep.bin")).unwrap(), "keep\n");
+        assert_eq!(app.change_count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn run_in(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git").arg("-C").arg(dir).args(args).output().expect("git runs");
+        assert!(out.status.success(), "git -C {} {args:?}: {}", dir.display(), String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn init_repo_at(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        run_in(dir, &["init", "-q", "-b", "main"]);
+        run_in(dir, &["config", "user.email", "t@example.com"]);
+        run_in(dir, &["config", "user.name", "T"]);
+    }
+
+    #[test]
+    fn fetch_push_and_pull_with_a_local_bare_remote() {
+        let base = temp_repo("remote-flow");
+        let bare = base.join("remote.git");
+        let run_base = |args: &[&str]| {
+            let out = Command::new("git").arg("-C").arg(&base).args(args).output().expect("git runs");
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        run_base(&["init", "--bare", "-q", "remote.git"]);
+        let a = base.join("a");
+        init_repo_at(&a);
+        std::fs::write(a.join("a.txt"), "one\n").unwrap();
+        run_in(&a, &["add", "."]);
+        run_in(&a, &["commit", "-q", "-m", "one"]);
+        run_in(&a, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        let hash1 = run_in(&a, &["rev-parse", "HEAD"]).trim().to_string();
+        let mut app_a = App::load(a.clone(), Some("a.txt".to_string()));
+        assert!(app_a.push_remote(), "first push sets upstream: {:?}", app_a.status);
+        assert_eq!(
+            run_in(&bare, &["rev-parse", "refs/heads/main"]).trim(),
+            hash1,
+            "bare remote received the branch"
+        );
+        assert_eq!(run_in(&a, &["rev-parse", "origin/main"]).trim(), hash1);
+        let upstream = run_in(&a, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]);
+        assert_eq!(upstream.trim(), "origin/main");
+
+        // Clone B, commit and push through app B.
+        let b = base.join("b");
+        run_base(&["clone", "-q", "remote.git", "b"]);
+        run_in(&b, &["config", "user.email", "t@example.com"]);
+        run_in(&b, &["config", "user.name", "T"]);
+        let mut app_b = App::load(b.clone(), Some("a.txt".to_string()));
+        std::fs::write(b.join("b.txt"), "from b\n").unwrap();
+        app_b.stage_file("b.txt");
+        app_b.commit_msg = TextEdit::new("from b");
+        assert!(app_b.commit_staged());
+        assert!(app_b.push_remote(), "push from B: {:?}", app_b.status);
+        let hash2 = run_in(&b, &["rev-parse", "HEAD"]).trim().to_string();
+        assert_ne!(hash1, hash2);
+        assert_eq!(run_in(&bare, &["rev-parse", "refs/heads/main"]).trim(), hash2);
+
+        // Fetch in A: updates remote tracking only, preserving dirty worktree and HEAD.
+        std::fs::write(a.join("local-note.txt"), "untracked\n").unwrap();
+        assert!(app_a.fetch_remote(), "fetch: {:?}", app_a.status);
+        assert_eq!(run_in(&a, &["rev-parse", "HEAD"]).trim(), hash1, "fetch leaves HEAD");
+        assert_eq!(run_in(&a, &["rev-parse", "origin/main"]).trim(), hash2, "fetch updates origin/main");
+        assert!(a.join("local-note.txt").exists(), "fetch leaves worktree untouched");
+
+        // Pull fast-forwards, brings b.txt into the tree and keeps dirty files.
+        assert!(app_a.pull_remote(), "pull: {:?}", app_a.status);
+        assert_eq!(run_in(&a, &["rev-parse", "HEAD"]).trim(), hash2, "pull fast-forwards");
+        assert_eq!(std::fs::read_to_string(a.join("b.txt")).unwrap(), "from b\n");
+        assert!(a.join("local-note.txt").exists(), "non-conflicting untracked file survives pull");
+        assert!(app_a.files.iter().any(|f| f == "b.txt"), "file tree snapshot refreshed");
+        assert!(app_a.tabs.iter().any(|t| t.rel == "b.txt") || app_a.tabs.iter().any(|t| t.rel == "a.txt"));
+
+        // Diverge: A local commit vs B remote commit → push rejected, pull --ff-only refused.
+        std::fs::write(a.join("a2.txt"), "local\n").unwrap();
+        app_a.stage_file("a2.txt");
+        app_a.commit_msg = TextEdit::new("local diverge");
+        assert!(app_a.commit_staged());
+        let local_head = run_in(&a, &["rev-parse", "HEAD"]).trim().to_string();
+        std::fs::write(b.join("b2.txt"), "remote\n").unwrap();
+        run_in(&b, &["add", "."]);
+        run_in(&b, &["commit", "-q", "-m", "remote diverge"]);
+        run_in(&b, &["push", "-q"]);
+        assert!(!app_a.push_remote(), "non-fast-forward push rejected");
+        assert_eq!(run_in(&a, &["rev-parse", "HEAD"]).trim(), local_head);
+        assert!(!app_a.pull_remote(), "diverged pull refused");
+        assert_eq!(run_in(&a, &["rev-parse", "HEAD"]).trim(), local_head, "failed pull leaves HEAD");
+        assert!(!run_in(&a, &["rev-list", "--merges", "HEAD"]).contains(&local_head));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn network_commands_fail_clearly_without_a_remote() {
+        let dir = git_repo("noremote", &[("a.txt", "one\n")]);
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        assert!(!app.push_remote());
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("Push failed")));
+        assert!(!app.pull_remote());
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("Pull failed") || m.contains("no tracking")));
+        assert!(!app.fetch_remote());
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("Fetch failed")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn branch_rename_and_safe_delete_update_refs_and_lists() {
+        let dir = git_repo("branches2", &[("a.txt", "one\n")]);
+        run_in(&dir, &["branch", "feature"]);
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        assert!(app.branches.iter().any(|b| b.name == "feature" && !b.current));
+        assert!(app.rename_branch("feature", "renamed"), "rename: {:?}", app.status);
+        assert!(app.branches.iter().any(|b| b.name == "renamed" && !b.current));
+        assert!(!app.branches.iter().any(|b| b.name == "feature"));
+        assert_eq!(run_in(&dir, &["rev-parse", "refs/heads/renamed"]).trim().len(), 40);
+        assert!(!app.rename_branch("renamed", "bad name"));
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("spaces")));
+        assert!(app.branches.iter().any(|b| b.name == "renamed"), "invalid rename leaves branch");
+
+        // Delete current branch is refused.
+        assert!(!app.delete_branch("main"));
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("Cannot delete the current branch")));
+        assert!(app.branches.iter().any(|b| b.name == "main" && b.current));
+
+        // Merged branch deletes; unmerged branch is refused with git -d.
+        assert!(app.delete_branch("renamed"), "merged branch deletes: {:?}", app.status);
+        assert!(!app.branches.iter().any(|b| b.name == "renamed"));
+        assert!(app.create_branch("feature2"));
+        std::fs::write(dir.join("f.txt"), "feature only\n").unwrap();
+        app.stage_file("f.txt");
+        app.commit_msg = TextEdit::new("unmerged work");
+        assert!(app.commit_staged());
+        assert!(app.checkout_branch("main"));
+        assert!(!app.delete_branch("feature2"), "unmerged branch must not be force-deleted");
+        assert!(app.branches.iter().any(|b| b.name == "feature2"));
+        assert_eq!(run_in(&dir, &["rev-parse", "refs/heads/feature2"]).trim().len(), 40);
+
+        // Renaming the current branch updates HEAD and keeps the working tree.
+        assert!(app.rename_branch("main", "trunk"));
+        assert_eq!(app.branch, "trunk");
+        assert_eq!(run_in(&dir, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(), "trunk");
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "one\n");
+
+        // Branch pickers exclude the current branch for deletion and open the right prompt.
+        let mut tx = Tx::default();
+        app.open_delete_branch_palette(&mut tx);
+        assert_eq!(app.palette.as_ref().map(|p| p.kind), Some(PaletteKind::DeleteBranch));
+        let rows = palette_rows(&app);
+        assert!(rows.iter().all(|r| matches!(r, PaletteRow::Branch { current: false, .. })));
+        let row = rows
+            .into_iter()
+            .find(|r| matches!(r, PaletteRow::Branch { name, .. } if name == "feature2"))
+            .expect("non-current branch listed for deletion");
+        run_palette_row(&mut app, row, &mut tx);
+        assert!(matches!(
+            app.prompt.as_ref().map(|p| &p.kind),
+            Some(PromptKind::DeleteBranch { name }) if name == "feature2"
+        ));
+        app.cancel_prompt(&mut tx);
+        app.open_rename_branch_palette(&mut tx);
+        assert_eq!(app.palette.as_ref().map(|p| p.kind), Some(PaletteKind::RenameBranch));
+        let row = palette_rows(&app)
+            .into_iter()
+            .find(|r| matches!(r, PaletteRow::Branch { name, .. } if name == "feature2"))
+            .unwrap();
+        run_palette_row(&mut app, row, &mut tx);
+        assert!(matches!(
+            app.prompt.as_ref().map(|p| &p.kind),
+            Some(PromptKind::RenameBranch { old }) if old == "feature2"
+        ));
+        app.cancel_prompt(&mut tx);
+
+        // Unmerged branch deletion requires an explicit second force-delete confirmation.
+        assert!(app.create_branch("force-me"));
+        std::fs::write(dir.join("force.txt"), "unmerged work\n").unwrap();
+        app.stage_file("force.txt");
+        app.commit_msg = TextEdit::new("unmerged force candidate");
+        assert!(app.commit_staged());
+        assert!(app.checkout_branch("trunk"));
+        app.open_delete_branch_prompt("force-me".into(), &mut tx);
+        app.submit_prompt(&mut tx);
+        assert!(matches!(
+            app.prompt.as_ref().map(|p| &p.kind),
+            Some(PromptKind::ForceDeleteBranch { name }) if name == "force-me"
+        ));
+        assert!(app.branches.iter().any(|b| b.name == "force-me"), "safe delete did not force-delete");
+        app.cancel_prompt(&mut tx);
+        assert!(app.branches.iter().any(|b| b.name == "force-me"), "cancel keeps unmerged branch");
+        app.open_delete_branch_prompt("force-me".into(), &mut tx);
+        app.submit_prompt(&mut tx);
+        assert!(matches!(app.prompt.as_ref().map(|p| &p.kind), Some(PromptKind::ForceDeleteBranch { .. })));
+        app.submit_prompt(&mut tx);
+        assert!(app.prompt.is_none());
+        assert!(!app.branches.iter().any(|b| b.name == "force-me"), "force delete removes unmerged branch");
+        assert!(git(&dir, &["show-ref", "--verify", "refs/heads/force-me"]).is_none());
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("Force deleted branch force-me")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_branches_list_picker_and_tracking_checkout() {
+        let base = temp_repo("remotebranches");
+        let bare = base.join("remote.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        run_in(&bare, &["init", "--bare", "-q"]);
+        let seed = base.join("seed");
+        init_repo_at(&seed);
+        std::fs::write(seed.join("a.txt"), "one\n").unwrap();
+        run_in(&seed, &["add", "."]);
+        run_in(&seed, &["commit", "-q", "-m", "init"]);
+        run_in(&seed, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        run_in(&seed, &["push", "-q", "-u", "origin", "main"]);
+        let other = base.join("other");
+        let clone_cmd = |args: &[&str], dest: &Path| {
+            let out = Command::new("git").arg("clone").arg("-q").arg(&bare).arg(dest).args(args).output().unwrap();
+            assert!(out.status.success(), "clone: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        clone_cmd(&[], &other);
+        run_in(&other, &["config", "user.email", "t@example.com"]);
+        run_in(&other, &["config", "user.name", "T"]);
+        run_in(&other, &["checkout", "-q", "-b", "feature/remote"]);
+        std::fs::write(other.join("remote.txt"), "from remote branch\n").unwrap();
+        run_in(&other, &["add", "."]);
+        run_in(&other, &["commit", "-q", "-m", "remote feature"]);
+        run_in(&other, &["push", "-q", "-u", "origin", "feature/remote"]);
+
+        let local = base.join("local");
+        clone_cmd(&[], &local);
+        run_in(&local, &["config", "user.email", "t@example.com"]);
+        run_in(&local, &["config", "user.name", "T"]);
+        let mut app = App::load(local.clone(), Some("a.txt".to_string()));
+        assert!(app.fetch_remote(), "fetch: {:?}", app.status);
+        assert!(app.branches.iter().any(|b| b.name == "origin/feature/remote" && b.remote && !b.current));
+        assert!(app.branches.iter().any(|b| b.name == "origin/main" && b.remote));
+        assert!(!app.branches.iter().any(|b| b.name.ends_with("/HEAD")), "symbolic remote HEAD is skipped");
+
+        let mut tx = Tx::default();
+        app.open_branches_palette(&mut tx);
+        let rows = palette_rows(&app);
+        let remote_row = rows
+            .iter()
+            .find(|r| matches!(r, PaletteRow::Branch { name, remote: true, .. } if name == "origin/feature/remote"))
+            .cloned()
+            .expect("remote branch listed in picker");
+        run_palette_row(&mut app, remote_row, &mut tx);
+        assert_eq!(app.branch, "feature/remote", "remote branch checked out as local tracking branch");
+        assert_eq!(std::fs::read_to_string(local.join("remote.txt")).unwrap(), "from remote branch\n");
+        assert_eq!(
+            run_in(&local, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]).trim(),
+            "origin/feature/remote"
+        );
+        assert!(app.branches.iter().any(|b| b.name == "feature/remote" && b.current && !b.remote));
+        assert!(app.branches.iter().any(|b| b.name == "origin/feature/remote" && b.remote));
+
+        // Remote-tracking branches are not offered for rename/delete and are rejected programmatically.
+        app.open_delete_branch_palette(&mut tx);
+        assert!(palette_rows(&app).iter().all(|r| matches!(r, PaletteRow::Branch { remote: false, .. })));
+        app.close_palette(&mut tx);
+        app.open_rename_branch_palette(&mut tx);
+        assert!(palette_rows(&app).iter().all(|r| matches!(r, PaletteRow::Branch { remote: false, .. })));
+        app.close_palette(&mut tx);
+        assert!(!app.delete_branch("origin/feature/remote"));
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("remote-tracking")));
+        assert!(!app.force_delete_branch("origin/feature/remote"));
+        assert!(!app.rename_branch("origin/feature/remote", "renamed-remote"));
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("remote-tracking")));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pull_modes_merge_rebase_palette_and_persistence() {
+        let base = temp_repo("pullmodes");
+        let bare = base.join("remote.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        run_in(&bare, &["init", "--bare", "-q"]);
+        let a = base.join("a");
+        init_repo_at(&a);
+        std::fs::write(a.join("a.txt"), "one\n").unwrap();
+        run_in(&a, &["add", "."]);
+        run_in(&a, &["commit", "-q", "-m", "init"]);
+        run_in(&a, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        run_in(&a, &["push", "-q", "-u", "origin", "main"]);
+        let b = base.join("b");
+        let out = Command::new("git").arg("clone").arg("-q").arg(&bare).arg(&b).output().unwrap();
+        assert!(out.status.success());
+        run_in(&b, &["config", "user.email", "t@example.com"]);
+        run_in(&b, &["config", "user.name", "T"]);
+
+        let mut app = App::load(a.clone(), Some("a.txt".to_string()));
+        assert_eq!(app.pull_mode, PullMode::FfOnly, "fast-forward only is the default");
+        assert_eq!(app.snapshot_settings().pull_mode.as_deref(), Some("ff-only"));
+
+        // Diverge histories, choose merge mode through the pull-strategy palette, and pull.
+        std::fs::write(b.join("remote1.txt"), "remote one\n").unwrap();
+        run_in(&b, &["add", "."]);
+        run_in(&b, &["commit", "-q", "-m", "remote one"]);
+        run_in(&b, &["push", "-q"]);
+        std::fs::write(a.join("local1.txt"), "local one\n").unwrap();
+        app.stage_file("local1.txt");
+        app.commit_msg = TextEdit::new("local one");
+        assert!(app.commit_staged());
+        let mut tx = Tx::default();
+        run_in(&a, &["config", "pull.ff", "only"]);
+        app.open_pull_mode_palette(&mut tx);
+        assert_eq!(app.palette.as_ref().map(|p| p.kind), Some(PaletteKind::PullMode));
+        let rows = palette_rows(&app);
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().any(|r| matches!(r, PaletteRow::PullMode { mode: PullMode::FfOnly, current: true })));
+        let merge_row = rows
+            .iter()
+            .find(|r| matches!(r, PaletteRow::PullMode { mode: PullMode::Merge, .. }))
+            .cloned()
+            .unwrap();
+        run_palette_row(&mut app, merge_row, &mut tx);
+        assert_eq!(app.pull_mode, PullMode::Merge);
+        assert_eq!(app.snapshot_settings().pull_mode.as_deref(), Some("merge"));
+        assert!(app.pull_remote(), "merge pull succeeds even with pull.ff=only configured: {:?}", app.status);
+        assert_eq!(run_in(&a, &["rev-list", "--merges", "HEAD"]).lines().count(), 1);
+        assert!(a.join("remote1.txt").exists() && a.join("local1.txt").exists());
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("Pulled (merge)")));
+        let restored = App::load(a.clone(), None);
+        let mut restored = restored;
+        restored.apply_settings(&app.snapshot_settings(), false);
+        assert_eq!(restored.pull_mode, PullMode::Merge, "merge pull mode persists through settings");
+
+        // Rebase mode replays local work without adding a merge commit.
+        std::fs::write(b.join("remote2.txt"), "remote two\n").unwrap();
+        run_in(&b, &["add", "."]);
+        run_in(&b, &["commit", "-q", "-m", "remote two"]);
+        run_in(&b, &["push", "-q"]);
+        std::fs::write(a.join("local2.txt"), "local two\n").unwrap();
+        app.stage_file("local2.txt");
+        app.commit_msg = TextEdit::new("local two");
+        assert!(app.commit_staged());
+        let merges_before = run_in(&a, &["rev-list", "--merges", "HEAD"]).lines().count();
+        app.set_pull_mode(PullMode::Rebase);
+        assert!(app.pull_remote(), "rebase pull: {:?}", app.status);
+        assert!(a.join("remote2.txt").exists() && a.join("local2.txt").exists());
+        let merges_after = run_in(&a, &["rev-list", "--merges", "HEAD"]).lines().count();
+        assert_eq!(merges_after, 0, "rebase pull produces linear history without merge commits");
+        assert!(merges_before >= 1, "fixture previously had a merge commit");
+        let subjects = run_in(&a, &["log", "--format=%s"]);
+        assert_eq!(subjects.lines().next(), Some("local two"), "local work is replayed on top");
+        assert!(subjects.lines().any(|s| s == "remote two"), "remote work is in the rebased history");
+        assert!(run_in(&a, &["merge-base", "--is-ancestor", "origin/main", "HEAD"]).trim().is_empty());
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("Pulled (rebase)")));
+        let state_path = base.join("state.conf");
+        app.enable_persistence(state_path.clone(), app.snapshot_settings(), false);
+        app.set_pull_mode(PullMode::Rebase);
+        app.flush_settings();
+        assert_eq!(Settings::load(&state_path).pull_mode.as_deref(), Some("rebase"));
+        let mut restored = App::load(a.clone(), None);
+        restored.enable_persistence(state_path.clone(), Settings::load(&state_path), false);
+        assert_eq!(restored.pull_mode, PullMode::Rebase);
+        let mut bogus = App::load(a.clone(), None);
+        bogus.apply_settings(&Settings::parse("pull_mode=bogus\n"), false);
+        assert_eq!(bogus.pull_mode, PullMode::FfOnly, "invalid persisted pull mode keeps default");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn commit_history_parses_records_and_renders_in_the_history_pane() {
+        let dir = git_repo("history", &[("a.txt", "one\n")]);
+        std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+        run_in(&dir, &["add", "."]);
+        run_in(&dir, &["commit", "-q", "-m", "second\twith tab"]);
+        std::fs::write(dir.join("a.txt"), "three\n").unwrap();
+        run_in(&dir, &["add", "."]);
+        run_in(&dir, &["commit", "-q", "-m", "third with unicode — ✓"]);
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.show_history_view();
+        assert!(app.show_history);
+        assert_eq!(app.history.len(), 3, "three commits in history");
+        assert_eq!(app.history[0].subject, "third with unicode — ✓");
+        assert_eq!(app.history[1].subject, "second\twith tab");
+        assert!(app.history[0].refs.contains("HEAD -> main"));
+        assert!(!app.history[0].short.is_empty());
+        assert!(app.history[0].hash.starts_with(&app.history[0].short));
+        app.dark_override = Some(true);
+        let mut rt = rune::Runtime::new(
+            app,
+            crate::ui::view,
+            (1180.0, 760.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("history-header").is_some());
+        assert!(rt.find("history-row-0").is_some());
+        let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+        assert!(texts.iter().any(|t| t.contains("Commit history")));
+        assert!(texts.iter().any(|t| t.contains("third with unicode")));
+        assert!(texts.iter().any(|t| t.contains("second\twith tab")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_selection_loads_commit_diffs_for_regular_root_empty_and_merge_commits() {
+        use rune_kit::diff::FileStatus;
+        let dir = git_repo("historydiff", &[("a.txt", "one\n")]);
+        std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "bee\n").unwrap();
+        run_in(&dir, &["add", "."]);
+        run_in(&dir, &["commit", "-q", "-m", "second"]);
+        std::fs::remove_file(dir.join("b.txt")).unwrap();
+        std::fs::write(dir.join("c.txt"), "cee\n").unwrap();
+        run_in(&dir, &["add", "-A"]);
+        run_in(&dir, &["commit", "-q", "-m", "third"]);
+        run_in(&dir, &["commit", "-q", "--allow-empty", "-m", "empty"]);
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.show_history_view();
+        assert_eq!(app.history.len(), 4);
+        assert_eq!(app.history_selected, Some(0), "newest commit auto-selected");
+        assert!(app.history_diff.files().is_empty(), "empty commit has no file changes");
+        assert!(app.history_error.is_none());
+
+        // Third commit: b deleted, c added.
+        app.select_history_commit(1);
+        let files = app.history_diff.files();
+        assert_eq!(files.len(), 2);
+        assert!(files.iter().any(|f| f.path() == "b.txt" && f.status == FileStatus::Deleted));
+        assert!(files.iter().any(|f| f.path() == "c.txt" && f.status == FileStatus::Added));
+        assert_eq!(files.iter().map(|f| f.additions()).sum::<usize>(), 1);
+        assert_eq!(files.iter().map(|f| f.deletions()).sum::<usize>(), 1);
+
+        // Second commit: a modified, b added.
+        app.select_history_commit(2);
+        let files = app.history_diff.files();
+        assert_eq!(files.len(), 2);
+        assert!(files.iter().any(|f| f.path() == "a.txt" && f.status == FileStatus::Modified));
+        assert!(files.iter().any(|f| f.path() == "b.txt" && f.status == FileStatus::Added));
+
+        // Root commit uses --root so its added file has a diff.
+        app.select_history_commit(3);
+        let files = app.history_diff.files();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path(), "a.txt");
+        assert_eq!(files[0].status, FileStatus::Added);
+        assert!(files[0].hunks.iter().any(|h| h.lines.iter().any(|l| l.text == "one")));
+
+        // Split/unified mode applies to the history diff too.
+        app.set_diff_mode(DiffMode::Split);
+        assert_eq!(app.history_diff.mode(), DiffMode::Split);
+        assert_eq!(app.diff.mode(), DiffMode::Split);
+
+        // Refresh keeps the selected commit by hash even as indexes shift.
+        let root_hash = app.history[3].hash.clone();
+        run_in(&dir, &["commit", "-q", "--allow-empty", "-m", "another empty"]);
+        app.load_history();
+        assert_eq!(app.history_selected.and_then(|i| app.history.get(i)).map(|c| c.hash.as_str()), Some(root_hash.as_str()));
+        let before = app.history_selected;
+        app.select_history_commit(999);
+        assert_eq!(app.history_selected, before, "invalid index leaves selection unchanged");
+
+        // Escape clears a diff selection first, then closes the history pane.
+        let line = app.history_diff.files()[0].hunks[0]
+            .lines
+            .iter()
+            .find_map(|l| l.new.map(|n| (Side::New, n)).or_else(|| l.old.map(|n| (Side::Old, n))))
+            .expect("root diff line");
+        let lr = LineRef::new(line.0, line.1);
+        app.history_diff.set_selection(Some(rune_kit::diff::LineRange { file: 0, start: lr, end: lr }));
+        let mut tx = Tx::default();
+        let esc = KeyEvent { key: Key::Escape, mods: Mods::default() };
+        assert!(on_key(&mut app, &esc, &mut tx), "Escape clears the history diff selection");
+        assert!(app.show_history, "history stays open while a selection was cleared");
+        assert!(app.history_diff.selection().is_none());
+        assert!(on_key(&mut app, &esc, &mut tx));
+        assert!(!app.show_history, "second Escape closes history");
+
+        // Merge commits diff against their first parent (no combined `diff --cc`).
+        let branch = {
+            let merge_dir = git_repo("historymerge", &[("a.txt", "one\n")]);
+            let main_branch = run_in(&merge_dir, &["rev-parse", "--abbrev-ref", "HEAD"]).trim().to_string();
+            std::fs::write(merge_dir.join("a.txt"), "main\n").unwrap();
+            run_in(&merge_dir, &["add", "."]);
+            run_in(&merge_dir, &["commit", "-q", "-m", "main change"]);
+            run_in(&merge_dir, &["checkout", "-q", "-b", "feature", "HEAD~1"]);
+            std::fs::write(merge_dir.join("feature.txt"), "feature\n").unwrap();
+            run_in(&merge_dir, &["add", "."]);
+            run_in(&merge_dir, &["commit", "-q", "-m", "feature work"]);
+            run_in(&merge_dir, &["checkout", "-q", &main_branch]);
+            run_in(&merge_dir, &["merge", "--no-ff", "-q", "-m", "merge feature", "feature"]);
+            let mut merged = App::load(merge_dir.clone(), None);
+            merged.show_history_view();
+            assert_eq!(merged.history[0].subject, "merge feature");
+            let files = merged.history_diff.files();
+            assert!(
+                files.iter().any(|f| f.path() == "feature.txt" && f.status == FileStatus::Added),
+                "first-parent merge diff includes merged-in files: {:?}",
+                files.iter().map(|f| f.path()).collect::<Vec<_>>()
+            );
+            let _ = std::fs::remove_dir_all(&merge_dir);
+            main_branch
+        };
+        let _ = branch;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_git_mutation_runs_off_thread_and_drops_busy_rejection() {
+        let dir = git_repo("asyncgit", &[("a.txt", "a\n"), ("b.txt", "b\n")]);
+        std::fs::write(dir.join("a.txt"), "a edited\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "b edited\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        let wakes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wakes2 = wakes.clone();
+        app.set_git_waker(std::sync::Arc::new(move || {
+            wakes2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        app.stage_file("a.txt");
+        assert!(app.git_busy.is_some(), "mutating job queued");
+        assert!(app.staged.is_empty(), "state changes only when poll drains the result");
+        // A second mutation while busy is rejected without running.
+        app.stage_file("b.txt");
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("Git busy")));
+        let mut tx = Tx::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.git_busy.is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            poll(&mut app, 0.016, &mut tx);
+        }
+        assert!(app.git_busy.is_none(), "job completes after poll");
+        assert_eq!(app.staged.len(), 1);
+        assert_eq!(app.staged[0].rel, "a.txt", "only the first job ran");
+        assert!(app.unstaged.iter().any(|e| e.rel == "b.txt"), "busy-rejected second job did not run");
+        assert!(wakes.load(std::sync::atomic::Ordering::SeqCst) >= 1, "worker wakes the runtime");
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "a edited\n");
+
+        // Commit input edited while the job is in flight is not clobbered.
+        app.stage_file("b.txt");
+        while app.git_busy.is_some() {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            poll(&mut app, 0.016, &mut tx);
+        }
+        app.commit_msg = TextEdit::new("original message");
+        assert!(app.commit_staged());
+        assert!(app.git_busy.is_some());
+        app.commit_msg = TextEdit::new("new draft");
+        while app.git_busy.is_some() {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            poll(&mut app, 0.016, &mut tx);
+        }
+        assert_eq!(app.commit_msg.text, "new draft", "in-flight commit does not erase newer draft");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn amend_commit_reuses_message_and_includes_staged_changes() {
+        let dir = git_repo("amend", &[("a.txt", "one\n")]);
+        std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.stage_file("a.txt");
+        app.commit_amend = true;
+        app.commit_msg = TextEdit::new("amended subject");
+        assert!(app.commit_staged(), "amend commit succeeds");
+        assert!(!app.commit_amend, "amend flag resets after commit");
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["log", "-1", "--pretty=%s"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "amended subject");
+        assert_eq!(app.change_count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn masking_keeps_symbols_words_and_rename_out_of_strings_and_comments() {
+        let rs = "fn real() {\n    let s = \"fn fake() { real(); }\";\n    let r = r#\"struct Nope; real();\"#;\n    // fn comment_real() { real(); }\n    /* real(); fn block_fake() {} */\n    real();\n}\n";
+        let syms = document_symbols(rs, "m.rs");
+        assert_eq!(syms.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), vec!["real"]);
+        let pool = completion_candidates(rs, "m.rs");
+        assert!(pool.iter().any(|i| i.label == "real"));
+        assert!(!pool.iter().any(|i| i.label == "fake" || i.label == "comment_real" || i.label == "Nope"));
+        let hits = find_code_occurrences(rs, "m.rs", "real");
+        assert_eq!(hits.len(), 2, "definition and call only: {hits:?}");
+        for (a, b) in hits {
+            assert_eq!(&rs[a..b], "real");
+        }
+        assert!(is_in_masked_region(rs, "m.rs", rs.find("fake").unwrap()));
+        assert!(!is_in_masked_region(rs, "m.rs", rs.find("fn real").unwrap() + 4));
+
+        // Markdown fences, frontmatter and HTML comments never contribute headings.
+        let md = "---\ntitle: x\n# Meta\n---\n# Real\n```rust\n# Not heading\nfn hidden() {}\n```\n## Second\n<!--\n# Hidden\n-->\n";
+        let syms = document_symbols(md, "README.md");
+        assert_eq!(syms.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), vec!["Real", "Second"]);
+
+        // Nested functions stay functions; impl/trait methods are classified by container state.
+        let rust = "fn outer() {\n    fn inner() {}\n}\nimpl A {\n    fn method(&self) {}\n}\n";
+        let syms = document_symbols(rust, "n.rs");
+        assert!(syms.iter().any(|s| s.name == "inner" && s.kind == SymbolKind::Function));
+        assert!(syms.iter().any(|s| s.name == "method" && s.kind == SymbolKind::Method));
+
+        // Python triple-quoted docstrings are masked and nested defs are not methods.
+        let py = "class Service:\n    \"\"\"\ndef fake(): pass\n\"\"\"\n    def run(self):\n        def inner():\n            pass\n        return inner\n";
+        let syms = document_symbols(py, "s.py");
+        assert!(syms.iter().all(|s| s.name != "fake"));
+        assert!(syms.iter().any(|s| s.name == "run" && s.kind == SymbolKind::Method));
+        assert!(syms.iter().any(|s| s.name == "inner" && s.kind == SymbolKind::Function));
+
+        // JS strings, templates and comments do not produce declarations.
+        let js = "// function nope() {}\nconst msg = `function hidden() {}`;\nexport function ok() {}\n";
+        let syms = document_symbols(js, "a.js");
+        assert_eq!(syms.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), vec!["msg", "ok"]);
+        // Plain text is not code: no generic symbol heuristics.
+        assert!(document_symbols("function prose is nice\nclass story\n", "notes.txt").is_empty());
+    }
+
+    #[test]
+    fn rename_prompt_refuses_strings_preserves_crlf_and_undoes_once() {
+        let dir = temp_repo("renamemask");
+        let src = "fn foo() {\r\n    let s = \"foo\";\r\n    /* foo */\r\n    foo();\r\n    foobar();\r\n}\r\n";
+        std::fs::write(dir.join("code.rs"), src).unwrap();
+        let mut app = App::load(dir.clone(), Some("code.rs".to_string()));
+        let mut tx = Tx::default();
+        let string_pos = app.tabs[0].edit.text.find("\"foo\"").unwrap() + 2;
+        app.tabs[0].edit.set_caret(string_pos);
+        app.open_rename_symbol_prompt(&mut tx);
+        assert!(app.prompt.is_none(), "rename refuses a caret inside a string");
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("string or comment")));
+
+        let call_pos = app.tabs[0].edit.text.find("    foo();").unwrap() + 5;
+        app.tabs[0].edit.set_caret(call_pos);
+        app.open_rename_symbol_prompt(&mut tx);
+        assert!(matches!(
+            app.prompt.as_ref().map(|p| &p.kind),
+            Some(PromptKind::RenameSymbol { old }) if old == "foo"
+        ));
+        app.prompt.as_mut().unwrap().input.replace_text("bar");
+        app.submit_prompt(&mut tx);
+        let renamed = app.tabs[0].edit.text.clone();
+        assert_eq!(
+            renamed,
+            "fn bar() {\r\n    let s = \"foo\";\r\n    /* foo */\r\n    bar();\r\n    foobar();\r\n}\r\n",
+            "only whole-word code occurrences change; CRLF and strings/comments stay intact"
+        );
+        assert!(renamed.matches("\r\n").count() == src.matches("\r\n").count());
+        app.tabs[0].edit.undo();
+        assert_eq!(app.tabs[0].edit.text, src, "one undo restores the file exactly");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snippet_renderer_expands_placeholders_indentation_and_escapes() {
+        let (text, ph, caret) = render_snippet("fn ${1:name}(${2}) {\n    $0\n}", "    ", "\n");
+        assert_eq!(text, "fn name() {\n        \n    }");
+        let (a, b) = ph.expect("first placeholder selected");
+        assert_eq!(&text[a..b], "name");
+        let caret = caret.expect("final caret recorded");
+        assert!(text[..caret].ends_with("        "), "final caret sits on indented body line");
+
+        // Lowest numbered placeholder wins even when written later in the template.
+        let (text, ph, _) = render_snippet("${2:second} ${1:first}", "", "\n");
+        assert_eq!(text, "second first");
+        let (a, b) = ph.unwrap();
+        assert_eq!(&text[a..b], "first");
+        // No numbered tabstop: final caret position is returned instead.
+        let (text, ph, caret) = render_snippet("x = $0;", "", "\n");
+        assert_eq!(text, "x = ;");
+        assert!(ph.is_none());
+        assert_eq!(caret, Some(4));
+        // Empty placeholder gives an empty selection at its position.
+        let (text, ph, _) = render_snippet("f(${1})", "", "\n");
+        let (a, b) = ph.unwrap();
+        assert_eq!(a, b);
+        assert_eq!(text, "f()");
+        // Escaped dollar and braces stay literal.
+        let (text, ph, _) = render_snippet(r"cost \${1:5}", "", "\n");
+        assert_eq!(text, "cost ${1:5}");
+        assert!(ph.is_none());
+        // CRLF files keep CRLF for every inserted line break and placeholder offset.
+        let (text, ph, _) = render_snippet("fn ${1:name}() {\n    $0\n}", "  ", "\r\n");
+        assert_eq!(text, "fn name() {\r\n      \r\n  }");
+        let (a, b) = ph.unwrap();
+        assert_eq!(&text[a..b], "name");
+        assert!(!text.replace("\r\n", "").contains('\n'));
+    }
+
+    #[test]
+    fn completion_snippets_keep_exact_triggers_insert_and_select_placeholders() {
+        let rust = completion_candidates("", "a.rs");
+        let fn_item = rust.iter().find(|i| i.label == "fn").expect("rust fn snippet");
+        assert_eq!(fn_item.kind, CompletionKind::Snippet);
+        assert!(fn_item.template.is_some());
+        assert!(
+            !rust.iter().any(|i| i.label == "fn" && i.kind == CompletionKind::Keyword),
+            "snippet supersedes duplicate keyword"
+        );
+        let visible = visible_completion_items(&rust, "fn");
+        assert!(
+            visible.iter().any(|i| i.label == "fn" && i.kind == CompletionKind::Snippet),
+            "exact snippet trigger is not hidden by the duplicate-prefix filter"
+        );
+        let ts = completion_candidates("", "a.ts");
+        assert!(ts.iter().any(|i| i.label == "interface" && i.kind == CompletionKind::Snippet));
+        assert!(ts.iter().any(|i| i.label == "type" && i.kind == CompletionKind::Snippet));
+        let js = completion_candidates("", "a.js");
+        assert!(!js.iter().any(|i| i.label == "interface" && i.kind == CompletionKind::Snippet));
+        let md = completion_candidates("# Title\n", "README.md");
+        assert!(md.iter().any(|i| i.label == "h2" && i.kind == CompletionKind::Snippet));
+        assert!(completion_candidates("", "notes.txt")
+            .iter()
+            .all(|i| i.kind != CompletionKind::Snippet));
+
+        let dir = temp_repo("snippets");
+        std::fs::write(dir.join("a.rs"), "fn main() {\n    \n}\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.rs".to_string()));
+        let pos = app.tabs[0].edit.text.find("    \n").unwrap() + 4;
+        app.tabs[0].edit.undo_group(|edit| {
+            edit.set_selection(pos, pos);
+            edit.insert("fn");
+        });
+        let mut tx = Tx::default();
+        assert!(app.open_completion(&mut tx));
+        let state = app.completion.as_ref().unwrap();
+        assert_eq!(state.prefix, "fn");
+        assert!(state.items.iter().any(|i| i.label == "fn" && i.kind == CompletionKind::Snippet));
+        let index = state.items.iter().position(|i| i.label == "fn").unwrap();
+        app.completion.as_mut().unwrap().selected = index;
+        assert!(app.accept_completion());
+        assert_eq!(
+            app.tabs[0].edit.text,
+            "fn main() {\n    fn name() {\n        \n    }\n}\n"
+        );
+        assert_eq!(app.tabs[0].edit.selected(), "name", "first placeholder is selected");
+        app.tabs[0].edit.insert("greet");
+        assert_eq!(
+            app.tabs[0].edit.text,
+            "fn main() {\n    fn greet() {\n        \n    }\n}\n",
+            "typing replaces the selected placeholder"
+        );
+        app.tabs[0].edit.undo();
+        assert!(app.tabs[0].edit.text.contains("fn name() {"));
+        app.tabs[0].edit.undo();
+        assert!(app.tabs[0].edit.text.contains("    fn\n"), "snippet expansion is one undo step");
+
+        // Snippet expansion preserves CRLF file line endings.
+        std::fs::write(dir.join("crlf.rs"), "fn main() {\r\n    \r\n}\r\n").unwrap();
+        let mut crlf = App::load(dir.clone(), Some("crlf.rs".to_string()));
+        let pos = crlf.tabs[0].edit.text.find("    \r\n").unwrap() + 4;
+        crlf.tabs[0].edit.undo_group(|edit| {
+            edit.set_selection(pos, pos);
+            edit.insert("fn");
+        });
+        assert!(crlf.open_completion(&mut tx));
+        let idx = crlf
+            .completion
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .position(|i| i.label == "fn")
+            .unwrap();
+        crlf.completion.as_mut().unwrap().selected = idx;
+        assert!(crlf.accept_completion());
+        assert_eq!(
+            crlf.tabs[0].edit.text,
+            "fn main() {\r\n    fn name() {\r\n        \r\n    }\r\n}\r\n"
+        );
+        assert_eq!(crlf.tabs[0].edit.selected(), "name");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn signature_help_detects_calls_active_parameter_and_languages() {
+        let rust_src = "fn greet(name: &str, count: usize) -> String {\n    String::new()\n}\nfn main() {\n    greet(\"x\", );\n}\n";
+        let caret = rust_src.find("greet(\"x\", ").unwrap() + "greet(\"x\", ".len();
+        let sig = signature_help_at(rust_src, "m.rs", caret).unwrap();
+        assert_eq!(sig.name, "greet");
+        assert_eq!(sig.params, vec!["name: &str", "count: usize"]);
+        assert_eq!(sig.return_type.as_deref(), Some("String"));
+        assert_eq!(sig.active_param, 1);
+        let first = rust_src.find("greet(").unwrap() + "greet(".len();
+        assert_eq!(signature_help_at(rust_src, "m.rs", first).unwrap().active_param, 0);
+
+        // Nested calls count only commas in the innermost call.
+        let nested = "fn outer(a: i32, b: i32) -> i32 { a }\nfn inner(x: i32, y: i32) -> i32 { x }\nfn main() { outer(inner(1, 2), ) ; }";
+        let caret = nested.find("outer(inner(1, 2), ").unwrap() + "outer(inner(1, 2), ".len();
+        let sig = signature_help_at(nested, "n.rs", caret).unwrap();
+        assert_eq!(sig.name, "outer");
+        assert_eq!(sig.active_param, 1);
+
+        let py = "def connect(host: str, port: int = 8080) -> bool:\n    return True\nconnect(\"x\", ";
+        let sig = signature_help_at(py, "a.py", py.len()).unwrap();
+        assert_eq!(sig.name, "connect");
+        assert_eq!(sig.params, vec!["host: str", "port: int = 8080"]);
+        assert_eq!(sig.return_type.as_deref(), Some("bool"));
+        assert_eq!(sig.active_param, 1);
+
+        let ts = "export function send(url: string, retries: number): Promise<void> {}\nsend(\"a\", ";
+        let sig = signature_help_at(ts, "a.ts", ts.len()).unwrap();
+        assert_eq!(sig.name, "send");
+        assert_eq!(sig.params, vec!["url: string", "retries: number"]);
+        assert_eq!(sig.return_type.as_deref(), Some("Promise<void>"));
+        assert_eq!(sig.active_param, 1);
+
+        let go = "package main\nfunc Add(a int, b int) int {\n    return a + b\n}\nfunc main() { Add(1, ";
+        let sig = signature_help_at(go, "a.go", go.len()).unwrap();
+        assert_eq!(sig.name, "Add");
+        assert_eq!(sig.params, vec!["a int", "b int"]);
+        assert_eq!(sig.return_type.as_deref(), Some("int"));
+        assert_eq!(sig.active_param, 1);
+
+        // Arrays, object/brace arguments and nested calls do not miscount outer commas.
+        for call in ["foo([1, 2], ", "foo({ a: 1 }, ", "foo(bar[1, 2], "] {
+            let src = format!("fn foo(a: i32, b: i32) {{}}\nfn main() {{ {call}) }}");
+            let sig = signature_help_at(&src, "a.rs", src.find(call).unwrap() + call.len()).unwrap();
+            assert_eq!(sig.name, "foo");
+            assert_eq!(sig.active_param, 1, "call: {call}");
+        }
+        // Signature sync is gated on editor focus and caches unchanged caret snapshots.
+        let focus_dir = temp_repo("sigfocus");
+        std::fs::write(focus_dir.join("f.rs"), rust_src).unwrap();
+        let mut app = App::load(focus_dir.clone(), Some("f.rs".to_string()));
+        let call_caret = rust_src.find("greet(\"x\", ").unwrap() + "greet(\"x\", ".len();
+        app.tabs[0].edit.set_caret(call_caret);
+        app.editor_field_focused = true;
+        assert!(app.sync_signature_help());
+        assert_eq!(app.signature.as_ref().map(|s| s.name.as_str()), Some("greet"));
+        assert!(!app.sync_signature_help(), "unchanged caret reuses cached signature");
+        app.editor_field_focused = false;
+        assert!(app.sync_signature_help());
+        assert!(app.signature.is_none(), "blur hides signature help");
+        app.editor_field_focused = true;
+        assert!(app.sync_signature_help());
+        assert!(app.signature.is_some(), "refocus restores cached signature");
+        let _ = std::fs::remove_dir_all(&focus_dir);
+
+        // Strings/comments, unknown functions, plain text and outside-call positions produce no hint.
+        let string_call = "fn greet(name: &str) {}\nfn main() { let s = \"greet(\"; }";
+        let in_str = string_call.find("greet(\"").unwrap() + "greet(".len();
+        assert!(signature_help_at(string_call, "s.rs", in_str).is_none());
+        assert!(signature_help_at("fn greet(name: &str) {}\nunknown(", "s.rs", 35).is_none());
+        assert!(signature_help_at("fn greet(name: &str) {}", "not.txt", 15).is_none());
+        assert!(signature_help_at(rust_src, "m.rs", 0).is_none());
+    }
+
+    #[test]
+    fn completion_supports_fuzzy_abbreviations_midword_replacement_and_blocks_literals() {
+        let pool = vec![
+            CompletionItem { label: "parse_file_bytes".into(), detail: String::new(), kind: CompletionKind::Symbol, template: None },
+            CompletionItem { label: "format".into(), detail: String::new(), kind: CompletionKind::Keyword, template: None },
+        ];
+        let filtered = filter_completion_items(&pool, "pfb");
+        assert_eq!(filtered.first().map(|i| i.label.as_str()), Some("parse_file_bytes"));
+        assert!(filter_completion_items(&pool, "zzz").is_empty());
+
+        let dir = temp_repo("completionctx");
+        let src = "fn parse_payload(x: i32) -> i32 { x }\nfn main() {\n    let y = parse_payload(1);\n    let s = \"parse\";\n}\n";
+        std::fs::write(dir.join("ctx.rs"), src).unwrap();
+        let mut app = App::load(dir.clone(), Some("ctx.rs".to_string()));
+        let mut tx = Tx::default();
+        let mid = app.tabs[0].edit.text.find("parse_payload(1)").unwrap() + 4;
+        app.tabs[0].edit.set_caret(mid);
+        assert!(app.open_completion(&mut tx));
+        let state = app.completion.as_ref().unwrap();
+        assert_eq!(state.prefix, "pars");
+        assert_eq!(state.items[0].label, "parse_payload");
+        assert!(app.accept_completion());
+        assert!(
+            app.tabs[0].edit.text.contains("let y = parse_payload(1);"),
+            "mid-word accept replaces the whole identifier without duplicating its suffix: {}",
+            app.tabs[0].edit.text
+        );
+        let in_string = app.tabs[0].edit.text.find("\"parse\"").unwrap() + 2;
+        app.tabs[0].edit.set_caret(in_string);
+        assert!(!app.open_completion(&mut tx), "completion is suppressed inside string literals");
+        assert!(app.completion.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn document_symbols_extract_rust_python_js_go_and_markdown() {
+        let rs = r#"pub struct Config {
+}
+
+impl Config {
+    pub(crate) async fn load(&self) -> Self {
+        Config {}
+    }
+}
+
+const MAX: usize = 3;
+mod util {
+}
+// fn commented_out() {}
+"#;
+        let syms = document_symbols(rs, "src/lib.rs");
+        let pairs: Vec<(&str, SymbolKind)> = syms.iter().map(|s| (s.name.as_str(), s.kind)).collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("Config", SymbolKind::Struct),
+                ("load", SymbolKind::Method),
+                ("MAX", SymbolKind::Const),
+                ("util", SymbolKind::Module),
+            ]
+        );
+        for s in &syms {
+            assert_eq!(&rs[s.byte..s.byte + s.name.len()], s.name, "byte offsets point at the symbol");
+        }
+
+        let py = "class Task:\n    def run(self):\n        pass\n\ndef helper():\n    pass\n";
+        let syms = document_symbols(py, "demo.py");
+        assert_eq!(
+            syms.iter().map(|s| (s.name.as_str(), s.kind)).collect::<Vec<_>>(),
+            vec![
+                ("Task", SymbolKind::Class),
+                ("run", SymbolKind::Method),
+                ("helper", SymbolKind::Function),
+            ]
+        );
+
+        let ts = "export async function load() {}\ninterface Row { id: number }\nclass Store {\n  get(id: number) { return id; }\n}\nconst count = 1;\n";
+        let syms = document_symbols(ts, "web/app.ts");
+        assert!(syms.iter().any(|s| s.name == "load" && s.kind == SymbolKind::Function));
+        assert!(syms.iter().any(|s| s.name == "Row" && s.kind == SymbolKind::Interface));
+        assert!(syms.iter().any(|s| s.name == "Store" && s.kind == SymbolKind::Class));
+        assert!(syms.iter().any(|s| s.name == "get" && s.kind == SymbolKind::Method));
+        assert!(syms.iter().any(|s| s.name == "count" && s.kind == SymbolKind::Const));
+
+        let go = "package main\n\ntype Server struct {}\ntype Handler interface {}\nfunc (s *Server) Start() {}\nfunc main() {}\n";
+        let syms = document_symbols(go, "main.go");
+        assert!(syms.iter().any(|s| s.name == "Server" && s.kind == SymbolKind::Struct));
+        assert!(syms.iter().any(|s| s.name == "Handler" && s.kind == SymbolKind::Interface));
+        assert!(syms.iter().any(|s| s.name == "Start" && s.kind == SymbolKind::Method));
+        assert!(syms.iter().any(|s| s.name == "main" && s.kind == SymbolKind::Function));
+
+        let md = "# Title\n\n## Usage ##\nplain\n### Deep Dive\n";
+        let syms = document_symbols(md, "README.md");
+        assert_eq!(
+            syms.iter().map(|s| (s.name.as_str(), s.kind, s.line)).collect::<Vec<_>>(),
+            vec![
+                ("Title", SymbolKind::Heading, 0),
+                ("Usage", SymbolKind::Heading, 2),
+                ("Deep Dive", SymbolKind::Heading, 4),
+            ]
+        );
+    }
+
+    #[test]
+    fn identifier_helpers_handle_boundaries_and_unicode() {
+        assert_eq!(identifier_prefix_at("let total = calc", 16).2, "calc");
+        assert_eq!(identifier_prefix_at("let x = ", 8).2, "");
+        let (a, b, name) = identifier_at_caret("fn greeter() {}", 5).unwrap();
+        assert_eq!((a, b, name.as_str()), (3, 10, "greeter"));
+        let text = "αβ αβγ αβ";
+        assert_eq!(find_identifier_occurrences(text, "αβ").len(), 2, "Unicode whole-word occurrences");
+        assert!(valid_identifier("_naïve1"));
+        assert!(valid_identifier("$el"));
+        assert!(!valid_identifier("1bad"));
+        assert!(!valid_identifier("two words"));
+        assert!(!valid_identifier(""));
+        assert!(identifier_at_caret("   ", 2).is_none());
+    }
+
+    #[test]
+    fn completion_filters_accepts_and_undoes_as_one_edit() {
+        let dir = temp_repo("completion");
+        let src = "fn calculate_total(items: &[i32]) -> i32 { items.iter().sum() }\nfn main() {\n    let x = calc;\n    let y = calculate_totals(1);\n}\n";
+        std::fs::write(dir.join("calc.rs"), src).unwrap();
+        let mut app = App::load(dir.clone(), Some("calc.rs".to_string()));
+        let pos = app.tabs[0].edit.text.find("= calc;").unwrap() + "= calc".len();
+        app.tabs[0].edit.set_caret(pos);
+        let mut tx = Tx::default();
+        assert!(app.open_completion(&mut tx), "completion opens for a typed prefix");
+        let state = app.completion.as_ref().unwrap();
+        assert_eq!(state.prefix, "calc");
+        assert_eq!(state.items[0].label, "calculate_total", "symbol match ranked first");
+        assert!(
+            filter_completion_items(&state.all, "CALC").iter().any(|i| i.label == "calculate_total"),
+            "filtering is case-insensitive"
+        );
+        assert!(!state.items.iter().any(|i| i.label == "calculate_totals" && i.label == "calculate_total"));
+        assert!(app.accept_completion());
+        assert!(app.completion.is_none());
+        assert!(
+            app.tabs[0].edit.text.contains("let x = calculate_total;"),
+            "accepted completion replaces only the typed prefix: {}",
+            app.tabs[0].edit.text
+        );
+        assert!(app.tabs[0].edit.text.contains("let y = calculate_totals(1);"));
+        app.tabs[0].edit.undo();
+        assert!(app.tabs[0].edit.text.contains("let x = calc;"), "accept is one undoable edit");
+        // Whitespace prefix has no item after filtering keywords? 'zzzz' filters to nothing.
+        app.tabs[0].edit.set_caret(pos);
+        app.tabs[0].edit.replace_text("zzzz".to_string());
+        app.tabs[0].edit.set_caret(4);
+        assert!(!app.open_completion(&mut tx), "no candidates still open the popup");
+        assert!(app.completion.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_symbols_filter_multiple_files_revalidate_jumps_and_discard_stale_results() {
+        let dir = temp_repo("wssymbols");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a.rs"), "fn alpha() {}\nfn shared() {}\n").unwrap();
+        std::fs::write(dir.join("src/b.py"), "def beta():\n    pass\n").unwrap();
+        std::fs::write(dir.join("src/c.rs"), "fn shared() {}\n").unwrap();
+        std::fs::write(dir.join("README.md"), "# Guide\n\n## Setup\n").unwrap();
+        std::fs::write(dir.join("notes.txt"), "fn prose() {}\n").unwrap();
+        let big = format!("fn big_hidden() {{}}\n{}", "x".repeat(WS_MAX_BYTES + 10));
+        std::fs::write(dir.join("big.rs"), big).unwrap();
+        std::fs::write(dir.join("bad.rs"), [0xff, 0xfe, 0x00, 0x01]).unwrap();
+
+        let mut app = App::load(dir.clone(), Some("src/a.rs".to_string()));
+        let mut tx = Tx::default();
+        app.open_workspace_symbol_palette(&mut tx);
+        assert_eq!(app.palette.as_ref().map(|p| p.kind), Some(PaletteKind::WorkspaceSymbols));
+        assert!(!app.workspace_symbols_pending, "sync fallback indexes without a waker");
+        assert!(app.workspace_symbols_error.is_none());
+        assert!(app.workspace_symbols_truncated, "oversized file marks the index truncated");
+        let rows = palette_rows(&app);
+        let names: Vec<&str> = rows
+            .iter()
+            .filter_map(|r| match r {
+                PaletteRow::WorkspaceSymbol { symbol, .. } => Some(symbol.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(names.contains(&"alpha") && names.contains(&"beta") && names.contains(&"Guide") && names.contains(&"Setup"));
+        assert!(!names.contains(&"prose"), "plain text files are not treated as code");
+        assert!(!names.contains(&"big_hidden"), "oversized files are skipped");
+        let shared: Vec<&str> = rows
+            .iter()
+            .filter_map(|r| match r {
+                PaletteRow::WorkspaceSymbol { rel, symbol } if symbol.name == "shared" => Some(rel.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(shared.len(), 2, "same symbol name in two files stays two rows: {shared:?}");
+        assert!(shared.contains(&"src/a.rs") && shared.contains(&"src/c.rs"));
+
+        app.palette.as_mut().unwrap().query.replace_text("beta");
+        let rows = palette_rows(&app);
+        assert_eq!(rows.len(), 1);
+        assert!(matches!(&rows[0], PaletteRow::WorkspaceSymbol { rel, symbol } if rel == "src/b.py" && symbol.name == "beta"));
+        run_palette_row(&mut app, rows[0].clone(), &mut tx);
+        assert_eq!(app.active_tab().map(|t| t.rel.as_str()), Some("src/b.py"));
+        assert_eq!(app.active_tab().unwrap().edit.selected(), "beta");
+
+        // A stale byte offset is revalidated against the current buffer after text moves.
+        app.tabs[0].edit.replace_text("// moved\nfn alpha() {}\n".to_string());
+        let stale = DocumentSymbol { name: "alpha".into(), kind: SymbolKind::Function, line: 0, col: 0, byte: 0 };
+        app.go_to_workspace_symbol("src/a.rs".into(), stale, &mut tx);
+        assert_eq!(app.active_tab().map(|t| t.rel.as_str()), Some("src/a.rs"));
+        let tab = app.active_tab().unwrap();
+        assert_eq!(tab.edit.selected(), "alpha");
+        assert_eq!(tab.edit.line_of_byte(tab.edit.focus), 1, "jump follows the moved symbol");
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("src/a.rs:2")));
+
+        // A symbol removed since indexing opens the file at the remembered line without selecting.
+        let gone = DocumentSymbol { name: "gone".into(), kind: SymbolKind::Function, line: 0, col: 0, byte: 0 };
+        app.go_to_workspace_symbol("src/a.rs".into(), gone, &mut tx);
+        assert_eq!(app.active_tab().unwrap().edit.selected(), "");
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("no longer present")));
+
+        // Close invalidates a pending result with the old generation; stale results are dropped.
+        app.open_workspace_symbol_palette(&mut tx);
+        let old_gen = app.workspace_symbols_gen;
+        let old_hits = app.workspace_symbols.clone();
+        app.close_palette(&mut tx);
+        let fake = WorkspaceSymbolOutcome {
+            hits: vec![WorkspaceSymbolHit {
+                rel: "src/b.py".into(),
+                symbol: DocumentSymbol { name: "ghost".into(), kind: SymbolKind::Function, line: 0, col: 0, byte: 0 },
+            }],
+            truncated: false,
+            error: None,
+        };
+        app.workspace_symbols_tx.send((old_gen, fake)).unwrap();
+        assert!(!app.drain_workspace_symbol_results());
+        assert_eq!(app.workspace_symbols, old_hits, "stale generation ignored after close");
+
+        // Pure scan honors cancellation and unsaved open-buffer text.
+        let files = vec!["src/a.rs".to_string()];
+        let cancelled = workspace_symbols_scan(
+            &dir,
+            &files,
+            &HashMap::new(),
+            &std::sync::atomic::AtomicBool::new(true),
+        );
+        assert!(cancelled.hits.is_empty(), "pre-cancelled scan returns no hits");
+        let mut open = HashMap::new();
+        open.insert("src/a.rs".to_string(), "fn unsaved_fn() {}\n".to_string());
+        let shadowed = workspace_symbols_scan(
+            &dir,
+            &files,
+            &open,
+            &std::sync::atomic::AtomicBool::new(false),
+        );
+        assert_eq!(shadowed.hits.len(), 1);
+        assert_eq!(shadowed.hits[0].symbol.name, "unsaved_fn");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn symbol_palette_navigates_and_rename_is_whole_word_and_undoable() {
+        let dir = temp_repo("symbols");
+        let src = "fn calculate_total(items: &[i32]) -> i32 {\n    items.iter().sum()\n}\n\nfn main() {\n    let total = calculate_total(&[1, 2]);\n    let other = calculate_totals(1);\n    let unused = calculate_total(&[3]);\n    println!(\"{total} {other} {unused}\");\n}\n";
+        std::fs::write(dir.join("symbols.rs"), src).unwrap();
+        let mut app = App::load(dir.clone(), Some("symbols.rs".to_string()));
+        let mut tx = Tx::default();
+        app.open_symbol_palette(&mut tx);
+        assert_eq!(app.palette.as_ref().map(|p| p.kind), Some(PaletteKind::Symbols));
+        let rows = palette_rows(&app);
+        assert!(rows.iter().any(|r| matches!(r, PaletteRow::Symbol(s) if s.name == "calculate_total")));
+        assert!(rows.iter().any(|r| matches!(r, PaletteRow::Symbol(s) if s.name == "main")));
+        let main_row = rows
+            .into_iter()
+            .find(|r| matches!(r, PaletteRow::Symbol(s) if s.name == "main"))
+            .unwrap();
+        run_palette_row(&mut app, main_row, &mut tx);
+        assert!(app.palette.is_none());
+        assert_eq!(app.tabs[0].edit.selected(), "main", "symbol navigation selects the name");
+        assert_eq!(app.tabs[0].edit.line_of_byte(app.tabs[0].edit.focus), 4);
+
+        // Caret on a call-site identifier opens the rename prompt pre-filled.
+        let call = app.tabs[0].edit.text.find("calculate_total(&[1").unwrap() + 4;
+        app.tabs[0].edit.set_caret(call);
+        app.open_rename_symbol_prompt(&mut tx);
+        let prompt = app.prompt.as_ref().expect("rename prompt");
+        assert!(matches!(&prompt.kind, PromptKind::RenameSymbol { old } if old == "calculate_total"));
+        assert_eq!(prompt.input.text, "calculate_total");
+        app.prompt.as_mut().unwrap().input.replace_text("sum");
+        app.submit_prompt(&mut tx);
+        assert!(app.prompt.is_none());
+        let text = &app.tabs[0].edit.text;
+        assert!(text.contains("fn sum(items"), "definition renamed: {text}");
+        assert_eq!(text.matches(" sum(&[").count(), 2, "both whole-word call sites renamed: {text}");
+        assert!(text.contains("items.iter().sum()"), "unrelated method name untouched");
+        assert!(text.contains("calculate_totals(1)"), "longer identifier untouched: {text}");
+        assert!(!text.contains("calculate_total("));
+        app.tabs[0].edit.undo();
+        assert!(app.tabs[0].edit.text.contains("fn calculate_total(items"), "rename undoes in one step");
+        assert_eq!(find_identifier_occurrences(&app.tabs[0].edit.text, "calculate_total").len(), 3);
+
+        let err = app.rename_symbol_in_active("main", "2bad").unwrap_err();
+        assert!(err.contains("valid identifier"), "invalid name rejected: {err}");
+        assert!(app.rename_symbol_in_active("does_not_exist", "x").is_err());
+        assert!(app.tabs[0].edit.text.contains("fn main()"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
