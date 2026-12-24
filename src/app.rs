@@ -2790,6 +2790,7 @@ impl App {
     }
 
     pub fn activate_tab(&mut self, i: usize) {
+        self.cancel_auto_completion();
         if i < self.tabs.len() {
             self.active = i;
             self.cancel_hover();
@@ -2841,6 +2842,7 @@ impl App {
     }
 
     pub fn open_file(&mut self, rel: &str) {
+        self.cancel_auto_completion();
         self.cancel_hover();
         if let Some((g, i)) = self.find_tab(rel) {
             if g != self.active_group {
@@ -2979,6 +2981,7 @@ impl App {
     }
 
     pub fn close_tab(&mut self, idx: usize) {
+        self.cancel_auto_completion();
         if idx >= self.tabs.len() {
             return;
         }
@@ -7023,6 +7026,14 @@ impl App {
             return;
         };
         let (start, end, prefix) = completion_context(&tab.edit.text, tab.edit.anchor, tab.edit.focus);
+        let after_dot = tab.edit.text[..tab.edit.focus.min(tab.edit.text.len())]
+            .chars()
+            .next_back()
+            == Some('.');
+        if prefix.is_empty() && !after_dot {
+            self.completion = None;
+            return;
+        }
         let items = visible_completion_items(&state.all, &prefix);
         if items.is_empty() {
             self.completion = None;
@@ -8193,6 +8204,7 @@ impl App {
     // ---- prompt (new file / folder, rename, delete) ----
 
     fn open_prompt(&mut self, prompt: Prompt, tx: &mut Tx) {
+        self.cancel_auto_completion();
         if !matches!(prompt.kind, PromptKind::RenameSymbol { .. }) {
             self.rename_lsp = None;
         }
@@ -10692,6 +10704,7 @@ impl App {
     // ---- command palette ----
 
     pub fn open_palette(&mut self, kind: PaletteKind, tx: &mut Tx) {
+        self.cancel_auto_completion();
         if kind != PaletteKind::WorkspaceSymbols {
             self.invalidate_workspace_symbols();
         }
@@ -16921,6 +16934,17 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 return true;
             }
             _ => {}
+        }
+    }
+    if s.completion_due.is_some()
+        && matches!(
+            ev.key,
+            Key::Escape | Key::Enter | Key::Tab | Key::Up | Key::Down | Key::Left | Key::Right
+        )
+    {
+        s.cancel_auto_completion();
+        if matches!(ev.key, Key::Escape) {
+            return true;
         }
     }
     if matches!(ev.key, Key::Escape) && s.hover.is_some() {
@@ -23345,6 +23369,59 @@ mod util {
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&state_dir);
         let _ = std::fs::remove_dir_all(&other);
+    }
+
+
+    #[test]
+    fn local_completion_navigates_accepts_and_dismisses_through_global_keys() {
+        let dir = temp_repo("completion-keys");
+        let src = "def calculate_total(items):\n    return sum(items)\n\ndef calculate_tax(items):\n    return 0\n\ndef main():\n    calc\n";
+        std::fs::write(dir.join("calc.py"), src).unwrap();
+        let mut app = App::load(dir.clone(), Some("calc.py".to_string()));
+        app.editor_field_focused = true;
+        let caret = src.find("    calc\n").unwrap() + "    calc".len();
+        app.tabs[0].edit.set_caret(caret);
+        let mut tx = Tx::default();
+        assert!(app.open_completion(&mut tx), "local completion opens without LSP");
+        assert!(app.lsp_completion_pending.is_none());
+        let len = app.completion.as_ref().unwrap().items.len();
+        assert!(len >= 2);
+        let down = KeyEvent { key: Key::Down, mods: Mods::CTRL };
+        assert!(on_key(&mut app, &down, &mut tx));
+        assert_eq!(app.completion.as_ref().map(|c| c.selected), Some(1));
+        let up = KeyEvent { key: Key::Up, mods: Mods::default() };
+        assert!(on_key(&mut app, &up, &mut tx));
+        assert_eq!(app.completion.as_ref().map(|c| c.selected), Some(0));
+        // Up from the first item wraps to the last item rather than closing.
+        assert!(on_key(&mut app, &up, &mut tx));
+        assert_eq!(app.completion.as_ref().map(|c| c.selected), Some(len - 1));
+        assert!(on_key(&mut app, &down, &mut tx));
+        assert_eq!(app.completion.as_ref().map(|c| c.selected), Some(0));
+
+        let picked = app.completion.as_ref().unwrap().items[0].label.clone();
+        let tab = KeyEvent { key: Key::Tab, mods: Mods::default() };
+        assert!(on_key(&mut app, &tab, &mut tx));
+        assert!(app.completion.is_none());
+        assert!(app.tabs[0].edit.text.contains(&format!("    {picked}\n")), "Tab accepts local completion");
+
+        app.tabs[0].edit.undo();
+        let caret = app.tabs[0].edit.text.find("    calc\n").unwrap() + "    calc".len();
+        app.tabs[0].edit.set_caret(caret);
+        assert!(app.open_completion(&mut tx));
+        let picked = app.completion.as_ref().unwrap().items[0].label.clone();
+        let enter = KeyEvent { key: Key::Enter, mods: Mods::default() };
+        assert!(on_key(&mut app, &enter, &mut tx));
+        assert!(app.completion.is_none());
+        assert!(app.tabs[0].edit.text.contains(&format!("    {picked}\n")), "Enter accepts local completion");
+
+        app.tabs[0].edit.undo();
+        let caret = app.tabs[0].edit.text.find("    calc\n").unwrap() + "    calc".len();
+        app.tabs[0].edit.set_caret(caret);
+        assert!(app.open_completion(&mut tx));
+        let esc = KeyEvent { key: Key::Escape, mods: Mods::default() };
+        assert!(on_key(&mut app, &esc, &mut tx));
+        assert!(app.completion.is_none(), "Escape dismisses local completion");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }

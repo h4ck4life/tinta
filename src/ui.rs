@@ -8,7 +8,6 @@ use rune::{
     canvas, col, el, icon, row, text,
 };
 use rune_kit::diff::{DiffMode, DiffView, FileStatus};
-use rune_kit::code_editor::{GutterMarker, MarkerTone};
 use rune_kit::{
     Button, ButtonVariant, CodeEditor, ControlSize, FileNode, FoldRange, Kit, Markdown, MarkdownStyle,
     ScrollBar, SegmentedControl, TextArea, TextInput, Tree, TreeItem, TreeRow, context_menu, file_icon, MenuItem,
@@ -427,8 +426,8 @@ fn side_tab(
         .grow(1.0)
         .min_w(0.0)
         .h(30.0)
-        .px(4.0)
-        .gap(4.0)
+        .px(2.0)
+        .gap(3.0)
         .items_center()
         .justify_center()
         .radius(7.0)
@@ -447,13 +446,9 @@ fn side_tab(
     if let Some(n) = badge {
         if n > 0 {
             r = r.child(
-                row()
-                    .h(15.0)
-                    .px(4.0)
-                    .radius(7.5)
-                    .center()
-                    .fill(k.c.warning.bg)
-                    .child(text(n.to_string()).font(TextStyle::new(9.5, 600.0)).color(k.c.warning.fg)),
+                text(n.to_string())
+                    .font(TextStyle::new(10.0, 600.0))
+                    .color(k.c.warning.fg),
             );
         }
     }
@@ -967,37 +962,6 @@ fn diagnostic_decorations(diags: &[Diagnostic], text: &str, k: &Kit) -> Vec<rune
         );
     }
     out
-}
-
-fn diagnostic_markers(diags: &[Diagnostic], k: &Kit) -> Vec<GutterMarker> {
-    let mut by_line: std::collections::BTreeMap<usize, &Diagnostic> = std::collections::BTreeMap::new();
-    for d in diags {
-        let line = d.range.start.line as usize;
-        by_line
-            .entry(line)
-            .and_modify(|cur| {
-                if d.severity.rank() < cur.severity.rank() {
-                    *cur = d;
-                }
-            })
-            .or_insert(d);
-    }
-    by_line
-        .into_iter()
-        .map(|(line, d)| {
-            let (glyph, tone) = match d.severity {
-                Severity::Error => (&rune_kit::glyphs::CIRCLE_X, MarkerTone::Danger),
-                Severity::Warning => (&rune_kit::glyphs::WARNING, MarkerTone::Warning),
-                Severity::Information | Severity::Hint => (&rune_kit::glyphs::INFO, MarkerTone::Info),
-            };
-            let _ = k;
-            GutterMarker::new(format!("diag-{line}"), line, glyph)
-                .tone(tone)
-                .priority(10 - d.severity.rank() as i32)
-                .label(format!("{}: {}", d.severity.label(), d.message))
-                .help(format!("{}: {}", d.severity.label(), d.message))
-        })
-        .collect()
 }
 
 fn dir_of(rel: &str) -> &str {
@@ -2554,8 +2518,6 @@ fn editor_pane(
         _ => language_for(&tab.rel).map(str::to_string),
     };
     let decorations = diagnostic_decorations(diags, &tab.edit.text, k);
-    let markers = diagnostic_markers(diags, k);
-    let marker_lanes = if markers.is_empty() { 0 } else { 1 };
     // A concrete height lets CodeEditor own its vertical scroll viewport (with scroll bars); the
     // height follows the window, so resizing the window keeps the editor scrollable.
     let editor = CodeEditor::new(&tab.edit)
@@ -2581,8 +2543,6 @@ fn editor_pane(
         .highlight_matching_brackets(true)
         .text_highlights(highlights)
         .text_decorations(decorations)
-        .markers(markers)
-        .gutter_marker_lanes(marker_lanes)
         .folds(folds)
         .on_hover_offset(move |s: &mut App, off: Option<usize>, tx: &mut Tx| {
             s.hover_pointer_moved(g, off, tx);

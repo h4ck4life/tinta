@@ -6624,6 +6624,32 @@ while True:
         rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
         pump(&mut rt, 1);
         assert!(rt.state.completion.is_none());
+
+        // Auto-open works again for the next typed prefix, and Enter accepts; plain Enter with
+        // the popup closed still inserts a newline.
+        rt.key(KeyEvent { key: Key::Text("a".into()), mods: Mods::default() });
+        pump(&mut rt, 1);
+        assert!(rt.state.completion.is_none());
+        pump(&mut rt, 12);
+        let state = rt.state.completion.as_ref().expect("auto-completion reopens for ca");
+        assert_eq!(state.prefix, "ca");
+        assert!(state.items.len() >= 2);
+        let expected = state.items[0].label.clone();
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+        pump(&mut rt, 1);
+        assert!(rt.state.completion.is_none());
+        assert!(rt.state.tabs[0].edit.text.contains(&format!("    {expected}
+")), "auto completion accepts on Enter");
+        rt.key(KeyEvent { key: Key::Text(" ".into()), mods: Mods::CTRL });
+        pump(&mut rt, 1);
+        assert!(rt.state.completion.is_none(), "Ctrl+Space does not open when prefix space");
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+        pump(&mut rt, 1);
+        assert!(rt.state.tabs[0].edit.text.ends_with("
+    
+") || rt.state.tabs[0].edit.text.ends_with("
+
+"), "plain Enter inserts newline with popup closed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6652,6 +6678,43 @@ while True:
         rt.frame(1.0 / 60.0);
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.tabs.get(rt.state.active).map(|t| t.rel.as_str()), Some("notes.txt"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn diagnostics_use_underlines_without_adding_gutter_width() {
+        let dir = std::env::temp_dir().join(format!("tinta-diag-width-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.rs"), "fn main() {\n    let x = 1;\n}\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.rs".to_string()));
+        app.dark_override = Some(true);
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let before = rt.state.tabs[0].layout.text_rect().expect("editor text rect");
+        rt.update(|s, _| {
+            s.diagnostics.insert(
+                "a.rs".to_string(),
+                vec![crate::lsp::Diagnostic {
+                    range: crate::lsp::Range {
+                        start: crate::lsp::Position { line: 1, character: 4 },
+                        end: crate::lsp::Position { line: 1, character: 9 },
+                    },
+                    severity: crate::lsp::Severity::Error,
+                    message: "bad symbol".into(),
+                    source: "test".into(),
+                    code: None,
+                }],
+            );
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let after = rt.state.tabs[0].layout.text_rect().expect("editor text rect after diagnostics");
+        assert!((before[0] - after[0]).abs() < 0.5, "diagnostics do not shift text: {before:?} -> {after:?}");
+        assert!(rt.find("editor").is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
