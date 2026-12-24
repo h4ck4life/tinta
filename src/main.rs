@@ -78,6 +78,8 @@ fn editor_spec(init: fn() -> App) -> AppSpec<App> {
             ("signature", scene_signature),
             ("shortcuts", scene_shortcuts),
             ("history", scene_history),
+            ("git-graph", scene_git_graph),
+            ("blame", scene_blame),
             ("search", scene_search),
             ("search-progress", scene_search_progress),
             ("newfile", scene_newfile),
@@ -443,7 +445,56 @@ fn scene_history(s: &mut App) {
     s.sidebar_open = true;
     s.sidebar_tab = app::SidebarTab::Changes;
     s.show_history = true;
+    s.git_pane_tab = app::GitPaneTab::History;
     s.select_history_commit(0);
+}
+
+fn scene_git_graph(s: &mut App) {
+    scene_history(s);
+}
+
+fn inject_demo_blame(s: &mut App) {
+    use crate::app::{BlameLine, BlameState};
+    let Some(tab) = s.tabs.iter().find(|t| t.rel == "README.md") else { return };
+    let commits = [
+        ("a1b2c3d", "Alif", "2026-12-24", "Add LSP hover cards and workspace rename"),
+        ("c8f74f8", "Alif", "2026-12-24", "Add live progress and cancellation to workspace search"),
+        ("e16dbc2", "Maya", "2026-12-23", "Add LSP diagnostics, completion, quick fixes, and Problems panel"),
+        ("6592f8b", "Alif", "2026-12-23", "Add Trash-backed delete, inline tree rename, and drag-and-drop moves"),
+        ("53f3c4f", "Maya", "2026-12-22", "Add LSP hover cards and cross-file workspace rename"),
+        ("b409a8d", "Alif", "2026-12-22", "Add Git operation continue/abort UI"),
+    ];
+    let text = tab.edit.text.clone();
+    let lines: Vec<BlameLine> = text
+        .lines()
+        .enumerate()
+        .map(|(i, code)| {
+            let (short, author, date, summary) = commits[(i / 7) % commits.len()];
+            BlameLine {
+                line: i + 1,
+                hash: format!("{short}0000000000000000000000000000000"),
+                short: short.to_string(),
+                author: author.to_string(),
+                date: date.to_string(),
+                summary: summary.to_string(),
+                code: code.to_string(),
+            }
+        })
+        .collect();
+    s.blame = Some(BlameState { rel: "README.md".to_string(), lines, loading: false, error: None });
+}
+
+fn scene_blame(s: &mut App) {
+    s.show_history = true;
+    s.git_pane_tab = app::GitPaneTab::Blame;
+    s.show_changes = false;
+    s.find = None;
+    s.palette = None;
+    s.prompt = None;
+    s.sidebar_open = true;
+    s.sidebar_tab = app::SidebarTab::Changes;
+    s.active = 0;
+    inject_demo_blame(s);
 }
 
 fn scene_search(s: &mut App) {
@@ -1977,6 +2028,110 @@ mod tests {
         assert!(texts.iter().any(|t| t.contains("initial")), "commit subject rendered");
         assert!(texts.iter().any(|t| t.contains("a.txt")), "changed file listed");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_blame_and_commit_graph_ui_navigate_and_render() {
+        let dir = std::env::temp_dir().join(format!("tinta-blame-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().expect("git runs");
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "t@example.com"]);
+        run(&["config", "user.name", "T"]);
+        std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "initial"]);
+        std::fs::write(dir.join("a.txt"), "one\nTWO\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "second commit"]);
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.dark_override = Some(true);
+        app.sidebar_open = true;
+        app.sidebar_tab = app::SidebarTab::Changes;
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+
+        // Open history: graph rail renders for each commit row.
+        let (hx, hy) = rt.find("scm-history").expect("history toolbar button");
+        rt.pointer_down(hx, hy);
+        rt.pointer_up(hx, hy);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.show_history);
+        assert_eq!(rt.state.git_pane_tab, app::GitPaneTab::History);
+        assert!(rt.find("history-graph-0").is_some(), "first graph row rendered");
+        assert!(rt.find("history-graph-1").is_some(), "second graph row rendered");
+        let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+        assert!(texts.iter().any(|t| t == "History"), "history tab button present");
+        assert!(texts.iter().any(|t| t == "Blame"), "blame tab button present");
+
+        // Switch to Blame inside the Git pane; sync fallback loads porcelain blame.
+        let (bx, by) = rt.find("git-pane-blame").expect("blame tab");
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.git_pane_tab, app::GitPaneTab::Blame);
+        assert!(rt.find("blame-body").is_some());
+        assert!(rt.find("blame-row-0").is_some());
+        assert!(rt.find("blame-row-1").is_some());
+        let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+        assert!(texts.iter().any(|t| t == "File blame"), "blame header shown: {texts:?}");
+        assert!(texts.iter().any(|t| t.contains("a.txt · 2 lines")), "blame summary shown");
+        assert!(texts.iter().any(|t| t.contains("second commit")), "blame commit summary shown");
+        assert!(texts.iter().any(|t| t.contains("initial")), "blame initial summary shown");
+
+        // Clicking the second blame row closes the pane and lands the caret on line 2.
+        let (rx, ry) = rt.find("blame-row-1").expect("second blame row");
+        rt.pointer_down(rx, ry);
+        rt.pointer_up(rx, ry);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.show_history, "clicking blame row returns to editor");
+        assert_eq!(rt.state.tabs[0].edit.line_of_byte(rt.state.tabs[0].edit.focus), 1);
+        assert!(rt.state.status.as_ref().is_some_and(|(m, _)| m.contains("second commit")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blame_and_git_graph_scenes_render_headlessly() {
+        let mut rt = runtime();
+        rt.update(|s, _| scene_git_graph(s));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("history-header").is_some());
+        assert!(rt.find("history-graph-0").is_some(), "merge graph row rendered");
+        assert!(rt.find("git-pane-blame").is_some(), "blame tab button rendered");
+        let graph = rt
+            .elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some("history-graph-0"))
+            .and_then(|e| e.text.clone())
+            .unwrap_or_default();
+        assert!(graph.contains('●'), "graph node glyph rendered: {graph:?}");
+        let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+        assert!(texts.iter().any(|t| t.contains("Merge pull request")), "merge commit subject rendered");
+        assert!(texts.iter().any(|t| t.contains("feat/review-notes")), "branch ref rendered");
+
+        let mut rt = runtime();
+        rt.update(|s, _| scene_blame(s));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.git_pane_tab, app::GitPaneTab::Blame);
+        assert!(rt.find("blame-body").is_some());
+        assert!(rt.find("blame-row-0").is_some());
+        assert!(rt.find("git-pane-history").is_some(), "history tab button rendered");
+        let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+        assert!(texts.iter().any(|t| t == "File blame"));
+        assert!(texts.iter().any(|t| t.contains("README.md · 67 lines")));
+        assert!(texts.iter().any(|t| t.contains("Add LSP hover cards")), "blame summary rendered");
+        assert!(texts.iter().any(|t| t.contains("# Tinta")), "blame code preview rendered");
     }
 
     #[test]

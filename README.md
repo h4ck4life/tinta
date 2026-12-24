@@ -10,7 +10,7 @@ A lean, keyboard-first text editor built in Rust on [Rune](https://github.com/an
 - **Markdown** — GFM tables and task lists, Mermaid diagrams, local images, LaTeX math, and a split source/preview with two-way line-level scroll sync.
 - **Code intelligence** — external LSP diagnostics with wavy underlines and gutter markers, a Problems panel, type-aware completion, quick fixes, Markdown hover cards (mouse or `⌘I`), workspace-wide rename, signature help, and in-file/workspace symbols. Heuristic completion, snippets, symbols, and in-file rename work when no language server is installed.
 - **Search** — quick open (`⌘P`), command palette, in-file find/replace (regex, case, whole word), and background workspace search with live progress and cancel (`Esc` or Cancel).
-- **Git** — staged/unstaged lists, file/hunk/line staging, history with commit diffs, branch picker with remote-tracking branches, safe + force delete, merge/rebase/ff-only pull strategies, fetch/pull/push, conflict resolution, and Continue/Abort banners for merge, rebase, cherry-pick, and revert.
+- **Git** — staged/unstaged lists, file/hunk/line staging, commit history with a graph rail and commit diffs, file blame, branch picker with remote-tracking branches, safe + force delete, merge/rebase/ff-only pull strategies, fetch/pull/push, conflict resolution, and Continue/Abort banners for merge, rebase, cherry-pick, and revert.
 - **Workspace** — gitignore-aware tree with inline rename and drag-to-move between folders, Trash-backed file/folder delete, resizable sidebar, light/dark themes, adjustable font size, and persisted settings.
 
 ## Screenshots
@@ -65,12 +65,12 @@ cargo check --release
 TINTA_DEMO=1 cargo run -- --snap /tmp/tinta.png --scene markdown-split --size 1180x760
 ```
 
-Scenes: `source`, `preview`, `guide`, `markdown-split`, `split`, `completion`, `symbols`, `workspace-symbols`, `snippets`, `signature`, `diagram`, `diagram-paper`, `diff`, `diff-split`, `diff-one`, `find`, `replace`, `goto`, `shortcuts`, `history`, `search`, `search-progress`, `newfile`, `delete`, `palette`, `commands`, `branches`, `pull-mode`, `scm`, `conflict`, `rebase-conflict`, `problems`, `quick-fix`, `hover`, `rename`, `tree-rename`, `tree-drag`, `python`, `typescript`, `bigfont`, `bigpreview`, `light`, `light-diff`.
+Scenes: `source`, `preview`, `guide`, `markdown-split`, `split`, `completion`, `symbols`, `workspace-symbols`, `snippets`, `signature`, `diagram`, `diagram-paper`, `diff`, `diff-split`, `diff-one`, `find`, `replace`, `goto`, `shortcuts`, `history`, `git-graph`, `blame`, `search`, `search-progress`, `newfile`, `delete`, `palette`, `commands`, `branches`, `pull-mode`, `scm`, `conflict`, `rebase-conflict`, `problems`, `quick-fix`, `hover`, `rename`, `tree-rename`, `tree-drag`, `python`, `typescript`, `bigfont`, `bigpreview`, `light`, `light-diff`.
 
 ## Limits
 
 - Language servers are external: Tinta auto-starts `rust-analyzer`, `clangd`, `pyright-langserver`, `typescript-language-server`, or `gopls` when present on `PATH`; without one, completion/symbols/rename fall back to heuristics and hover is unavailable. No minimap, document formatting, or refactors beyond server quick fixes and rename. Snippets select the first placeholder; signatures are line-based.
-- Git has no blame, commit graph, push options, or rebase skip/edit UI. Line/hunk actions cover modified text files.
+- Git has no push options or rebase skip/edit UI. Line/hunk actions cover modified text files; blame reflects the saved file.
 - Workspace search scans up to 3,000 files and stops at 200 hits (cancellable while running); Explorer drag-and-drop moves into folders or the workspace root but has no copy/duplicate gesture; empty folders are not listed.
 - Window/layout persistence is partial; native secondary windows use Rune's `open_window` and request handling is tested headlessly.
 - macOS arm64 is the primary interactive target; CI builds Windows and Intel macOS.

@@ -13,9 +13,9 @@ use rune_kit::{
 };
 
 use crate::app::{
-    App, ChangedEntry, ConflictChoice, DocKind, FindState, GitOperation, GroupId, PaletteKind, PaletteRow,
-    PromptKind, SidebarTab, Tab, TreeDrag, ViewMode, file_name, kind_for, language_for, palette_key,
-    palette_rows, parse_conflict_blocks, view_from_index, view_index,
+    App, ChangedEntry, ConflictChoice, DocKind, FindState, GitOperation, GitPaneTab, GroupId, PaletteKind,
+    PaletteRow, PromptKind, SidebarTab, Tab, TreeDrag, ViewMode, commit_graph_rows, file_name, kind_for,
+    language_for, palette_key, palette_rows, parse_conflict_blocks, view_from_index, view_index,
 };
 use crate::lsp::{self, Diagnostic, Severity};
 use crate::theme::{DIAGRAM_PRESETS, diagram_style};
@@ -1597,7 +1597,11 @@ fn node_label(n: &FileNode<()>) -> &str {
 fn main_pane(s: &App, k: &Kit, dark: bool, win_h: f32) -> El {
     let pane = col().key("main").grow(1.0).min_w(0.0).min_h(0.0).h_full().fill(k.c.bg_base);
     if s.show_history {
-        return pane.child(history_header(s, k)).child(history_body(s, k));
+        let body = match s.git_pane_tab {
+            GitPaneTab::History => history_body(s, k),
+            GitPaneTab::Blame => blame_body(s, k),
+        };
+        return pane.child(history_header(s, k)).child(body);
     }
     if s.show_changes {
         return pane.child(changes_header(s, k)).child(changes_body(s, k));
@@ -2378,23 +2382,51 @@ fn diagram_pane(s: &App, g: GroupId, tab: &Tab, k: &Kit, dark: bool) -> El {
 }
 
 fn history_header(s: &App, k: &Kit) -> El {
-    let summary = if s.history.is_empty() {
-        "no commits yet".to_string()
-    } else {
-        format!("{} commit{}", s.history.len(), if s.history.len() == 1 { "" } else { "s" })
+    let tab = s.git_pane_tab;
+    let (title, summary) = match tab {
+        GitPaneTab::History => {
+            let summary = if s.history.is_empty() {
+                "no commits yet".to_string()
+            } else {
+                format!("{} commit{}", s.history.len(), if s.history.len() == 1 { "" } else { "s" })
+            };
+            ("Commit history".to_string(), summary)
+        }
+        GitPaneTab::Blame => {
+            let summary = match &s.blame {
+                Some(b) if b.loading => format!("{} · loading…", b.rel),
+                Some(b) if let Some(err) = &b.error => format!("{} · {err}", b.rel),
+                Some(b) if !b.lines.is_empty() => format!("{} · {} lines", b.rel, b.lines.len()),
+                Some(b) => b.rel.clone(),
+                None => "no active file".to_string(),
+            };
+            ("File blame".to_string(), summary)
+        }
+    };
+    let tab_btn = |id: &'static str, label: &'static str, target: GitPaneTab, active: bool, k: &Kit| {
+        row().key(format!("git-pane-{id}")).child(
+            Button::new(label)
+                .variant(if active { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
+                .control_size(ControlSize::Small)
+                .pressed(active)
+                .on_press(move |s: &mut App, _tx: &mut Tx| s.set_git_pane_tab(target))
+                .build(k),
+        )
     };
     row()
         .key("history-header")
         .w_full()
-        .h(40.0)
+        .h(42.0)
         .px(14.0)
-        .gap(10.0)
+        .gap(8.0)
         .items_center()
         .fill(k.c.bg_base)
-        .child(text("Commit history").font(k.ty.ui_medium).color(k.c.text_base))
-        .child(text(summary).font(k.ty.small).color(k.c.text_muted))
+        .child(text(title).font(k.ty.ui_medium).color(k.c.text_base))
+        .child(tab_btn("history", "History", GitPaneTab::History, tab == GitPaneTab::History, k))
+        .child(tab_btn("blame", "Blame", GitPaneTab::Blame, tab == GitPaneTab::Blame, k))
+        .child(text(summary).font(k.ty.small).color(k.c.text_muted).max_lines(1))
         .child(row().grow(1.0))
-        .child(keyed_button("history-refresh", "Refresh", k, |s, _tx| s.load_history()))
+        .child(keyed_button("history-refresh", "Refresh", k, |s, _tx| s.refresh_git_pane()))
         .child(keyed_button("history-close", "Close", k, |s, _tx| s.close_history_view()))
 }
 
@@ -2437,6 +2469,9 @@ fn history_body(s: &App, k: &Kit) -> El {
                     .color(k.c.text_muted),
             );
     }
+    let graph_rows = commit_graph_rows(&s.history);
+    let graph_width = graph_rows.iter().map(|r| r.graph.chars().count()).max().unwrap_or(1).max(1);
+    let graph_col_w = (graph_width as f32 * 8.5).clamp(24.0, 110.0);
     let mut list = col().key("history-list-content").w_full().gap(2.0);
     for (i, commit) in s.history.iter().enumerate() {
         let mut meta = format!("{} · {}", commit.author, commit.date);
@@ -2444,46 +2479,58 @@ fn history_body(s: &App, k: &Kit) -> El {
             meta.push_str(&format!(" · {}", commit.refs));
         }
         let selected = s.history_selected == Some(i);
-        list = list.child(
-            row()
-                .key(format!("history-row-{i}"))
-                .w_full()
-                .min_h(44.0)
-                .px(12.0)
-                .py(5.0)
-                .gap(10.0)
-                .items_center()
-                .radius(5.0)
-                .fill(if selected { k.c.layer_03 } else { Color::TRANSPARENT })
-                .hover_fill(k.c.hover)
-                .help(commit.hash.clone())
-                .on_press(move |s: &mut App, _tx: &mut Tx| s.select_history_commit(i))
-                .child(
-                    text(commit.short.clone())
-                        .font(k.ty.mono)
-                        .color(k.c.text_accent)
-                        .w(64.0)
-                        .max_lines(1),
-                )
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(
-                            text(commit.subject.clone())
-                                .font(k.ty.ui)
-                                .color(k.c.text_base)
-                                .max_lines(1),
-                        )
-                        .child(text(meta).font(k.ty.small).color(k.c.text_faint).max_lines(1)),
-                ),
-        );
+        let graph = graph_rows.get(i).map(|r| r.graph.as_str()).unwrap_or("");
+        let padded = format!("{graph:<graph_width$}");
+        let mut row_el = row()
+            .key(format!("history-row-{i}"))
+            .w_full()
+            .min_h(44.0)
+            .px(12.0)
+            .py(5.0)
+            .gap(8.0)
+            .items_center()
+            .radius(5.0)
+            .fill(if selected { k.c.layer_03 } else { Color::TRANSPARENT })
+            .hover_fill(k.c.hover)
+            .help(commit.hash.clone())
+            .on_press(move |s: &mut App, _tx: &mut Tx| s.select_history_commit(i))
+            .child(
+                text(padded)
+                    .key(format!("history-graph-{i}"))
+                    .font(k.ty.mono)
+                    .color(k.c.text_muted)
+                    .w(graph_col_w)
+                    .max_lines(1),
+            )
+            .child(
+                text(commit.short.clone())
+                    .font(k.ty.mono)
+                    .color(k.c.text_accent)
+                    .w(58.0)
+                    .max_lines(1),
+            )
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(
+                        text(commit.subject.clone())
+                            .font(k.ty.ui)
+                            .color(k.c.text_base)
+                            .max_lines(1),
+                    )
+                    .child(text(meta).font(k.ty.small).color(k.c.text_faint).max_lines(1)),
+            );
+        if commit.parents.len() > 1 {
+            row_el = row_el.child(text("merge").font(k.ty.small).color(k.c.text_faint).max_lines(1));
+        }
+        list = list.child(row_el);
     }
     let list_col = col()
         .key("history-list")
-        .w(310.0)
-        .min_w(180.0)
+        .w(390.0)
+        .min_w(220.0)
         .h_full()
         .min_h(0.0)
         .scroll(ScrollSpec { stick_bottom: false })
@@ -2498,6 +2545,210 @@ fn history_body(s: &App, k: &Kit) -> El {
         .child(list_col)
         .child(el().w(1.0).h_full().fill(k.c.border_weak))
         .child(history_detail(s, k))
+}
+
+fn blame_body(s: &App, k: &Kit) -> El {
+    if !s.is_git {
+        return col()
+            .key("blame-empty")
+            .w_full()
+            .grow(1.0)
+            .center()
+            .gap(8.0)
+            .child(text("Not a git repository").font(k.ty.ui_medium).color(k.c.text_base))
+            .child(
+                text("File blame appears for files inside a Git repository.")
+                    .font(k.ty.ui)
+                    .color(k.c.text_muted),
+            );
+    }
+    let Some(active) = s.active_tab() else {
+        return col()
+            .key("blame-empty")
+            .w_full()
+            .grow(1.0)
+            .center()
+            .gap(8.0)
+            .child(text("No active file").font(k.ty.ui_medium).color(k.c.text_base))
+            .child(text("Open a file, then choose Blame.").font(k.ty.ui).color(k.c.text_muted));
+    };
+    let Some(blame) = &s.blame else {
+        return col()
+            .key("blame-empty")
+            .w_full()
+            .grow(1.0)
+            .center()
+            .gap(8.0)
+            .child(text("No blame loaded").font(k.ty.ui_medium).color(k.c.text_base))
+            .child(
+                text(format!("Load blame for {}.", active.rel))
+                    .font(k.ty.ui)
+                    .color(k.c.text_muted),
+            )
+            .child(
+                Button::new("Load blame")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut App, _tx: &mut Tx| s.load_blame())
+                    .build(k),
+            );
+    };
+    if blame.rel != active.rel {
+        return col()
+            .key("blame-empty")
+            .w_full()
+            .grow(1.0)
+            .center()
+            .gap(8.0)
+            .child(text("Blame needs a refresh").font(k.ty.ui_medium).color(k.c.text_base))
+            .child(
+                text(format!("The active file is {}, but blame was loaded for {}.", active.rel, blame.rel))
+                    .font(k.ty.ui)
+                    .color(k.c.text_muted),
+            )
+            .child(
+                Button::new("Load blame")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut App, _tx: &mut Tx| s.load_blame())
+                    .build(k),
+            );
+    }
+    if blame.loading {
+        return col()
+            .key("blame-loading")
+            .w_full()
+            .grow(1.0)
+            .center()
+            .gap(6.0)
+            .child(text(format!("Loading blame for {}…", blame.rel)).font(k.ty.ui_medium).color(k.c.text_base));
+    }
+    if let Some(err) = &blame.error {
+        return col()
+            .key("blame-error")
+            .w_full()
+            .grow(1.0)
+            .center()
+            .gap(8.0)
+            .padding(24.0)
+            .child(text(format!("Could not blame {}", blame.rel)).font(k.ty.ui_medium).color(k.c.text_base))
+            .child(text(err.clone()).font(k.ty.small).color(k.c.danger.fg).wrap())
+            .child(
+                Button::new("Retry")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut App, _tx: &mut Tx| s.load_blame())
+                    .build(k),
+            );
+    }
+    if blame.lines.is_empty() {
+        return col()
+            .key("blame-empty")
+            .w_full()
+            .grow(1.0)
+            .center()
+            .gap(6.0)
+            .child(text("No blame lines").font(k.ty.ui_medium).color(k.c.text_base))
+            .child(text("The file is empty.").font(k.ty.ui).color(k.c.text_muted));
+    }
+    let mut list = col().key("blame-list-content").w_full().gap(2.0);
+    for (i, line) in blame.lines.iter().enumerate() {
+        let preview: String = line.code.trim_end().chars().take(180).collect();
+        let help = format!("{} · {} · {}\n{}\n{}", line.hash, line.author, line.date, line.summary, line.code);
+        list = list.child(
+            row()
+                .key(format!("blame-row-{i}"))
+                .w_full()
+                .min_h(44.0)
+                .px(12.0)
+                .py(4.0)
+                .gap(10.0)
+                .items_center()
+                .radius(4.0)
+                .hover_fill(k.c.hover)
+                .help(help)
+                .on_press(move |s: &mut App, tx: &mut Tx| {
+                    s.open_blame_line(i, tx);
+                })
+                .child(
+                    text(line.line.to_string())
+                        .font(k.ty.mono)
+                        .color(k.c.text_faint)
+                        .w(38.0)
+                        .max_lines(1),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(8.0)
+                                .items_center()
+                                .child(
+                                    text(line.author.clone())
+                                        .font(k.ty.small)
+                                        .color(k.c.text_base)
+                                        .max_lines(1),
+                                )
+                                .child(
+                                    text(line.date.clone())
+                                        .font(k.ty.small)
+                                        .color(k.c.text_faint)
+                                        .max_lines(1),
+                                )
+                                .child(
+                                    text(line.short.clone())
+                                        .font(k.ty.mono)
+                                        .color(k.c.text_accent)
+                                        .max_lines(1),
+                                )
+                                .child(
+                                    text(line.summary.clone())
+                                        .font(k.ty.small)
+                                        .color(k.c.text_muted)
+                                        .max_lines(1)
+                                        .grow(1.0),
+                                ),
+                        )
+                        .child(
+                            text(preview)
+                                .font(k.ty.mono)
+                                .color(k.c.text_base)
+                                .max_lines(1),
+                        ),
+                ),
+        );
+    }
+    let mut body = col().key("blame-body").w_full().grow(1.0).min_h(0.0);
+    if active.dirty() {
+        body = body.child(
+            row()
+                .key("blame-dirty")
+                .w_full()
+                .px(12.0)
+                .py(4.0)
+                .fill(k.c.layer_02)
+                .child(
+                    text("Blame reflects the saved file; save edits to update line numbers and content.")
+                        .font(k.ty.small)
+                        .color(k.c.warning.fg)
+                        .max_lines(1),
+                ),
+        );
+    }
+    body.child(
+        col()
+            .key("blame-list")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(list)
+            .scroll_bar(k),
+    )
 }
 
 fn history_detail(s: &App, k: &Kit) -> El {

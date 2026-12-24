@@ -413,6 +413,40 @@ pub struct CommitInfo {
     pub date: String,
     pub refs: String,
     pub subject: String,
+    /// Parent commit hashes, newest-first (two entries for merge commits).
+    pub parents: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitPaneTab {
+    History,
+    Blame,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlameLine {
+    /// 1-based line number in the file.
+    pub line: usize,
+    pub hash: String,
+    pub short: String,
+    pub author: String,
+    pub date: String,
+    pub summary: String,
+    pub code: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct BlameState {
+    pub rel: String,
+    pub lines: Vec<BlameLine>,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+struct BlameOutcome {
+    generation: u64,
+    rel: String,
+    result: Result<Vec<BlameLine>, String>,
 }
 
 #[derive(Clone, Debug)]
@@ -828,6 +862,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "git-abort", label: "Git: Abort operation", shortcut: "" },
     CommandSpec { id: "git-push", label: "Git: Push", shortcut: "" },
     CommandSpec { id: "git-history", label: "Git: Show commit history", shortcut: "" },
+    CommandSpec { id: "git-blame", label: "Git: Show file blame", shortcut: "" },
     CommandSpec { id: "git-stage-all", label: "Git: Stage all changes", shortcut: "" },
     CommandSpec { id: "git-unstage-all", label: "Git: Unstage all changes", shortcut: "" },
     CommandSpec { id: "git-commit", label: "Git: Commit staged changes", shortcut: "⌘⏎" },
@@ -859,8 +894,13 @@ pub struct App {
     pub right: Option<EditorGroup>,
     pub active_group: GroupId,
     pub show_changes: bool,
-    /// Commit history pane visibility and loaded entries.
+    /// Git history/blame pane visibility and active sub-view.
     pub show_history: bool,
+    pub git_pane_tab: GitPaneTab,
+    pub blame: Option<BlameState>,
+    blame_gen: u64,
+    blame_tx: std::sync::mpsc::Sender<BlameOutcome>,
+    blame_rx: std::sync::mpsc::Receiver<BlameOutcome>,
     pub history: Vec<CommitInfo>,
     /// Selected commit index, its parsed diff view, and optional load error.
     pub history_selected: Option<usize>,
@@ -1005,6 +1045,7 @@ impl App {
         let (search_tx, search_rx) = std::sync::mpsc::channel();
         let (git_tx, git_rx) = std::sync::mpsc::channel();
         let (ws_tx, ws_rx) = std::sync::mpsc::channel();
+        let (blame_tx, blame_rx) = std::sync::mpsc::channel();
         let noop_waker: Waker = std::sync::Arc::new(|| {});
         let mut lsp = LspManager::new(root.clone());
         lsp.set_enabled(false);
@@ -1030,6 +1071,11 @@ impl App {
             active_group: GroupId::Left,
             show_changes: false,
             show_history: false,
+            git_pane_tab: GitPaneTab::History,
+            blame: None,
+            blame_gen: 0,
+            blame_tx,
+            blame_rx,
             history: Vec::new(),
             history_selected: None,
             history_diff: DiffState::new(Vec::new()),
@@ -2389,6 +2435,7 @@ impl App {
             return;
         }
         self.show_history = true;
+        self.git_pane_tab = GitPaneTab::History;
         self.show_changes = false;
         self.palette = None;
         self.find = None;
@@ -2398,11 +2445,139 @@ impl App {
         self.load_history();
     }
 
+    /// Opens the blame view for the active tab inside the Git pane.
+    pub fn show_blame_view(&mut self) {
+        if let Some(busy) = self.git_busy.clone() {
+            self.set_status(format!("Git busy: {busy}"));
+            return;
+        }
+        if !self.is_git {
+            self.set_status("This folder is not a git repository");
+            return;
+        }
+        self.show_history = true;
+        self.git_pane_tab = GitPaneTab::Blame;
+        self.show_changes = false;
+        self.palette = None;
+        self.find = None;
+        self.shortcuts_open = false;
+        self.tab_menu = None;
+        self.tree_menu = None;
+        self.load_blame();
+    }
+
+    pub fn set_git_pane_tab(&mut self, tab: GitPaneTab) {
+        if self.git_pane_tab == tab && self.show_history {
+            return;
+        }
+        self.git_pane_tab = tab;
+        self.show_history = true;
+        match tab {
+            GitPaneTab::History => self.load_history(),
+            GitPaneTab::Blame => self.load_blame(),
+        }
+    }
+
+    pub fn refresh_git_pane(&mut self) {
+        match self.git_pane_tab {
+            GitPaneTab::History => self.load_history(),
+            GitPaneTab::Blame => self.load_blame(),
+        }
+    }
+
     pub fn close_history_view(&mut self) {
         self.show_history = false;
         if self.tabs.get(self.active).is_some() && !self.show_changes {
             self.set_status("Closed history");
         }
+    }
+
+    /// Loads `git blame --line-porcelain` for the active tab, asynchronously when a waker is wired.
+    pub fn load_blame(&mut self) {
+        self.blame_gen = self.blame_gen.wrapping_add(1);
+        let generation = self.blame_gen;
+        let Some(tab) = self.active_tab() else {
+            self.blame = None;
+            return;
+        };
+        let rel = tab.rel.clone();
+        if self.demo {
+            if self.blame.as_ref().is_none_or(|b| b.rel != rel) {
+                self.blame = None;
+            }
+            return;
+        }
+        if !self.is_git {
+            self.blame = None;
+            return;
+        }
+        if let Some(waker) = self.git_waker.clone() {
+            self.blame = Some(BlameState { rel: rel.clone(), lines: Vec::new(), loading: true, error: None });
+            let root = self.root.clone();
+            let sender = self.blame_tx.clone();
+            let worker_rel = rel.clone();
+            let spawned = std::thread::Builder::new()
+                .name("tinta-blame".into())
+                .spawn(move || {
+                    let result = git_run(&root, &["blame", "--line-porcelain", "--", &worker_rel])
+                        .map(|out| parse_blame_porcelain(&out));
+                    if sender.send(BlameOutcome { generation, rel: worker_rel, result }).is_ok() {
+                        waker();
+                    }
+                });
+            if spawned.is_ok() {
+                return;
+            }
+        }
+        let result = git_run(&self.root, &["blame", "--line-porcelain", "--", &rel])
+            .map(|out| parse_blame_porcelain(&out));
+        match result {
+            Ok(lines) => {
+                self.blame = Some(BlameState { rel, lines, loading: false, error: None });
+            }
+            Err(e) => {
+                self.blame = Some(BlameState {
+                    rel,
+                    lines: Vec::new(),
+                    loading: false,
+                    error: Some(e),
+                });
+            }
+        }
+    }
+
+    fn drain_blame_results(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(out) = self.blame_rx.try_recv() {
+            if out.generation != self.blame_gen {
+                continue;
+            }
+            let matches_active = self.active_tab().is_some_and(|t| t.rel == out.rel);
+            if !matches_active {
+                continue;
+            }
+            self.blame = Some(match out.result {
+                Ok(lines) => BlameState { rel: out.rel, lines, loading: false, error: None },
+                Err(e) => BlameState { rel: out.rel, lines: Vec::new(), loading: false, error: Some(e) },
+            });
+            changed = true;
+        }
+        changed
+    }
+
+    /// Opens the file at a blame row's line and returns to the editor.
+    pub fn open_blame_line(&mut self, index: usize, tx: &mut Tx) -> bool {
+        let Some(blame) = self.blame.as_ref() else { return false };
+        let Some(line) = blame.lines.get(index).cloned() else { return false };
+        let rel = blame.rel.clone();
+        self.show_history = false;
+        self.open_file(&rel);
+        if self.active_tab().map(|t| t.rel.as_str()) != Some(rel.as_str()) {
+            return false;
+        }
+        self.go_to_line(line.line, 1, tx);
+        self.set_status(format!("{} {} · {} · {}", line.short, line.author, line.date, line.summary));
+        true
     }
 
     pub fn load_history(&mut self) {
@@ -5778,7 +5953,7 @@ impl App {
             self.history = history;
         }
         self.apply_change_filter();
-        if history_updated && self.show_history {
+        if history_updated && self.show_history && self.git_pane_tab == GitPaneTab::History {
             self.revalidate_history_selection(selected_hash);
         }
     }
@@ -5832,8 +6007,10 @@ impl App {
                 if reloaded > 0 {
                     msg.push_str(&format!(" · reloaded {reloaded} file(s)"));
                 }
-                if self.show_history && !had_history {
+                if self.show_history && self.git_pane_tab == GitPaneTab::History && !had_history {
                     self.load_history();
+                } else if ok && self.show_history && self.git_pane_tab == GitPaneTab::Blame {
+                    self.load_blame();
                 }
                 self.set_status(msg);
             }
@@ -5862,7 +6039,7 @@ impl App {
             return Some(Err(msg));
         }
         let label = job.label();
-        let include_history = self.show_history;
+        let include_history = self.show_history && self.git_pane_tab == GitPaneTab::History;
         if let Some(waker) = self.git_waker.clone() {
             self.git_gen = self.git_gen.wrapping_add(1);
             let generation = self.git_gen;
@@ -8900,7 +9077,7 @@ fn commit_patch(root: &Path, hash: &str) -> Result<String, String> {
 }
 
 fn git_log(root: &Path) -> Vec<CommitInfo> {
-    const FORMAT: &str = "%H%x00%h%x00%an%x00%ad%x00%D%x00%s";
+    const FORMAT: &str = "%H%x00%h%x00%P%x00%an%x00%ad%x00%D%x00%s";
     let out = git_bytes(
         root,
         &[
@@ -8927,7 +9104,7 @@ fn git_log(root: &Path) -> Vec<CommitInfo> {
         fields.pop();
     }
     fields
-        .chunks_exact(6)
+        .chunks_exact(7)
         .filter_map(|c| {
             let hash = c[0].trim().to_string();
             if hash.is_empty() {
@@ -8936,13 +9113,164 @@ fn git_log(root: &Path) -> Vec<CommitInfo> {
             Some(CommitInfo {
                 hash,
                 short: c[1].trim().to_string(),
-                author: c[2].trim().to_string(),
-                date: c[3].trim().to_string(),
-                refs: c[4].trim().to_string(),
-                subject: c[5].trim().to_string(),
+                author: c[3].trim().to_string(),
+                date: c[4].trim().to_string(),
+                refs: c[5].trim().to_string(),
+                subject: c[6].trim().to_string(),
+                parents: c[2].split_whitespace().map(str::to_string).collect(),
             })
         })
         .collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitGraphRow {
+    pub graph: String,
+    pub lanes: usize,
+}
+
+/// Computes a compact commit-graph rail for newest-first history records. Each row carries a
+/// monospace glyph string (`●` commit node, `│` lane, `─` connection, corners for forks/merges).
+pub fn commit_graph_rows(commits: &[CommitInfo]) -> Vec<GitGraphRow> {
+    let mut lanes: Vec<Option<String>> = Vec::new();
+    let mut rows = Vec::with_capacity(commits.len());
+    for commit in commits {
+        let node_lane = if let Some(i) = lanes.iter().position(|l| l.as_deref() == Some(commit.hash.as_str())) {
+            i
+        } else if let Some(i) = lanes.iter().position(|l| l.is_none()) {
+            lanes[i] = Some(commit.hash.clone());
+            i
+        } else {
+            lanes.push(Some(commit.hash.clone()));
+            lanes.len() - 1
+        };
+        let before = lanes.clone();
+        lanes[node_lane] = None;
+        let mut target_lanes: Vec<usize> = Vec::new();
+        for parent in &commit.parents {
+            let target = if let Some(i) = lanes.iter().position(|l| l.as_deref() == Some(parent.as_str())) {
+                i
+            } else if target_lanes.is_empty() && lanes[node_lane].is_none() {
+                lanes[node_lane] = Some(parent.clone());
+                node_lane
+            } else if let Some(i) = lanes.iter().position(|l| l.is_none()) {
+                lanes[i] = Some(parent.clone());
+                i
+            } else {
+                lanes.push(Some(parent.clone()));
+                lanes.len() - 1
+            };
+            if !target_lanes.contains(&target) {
+                target_lanes.push(target);
+            }
+        }
+        let after = lanes.clone();
+        let lane_count = before.len().max(after.len()).max(1);
+        let mut cells = vec![' '; lane_count * 2 - 1];
+        for j in 0..lane_count {
+            let active_before = before.get(j).is_some_and(|l| l.is_some());
+            let active_after = after.get(j).is_some_and(|l| l.is_some());
+            if j != node_lane && (active_before || active_after) {
+                cells[j * 2] = '│';
+            }
+        }
+        cells[node_lane * 2] = '●';
+        for &t in &target_lanes {
+            if t == node_lane {
+                continue;
+            }
+            let (lo, hi) = if t > node_lane { (node_lane, t) } else { (t, node_lane) };
+            for cell in cells.iter_mut().take(hi * 2).skip(lo * 2 + 1) {
+                if *cell == ' ' {
+                    *cell = '─';
+                } else if *cell == '│' {
+                    *cell = '┼';
+                }
+            }
+            cells[t * 2] = if t > node_lane { '┐' } else { '┌' };
+        }
+        let graph: String = cells.into_iter().collect::<String>().trim_end().to_string();
+        rows.push(GitGraphRow { graph, lanes: lane_count });
+        while lanes.last().is_some_and(|l| l.is_none()) {
+            lanes.pop();
+        }
+    }
+    rows
+}
+
+/// Parses `git blame --line-porcelain` into ordered line attribution records.
+pub fn parse_blame_porcelain(output: &str) -> Vec<BlameLine> {
+    let mut out = Vec::new();
+    let mut hash = String::new();
+    let mut final_line = 0usize;
+    let mut author = String::new();
+    let mut author_time: i64 = 0;
+    let mut summary = String::new();
+    let mut have_header = false;
+    for raw in output.split_inclusive('\n') {
+        let line = raw.strip_suffix('\n').unwrap_or(raw);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if let Some(code) = line.strip_prefix('\t') {
+            if have_header && final_line > 0 && !hash.is_empty() {
+                let short = if hash.bytes().all(|b| b == b'0') {
+                    "working".to_string()
+                } else {
+                    hash.chars().take(7).collect()
+                };
+                out.push(BlameLine {
+                    line: final_line,
+                    hash: hash.clone(),
+                    short,
+                    author: author.clone(),
+                    date: format_unix_date(author_time),
+                    summary: summary.clone(),
+                    code: code.to_string(),
+                });
+            }
+            have_header = false;
+            hash.clear();
+            final_line = 0;
+            author.clear();
+            author_time = 0;
+            summary.clear();
+            continue;
+        }
+        if let Some((first, rest)) = line.split_once(' ') {
+            if matches!(first.len(), 40 | 64) && first.bytes().all(|b| b.is_ascii_hexdigit()) {
+                let mut parts = rest.split_whitespace();
+                let _orig = parts.next();
+                final_line = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                hash = first.to_string();
+                have_header = true;
+                continue;
+            }
+            match first {
+                "author" => author = rest.to_string(),
+                "author-time" => author_time = rest.trim().parse().unwrap_or(0),
+                "summary" => summary = rest.to_string(),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+fn format_unix_date(secs: i64) -> String {
+    if secs <= 0 {
+        return String::new();
+    }
+    let days = secs.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    y += if m <= 2 { 1 } else { 0 };
+    format!("{y:04}-{m:02}-{d:02}")
 }
 
 fn capture_git_snapshot(root: &Path, include_history: bool) -> GitSnapshot {
@@ -10515,6 +10843,7 @@ pub fn run_palette_row(s: &mut App, row: PaletteRow, tx: &mut Tx) {
                 s.push_remote();
             }
             "git-history" => s.show_history_view(),
+            "git-blame" => s.show_blame_view(),
             "git-stage-all" => s.stage_all(),
             "git-unstage-all" => s.unstage_all(),
             "git-commit" => {
@@ -10800,7 +11129,7 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.cancel_search(tx);
         return true;
     }
-    if s.show_history && s.history_diff.key(ev, tx) {
+    if s.show_history && s.git_pane_tab == GitPaneTab::History && s.history_diff.key(ev, tx) {
         return true;
     }
     if matches!(ev.key, Key::Escape) && s.show_history {
@@ -10833,6 +11162,10 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
 pub fn poll(s: &mut App, dt: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
     if s.drain_lsp_events(tx) {
+        tx.instant();
+        changed = true;
+    }
+    if s.drain_blame_results() {
         tx.instant();
         changed = true;
     }
@@ -12996,6 +13329,107 @@ mod tests {
             main_branch
         };
         let _ = branch;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_graph_rows_render_merge_branch_and_convergence() {
+        let commit = |hash: &str, parents: &[&str]| CommitInfo {
+            hash: hash.to_string(),
+            short: hash.to_string(),
+            author: "T".into(),
+            date: "2026-01-01".into(),
+            refs: String::new(),
+            subject: hash.to_string(),
+            parents: parents.iter().map(|p| p.to_string()).collect(),
+        };
+        let rows = commit_graph_rows(&[
+            commit("merge", &["main", "topic"]),
+            commit("main", &["base"]),
+            commit("topic", &["base"]),
+            commit("base", &[]),
+        ]);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].graph, "●─┐");
+        assert_eq!(rows[0].lanes, 2);
+        assert_eq!(rows[1].graph, "● │");
+        assert_eq!(rows[2].graph, "┌─●");
+        assert_eq!(rows[3].graph, "●");
+        assert_eq!(rows[3].lanes, 1);
+
+        let linear = commit_graph_rows(&[
+            commit("c", &["b"]),
+            commit("b", &["a"]),
+            commit("a", &[]),
+        ]);
+        assert!(linear.iter().all(|r| r.graph == "●" && r.lanes == 1));
+    }
+
+    #[test]
+    fn blame_porcelain_parser_handles_sha256_crlf_and_working_lines() {
+        let sha256 = "a".repeat(64);
+        let zero = "0".repeat(64);
+        let fixture = format!(
+            "{sha256} 1 1 1\nauthor Alice\nauthor-time 1700000000\nsummary Initial import\r\nfilename a.txt\n\tfirst\r\n{zero} 2 2 1\nauthor Not Committed Yet\nauthor-time 1700000001\nsummary Uncommitted changes\n\tsecond\n"
+        );
+        let lines = parse_blame_porcelain(&fixture);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].line, 1);
+        assert_eq!(lines[0].short, "aaaaaaa");
+        assert_eq!(lines[0].author, "Alice");
+        assert_eq!(lines[0].date, "2023-11-14");
+        assert_eq!(lines[0].summary, "Initial import");
+        assert_eq!(lines[0].code, "first");
+        assert_eq!(lines[1].line, 2);
+        assert_eq!(lines[1].short, "working");
+        assert_eq!(lines[1].author, "Not Committed Yet");
+        assert_eq!(lines[1].code, "second");
+    }
+
+    #[test]
+    fn blame_loads_live_history_synchronously_and_through_the_worker() {
+        let dir = git_repo("blame", &[("a.txt", "one\ntwo\n")]);
+        std::fs::write(dir.join("a.txt"), "one\nTWO\n").unwrap();
+        run_in(&dir, &["add", "."]);
+        run_in(&dir, &["commit", "-q", "-m", "second subject"]);
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.show_blame_view();
+        assert!(app.show_history);
+        assert_eq!(app.git_pane_tab, GitPaneTab::Blame);
+        let blame = app.blame.as_ref().expect("sync blame loaded");
+        assert_eq!(blame.rel, "a.txt");
+        assert!(!blame.loading);
+        assert!(blame.error.is_none());
+        assert_eq!(blame.lines.len(), 2);
+        assert_eq!(blame.lines[0].summary, "init");
+        assert_eq!(blame.lines[0].author, "T");
+        assert_eq!(blame.lines[0].code, "one");
+        assert_eq!(blame.lines[0].date.len(), 10);
+        assert_eq!(blame.lines[1].summary, "second subject");
+        assert_eq!(blame.lines[1].code, "TWO");
+
+        // Async path wakes the runtime and ignores stale generations.
+        let wakes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wakes2 = wakes.clone();
+        app.set_git_waker(std::sync::Arc::new(move || {
+            wakes2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        app.blame_gen = 10;
+        app.blame_tx
+            .send(BlameOutcome { generation: 9, rel: "a.txt".into(), result: Ok(Vec::new()) })
+            .unwrap();
+        assert!(!app.drain_blame_results(), "stale blame result ignored");
+        app.load_blame();
+        assert!(app.blame.as_ref().is_some_and(|b| b.loading));
+        let mut tx = Tx::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.blame.as_ref().is_some_and(|b| b.loading) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            poll(&mut app, 0.016, &mut tx);
+        }
+        assert!(!app.blame.as_ref().is_some_and(|b| b.loading), "worker blame completes");
+        assert_eq!(app.blame.as_ref().unwrap().lines.len(), 2);
+        assert!(wakes.load(std::sync::atomic::Ordering::SeqCst) >= 1, "blame worker wakes runtime");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
