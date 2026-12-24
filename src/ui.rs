@@ -851,11 +851,19 @@ fn search_panel(s: &App, k: &Kit) -> El {
         .width(None)
         .on_edit(|s: &mut App| &mut s.search_query)
         .on_change(|s: &mut App, tx: &mut Tx| s.search_query_changed(tx))
+        .on_key_preview(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| {
+            if matches!(ev.key, Key::Escape) && s.search_pending {
+                s.cancel_search(tx);
+                true
+            } else {
+                false
+            }
+        })
         .build(k);
     let summary = if let Some(err) = &s.search_error {
         format!("Invalid regex: {err}")
-    } else if s.search_pending {
-        "Searching…".to_string()
+    } else if s.search_pending || s.search_cancelled {
+        String::new()
     } else if !s.search_ran {
         "Type to search every workspace file".to_string()
     } else if s.search_hits.is_empty() {
@@ -886,11 +894,18 @@ fn search_panel(s: &App, k: &Kit) -> El {
                 ),
         );
     } else if s.search_hits.is_empty() {
+        let empty = if s.search_pending {
+            "Searching…"
+        } else if s.search_cancelled {
+            "Search cancelled"
+        } else {
+            "No matches"
+        };
         results = results.child(
             col()
                 .w_full()
                 .padding(8.0)
-                .child(text("No matches").font(k.ty.ui).color(k.c.text_muted)),
+                .child(text(empty).font(k.ty.ui).color(k.c.text_muted)),
         );
     } else {
         let mut last_file = String::new();
@@ -978,15 +993,61 @@ fn search_panel(s: &App, k: &Kit) -> El {
                 .color(if s.search_error.is_some() { k.c.danger.fg } else { k.c.text_faint })
                 .max_lines(1),
         );
-    col()
+    let mut panel = col()
         .key("search-panel")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .gap(6.0)
         .child(el().key("search-input").w_full().child(input))
-        .child(toggles)
-        .child(list)
+        .child(toggles);
+    if s.search_pending || s.search_cancelled {
+        let total = s.search_total;
+        let scanned = s.search_scanned.min(total);
+        let matches = s.search_hits.len();
+        let label = if s.search_pending {
+            if total > 0 {
+                format!(
+                    "Scanning {scanned}/{total} files · {matches} match{}",
+                    if matches == 1 { "" } else { "es" }
+                )
+            } else {
+                "Starting search…".to_string()
+            }
+        } else {
+            format!(
+                "Search cancelled · {scanned}/{total} files · {matches} match{}",
+                if matches == 1 { "" } else { "es" }
+            )
+        };
+        let mut progress = row()
+            .key("search-progress")
+            .w_full()
+            .px(2.0)
+            .gap(6.0)
+            .items_center()
+            .child(
+                text(label)
+                    .font(k.ty.small)
+                    .color(if s.search_cancelled { k.c.warning.fg } else { k.c.text_muted })
+                    .max_lines(1)
+                    .grow(1.0),
+            );
+        if s.search_pending {
+            progress = progress.child(
+                row().key("search-cancel").child(
+                    Button::new("Cancel")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .help("Cancel workspace search (Esc)")
+                        .on_press(|s: &mut App, tx: &mut Tx| s.cancel_search(tx))
+                        .build(k),
+                ),
+            );
+        }
+        panel = panel.child(progress);
+    }
+    panel.child(list)
 }
 
 fn scm_panel(s: &App, k: &Kit) -> El {

@@ -79,6 +79,7 @@ fn editor_spec(init: fn() -> App) -> AppSpec<App> {
             ("shortcuts", scene_shortcuts),
             ("history", scene_history),
             ("search", scene_search),
+            ("search-progress", scene_search_progress),
             ("newfile", scene_newfile),
             ("delete", scene_delete),
             ("palette", scene_palette),
@@ -452,6 +453,14 @@ fn scene_search(s: &mut App) {
     s.search_query = TextEdit::new("mermaid");
     s.search_match_case = false;
     s.run_search();
+}
+
+fn scene_search_progress(s: &mut App) {
+    scene_search(s);
+    s.search_pending = true;
+    s.search_cancelled = false;
+    s.search_total = 42;
+    s.search_scanned = 17;
 }
 
 fn scene_newfile(s: &mut App) {
@@ -2290,6 +2299,50 @@ mod tests {
         assert!(!rt.state.search_pending);
         assert!(rt.state.search_error.is_some());
         assert!(rt.state.search_hits.is_empty());
+    }
+
+    #[test]
+    fn workspace_search_progress_and_cancel_ui() {
+        let mut rt = runtime();
+        rt.update(|s, _| scene_search_progress(s));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("search-progress").is_some(), "live progress row rendered");
+        assert!(rt.find("search-cancel").is_some(), "Cancel button rendered");
+        let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+        assert!(
+            texts.iter().any(|t| t.contains("Scanning 17/42 files")),
+            "live scan count shown: {texts:?}"
+        );
+        let (cx, cy) = rt.find("search-cancel").expect("Cancel button");
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.search_pending, "Cancel stops the pending search");
+        assert!(rt.state.search_cancelled);
+        assert!(rt.state.status.as_ref().is_some_and(|(m, _)| m.contains("Search cancelled")));
+        assert!(!rt.state.search_hits.is_empty(), "partial hits remain after cancel");
+        let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+        assert!(
+            texts.iter().any(|t| t.contains("Search cancelled · 17/42 files")),
+            "cancelled progress remains visible: {texts:?}"
+        );
+        assert!(rt.find("search-cancel").is_none(), "Cancel button hides once cancelled");
+
+        // Escape inside the query input cancels a running search too.
+        let mut rt = runtime();
+        rt.update(|s, _| scene_search_progress(s));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let (ix, iy) = rt.find("search-input").expect("search input");
+        rt.pointer_down(ix, iy);
+        rt.pointer_up(ix, iy);
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::NONE });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.search_cancelled, "Esc cancels the search from its input");
+        assert!(!rt.state.search_pending);
     }
 
     #[test]

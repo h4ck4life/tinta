@@ -27,6 +27,10 @@ const WS_PER_FILE: usize = 300;
 const WS_MAX_HITS: usize = 5000;
 const STATUS_TTL_SECS: f32 = 5.0;
 const SEARCH_DEBOUNCE: f64 = 0.09;
+const SEARCH_PROGRESS_EVERY: usize = 8;
+const SEARCH_MAX_FILES: usize = 3000;
+const SEARCH_MAX_HITS: usize = 200;
+const SEARCH_MAX_FILE_BYTES: u64 = 512 * 1024;
 const SEARCH_WAKE: WakeKey = WakeKey::new(1);
 const AUTO_SAVE_DELAY: f64 = 1.0;
 const AUTO_SAVE_WAKE: WakeKey = WakeKey::new(2);
@@ -39,6 +43,29 @@ struct SearchOutcome {
     files: usize,
     truncated: bool,
     error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct SearchProgress {
+    scanned: usize,
+    total: usize,
+    files: usize,
+    truncated: bool,
+}
+
+enum SearchMessage {
+    Progress {
+        generation: u64,
+        scanned: usize,
+        total: usize,
+        files: usize,
+        new_hits: Vec<SearchHit>,
+        truncated: bool,
+    },
+    Done {
+        generation: u64,
+        outcome: SearchOutcome,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -898,11 +925,16 @@ pub struct App {
     pub search_error: Option<String>,
     /// True while a debounced or background search is pending.
     pub search_pending: bool,
+    /// True after the user cancelled the current search; partial hits remain visible.
+    pub search_cancelled: bool,
+    pub search_scanned: usize,
+    pub search_total: usize,
     search_waker: Option<Waker>,
     search_gen: u64,
     search_due: Option<f64>,
-    search_tx: std::sync::mpsc::Sender<(u64, SearchOutcome)>,
-    search_rx: std::sync::mpsc::Receiver<(u64, SearchOutcome)>,
+    search_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    search_tx: std::sync::mpsc::Sender<SearchMessage>,
+    search_rx: std::sync::mpsc::Receiver<SearchMessage>,
     pub prompt: Option<Prompt>,
     pub tree_menu: Option<(String, PointerPress)>,
     /// Folder row currently highlighted as an Explorer drop target (empty string = root).
@@ -1050,9 +1082,13 @@ impl App {
             search_regex: false,
             search_error: None,
             search_pending: false,
+            search_cancelled: false,
+            search_scanned: 0,
+            search_total: 0,
             search_waker: None,
             search_gen: 0,
             search_due: None,
+            search_cancel: None,
             search_tx,
             search_rx,
             prompt: None,
@@ -4642,15 +4678,25 @@ impl App {
         self.search_query_changed(tx);
     }
 
-    /// Called when the search query or a search option changes. Invalidates older background jobs
+    fn cancel_running_search(&mut self) {
+        if let Some(cancel) = self.search_cancel.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Called when the search query or a search option changes. Cancels older background jobs
     /// immediately, validates regexes, and arms a short logical-clock debounce when a polled
     /// runtime is available (tests with a bare `Runtime::new` fall back to running synchronously).
     pub fn search_query_changed(&mut self, tx: &mut Tx) {
+        self.cancel_running_search();
         self.search_gen = self.search_gen.wrapping_add(1);
         self.search_due = None;
         self.search_pending = false;
+        self.search_cancelled = false;
         self.search_hits.clear();
         self.search_files = 0;
+        self.search_scanned = 0;
+        self.search_total = self.files.iter().take(SEARCH_MAX_FILES).count();
         self.search_truncated = false;
         self.search_error = None;
         let query = self.search_query.text.clone();
@@ -4675,6 +4721,20 @@ impl App {
         tx.wake_at_key(SEARCH_WAKE, due);
     }
 
+    /// Cancels a pending debounce or running background search, preserving partial hits.
+    pub fn cancel_search(&mut self, tx: &mut Tx) {
+        if !self.search_pending && self.search_cancel.is_none() {
+            return;
+        }
+        self.cancel_running_search();
+        self.search_gen = self.search_gen.wrapping_add(1);
+        self.search_due = None;
+        self.search_pending = false;
+        self.search_cancelled = true;
+        tx.cancel_wake(SEARCH_WAKE);
+        self.set_status("Search cancelled");
+    }
+
     fn apply_search_outcome(&mut self, out: SearchOutcome) {
         self.search_hits = out.hits;
         self.search_files = out.files;
@@ -4682,16 +4742,41 @@ impl App {
         self.search_error = out.error;
         self.search_pending = false;
         self.search_due = None;
+        self.search_cancelled = false;
+        self.search_scanned = self.search_total;
+        self.search_cancel = None;
     }
 
     fn drain_search_results(&mut self) -> bool {
         let mut changed = false;
-        while let Ok((generation, out)) = self.search_rx.try_recv() {
-            if generation != self.search_gen {
-                continue;
+        while let Ok(message) = self.search_rx.try_recv() {
+            match message {
+                SearchMessage::Progress {
+                    generation,
+                    scanned,
+                    total,
+                    files,
+                    new_hits,
+                    truncated,
+                } => {
+                    if generation != self.search_gen || !self.search_pending {
+                        continue;
+                    }
+                    self.search_scanned = scanned;
+                    self.search_total = total;
+                    self.search_files = files;
+                    self.search_truncated = truncated;
+                    self.search_hits.extend(new_hits);
+                    changed = true;
+                }
+                SearchMessage::Done { generation, outcome } => {
+                    if generation != self.search_gen {
+                        continue;
+                    }
+                    self.apply_search_outcome(outcome);
+                    changed = true;
+                }
             }
-            self.apply_search_outcome(out);
-            changed = true;
         }
         changed
     }
@@ -4703,7 +4788,9 @@ impl App {
         };
         let generation = self.search_gen;
         let root = self.root.clone();
-        let files: Vec<String> = self.files.iter().take(3000).cloned().collect();
+        let files: Vec<String> = self.files.iter().take(SEARCH_MAX_FILES).cloned().collect();
+        self.search_total = files.len();
+        self.search_scanned = 0;
         let open: std::collections::BTreeMap<String, String> = self
             .tabs
             .iter()
@@ -4713,26 +4800,67 @@ impl App {
         let query = self.search_query.text.clone();
         let opts = self.search_opts();
         let sender = self.search_tx.clone();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.search_cancel = Some(cancel.clone());
         let spawned = std::thread::Builder::new()
             .name("tinta-search".into())
             .spawn(move || {
-                let out = search_workspace(&root, &files, &open, &query, opts);
-                if sender.send((generation, out)).is_ok() {
-                    waker();
-                }
+                let mut last_hits = 0usize;
+                let mut last_sent = 0usize;
+                let mut pending_hits: Vec<SearchHit> = Vec::new();
+                let out = search_workspace_inner(
+                    &root,
+                    &files,
+                    &open,
+                    &query,
+                    opts,
+                    Some(cancel.as_ref()),
+                    |progress, hits| {
+                        if hits.len() > last_hits {
+                            pending_hits.extend_from_slice(&hits[last_hits..]);
+                            last_hits = hits.len();
+                        }
+                        let send_now = progress.scanned == 1
+                            || progress.scanned == progress.total
+                            || progress.scanned % SEARCH_PROGRESS_EVERY == 0
+                            || !pending_hits.is_empty();
+                        if send_now && progress.scanned != last_sent {
+                            let new_hits = std::mem::take(&mut pending_hits);
+                            let message = SearchMessage::Progress {
+                                generation,
+                                scanned: progress.scanned,
+                                total: progress.total,
+                                files: progress.files,
+                                new_hits,
+                                truncated: progress.truncated,
+                            };
+                            if sender.send(message).is_ok() {
+                                waker();
+                            }
+                            last_sent = progress.scanned;
+                        }
+                    },
+                );
+                let _ = sender.send(SearchMessage::Done { generation, outcome: out });
+                waker();
             });
         if spawned.is_err() {
+            self.search_cancel = None;
             self.run_search();
         }
     }
 
     /// Runs the workspace scan synchronously (used by scenes/tests and as the no-waker fallback).
     pub fn run_search(&mut self) {
+        self.cancel_running_search();
         self.search_gen = self.search_gen.wrapping_add(1);
         self.search_due = None;
         self.search_pending = false;
+        self.search_cancelled = false;
         self.search_hits.clear();
         self.search_files = 0;
+        self.search_scanned = 0;
+        self.search_total = self.files.iter().take(SEARCH_MAX_FILES).count();
         self.search_truncated = false;
         self.search_error = None;
         let query = self.search_query.text.clone();
@@ -9808,19 +9936,46 @@ fn search_workspace(
     query: &str,
     opts: MatchOpts,
 ) -> SearchOutcome {
-    const MAX_HITS: usize = 200;
-    const MAX_FILE_BYTES: u64 = 512 * 1024;
-    const MAX_FILES: usize = 3000;
+    search_workspace_inner(root, files, open, query, opts, None, |_, _| {})
+}
+
+fn search_workspace_inner(
+    root: &Path,
+    files: &[String],
+    open: &std::collections::BTreeMap<String, String>,
+    query: &str,
+    opts: MatchOpts,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    mut on_progress: impl FnMut(SearchProgress, &[SearchHit]),
+) -> SearchOutcome {
+    let total = files.iter().take(SEARCH_MAX_FILES).count();
+    let mut scanned = 0usize;
     let mut hits: Vec<SearchHit> = Vec::new();
     let mut file_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut truncated = false;
-    'files: for rel in files.iter().take(MAX_FILES) {
+    let cancelled = || {
+        cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+    };
+    'files: for rel in files.iter().take(SEARCH_MAX_FILES) {
+        if cancelled() {
+            break;
+        }
+        scanned += 1;
+        on_progress(
+            SearchProgress {
+                scanned,
+                total,
+                files: file_set.len(),
+                truncated,
+            },
+            &hits,
+        );
         let text: String = if let Some(text) = open.get(rel) {
             text.clone()
         } else {
             let abs = root.join(rel);
             let Ok(meta) = std::fs::metadata(&abs) else { continue };
-            if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
+            if !meta.is_file() || meta.len() > SEARCH_MAX_FILE_BYTES {
                 continue;
             }
             let Ok(bytes) = std::fs::read(&abs) else { continue };
@@ -9837,7 +9992,10 @@ fn search_workspace(
             continue;
         }
         for (start, end) in matches {
-            if hits.len() >= MAX_HITS {
+            if cancelled() {
+                break 'files;
+            }
+            if hits.len() >= SEARCH_MAX_HITS {
                 truncated = true;
                 break 'files;
             }
@@ -9848,6 +10006,17 @@ fn search_workspace(
             file_set.insert(rel.clone());
             hits.push(SearchHit { rel: rel.clone(), line, start, end, preview });
         }
+    }
+    if !cancelled() {
+        on_progress(
+            SearchProgress {
+                scanned,
+                total,
+                files: file_set.len(),
+                truncated,
+            },
+            &hits,
+        );
     }
     SearchOutcome { hits, files: file_set.len(), truncated, error: None }
 }
@@ -10621,6 +10790,14 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if matches!(ev.key, Key::Escape) && s.find.is_some() {
         s.close_find(tx);
+        return true;
+    }
+    if matches!(ev.key, Key::Escape)
+        && s.search_pending
+        && s.sidebar_open
+        && s.sidebar_tab == SidebarTab::Search
+    {
+        s.cancel_search(tx);
         return true;
     }
     if s.show_history && s.history_diff.key(ev, tx) {
@@ -11501,7 +11678,9 @@ mod tests {
         };
         app.search_gen = 12;
         app.search_pending = true;
-        app.search_tx.send((11, old)).unwrap();
+        app.search_tx
+            .send(SearchMessage::Done { generation: 11, outcome: old })
+            .unwrap();
         assert!(!app.drain_search_results(), "stale generation is ignored");
         assert!(app.search_pending, "still waiting for the latest query");
         assert!(app.search_hits.is_empty());
@@ -11512,11 +11691,128 @@ mod tests {
             truncated: false,
             error: None,
         };
-        app.search_tx.send((12, fresh)).unwrap();
+        app.search_tx
+            .send(SearchMessage::Done { generation: 12, outcome: fresh })
+            .unwrap();
         assert!(app.drain_search_results());
         assert!(!app.search_pending);
         assert_eq!(app.search_hits.len(), 1);
         assert_eq!(app.search_hits[0].preview, "new");
+    }
+
+    #[test]
+    fn search_progress_updates_and_cancel_discard_stale_results() {
+        let mut app = App::skeleton(PathBuf::from("/tmp"), Vec::new(), build_tree(&[]));
+        let hit = SearchHit {
+            rel: "a.txt".into(),
+            line: 1,
+            start: 0,
+            end: 6,
+            preview: "needle".into(),
+        };
+        app.search_gen = 3;
+        app.search_pending = true;
+        app.search_total = 20;
+        app.search_tx
+            .send(SearchMessage::Progress {
+                generation: 3,
+                scanned: 5,
+                total: 20,
+                files: 1,
+                new_hits: vec![hit],
+                truncated: false,
+            })
+            .unwrap();
+        assert!(app.drain_search_results());
+        assert_eq!(app.search_scanned, 5);
+        assert_eq!(app.search_total, 20);
+        assert_eq!(app.search_files, 1);
+        assert_eq!(app.search_hits.len(), 1);
+        assert!(app.search_pending);
+
+        let mut tx = Tx::default();
+        let token = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        app.search_cancel = Some(token.clone());
+        app.cancel_search(&mut tx);
+        assert!(token.load(std::sync::atomic::Ordering::Relaxed), "running worker is signalled");
+        assert!(!app.search_pending);
+        assert!(app.search_cancelled);
+        assert_eq!(app.search_hits.len(), 1, "partial hits stay visible after cancel");
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("Search cancelled")));
+
+        // A Done from the cancelled generation is ignored and cannot overwrite progress state.
+        app.search_tx
+            .send(SearchMessage::Done {
+                generation: 3,
+                outcome: SearchOutcome {
+                    hits: vec![SearchHit { preview: "late".into(), ..app.search_hits[0].clone() }],
+                    files: 9,
+                    truncated: false,
+                    error: None,
+                },
+            })
+            .unwrap();
+        assert!(!app.drain_search_results());
+        assert_eq!(app.search_hits[0].preview, "needle");
+
+        // A fresh query that replaces a running worker cancels the old token immediately.
+        app.search_cancelled = false;
+        app.search_pending = true;
+        let old_token = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        app.search_cancel = Some(old_token.clone());
+        app.search_query = TextEdit::new("");
+        app.search_query_changed(&mut tx);
+        assert!(old_token.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!app.search_pending);
+    }
+
+    #[test]
+    fn search_workspace_inner_reports_progress_and_stops_when_cancelled() {
+        let dir = temp_repo("search-cancel");
+        let mut files = Vec::new();
+        for i in 0..24 {
+            let name = format!("f{i:02}.txt");
+            std::fs::write(dir.join(&name), format!("needle {i}
+")).unwrap();
+            files.push(name);
+        }
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut updates: Vec<(usize, usize, usize)> = Vec::new();
+        let out = search_workspace_inner(
+            &dir,
+            &files,
+            &std::collections::BTreeMap::new(),
+            "needle",
+            MatchOpts { match_case: false, whole_word: false, regex: false },
+            Some(&cancel),
+            |progress, hits| {
+                updates.push((progress.scanned, progress.total, hits.len()));
+                if progress.scanned == 3 {
+                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            },
+        );
+        assert_eq!(updates[0].1, 24, "total files reported up front");
+        assert_eq!(updates.last().map(|u| u.0), Some(3), "cancellation stops scanning early");
+        assert!(updates.len() >= 3);
+        assert!(out.hits.len() < files.len(), "stopped before scanning every file");
+        assert_eq!(out.error, None);
+
+        // A background worker cancelled from App stops and its messages are discarded.
+        let mut app = App::load(dir.clone(), None);
+        app.search_waker = Some(std::sync::Arc::new(|| {}));
+        app.search_query = TextEdit::new("needle");
+        app.search_gen = 7;
+        app.search_pending = true;
+        app.search_total = 0;
+        app.spawn_search_job();
+        let mut tx = Tx::default();
+        app.cancel_search(&mut tx);
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        assert!(!app.drain_search_results(), "stale worker messages are ignored");
+        assert!(app.search_cancelled);
+        assert!(app.search_hits.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn hunk_line_pick(diff: &FileDiff, kind: LineKind, text: &str) -> HunkLineRef {
