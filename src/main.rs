@@ -23,9 +23,10 @@ mod theme;
 mod trash;
 mod ui;
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
-use rune::{AppSpec, KeyEvent, TextEdit, Tx};
+use rune::{AppSpec, KeyEvent, TextEdit, Tx, WindowPlacement};
 
 use crate::app::{App, Palette, PaletteKind};
 
@@ -45,7 +46,11 @@ fn init() -> App {
     let mut app = App::load(root, open_rel);
     if let Some(path) = settings::default_path() {
         let saved = settings::Settings::load(&path);
-        app.enable_persistence(path, saved, !explicit_file);
+        app.enable_persistence(path.clone(), saved, !explicit_file);
+        if !explicit_file {
+            let registry = settings::WindowRegistry::load(&settings::windows_path(&path));
+            app.restore_queue = restore_plan(registry, false);
+        }
     }
     app
 }
@@ -121,14 +126,26 @@ fn editor_spec(init: fn() -> App) -> AppSpec<App> {
 fn configure_app(app: rune::App<App>) -> rune::App<App> {
     app.modifier_keys()
         .on_quit_request(app::on_quit_request)
-        .on_close(|s: &mut App, _tx: &mut Tx| s.flush_settings())
+        .on_placement(app::on_window_placement)
+        .on_close(|s: &mut App, _tx: &mut Tx| s.handle_window_close(rune::quitting()))
         // No wheel easing / trackpad coasting: scrolling lands exactly where the gesture ends.
         .wheel_glide(false)
         .trackpad_momentum(false)
 }
 
 fn build_app(demo: bool) -> rune::App<App> {
-    configure_app(rune::App::new(editor_spec(if demo { init_demo } else { init })))
+    if demo {
+        return configure_app(rune::App::new(editor_spec(init_demo)));
+    }
+    let state = init();
+    let placement: Option<WindowPlacement> = state.window_placement;
+    let app = rune::App::new(editor_spec(init)).with_state(state);
+    let app = if let Some(placement) = placement {
+        app.window_placement(placement)
+    } else {
+        app
+    };
+    configure_app(app)
 }
 
 fn secondary_state(
@@ -148,22 +165,105 @@ fn secondary_state(
 
 static NEXT_WINDOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
 
+/// Filters a persisted registry down to restorable windows (existing canonical roots, unique ids,
+/// capped), skipping everything for an explicit-file launch.
+fn restore_plan(
+    registry: settings::WindowRegistry,
+    explicit_file: bool,
+) -> Vec<settings::WindowRecord> {
+    if explicit_file {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for mut record in registry.windows {
+        if !seen.insert(record.id.clone()) {
+            continue;
+        }
+        let Ok(canon) = std::fs::canonicalize(&record.root) else { continue };
+        if !canon.is_dir() {
+            continue;
+        }
+        record.root = canon.to_string_lossy().into_owned();
+        out.push(record);
+        if out.len() >= settings::MAX_SECONDARY_WINDOWS {
+            break;
+        }
+    }
+    out
+}
+
+fn window_key_for(window_id: &str) -> String {
+    let suffix = window_id.strip_prefix("secondary-").unwrap_or(window_id);
+    format!("editor-{suffix}")
+}
+
+fn spawn_editor_window(
+    record: settings::WindowRecord,
+    open_rel: Option<String>,
+    persist_path: Option<PathBuf>,
+) -> Result<(), String> {
+    let key = window_key_for(&record.id);
+    let root = PathBuf::from(&record.root);
+    let state = secondary_state(root, open_rel, persist_path.clone(), &record.id);
+    let placement = state.window_placement;
+    let app = rune::App::new(editor_spec(init)).with_state(state);
+    let app = if let Some(placement) = placement {
+        app.window_placement(placement)
+    } else {
+        app
+    };
+    let app = configure_app(app);
+    let handle = rune::open_window(rune::WindowSpec::from_app(key, app));
+    if let Some(err) = handle.failure() {
+        if let Some(path) = &persist_path {
+            settings::unregister_window(path, &record.id);
+        }
+        Err(err)
+    } else {
+        Ok(())
+    }
+}
+
 fn open_editor_window(
     root: PathBuf,
     open_rel: Option<String>,
     persist_path: Option<PathBuf>,
 ) -> Result<(), String> {
-    let n = NEXT_WINDOW.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let key = format!("editor-{n}");
-    let window_id = format!("secondary-{n}");
-    let state = secondary_state(root, open_rel, persist_path, &window_id);
-    let app = configure_app(rune::App::new(editor_spec(init)).with_state(state));
-    let handle = rune::open_window(rune::WindowSpec::from_app(key, app));
-    if let Some(err) = handle.failure() {
-        Err(err)
+    let root = std::fs::canonicalize(&root).unwrap_or(root);
+    let root_str = root.to_string_lossy().into_owned();
+    let record = if let Some(path) = &persist_path {
+        settings::register_open_window(path, &root_str, open_rel.as_deref())?
     } else {
-        Ok(())
-    }
+        let n = NEXT_WINDOW.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        settings::WindowRecord {
+            id: format!("secondary-{n}"),
+            root: root_str,
+            open_rel: open_rel.clone(),
+        }
+    };
+    spawn_editor_window(record, open_rel, persist_path)
+}
+
+fn restore_editor_window(
+    record: settings::WindowRecord,
+    persist_path: Option<PathBuf>,
+) -> Result<(), String> {
+    let root = PathBuf::from(&record.root);
+    let session_exists = persist_path
+        .as_ref()
+        .map(|path| settings::session_path(path, &record.id, &record.root).is_file())
+        .unwrap_or(false);
+    let target_rel = if session_exists {
+        None
+    } else {
+        record
+            .open_rel
+            .as_ref()
+            .filter(|rel| root.join(rel).is_file())
+            .cloned()
+    };
+    spawn_editor_window(record, target_rel, persist_path)
 }
 
 fn resolve_root() -> (PathBuf, Option<String>) {
@@ -993,6 +1093,13 @@ fn poll(s: &mut App, dt: f64, tx: &mut Tx) -> bool {
         match open_editor_window(root, open_rel, s.persist_path.clone()) {
             Ok(()) => s.set_status("Opened new window"),
             Err(e) => s.set_status(format!("Could not open window: {e}")),
+        }
+    }
+    if s.window_id == "main" && !s.restore_queue.is_empty() {
+        let record = s.restore_queue.remove(0);
+        match restore_editor_window(record, s.persist_path.clone()) {
+            Ok(()) => s.set_status("Restored window"),
+            Err(e) => s.set_status(format!("Could not restore window: {e}")),
         }
     }
     app::poll(s, dt, tx)
@@ -3324,6 +3431,139 @@ mod tests {
     fn native_window_fixture_scene(_: &mut App) {
         let root = native_window_fixture_root();
         let _ = open_editor_window(root, Some("a.txt".to_string()), None);
+    }
+
+    #[test]
+    fn restore_plan_filters_missing_roots_duplicates_and_explicit_launches() {
+        let base = std::env::temp_dir().join(format!("tinta-restore-plan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("file.txt"), "x\n").unwrap();
+        let canon = std::fs::canonicalize(&ws).unwrap();
+        let missing = base.join("missing");
+        let registry = settings::WindowRegistry {
+            next_secondary: 9,
+            windows: vec![
+                settings::WindowRecord {
+                    id: "secondary-1".into(),
+                    root: ws.to_string_lossy().into_owned(),
+                    open_rel: Some("file.txt".into()),
+                },
+                settings::WindowRecord {
+                    id: "secondary-1".into(),
+                    root: canon.to_string_lossy().into_owned(),
+                    open_rel: None,
+                },
+                settings::WindowRecord {
+                    id: "secondary-2".into(),
+                    root: missing.to_string_lossy().into_owned(),
+                    open_rel: None,
+                },
+                settings::WindowRecord {
+                    id: "secondary-3".into(),
+                    root: canon.join("file.txt").to_string_lossy().into_owned(),
+                    open_rel: None,
+                },
+            ],
+        };
+        let plan = restore_plan(registry.clone(), false);
+        assert_eq!(plan.len(), 1, "duplicates, missing dirs, and file roots dropped");
+        assert_eq!(plan[0].id, "secondary-1");
+        assert_eq!(plan[0].root, canon.to_string_lossy());
+        assert_eq!(plan[0].open_rel.as_deref(), Some("file.txt"));
+        assert!(restore_plan(registry.clone(), true).is_empty(), "explicit file launch restores nothing");
+
+        let mut many = settings::WindowRegistry { next_secondary: 20, windows: Vec::new() };
+        for n in 1..=12u32 {
+            many.windows.push(settings::WindowRecord {
+                id: format!("secondary-{n}"),
+                root: canon.to_string_lossy().into_owned(),
+                open_rel: None,
+            });
+        }
+        assert_eq!(restore_plan(many, false).len(), settings::MAX_SECONDARY_WINDOWS);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn native_restore_fixture_root() -> PathBuf {
+        std::env::temp_dir().join(format!("tinta-native-restore-{}", std::process::id()))
+    }
+
+    fn native_restore_init() -> App {
+        let root = native_restore_fixture_root();
+        let canon = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        let state = root.join("state.conf");
+        let saved = settings::Settings::load(&state);
+        let mut app = App::load(root, Some("main.txt".to_string()));
+        app.enable_persistence(state, saved, false);
+        app.restore_queue = vec![settings::WindowRecord {
+            id: "secondary-1".to_string(),
+            root: canon.to_string_lossy().into_owned(),
+            open_rel: None,
+        }];
+        app
+    }
+
+    fn native_restore_scene(_: &mut App) {}
+
+    #[test]
+    fn native_restored_secondary_window_opens_and_captures_its_saved_tab() {
+        let root = native_restore_fixture_root();
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("main.txt"), "main window content\n").unwrap();
+        std::fs::write(root.join("restored.txt"), "restored window content\n").unwrap();
+        let canon = std::fs::canonicalize(&root).unwrap();
+        let state = root.join("state.conf");
+        settings::Settings::default().save(&state).unwrap();
+        let session = settings::session_path(&state, "secondary-1", &canon.to_string_lossy());
+        let session_settings = settings::Settings {
+            root: Some(canon.to_string_lossy().into_owned()),
+            open_files: vec!["restored.txt".into()],
+            active_file: Some("restored.txt".into()),
+            session_saved: Some(true),
+            window_placement: Some("100,120,900,600,1,0,0".into()),
+            ..settings::Settings::default()
+        };
+        session_settings.save(&session).unwrap();
+        let snap = root.join("restored.png");
+        let tree = root.join("restored.json");
+
+        let spec = rune::AppSpec {
+            scenes: &[("restore-native", native_restore_scene)],
+            fonts: rune_theme_opencode::FONTS,
+            families: rune_theme_opencode::FAMILIES,
+            setup: Some(setup),
+            poll: Some(poll),
+            on_key: Some(on_key),
+            ..rune::AppSpec::new("tinta-restore-test", (1180.0, 760.0), native_restore_init, ui::view)
+        };
+        let app = configure_app(rune::App::new(spec));
+        let args = [
+            "--scene",
+            "restore-native",
+            "--window",
+            "editor-1",
+            "--scale",
+            "1",
+            "--snap",
+            snap.to_str().unwrap(),
+            "--tree",
+            tree.to_str().unwrap(),
+        ];
+        rune::try_run_windows_with_args(rune::RunOptions::default(), args.map(String::from), move |_| {
+            vec![rune::WindowSpec::from_app("main", app)]
+        })
+        .expect("headless run should restore and host the secondary window");
+
+        let image = std::fs::read(&snap).expect("restored secondary window snapshot written");
+        assert!(image.len() > 10_000, "snapshot rendered: {} bytes", image.len());
+        let tree_text = std::fs::read_to_string(&tree).expect("restored window tree written");
+        assert!(tree_text.contains("restored.txt"), "restored saved tab: {tree_text}");
+        assert!(tree_text.contains("restored window content"), "restored file rendered");
+        assert!(!tree_text.contains("main window content"), "main window is not selected");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

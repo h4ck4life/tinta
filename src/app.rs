@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use std::time::{Instant, SystemTime};
 
 use regex::{Regex, RegexBuilder};
-use rune::{Key, KeyEvent, PointerPress, ScrollPos, ScrollSource, TextEdit, Tx, WakeKey, Waker};
+use rune::{Key, KeyEvent, PointerPress, ScrollPos, ScrollSource, TextEdit, Tx, WakeKey, Waker, WindowPlacement};
 use rune_kit::code_editor::{toggle_fold as toggle_fold_range, FoldRange};
 use rune_kit::diff::{DiffMode, DiffState, FileDiff, LineKind, LineRef, Side};
 use rune_kit::{CodeLayoutHandle, FileNode, FileTree, SourceAnchor, TreeModel};
@@ -1084,6 +1084,10 @@ pub struct App {
     pub persist_path: Option<PathBuf>,
     /// Persistent window identity: "main" or "secondary-N" (separate from Rune's transient key).
     pub window_id: String,
+    /// Saved secondary windows waiting to be reopened by the main window's poll loop.
+    pub restore_queue: Vec<crate::settings::WindowRecord>,
+    /// Last observed/restored native window placement for this window.
+    pub window_placement: Option<WindowPlacement>,
     settings_dirty: bool,
     poll_acc: f64,
 }
@@ -1238,6 +1242,8 @@ impl App {
             tab_drag: None,
             persist_path: None,
             window_id: "main".to_string(),
+            restore_queue: Vec::new(),
+            window_placement: None,
             settings_dirty: false,
             poll_acc: 0.0,
         }
@@ -1582,16 +1588,21 @@ impl App {
         self.window_id = window_id.to_string();
         self.persist_path = Some(path.clone());
         self.apply_settings(&saved, false);
-        if restore_tabs {
-            let root = self.root.to_string_lossy().into_owned();
-            let session_path = crate::settings::session_path(&path, &self.window_id, &root);
-            if session_path.is_file() {
-                let session = Settings::load(&session_path);
-                self.apply_settings(&session, true);
-            } else if self.window_id == "main" {
-                // Migrate legacy single-workspace state stored directly in state.conf.
-                self.apply_settings(&saved, true);
+        let root = self.root.to_string_lossy().into_owned();
+        let session_path = crate::settings::session_path(&path, &self.window_id, &root);
+        if session_path.is_file() {
+            let session = Settings::load(&session_path);
+            self.apply_settings(&session, restore_tabs);
+            if let Some(placement) = session
+                .window_placement
+                .as_deref()
+                .and_then(placement_from_string)
+            {
+                self.window_placement = Some(placement);
             }
+        } else if restore_tabs && self.window_id == "main" {
+            // Migrate legacy single-workspace state stored directly in state.conf.
+            self.apply_settings(&saved, true);
         }
         self.settings_dirty = false;
     }
@@ -1632,6 +1643,7 @@ impl App {
                     diagram_style: tab.diagram_style,
                 })
                 .collect(),
+            window_placement: self.window_placement.as_ref().and_then(placement_to_string),
             ..Settings::default()
         }
     }
@@ -1683,6 +1695,13 @@ impl App {
                 self.push_options = normalize_push_options(options)
                     .map(|v| v.join(" "))
                     .unwrap_or_default();
+            }
+            if restore_tabs {
+                if let Some(raw) = &saved.window_placement {
+                    if let Some(placement) = placement_from_string(raw) {
+                        self.window_placement = Some(placement);
+                    }
+                }
             }
         }
         let has_saved_session = saved
@@ -1841,6 +1860,7 @@ impl App {
                     diagram_style: tab.diagram_style,
                 })
                 .collect(),
+            window_placement: self.window_placement.as_ref().and_then(placement_to_string),
         }
     }
 
@@ -1869,6 +1889,31 @@ impl App {
         };
         if saved {
             self.settings_dirty = false;
+        }
+    }
+
+    /// Records a native placement sample. Minimized/zero-size/bogus samples are ignored so a
+    /// bad reading can never become an unrestorable saved geometry.
+    pub fn record_window_placement(&mut self, placement: WindowPlacement) -> bool {
+        if placement_guarded(&placement).is_none() {
+            return false;
+        }
+        if self.window_placement == Some(placement) {
+            return false;
+        }
+        self.window_placement = Some(placement);
+        self.mark_settings_dirty();
+        true
+    }
+
+    /// Flushes session/preferences and removes this secondary window from the open-window
+    /// registry unless the whole app is quitting (so quitting keeps windows for next launch).
+    pub fn handle_window_close(&mut self, quitting: bool) {
+        self.flush_settings();
+        if self.window_id != "main" && !quitting {
+            if let Some(path) = self.persist_path.clone() {
+                crate::settings::unregister_window(&path, &self.window_id);
+            }
         }
     }
 
@@ -10615,6 +10660,103 @@ pub fn build_tree_with_dirs(files: &[String], folders: &[String]) -> FileModel {
     tree
 }
 
+/// Native placement callback: saves geometry on move/resize without requesting redraws.
+pub fn on_window_placement(s: &mut App, placement: WindowPlacement, _tx: &mut Tx) -> bool {
+    if s.demo || s.persist_path.is_none() {
+        return false;
+    }
+    s.record_window_placement(placement);
+    false
+}
+
+fn placement_guarded(placement: &WindowPlacement) -> Option<()> {
+    if placement.minimized {
+        return None;
+    }
+    if placement.content_size.0 == 0
+        || placement.content_size.1 == 0
+        || placement.content_size.0 > 100_000
+        || placement.content_size.1 > 100_000
+    {
+        return None;
+    }
+    if !placement.scale.is_finite() || placement.scale <= 0.0 || placement.scale > 16.0 {
+        return None;
+    }
+    if let Some((_, (w, h))) = placement.restore {
+        if w == 0 || h == 0 || w > 100_000 || h > 100_000 {
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn placement_to_string(placement: &WindowPlacement) -> Option<String> {
+    placement_guarded(placement)?;
+    let mut out = format!(
+        "{},{},{},{},{},{},{}",
+        placement.position.0,
+        placement.position.1,
+        placement.content_size.0,
+        placement.content_size.1,
+        placement.scale,
+        if placement.maximized { 1 } else { 0 },
+        if placement.full_screen { 1 } else { 0 }
+    );
+    if let Some(((x, y), (w, h))) = placement.restore {
+        out.push_str(&format!(",{x},{y},{w},{h}"));
+    }
+    Some(out)
+}
+
+fn placement_from_string(raw: &str) -> Option<WindowPlacement> {
+    let parts: Vec<&str> = raw.trim().split(',').map(str::trim).collect();
+    if parts.len() != 7 && parts.len() != 11 {
+        return None;
+    }
+    let x: i32 = parts[0].parse().ok()?;
+    let y: i32 = parts[1].parse().ok()?;
+    let w: u32 = parts[2].parse().ok()?;
+    let h: u32 = parts[3].parse().ok()?;
+    let scale: f64 = parts[4].parse().ok()?;
+    let maximized = match parts[5] {
+        "1" | "true" => true,
+        "0" | "false" => false,
+        _ => return None,
+    };
+    let full_screen = match parts[6] {
+        "1" | "true" => true,
+        "0" | "false" => false,
+        _ => return None,
+    };
+    let restore = if parts.len() == 11 {
+        let rx: i32 = parts[7].parse().ok()?;
+        let ry: i32 = parts[8].parse().ok()?;
+        let rw: u32 = parts[9].parse().ok()?;
+        let rh: u32 = parts[10].parse().ok()?;
+        if rw == 0 || rh == 0 {
+            return None;
+        }
+        Some(((rx, ry), (rw, rh)))
+    } else {
+        None
+    };
+    let placement = WindowPlacement {
+        position: (x, y),
+        content_position: (x, y),
+        content_size: (w, h),
+        scale,
+        maximized,
+        minimized: false,
+        full_screen,
+        restore,
+        display: None,
+        work_area: None,
+    };
+    placement_guarded(&placement)?;
+    Some(placement)
+}
+
 fn text_fingerprint(text: &str) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
     for &byte in text.as_bytes() {
@@ -15992,6 +16134,156 @@ mod util {
         restored_b2.enable_persistence(state.clone(), Settings::load(&state), true);
         assert_eq!(restored_b2.tabs.len(), 2);
         assert_eq!(restored_b2.tabs[0].rel, "b1.md");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn window_placement_is_guarded_persisted_per_window_and_close_unregisters() {
+        let placement = WindowPlacement {
+            position: (-500, -300),
+            content_position: (-500, -300),
+            content_size: (1200, 800),
+            scale: 2.0,
+            maximized: false,
+            minimized: false,
+            full_screen: false,
+            restore: Some(((-510, -290), (1180, 790))),
+            display: None,
+            work_area: None,
+        };
+        let encoded = placement_to_string(&placement).expect("valid placement encodes");
+        let decoded = placement_from_string(&encoded).expect("encoded placement decodes");
+        assert_eq!(decoded, placement);
+        let plain = WindowPlacement { restore: None, maximized: true, ..placement };
+        let plain_encoded = placement_to_string(&plain).unwrap();
+        assert_eq!(placement_from_string(&plain_encoded).unwrap(), plain);
+        for bad in [
+            "",
+            "1,2,3",
+            "0,0,0,0,1,0,0",
+            "0,0,100,100,nan,0,0",
+            "0,0,100,100,inf,0,0",
+            "0,0,100,100,0,0,0",
+            "0,0,100,100,1,2,0",
+            "0,0,100,100,1,0,0,1,2,0,0",
+            "0,0,1000000,100,1,0,0",
+            "x,0,100,100,1,0,0",
+        ] {
+            assert!(placement_from_string(bad).is_none(), "invalid placement rejected: {bad}");
+        }
+        let minimized = WindowPlacement { minimized: true, ..placement };
+        assert!(placement_to_string(&minimized).is_none());
+        let zero = WindowPlacement { content_size: (0, 800), restore: None, ..placement };
+        assert!(placement_to_string(&zero).is_none());
+
+        let base = temp_repo("placement");
+        let ws = base.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a1.txt"), "alpha\n").unwrap();
+        std::fs::write(ws.join("a2.txt"), "beta\n").unwrap();
+        let state = base.join("state.conf");
+        let mut app = App::load(ws.clone(), Some("a1.txt".to_string()));
+        app.enable_persistence(state.clone(), Settings::default(), false);
+        assert!(!app.record_window_placement(minimized), "minimized sample ignored");
+        assert!(app.window_placement.is_none());
+        assert!(!app.record_window_placement(zero), "zero-size sample ignored");
+        assert!(app.record_window_placement(placement));
+        assert_eq!(app.window_placement, Some(placement));
+        assert!(!app.record_window_placement(placement), "duplicate sample does not dirty");
+        app.mark_settings_dirty();
+        app.flush_settings();
+        let session_main = crate::settings::session_path(
+            &state,
+            "main",
+            &app.root.to_string_lossy(),
+        );
+        assert_eq!(
+            Settings::load(&session_main).window_placement.as_deref(),
+            Some(encoded.as_str())
+        );
+        assert_eq!(
+            Settings::load(&state).window_placement.as_deref(),
+            Some(encoded.as_str()),
+            "main legacy mirror also carries placement"
+        );
+        let mut restored_main = App::load(ws.clone(), None);
+        restored_main.enable_persistence(state.clone(), Settings::load(&state), true);
+        assert_eq!(restored_main.window_placement, Some(placement));
+
+        // Secondary windows never inherit main geometry; their own session geometry restores
+        // even when opened on an explicit file (restore_tabs=false).
+        let secondary_placement = WindowPlacement {
+            position: (120, 140),
+            content_position: (120, 140),
+            content_size: (980, 640),
+            scale: 1.0,
+            ..placement
+        };
+        let mut secondary = App::load(ws.clone(), None);
+        secondary.enable_window_persistence(
+            state.clone(),
+            Settings::load(&state),
+            true,
+            "secondary-9",
+        );
+        assert!(secondary.window_placement.is_none(), "main geometry not inherited");
+        secondary.tabs.clear();
+        secondary.open_file("a2.txt");
+        assert!(secondary.record_window_placement(secondary_placement));
+        secondary.mark_settings_dirty();
+        secondary.flush_settings();
+        assert_eq!(
+            Settings::load(&state).window_placement.as_deref(),
+            Some(encoded.as_str()),
+            "secondary flush does not touch main state"
+        );
+        let mut secondary_restored = App::load(ws.clone(), Some("a2.txt".to_string()));
+        secondary_restored.enable_window_persistence(
+            state.clone(),
+            Settings::load(&state),
+            false,
+            "secondary-9",
+        );
+        assert_eq!(secondary_restored.window_placement, Some(secondary_placement));
+        assert_eq!(secondary_restored.tabs.len(), 1);
+        assert_eq!(secondary_restored.tabs[0].rel, "a2.txt");
+
+        // Closing a secondary window individually flushes and unregisters it + its session file.
+        let canon = std::fs::canonicalize(&ws).unwrap().to_string_lossy().into_owned();
+        let record = crate::settings::register_open_window(&state, &canon, None).unwrap();
+        assert_eq!(record.id, "secondary-1");
+        let mut win = App::load(ws.clone(), Some("a1.txt".to_string()));
+        win.enable_window_persistence(state.clone(), Settings::load(&state), false, &record.id);
+        win.mark_settings_dirty();
+        win.handle_window_close(false);
+        assert!(
+            crate::settings::WindowRegistry::load(&crate::settings::windows_path(&state))
+                .windows
+                .iter()
+                .all(|w| w.id != record.id),
+            "individually closed window removed from registry"
+        );
+        assert!(
+            !crate::settings::session_path(&state, &record.id, &canon).exists(),
+            "closed window session file removed"
+        );
+
+        // Quitting the whole app preserves registry entries and sessions for next launch.
+        let record2 = crate::settings::register_open_window(&state, &canon, None).unwrap();
+        assert_eq!(record2.id, "secondary-2", "ids are not reused after close");
+        let mut win2 = App::load(ws.clone(), Some("a1.txt".to_string()));
+        win2.enable_window_persistence(state.clone(), Settings::load(&state), false, &record2.id);
+        win2.record_window_placement(secondary_placement);
+        win2.mark_settings_dirty();
+        win2.handle_window_close(true);
+        let registry = crate::settings::WindowRegistry::load(&crate::settings::windows_path(&state));
+        assert!(registry.windows.iter().any(|w| w.id == record2.id), "quit keeps registry entry");
+        assert_eq!(registry.next_secondary, 3);
+        let session2 = crate::settings::session_path(&state, &record2.id, &canon);
+        assert_eq!(
+            Settings::load(&session2).window_placement.as_deref(),
+            placement_to_string(&secondary_placement).as_deref()
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 

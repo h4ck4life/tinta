@@ -48,6 +48,8 @@ pub struct Settings {
     pub session_saved: Option<bool>,
     /// Per-tab view mode and diagram preset. Unknown/missing entries use defaults.
     pub tab_layouts: Vec<TabLayout>,
+    /// Encoded native window placement (`position,size,scale,maximized,full_screen[,restore…]`).
+    pub window_placement: Option<String>,
 }
 
 impl Settings {
@@ -77,6 +79,7 @@ impl Settings {
                 "right_active_file" => s.right_active_file = (!val.is_empty()).then_some(val),
                 "active_group" => s.active_group = (!val.is_empty()).then_some(val),
                 "session_saved" => s.session_saved = parse_bool(&val),
+                "window_placement" => s.window_placement = (!val.is_empty()).then_some(val),
                 "tab_layout" => {
                     let mut parts = raw.trim().splitn(3, '\t');
                     if let (Some(rel), Some(view)) = (parts.next(), parts.next()) {
@@ -152,6 +155,9 @@ impl Settings {
         if let Some(v) = self.session_saved {
             out.push_str(&format!("session_saved={v}\n"));
         }
+        if let Some(v) = &self.window_placement {
+            out.push_str(&format!("window_placement={}\n", escape(v)));
+        }
         for layout in &self.tab_layouts {
             out.push_str(&format!(
                 "tab_layout={}\t{}\t{}\n",
@@ -183,20 +189,195 @@ impl Settings {
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        // Write to a unique sibling then rename, so concurrent windows/processes cannot
-        // interleave temp files and a crash cannot leave a truncated state file.
-        let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-        std::fs::write(&tmp, self.render())?;
-        if let Err(err) = std::fs::rename(&tmp, path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(err);
-        }
-        Ok(())
+        atomic_write(path, &self.render())
     }
+}
+
+fn atomic_write(path: &Path, contents: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // Write to a unique sibling then rename, so concurrent windows/processes cannot
+    // interleave temp files and a crash cannot leave a truncated state file.
+    let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+    std::fs::write(&tmp, contents)?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+pub const MAX_SECONDARY_WINDOWS: usize = 8;
+
+/// One open secondary window persisted in `windows.conf`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowRecord {
+    /// Stable persistent id: `secondary-<N>` (never `main`).
+    pub id: String,
+    /// Canonical workspace root.
+    pub root: String,
+    /// Explicit file target opened in that window, if any.
+    pub open_rel: Option<String>,
+}
+
+/// Open secondary-window registry kept separate from main preferences so secondary windows
+/// never need to read-modify-write `state.conf`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WindowRegistry {
+    /// High-water mark for allocated ids; ids are never reused after a window closes.
+    pub next_secondary: u32,
+    pub windows: Vec<WindowRecord>,
+}
+
+impl WindowRegistry {
+    pub fn parse(text: &str) -> WindowRegistry {
+        let mut reg = WindowRegistry::default();
+        for line in text.lines() {
+            let line = line.trim_end_matches(['\r', ' ']).trim_start();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((key, raw)) = line.split_once('=') else { continue };
+            match key.trim() {
+                "next_secondary" => {
+                    if let Ok(n) = raw.trim().parse::<u32>() {
+                        reg.next_secondary = reg.next_secondary.max(n);
+                    }
+                }
+                "window" => {
+                    let mut parts = raw.splitn(3, '\t');
+                    let (Some(id), Some(root)) = (parts.next(), parts.next()) else {
+                        continue;
+                    };
+                    let rel = parts.next().unwrap_or("");
+                    let id = unescape(id);
+                    let root = unescape(root);
+                    let rel = unescape(rel);
+                    if !valid_secondary_id(&id)
+                        || root.is_empty()
+                        || reg.windows.iter().any(|w| w.id == id)
+                        || reg.windows.len() >= MAX_SECONDARY_WINDOWS
+                    {
+                        continue;
+                    }
+                    reg.windows.push(WindowRecord {
+                        id,
+                        root,
+                        open_rel: (!rel.is_empty()).then_some(rel),
+                    });
+                }
+                _ => {}
+            }
+        }
+        let max_suffix = reg
+            .windows
+            .iter()
+            .filter_map(|w| w.id.strip_prefix("secondary-")?.parse::<u32>().ok())
+            .max()
+            .unwrap_or(0);
+        reg.next_secondary = reg.next_secondary.max(max_suffix.saturating_add(1)).max(1);
+        reg
+    }
+
+    pub fn render(&self) -> String {
+        let mut out = String::from("# Tinta open windows — safe to delete\n");
+        out.push_str(&format!("next_secondary={}\n", self.next_secondary.max(1)));
+        for window in &self.windows {
+            out.push_str(&format!(
+                "window={}\t{}\t{}\n",
+                escape(&window.id),
+                escape(&window.root),
+                escape(window.open_rel.as_deref().unwrap_or(""))
+            ));
+        }
+        out
+    }
+
+    pub fn load(path: &Path) -> WindowRegistry {
+        std::fs::read_to_string(path)
+            .map(|text| WindowRegistry::parse(&text))
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        atomic_write(path, &self.render())
+    }
+
+    pub fn allocate_id(&mut self) -> Option<String> {
+        if self.windows.len() >= MAX_SECONDARY_WINDOWS {
+            return None;
+        }
+        let mut n = self.next_secondary.max(1);
+        loop {
+            let id = format!("secondary-{n}");
+            n = n.saturating_add(1);
+            if !self.windows.iter().any(|w| w.id == id) {
+                self.next_secondary = n.max(1);
+                return Some(id);
+            }
+        }
+    }
+}
+
+fn valid_secondary_id(id: &str) -> bool {
+    let Some(suffix) = id.strip_prefix("secondary-") else { return false };
+    suffix
+        .parse::<u32>()
+        .ok()
+        .is_some_and(|n| n > 0 && format!("secondary-{n}") == id)
+}
+
+/// Sibling file holding open secondary-window registry entries.
+pub fn windows_path(state_path: &Path) -> PathBuf {
+    let dir = state_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    dir.join("windows.conf")
+}
+
+/// Registers a new secondary window and allocates a persistent id. Persists immediately.
+pub fn register_open_window(
+    state_path: &Path,
+    root: &str,
+    open_rel: Option<&str>,
+) -> Result<WindowRecord, String> {
+    let path = windows_path(state_path);
+    let mut registry = WindowRegistry::load(&path);
+    let Some(id) = registry.allocate_id() else {
+        return Err(format!(
+            "Too many secondary windows open (limit {MAX_SECONDARY_WINDOWS})"
+        ));
+    };
+    let record = WindowRecord {
+        id,
+        root: root.to_string(),
+        open_rel: open_rel.map(str::to_string),
+    };
+    registry.windows.push(record.clone());
+    registry
+        .save(&path)
+        .map_err(|e| format!("Could not save window registry: {e}"))?;
+    Ok(record)
+}
+
+/// Removes a secondary window entry (and its orphaned session file) from the registry.
+pub fn unregister_window(state_path: &Path, window_id: &str) -> bool {
+    if window_id == "main" {
+        return false;
+    }
+    let path = windows_path(state_path);
+    let mut registry = WindowRegistry::load(&path);
+    let Some(pos) = registry.windows.iter().position(|w| w.id == window_id) else {
+        return false;
+    };
+    let removed = registry.windows.remove(pos);
+    let _ = registry.save(&path);
+    let session = session_path(state_path, window_id, &removed.root);
+    let _ = std::fs::remove_file(session);
+    true
 }
 
 fn dedup_in_place(v: &mut Vec<String>) {
@@ -317,6 +498,7 @@ mod tests {
                 TabLayout { rel: "src/main.rs".into(), view: "split".into(), diagram_style: 2 },
                 TabLayout { rel: "docs/a\tb.md".into(), view: "preview".into(), diagram_style: 0 },
             ],
+            window_placement: Some("-500,-300,1200,800,2,0,0".into()),
         };
         let text = s.render();
         assert_eq!(Settings::parse(&text), s);
@@ -358,6 +540,78 @@ mod tests {
         assert_eq!(bad.tab_layouts.len(), 1);
         assert_eq!(bad.tab_layouts[0].view, "bogus", "app validates view names");
         assert_eq!(bad.tab_layouts[0].diagram_style, 7);
+    }
+
+    #[test]
+    fn window_registry_roundtrips_validates_and_allocates_never_reusing_ids() {
+        let base = std::env::temp_dir().join(format!(
+            "tinta-window-registry-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let state = base.join("state.conf");
+        assert_eq!(windows_path(&state), base.join("windows.conf"));
+
+        let text = "# header\nnext_secondary=2\nwindow=secondary-1\t/tmp/ws\\twith tab\t\nwindow=secondary-2\t/tmp/other\tsrc/main.rs\nwindow=main\t/tmp/no\t\nwindow=secondary-0\t/tmp/no\t\nwindow=secondary-1\t/tmp/dup\t\nwindow=secondary-3\t/tmp/three\t\nwindow=secondary-4\t\t\n";
+        let reg = WindowRegistry::parse(text);
+        assert_eq!(reg.windows.len(), 3, "malformed/main/duplicate ids skipped");
+        assert_eq!(reg.windows[0].id, "secondary-1");
+        assert_eq!(reg.windows[0].root, "/tmp/ws\twith tab");
+        assert_eq!(reg.windows[0].open_rel, None);
+        assert_eq!(reg.windows[1].open_rel.as_deref(), Some("src/main.rs"));
+        assert_eq!(reg.next_secondary, 4, "high-water mark clamped above parsed suffix");
+        assert_eq!(WindowRegistry::parse(&reg.render()), reg);
+
+        let mut alloc = WindowRegistry::default();
+        assert_eq!(alloc.allocate_id().as_deref(), Some("secondary-1"));
+        alloc.windows.push(WindowRecord {
+            id: "secondary-1".into(),
+            root: "/tmp/a".into(),
+            open_rel: None,
+        });
+        assert_eq!(alloc.allocate_id().as_deref(), Some("secondary-2"));
+        alloc.windows.retain(|w| w.id != "secondary-1");
+        assert_eq!(
+            alloc.allocate_id().as_deref(),
+            Some("secondary-3"),
+            "closed ids are never reused"
+        );
+
+        let first = register_open_window(&state, "/tmp/ws\twith tab", None).unwrap();
+        assert_eq!(first.id, "secondary-1");
+        let second = register_open_window(&state, "/tmp/ws\twith tab", Some("src/main.rs")).unwrap();
+        assert_eq!(second.id, "secondary-2");
+        let loaded = WindowRegistry::load(&windows_path(&state));
+        assert_eq!(loaded.windows.len(), 2);
+        assert_eq!(loaded.windows[0].root, "/tmp/ws\twith tab");
+        assert_eq!(loaded.windows[1].open_rel.as_deref(), Some("src/main.rs"));
+        assert!(!unregister_window(&state, "main"), "main is implicit");
+        assert!(unregister_window(&state, &second.id));
+        assert_eq!(WindowRegistry::load(&windows_path(&state)).windows.len(), 1);
+        let third = register_open_window(&state, "/tmp/ws", None).unwrap();
+        assert_eq!(third.id, "secondary-3", "unregistered id is not reused");
+        assert!(!base.join("windows.tmp").exists());
+
+        // Capacity is enforced.
+        let mut full = WindowRegistry::parse("next_secondary=20\n");
+        for i in 1..=MAX_SECONDARY_WINDOWS {
+            let n = i as u32;
+            full.windows.push(WindowRecord {
+                id: format!("secondary-{n}"),
+                root: "/tmp/ws".into(),
+                open_rel: None,
+            });
+        }
+        assert!(full.allocate_id().is_none());
+        let full_state = base.join("full.conf");
+        full.save(&windows_path(&full_state)).unwrap();
+        assert!(register_open_window(&full_state, "/tmp/x", None).is_err());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
