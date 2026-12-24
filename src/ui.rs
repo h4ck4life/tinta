@@ -23,7 +23,19 @@ use crate::app::{
 use crate::lsp::{self, Diagnostic, Severity};
 use crate::theme::{DIAGRAM_PRESETS, diagram_style};
 
+#[cfg(test)]
+thread_local! {
+    static VIEW_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn view_builds() -> usize {
+    VIEW_BUILDS.with(|n| n.get())
+}
+
 pub fn view(s: &App, cx: &mut Cx<App>) -> El {
+    #[cfg(test)]
+    VIEW_BUILDS.with(|n| n.set(n.get() + 1));
     // Tinta is deliberately snappy: no UI springs, transitions, caret blink or wheel easing.
     cx.reduced_motion(true);
     let dark = s.dark_override.unwrap_or_else(|| cx.system_dark());

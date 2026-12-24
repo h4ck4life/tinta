@@ -1526,6 +1526,45 @@ mod tests {
     }
 
     #[test]
+    fn editor_scroll_updates_minimap_without_rebuilding_the_view() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.minimap = true;
+            s.show_changes = false;
+            s.show_history = false;
+            s.palette = None;
+            s.find = None;
+            if let Some(i) = s.tabs.iter().position(|t| t.rel == "README.md") {
+                s.activate_tab(i);
+                if let Some(tab) = s.tabs.get_mut(i) {
+                    tab.view = app::ViewMode::Source;
+                }
+            }
+        });
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.find("minimap-thumb").is_some());
+        let (ex, ey) = rt.find("editor").expect("editor");
+        let scroll_before = rt.scroll_offset_f64("scroll").map(|(_, y)| y).unwrap_or(0.0);
+        let builds_before = ui::view_builds();
+        let thumb_before = minimap_rect(&rt, "minimap-thumb");
+        rt.wheel(ex, ey, -360.0);
+        for _ in 0..40 {
+            rt.frame(1.0 / 60.0);
+        }
+        let scroll_after = rt.scroll_offset_f64("scroll").map(|(_, y)| y).unwrap_or(0.0);
+        assert!(scroll_after > scroll_before + 10.0, "wheel scrolled editor: {scroll_before} -> {scroll_after}");
+        let thumb_after = minimap_rect(&rt, "minimap-thumb");
+        assert!(thumb_after[1] > thumb_before[1] + 0.5, "minimap thumb followed live: {thumb_before:?} -> {thumb_after:?}");
+        assert_eq!(
+            ui::view_builds(),
+            builds_before,
+            "scrolling must only update live minimap state, not rebuild the full view"
+        );
+    }
+
+    #[test]
     fn minimap_scene_renders_headlessly() {
         let mut rt = runtime();
         rt.update(|s, _| scene_minimap(s));
