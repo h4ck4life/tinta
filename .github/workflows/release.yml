@@ -155,20 +155,21 @@ jobs:
           } >> "$GITHUB_OUTPUT"
       - name: Check out packaging repos
         env:
-          DEPLOY_KEY: ${{ secrets.PACKAGING_DEPLOY_KEY }}
+          HOMEBREW_DEPLOY_KEY: ${{ secrets.HOMEBREW_DEPLOY_KEY }}
+          SCOOP_DEPLOY_KEY: ${{ secrets.SCOOP_DEPLOY_KEY }}
         run: |
           set -eu
-          if [ -z "$DEPLOY_KEY" ]; then
-            echo "PACKAGING_DEPLOY_KEY secret is not configured" >&2
+          if [ -z "$HOMEBREW_DEPLOY_KEY" ] || [ -z "$SCOOP_DEPLOY_KEY" ]; then
+            echo "HOMEBREW_DEPLOY_KEY and SCOOP_DEPLOY_KEY secrets must be configured" >&2
             exit 1
           fi
           mkdir -p ~/.ssh
-          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/tinta_packaging
-          chmod 600 ~/.ssh/tinta_packaging
+          printf '%s\n' "$HOMEBREW_DEPLOY_KEY" > ~/.ssh/tinta_homebrew
+          printf '%s\n' "$SCOOP_DEPLOY_KEY" > ~/.ssh/tinta_scoop
+          chmod 600 ~/.ssh/tinta_homebrew ~/.ssh/tinta_scoop
           ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null
-          export GIT_SSH_COMMAND="ssh -i ~/.ssh/tinta_packaging -o IdentitiesOnly=yes"
-          git clone git@github.com:h4ck4life/homebrew-tinta.git /tmp/homebrew-tinta
-          git clone git@github.com:h4ck4life/scoop-tinta.git /tmp/scoop-tinta
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/tinta_homebrew -o IdentitiesOnly=yes" git clone git@github.com:h4ck4life/homebrew-tinta.git /tmp/homebrew-tinta
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/tinta_scoop -o IdentitiesOnly=yes" git clone git@github.com:h4ck4life/scoop-tinta.git /tmp/scoop-tinta
           for repo in /tmp/homebrew-tinta /tmp/scoop-tinta; do
             git -C "$repo" config user.name "github-actions[bot]"
             git -C "$repo" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -185,12 +186,15 @@ jobs:
       - name: Push manifest updates
         run: |
           set -eu
-          export GIT_SSH_COMMAND="ssh -i ~/.ssh/tinta_packaging -o IdentitiesOnly=yes"
           for repo in /tmp/homebrew-tinta /tmp/scoop-tinta; do
             git -C "$repo" add -A
             if git -C "$repo" diff --cached --quiet; then
               continue
             fi
             git -C "$repo" commit -m "Update Tinta to ${GITHUB_REF_NAME}"
-            git -C "$repo" push
+            case "$repo" in
+              *homebrew*) key=~/.ssh/tinta_homebrew ;;
+              *) key=~/.ssh/tinta_scoop ;;
+            esac
+            GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes" git -C "$repo" push
           done
