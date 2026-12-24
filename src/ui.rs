@@ -1182,7 +1182,7 @@ fn search_panel(s: &App, k: &Kit) -> El {
                 .color(if s.search_error.is_some() { k.c.danger.fg } else { k.c.text_faint })
                 .max_lines(1),
         );
-    let mut replace_row = row()
+    let replace_row = row()
         .key("search-replace-row")
         .w_full()
         .gap(4.0)
@@ -1198,8 +1198,21 @@ fn search_panel(s: &App, k: &Kit) -> El {
                 })
                 .build(k),
         );
+    let mut action_buttons: Vec<El> = Vec::new();
+    if !s.search_hits.is_empty() && !s.workspace_replace_pending() {
+        action_buttons.push(
+            Button::new("Replace Match")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .help("Replace the selected search result only")
+                .on_press(|s: &mut App, tx: &mut Tx| {
+                    s.replace_selected_search_hit(tx);
+                })
+                .build(k),
+        );
+    }
     if s.can_undo_workspace_replace() {
-        replace_row = replace_row.child(
+        action_buttons.push(
             Button::new("Undo")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
@@ -1210,6 +1223,27 @@ fn search_panel(s: &App, k: &Kit) -> El {
                 .build(k),
         );
     }
+    if s.can_redo_workspace_replace() {
+        action_buttons.push(
+            Button::new("Redo")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .help("Redo the last undone workspace replace")
+                .on_press(|s: &mut App, tx: &mut Tx| {
+                    s.redo_workspace_replace(tx);
+                })
+                .build(k),
+        );
+    }
+    let actions_row = if action_buttons.is_empty() {
+        None
+    } else {
+        let mut r = row().key("search-actions-row").w_full().gap(4.0).items_center();
+        for button in action_buttons {
+            r = r.child(button);
+        }
+        Some(r)
+    };
     let filters = row()
         .key("search-filters")
         .w_full()
@@ -1224,7 +1258,11 @@ fn search_panel(s: &App, k: &Kit) -> El {
         .min_h(0.0)
         .gap(6.0)
         .child(el().key("search-input").w_full().child(input))
-        .child(replace_row)
+        .child(replace_row);
+    if let Some(actions_row) = actions_row {
+        panel = panel.child(actions_row);
+    }
+    panel = panel
         .child(filters)
         .child(toggles);
     if s.search_pending || s.search_cancelled {

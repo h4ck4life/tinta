@@ -628,6 +628,7 @@ struct PickerOutcome {
     result: Result<String, String>,
 }
 
+#[derive(Clone)]
 struct WorkspaceReplaceEntry {
     rel: String,
     before: String,
@@ -1027,6 +1028,8 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "indent-width-8", label: "Editor: Indent width 8", shortcut: "" },
     CommandSpec { id: "change-eol", label: "Editor: Convert line endings (LF / CRLF)", shortcut: "" },
     CommandSpec { id: "undo-workspace-replace", label: "Search: Undo last workspace replace", shortcut: "" },
+    CommandSpec { id: "redo-workspace-replace", label: "Search: Redo workspace replace", shortcut: "" },
+    CommandSpec { id: "replace-search-hit", label: "Search: Replace selected match", shortcut: "" },
     CommandSpec { id: "toggle-theme", label: "Toggle light / dark theme", shortcut: "" },
     CommandSpec { id: "git-checkout", label: "Git: Checkout branch…", shortcut: "" },
     CommandSpec { id: "git-rebase-interactive", label: "Git: Rebase (interactive)…", shortcut: "" },
@@ -1128,6 +1131,7 @@ pub struct App {
     workspace_replace_tx: std::sync::mpsc::Sender<WorkspaceReplaceDone>,
     workspace_replace_rx: std::sync::mpsc::Receiver<WorkspaceReplaceDone>,
     workspace_undo_stack: Vec<WorkspaceReplaceUndo>,
+    workspace_redo_stack: Vec<WorkspaceReplaceUndo>,
     git_state_gen: u64,
     git_poll_in_flight: bool,
     git_poll_acc: f64,
@@ -1294,6 +1298,8 @@ pub struct App {
     tab_drag_step: f32,
     /// Optional settings file; enabled by the real entry point (tests opt in explicitly).
     pub persist_path: Option<PathBuf>,
+    /// Last global preference snapshot this window wrote/observed in prefs.conf.
+    synced_prefs: Settings,
     /// Persistent window identity: "main" or "secondary-N" (separate from Rune's transient key).
     pub window_id: String,
     /// Saved secondary windows waiting to be reopened by the main window's poll loop.
@@ -1368,6 +1374,7 @@ impl App {
             workspace_replace_tx,
             workspace_replace_rx,
             workspace_undo_stack: Vec::new(),
+            workspace_redo_stack: Vec::new(),
             git_state_gen: 0,
             git_poll_in_flight: false,
             git_poll_acc: 0.0,
@@ -1494,6 +1501,7 @@ impl App {
             tab_rects: [Vec::new(), Vec::new()],
             tab_drag_step: 132.0,
             persist_path: None,
+            synced_prefs: Settings::default(),
             window_id: "main".to_string(),
             restore_queue: Vec::new(),
             window_placement: None,
@@ -1829,8 +1837,8 @@ impl App {
     }
 
     /// Enables persistence for a specific window identity. Main windows keep the legacy
-    /// workspace slot in `state.conf`; secondary windows only load/save their own session file
-    /// and inherit global preferences from the main state file.
+    /// workspace slot in `state.conf`; every window shares global preferences through
+    /// `prefs.conf`, and secondary windows own only their session file.
     pub fn enable_window_persistence(
         &mut self,
         path: PathBuf,
@@ -1841,6 +1849,11 @@ impl App {
         self.window_id = window_id.to_string();
         self.persist_path = Some(path.clone());
         self.apply_settings(&saved, false);
+        let prefs_path = crate::settings::prefs_path(&path);
+        if prefs_path.is_file() {
+            let prefs = Settings::load(&prefs_path);
+            self.apply_settings(&prefs, false);
+        }
         let root = self.root.to_string_lossy().into_owned();
         let session_path = crate::settings::session_path(&path, &self.window_id, &root);
         if session_path.is_file() {
@@ -1857,6 +1870,7 @@ impl App {
             // Migrate legacy single-workspace state stored directly in state.conf.
             self.apply_settings(&saved, true);
         }
+        self.synced_prefs = self.snapshot_prefs();
         self.settings_dirty = false;
     }
 
@@ -2151,6 +2165,58 @@ impl App {
         changed
     }
 
+    fn snapshot_prefs(&self) -> Settings {
+        Settings {
+            font_size: Some(self.font_size),
+            sidebar_w: Some(self.sidebar_w),
+            sidebar_open: Some(self.sidebar_open),
+            sidebar_tab: Some(
+                match self.sidebar_tab {
+                    SidebarTab::Files => "files",
+                    SidebarTab::Search => "search",
+                    SidebarTab::Changes => "changes",
+                    SidebarTab::Problems => "problems",
+                }
+                .to_string(),
+            ),
+            split_ratio: Some(self.split_ratio),
+            dark_override: self.dark_override,
+            scroll_sync: Some(self.scroll_sync),
+            word_wrap: Some(self.word_wrap),
+            minimap: Some(self.minimap),
+            indent_width: Some(self.indent_width),
+            use_tabs: Some(self.use_tabs),
+            auto_save: Some(self.auto_save),
+            pull_mode: Some(self.pull_mode.key().to_string()),
+            ..Settings::default()
+        }
+    }
+
+    /// Merges local global-preference changes into prefs.conf and applies preference updates
+    /// written by other windows, so every window sees the same authoritative preferences.
+    fn sync_preferences(&mut self, path: &Path) {
+        let prefs_path = crate::settings::prefs_path(path);
+        let prefs_file = Settings::load(&prefs_path);
+        let current = self.snapshot_prefs();
+        if current != self.synced_prefs {
+            let mut merged = self.synced_prefs.clone();
+            merged.apply_prefs(&prefs_file);
+            let changed = current.prefs_diff(&self.synced_prefs);
+            merged.apply_prefs(&changed);
+            if merged.save(&prefs_path).is_ok() {
+                self.apply_settings(&merged, false);
+                self.synced_prefs = merged;
+            }
+        } else {
+            let mut disk = self.synced_prefs.clone();
+            disk.apply_prefs(&prefs_file);
+            if disk != self.synced_prefs {
+                self.apply_settings(&disk, false);
+                self.synced_prefs = disk;
+            }
+        }
+    }
+
     pub fn snapshot_settings(&self) -> Settings {
         let left = self.group_tabs(GroupId::Left);
         let right = self.group_tabs(GroupId::Right);
@@ -2208,7 +2274,11 @@ impl App {
             self.settings_dirty = false;
             return;
         };
-        if !self.settings_dirty || self.demo {
+        if self.demo {
+            return;
+        }
+        self.sync_preferences(&path);
+        if !self.settings_dirty {
             return;
         }
         let session = self.snapshot_session_settings();
@@ -2218,7 +2288,7 @@ impl App {
             let state = self.snapshot_settings();
             session.save(&session_path).is_ok() && state.save(&path).is_ok()
         } else {
-            // Secondary windows own only their session record; never clobber main prefs/slot.
+            // Secondary windows own only their session record; global prefs go to prefs.conf.
             session.save(&session_path).is_ok()
         };
         if saved {
@@ -6758,6 +6828,10 @@ impl App {
         !self.workspace_undo_stack.is_empty()
     }
 
+    pub fn can_redo_workspace_replace(&self) -> bool {
+        !self.workspace_redo_stack.is_empty()
+    }
+
     /// Replaces every current query match across the filtered workspace files. With a search
     /// waker wired the scan/writes for closed files run on a worker thread; open buffers are
     /// edited on the UI thread when the result arrives. Keeps an undo snapshot per call.
@@ -6881,6 +6955,7 @@ impl App {
         if self.workspace_undo_stack.len() > 10 {
             self.workspace_undo_stack.remove(0);
         }
+        self.workspace_redo_stack.clear();
         for rel in changed_open.iter().chain(changed_disk.iter()) {
             self.lsp_sync_rel(rel);
         }
@@ -6941,7 +7016,9 @@ impl App {
         let mut skipped = 0usize;
         let mut changed_open: Vec<String> = Vec::new();
         let mut changed_disk: Vec<String> = Vec::new();
+        let mut redo_entries: Vec<WorkspaceReplaceEntry> = Vec::new();
         for entry in undo.entries {
+            let redo_entry = entry.clone();
             let open_now = self
                 .tabs
                 .iter()
@@ -6974,6 +7051,7 @@ impl App {
                     occurrences += entry.count;
                     files += 1;
                     changed_open.push(entry.rel);
+                    redo_entries.push(redo_entry);
                 } else {
                     skipped += entry.count;
                 }
@@ -6986,9 +7064,16 @@ impl App {
                         occurrences += entry.count;
                         files += 1;
                         changed_disk.push(entry.rel);
+                        redo_entries.push(redo_entry);
                     }
                     _ => skipped += entry.count,
                 }
+            }
+        }
+        if !redo_entries.is_empty() {
+            self.workspace_redo_stack.push(WorkspaceReplaceUndo { entries: redo_entries });
+            if self.workspace_redo_stack.len() > 10 {
+                self.workspace_redo_stack.remove(0);
             }
         }
         if occurrences == 0 {
@@ -7023,6 +7108,170 @@ impl App {
         }
         self.set_status(msg);
         occurrences
+    }
+
+    /// Re-applies the most recently undone workspace replace, skipping files changed since.
+    pub fn redo_workspace_replace(&mut self, tx: &mut Tx) -> usize {
+        if self.workspace_replace_pending {
+            self.set_status("Wait for workspace replace to finish");
+            return 0;
+        }
+        let Some(redo) = self.workspace_redo_stack.pop() else {
+            self.set_status("No workspace replace to redo");
+            return 0;
+        };
+        let mut occurrences = 0usize;
+        let mut files = 0usize;
+        let mut skipped = 0usize;
+        let mut changed_open: Vec<String> = Vec::new();
+        let mut changed_disk: Vec<String> = Vec::new();
+        let mut undo_entries: Vec<WorkspaceReplaceEntry> = Vec::new();
+        for entry in redo.entries {
+            let undo_entry = entry.clone();
+            let open_now = self
+                .tabs
+                .iter()
+                .chain(self.right.iter().flat_map(|r| r.tabs.iter()))
+                .any(|t| t.rel == entry.rel);
+            if open_now {
+                let mut reverted = false;
+                let original_len = entry.before.len();
+                for tab in self.tabs.iter_mut() {
+                    if tab.rel == entry.rel && tab.edit.text == entry.before {
+                        tab.edit.undo_group(|edit| {
+                            edit.set_selection(0, original_len);
+                            edit.insert(&entry.after);
+                        });
+                        reverted = true;
+                    }
+                }
+                if let Some(right) = self.right.as_mut() {
+                    for tab in right.tabs.iter_mut() {
+                        if tab.rel == entry.rel && tab.edit.text == entry.before {
+                            tab.edit.undo_group(|edit| {
+                                edit.set_selection(0, original_len);
+                                edit.insert(&entry.after);
+                            });
+                            reverted = true;
+                        }
+                    }
+                }
+                if reverted {
+                    occurrences += entry.count;
+                    files += 1;
+                    changed_open.push(entry.rel);
+                    undo_entries.push(undo_entry);
+                } else {
+                    skipped += entry.count;
+                }
+            } else if entry.was_open {
+                skipped += entry.count;
+            } else {
+                let abs = self.root.join(&entry.rel);
+                match std::fs::read_to_string(&abs) {
+                    Ok(text) if text == entry.before && std::fs::write(&abs, &entry.after).is_ok() => {
+                        occurrences += entry.count;
+                        files += 1;
+                        changed_disk.push(entry.rel);
+                        undo_entries.push(undo_entry);
+                    }
+                    _ => skipped += entry.count,
+                }
+            }
+        }
+        if !undo_entries.is_empty() {
+            self.workspace_undo_stack.push(WorkspaceReplaceUndo { entries: undo_entries });
+            if self.workspace_undo_stack.len() > 10 {
+                self.workspace_undo_stack.remove(0);
+            }
+        }
+        if occurrences == 0 {
+            self.set_status("Workspace files changed since replace; nothing redone");
+            return 0;
+        }
+        for rel in changed_open.iter().chain(changed_disk.iter()) {
+            self.lsp_sync_rel(rel);
+        }
+        if !changed_open.is_empty() {
+            self.signature_cache = None;
+            self.note_edit(tx);
+            self.sync_find_after_edit();
+            self.sync_active_folds();
+        }
+        if !changed_disk.is_empty() {
+            self.refresh_files();
+            if !self.demo {
+                self.rebuild_changes();
+            }
+        }
+        self.recompute_all_folds();
+        self.invalidate_workspace_symbols();
+        self.run_search();
+        let mut msg = format!(
+            "Redid workspace replace: applied {occurrences} occurrence{} in {files} file{}",
+            if occurrences == 1 { "" } else { "s" },
+            if files == 1 { "" } else { "s" }
+        );
+        if skipped > 0 {
+            msg.push_str(&format!(" · skipped {skipped} changed"));
+        }
+        self.set_status(msg);
+        occurrences
+    }
+
+    /// Replaces only the currently selected workspace-search result in its open buffer.
+    pub fn replace_selected_search_hit(&mut self, tx: &mut Tx) -> bool {
+        if self.search_hits.is_empty() {
+            self.set_status("No search result selected");
+            return false;
+        }
+        let idx = self.search_selected.min(self.search_hits.len() - 1);
+        self.replace_search_hit(idx, tx)
+    }
+
+    /// Replaces a single workspace-search result. The file opens as a dirty buffer (undo with
+    /// normal editor undo); stale byte offsets are revalidated against the current text first.
+    pub fn replace_search_hit(&mut self, index: usize, tx: &mut Tx) -> bool {
+        let Some(hit) = self.search_hits.get(index).cloned() else { return false };
+        let query = self.search_query.text.clone();
+        let opts = self.search_opts();
+        if let Err(e) = compile_query(&query, opts) {
+            self.search_error = Some(e.clone());
+            self.set_status(format!("Replace failed: {e}"));
+            return false;
+        }
+        self.open_file(&hit.rel);
+        let template = self.search_replace.text.clone();
+        let line = hit.line.saturating_sub(1);
+        let Some(tab) = self.tabs.get_mut(self.active) else { return false };
+        let text = tab.edit.text.clone();
+        let matched = find_matches_with(&text, &query, opts).ok().and_then(|matches| {
+            matches.into_iter().min_by_key(|&(s, _)| {
+                let ml = line_col_at(&text, s).0;
+                (ml.abs_diff(line), s.abs_diff(hit.start))
+            })
+        });
+        let Some((start, end)) = matched else {
+            self.set_status(format!("No matches for \"{query}\" in {}", hit.rel));
+            return false;
+        };
+        let Some(replacement) = replacement_text_for_match(&text, &query, opts, &template, start, end)
+        else {
+            self.set_status("Could not resolve replacement for this match");
+            return false;
+        };
+        tab.edit.undo_group(|edit| {
+            edit.set_selection(start, end);
+            edit.insert(&replacement);
+        });
+        let caret = start + replacement.len();
+        tab.edit.set_caret(caret.min(tab.edit.text.len()));
+        let new_line = line_col_at(&tab.edit.text, caret.min(tab.edit.text.len())).0 + 1;
+        self.after_editor_command(tx);
+        self.invalidate_workspace_symbols();
+        self.run_search();
+        self.set_status(format!("Replaced match in {}:{}", hit.rel, new_line));
+        true
     }
 
     pub fn open_search_hit(&mut self, index: usize, tx: &mut Tx) {
@@ -14237,6 +14486,38 @@ fn replace_all_matches(
     Ok(out)
 }
 
+fn replacement_text_for_match(
+    text: &str,
+    query: &str,
+    opts: MatchOpts,
+    template: &str,
+    start: usize,
+    end: usize,
+) -> Option<String> {
+    if !opts.regex {
+        if opts.whole_word && !match_passes_word(text, start, end) {
+            return None;
+        }
+        return Some(template.to_string());
+    }
+    let re = compile_query(query, opts).ok()??;
+    for caps in re.captures_iter(text) {
+        let Some(m) = caps.get(0) else { continue };
+        if m.start() == start && m.end() == end {
+            if opts.whole_word && m.start() < m.end() && !match_passes_word(text, m.start(), m.end()) {
+                continue;
+            }
+            let mut out = String::new();
+            caps.expand(template, &mut out);
+            return Some(out);
+        }
+        if m.start() > start {
+            break;
+        }
+    }
+    None
+}
+
 /// Computes and applies workspace replace edits. Closed files are written on the calling worker;
 /// open buffers are returned as entries for the UI thread so each buffer stays a single undo step.
 fn run_workspace_replace_job(
@@ -14918,6 +15199,12 @@ pub fn run_palette_row(s: &mut App, row: PaletteRow, tx: &mut Tx) {
             }
             "undo-workspace-replace" => {
                 s.undo_workspace_replace(tx);
+            }
+            "redo-workspace-replace" => {
+                s.redo_workspace_replace(tx);
+            }
+            "replace-search-hit" => {
+                s.replace_selected_search_hit(tx);
             }
             "toggle-theme" => {
                 let dark_now = s.dark_override.unwrap_or_else(|| s.system_dark.get());
@@ -20412,6 +20699,15 @@ mod util {
         assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "foo\n");
         assert!(!app.can_undo_workspace_replace());
         assert!(matches!(&app.status, Some((m, _)) if m.contains("Undid workspace replace: reverted 3 occurrences in 2 files")));
+        assert!(app.can_redo_workspace_replace());
+        assert_eq!(app.redo_workspace_replace(&mut tx), 3);
+        assert_eq!(app.tabs[0].edit.text, "bar bar\n");
+        assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "bar\n");
+        assert!(matches!(&app.status, Some((m, _)) if m.contains("Redid workspace replace: applied 3 occurrences in 2 files")));
+        assert!(!app.can_redo_workspace_replace());
+        assert!(app.can_undo_workspace_replace());
+        assert_eq!(app.undo_workspace_replace(&mut tx), 3);
+        assert_eq!(app.tabs[0].edit.text, "foo foo\n");
 
         // Two replacements stack; repeated undo walks back in reverse order.
         assert_eq!(app.replace_in_workspace(&mut tx), 3);
@@ -20478,6 +20774,116 @@ mod util {
         assert_eq!(app.undo_workspace_replace(&mut tx), 2);
         assert_eq!(app.tabs[0].edit.text, "foo\n");
         assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "foo\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn global_preferences_sync_across_main_and_secondary_windows() {
+        let dir = temp_repo("global-prefs");
+        std::fs::write(dir.join("a.txt"), "alpha\n").unwrap();
+        let state = dir.join("state.conf");
+        let mut main = App::load(dir.clone(), Some("a.txt".to_string()));
+        main.enable_persistence(state.clone(), Settings::default(), false);
+        main.toggle_minimap();
+        main.toggle_word_wrap();
+        main.flush_settings();
+        let prefs = crate::settings::prefs_path(&state);
+        assert!(prefs.is_file(), "prefs.conf written");
+        let saved_prefs = Settings::load(&prefs);
+        assert_eq!(saved_prefs.minimap, Some(false));
+        assert_eq!(saved_prefs.word_wrap, Some(true));
+        assert!(saved_prefs.open_files.is_empty(), "prefs.conf excludes session tab lists");
+
+        // A secondary window starts with the shared preferences and writes back its own edits.
+        let mut secondary = App::load(dir.clone(), Some("a.txt".to_string()));
+        secondary.enable_window_persistence(
+            state.clone(),
+            Settings::load(&state),
+            true,
+            "secondary-1",
+        );
+        assert!(!secondary.minimap);
+        assert!(secondary.word_wrap);
+        secondary.toggle_minimap();
+        secondary.flush_settings();
+        assert_eq!(Settings::load(&prefs).minimap, Some(true));
+        assert_eq!(
+            Settings::load(&state).minimap,
+            Some(false),
+            "secondary preference edits do not rewrite main workspace state.conf"
+        );
+
+        // Main picks up the secondary's preference edit on its next flush/sync tick.
+        main.flush_settings();
+        assert!(main.minimap, "main synced secondary minimap preference");
+
+        // Main edits font size; secondary picks it up without re-running enable.
+        main.adjust_font(2.0);
+        let font = main.font_size;
+        main.flush_settings();
+        secondary.flush_settings();
+        assert!((secondary.font_size - font).abs() < 0.01, "secondary synced main font preference");
+
+        // New windows inherit the merged preferences even if state.conf's legacy prefs are older.
+        let mut third = App::load(dir.clone(), Some("a.txt".to_string()));
+        third.enable_window_persistence(
+            state.clone(),
+            Settings::load(&state),
+            true,
+            "secondary-2",
+        );
+        assert!(third.minimap);
+        assert!(third.word_wrap);
+        assert!((third.font_size - font).abs() < 0.01);
+
+        // Theme and indentation changes also round-trip through the shared file.
+        secondary.toggle_theme(true);
+        secondary.set_indent_width(2);
+        secondary.toggle_indent_tabs();
+        secondary.flush_settings();
+        main.flush_settings();
+        assert_eq!(main.dark_override, secondary.dark_override);
+        assert_eq!(main.indent_width, 2);
+        assert!(main.use_tabs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_hit_workspace_replace_revalidates_and_supports_regex_captures() {
+        let dir = temp_repo("ws-replace-single");
+        std::fs::write(dir.join("a.txt"), "foo one\nfoo two\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "foo three\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        let mut tx = Tx::default();
+        app.set_sidebar_tab(SidebarTab::Search);
+        app.search_query = TextEdit::new("foo");
+        app.search_replace = TextEdit::new("baz");
+        app.run_search();
+        assert_eq!(app.search_hits.len(), 3);
+        let b_idx = app.search_hits.iter().position(|h| h.rel == "b.txt").unwrap();
+        app.search_selected = b_idx;
+        assert!(app.replace_selected_search_hit(&mut tx));
+        assert_eq!(app.active_tab().map(|t| t.rel.as_str()), Some("b.txt"));
+        assert_eq!(app.tabs[app.active].edit.text, "baz three\n");
+        assert!(app.tabs[app.active].dirty(), "single-file replace edits the open buffer");
+        assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "foo three\n", "disk untouched until save");
+        assert_eq!(app.search_hits.len(), 2, "remaining matches refreshed in a.txt");
+        app.tabs[app.active].edit.undo();
+        assert_eq!(app.tabs[app.active].edit.text, "foo three\n", "buffer undo restores single match");
+
+        // Regex capture replacement applies only to the selected hit.
+        app.open_file("a.txt");
+        app.search_query = TextEdit::new("(foo) (one)");
+        app.search_replace = TextEdit::new("$2-$1");
+        app.search_regex = true;
+        app.run_search();
+        assert_eq!(app.search_hits.len(), 1);
+        app.search_selected = 0;
+        app.tabs[app.active].edit.replace_text("foo one\nfoo two\n".to_string());
+        app.run_search();
+        assert!(app.replace_selected_search_hit(&mut tx));
+        assert_eq!(app.tabs[app.active].edit.text, "one-foo\nfoo two\n");
+        assert_eq!(app.search_hits.len(), 0, "replaced hit no longer matches");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

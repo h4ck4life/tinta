@@ -65,6 +65,116 @@ pub struct Settings {
 }
 
 impl Settings {
+    /// Global user preferences shared by every window (excludes per-workspace tabs/session).
+    pub fn global_prefs(&self) -> Settings {
+        Settings {
+            font_size: self.font_size,
+            sidebar_w: self.sidebar_w,
+            sidebar_open: self.sidebar_open,
+            sidebar_tab: self.sidebar_tab.clone(),
+            split_ratio: self.split_ratio,
+            dark_override: self.dark_override,
+            scroll_sync: self.scroll_sync,
+            word_wrap: self.word_wrap,
+            minimap: self.minimap,
+            indent_width: self.indent_width,
+            use_tabs: self.use_tabs,
+            auto_save: self.auto_save,
+            pull_mode: self.pull_mode.clone(),
+            ..Settings::default()
+        }
+    }
+
+    /// Applies global preference fields present in `from` (None fields leave current values).
+    pub fn apply_prefs(&mut self, from: &Settings) {
+        if let Some(v) = from.font_size {
+            self.font_size = Some(v);
+        }
+        if let Some(v) = from.sidebar_w {
+            self.sidebar_w = Some(v);
+        }
+        if let Some(v) = from.sidebar_open {
+            self.sidebar_open = Some(v);
+        }
+        if let Some(v) = &from.sidebar_tab {
+            self.sidebar_tab = Some(v.clone());
+        }
+        if let Some(v) = from.split_ratio {
+            self.split_ratio = Some(v);
+        }
+        if let Some(v) = from.dark_override {
+            self.dark_override = Some(v);
+        }
+        if let Some(v) = from.scroll_sync {
+            self.scroll_sync = Some(v);
+        }
+        if let Some(v) = from.word_wrap {
+            self.word_wrap = Some(v);
+        }
+        if let Some(v) = from.minimap {
+            self.minimap = Some(v);
+        }
+        if let Some(v) = from.indent_width {
+            self.indent_width = Some(v);
+        }
+        if let Some(v) = from.use_tabs {
+            self.use_tabs = Some(v);
+        }
+        if let Some(v) = from.auto_save {
+            self.auto_save = Some(v);
+        }
+        if let Some(v) = &from.pull_mode {
+            self.pull_mode = Some(v.clone());
+        }
+    }
+
+    /// Returns only global preference fields that differ from `baseline`.
+    pub fn prefs_diff(&self, baseline: &Settings) -> Settings {
+        let cur = self.global_prefs();
+        let base = baseline.global_prefs();
+        let mut out = Settings::default();
+        if cur.font_size != base.font_size {
+            out.font_size = cur.font_size;
+        }
+        if cur.sidebar_w != base.sidebar_w {
+            out.sidebar_w = cur.sidebar_w;
+        }
+        if cur.sidebar_open != base.sidebar_open {
+            out.sidebar_open = cur.sidebar_open;
+        }
+        if cur.sidebar_tab != base.sidebar_tab {
+            out.sidebar_tab = cur.sidebar_tab.clone();
+        }
+        if cur.split_ratio != base.split_ratio {
+            out.split_ratio = cur.split_ratio;
+        }
+        if cur.dark_override != base.dark_override {
+            out.dark_override = cur.dark_override;
+        }
+        if cur.scroll_sync != base.scroll_sync {
+            out.scroll_sync = cur.scroll_sync;
+        }
+        if cur.word_wrap != base.word_wrap {
+            out.word_wrap = cur.word_wrap;
+        }
+        if cur.minimap != base.minimap {
+            out.minimap = cur.minimap;
+        }
+        if cur.indent_width != base.indent_width {
+            out.indent_width = cur.indent_width;
+        }
+        if cur.use_tabs != base.use_tabs {
+            out.use_tabs = cur.use_tabs;
+        }
+        if cur.auto_save != base.auto_save {
+            out.auto_save = cur.auto_save;
+        }
+        if cur.pull_mode != base.pull_mode {
+            out.pull_mode = cur.pull_mode.clone();
+        }
+        out
+    }
+
     pub fn parse(text: &str) -> Settings {
         let mut s = Settings::default();
         for line in text.lines() {
@@ -390,6 +500,15 @@ fn valid_secondary_id(id: &str) -> bool {
         .parse::<u32>()
         .ok()
         .is_some_and(|n| n > 0 && format!("secondary-{n}") == id)
+}
+
+/// Sibling file holding authoritative global preferences shared by all windows.
+pub fn prefs_path(state_path: &Path) -> PathBuf {
+    let dir = state_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    dir.join("prefs.conf")
 }
 
 /// Sibling file holding open secondary-window registry entries.
@@ -718,4 +837,36 @@ mod tests {
         assert!(!path.with_extension("tmp").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn global_prefs_diff_and_apply_ignores_session_fields() {
+        let baseline = Settings {
+            font_size: Some(13.0),
+            minimap: Some(true),
+            word_wrap: Some(false),
+            open_files: vec!["a.txt".into()],
+            root: Some("/ws".into()),
+            ..Settings::default()
+        };
+        let current = Settings {
+            font_size: Some(16.0),
+            minimap: Some(false),
+            word_wrap: Some(false),
+            open_files: vec!["b.txt".into()],
+            push_options: Some("ci.skip".into()),
+            ..Settings::default()
+        };
+        let diff = current.prefs_diff(&baseline);
+        assert_eq!(diff.font_size, Some(16.0));
+        assert_eq!(diff.minimap, Some(false));
+        assert_eq!(diff.word_wrap, None, "unchanged prefs omitted");
+        assert!(diff.open_files.is_empty() && diff.push_options.is_none(), "session fields excluded");
+        let mut merged = baseline.global_prefs();
+        merged.apply_prefs(&diff);
+        assert_eq!(merged.font_size, Some(16.0));
+        assert_eq!(merged.minimap, Some(false));
+        assert_eq!(merged.word_wrap, Some(false));
+        assert!(merged.open_files.is_empty());
+        assert_eq!(crate::settings::prefs_path(Path::new("/tmp/dir/state.conf")), Path::new("/tmp/dir/prefs.conf"));
+    }
+
 }
