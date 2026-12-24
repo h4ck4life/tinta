@@ -927,6 +927,8 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "delete-line", label: "Editor: Delete line", shortcut: "⇧⌘K" },
     CommandSpec { id: "fold-all", label: "View: Fold all", shortcut: "" },
     CommandSpec { id: "unfold-all", label: "View: Unfold all", shortcut: "" },
+    CommandSpec { id: "fold-at-cursor", label: "View: Fold at cursor", shortcut: "⌥⌘[" },
+    CommandSpec { id: "unfold-at-cursor", label: "View: Unfold at cursor", shortcut: "⌥⌘]" },
     CommandSpec { id: "toggle-theme", label: "Toggle light / dark theme", shortcut: "" },
     CommandSpec { id: "git-checkout", label: "Git: Checkout branch…", shortcut: "" },
     CommandSpec { id: "git-rebase-interactive", label: "Git: Rebase (interactive)…", shortcut: "" },
@@ -2737,6 +2739,8 @@ impl App {
             return;
         }
         let root = self.root.clone();
+        let rel = self.tabs.get(self.active).map(|t| t.rel.clone());
+        let mut reloaded = false;
         let msg = {
             let Some(tab) = self.tabs.get_mut(self.active) else { return };
             let abs = root.join(&tab.rel);
@@ -2745,6 +2749,7 @@ impl App {
                     tab.edit.replace_text(text.clone());
                     tab.saved = text;
                     tab.mtime = std::fs::metadata(&abs).ok().and_then(|m| m.modified().ok());
+                    reloaded = true;
                     format!("Reloaded {} from disk", tab.rel)
                 }
                 None => format!("Could not reload {}", tab.rel),
@@ -2752,6 +2757,13 @@ impl App {
         };
         self.sync_active_folds();
         self.signature_cache = None;
+        if reloaded {
+            if let Some(rel) = rel.as_deref() {
+                self.lsp_sync_rel(rel);
+            }
+            self.sync_find_after_edit();
+            self.invalidate_workspace_symbols();
+        }
         self.set_status(msg);
     }
 
@@ -3318,7 +3330,63 @@ impl App {
                 f.collapsed = collapsed;
             }
         }
+        self.mark_settings_dirty();
         self.set_status(if collapsed { "Folded all ranges" } else { "Unfolded all ranges" });
+    }
+
+    /// 0-based line containing the primary (last) caret in the active tab.
+    pub fn caret_line(&self) -> usize {
+        let Some(tab) = self.tabs.get(self.active) else { return 0 };
+        let off = tab.edit.carets().last().map(|c| c.focus).unwrap_or(0).min(tab.edit.text.len());
+        tab.edit.text[..off].bytes().filter(|b| *b == b'\n').count()
+    }
+
+    /// Collapses or expands the innermost fold range containing the caret. For folding, prefers
+    /// the innermost expanded range so repeated presses fold outward; unfolding targets the
+    /// innermost collapsed range.
+    pub fn fold_at_caret(&mut self, collapse: bool) -> bool {
+        let Some(tab) = self.tabs.get(self.active) else { return false };
+        let line = self.caret_line();
+        let rel = tab.rel.clone();
+        let Some(list) = self.folds.get_mut(&rel) else { return false };
+        let containing = |list: &[FoldRange]| {
+            list.iter()
+                .filter(|f| f.start_line <= line && line <= f.end_line)
+                .count()
+        };
+        let pick = if collapse {
+            list.iter()
+                .enumerate()
+                .filter(|(_, f)| f.start_line <= line && line <= f.end_line && !f.collapsed)
+                .max_by_key(|(_, f)| f.start_line)
+                .map(|(i, _)| i)
+        } else {
+            list.iter()
+                .enumerate()
+                .filter(|(_, f)| f.start_line <= line && line <= f.end_line && f.collapsed)
+                .max_by_key(|(_, f)| f.start_line)
+                .map(|(i, _)| i)
+        };
+        let Some(idx) = pick else {
+            let msg = if containing(list) == 0 {
+                "No fold range at caret"
+            } else if collapse {
+                "Already folded at caret"
+            } else {
+                "Nothing collapsed at caret"
+            };
+            self.set_status(msg);
+            return false;
+        };
+        list[idx].collapsed = collapse;
+        let start = list[idx].start_line;
+        self.mark_settings_dirty();
+        self.set_status(format!(
+            "{} at line {}",
+            if collapse { "Folded" } else { "Unfolded" },
+            start + 1
+        ));
+        true
     }
 
     pub fn toggle_word_wrap(&mut self) {
@@ -4045,6 +4113,8 @@ impl App {
         self.recompute_find_at(Some(next_at));
         self.sync_active_folds();
         self.jump_to_find_match(tx);
+        self.lsp_document_changed(self.active_group);
+        self.invalidate_workspace_symbols();
         tx.focus_when_shown("replace-input", true);
         true
     }
@@ -4089,6 +4159,8 @@ impl App {
         self.recompute_find_at(None);
         self.sync_active_folds();
         self.jump_to_find_match(tx);
+        self.lsp_document_changed(self.active_group);
+        self.invalidate_workspace_symbols();
         self.set_status(format!("Replaced {count} occurrence{}", if count == 1 { "" } else { "s" }));
         tx.focus_when_shown("replace-input", true);
         count
@@ -13449,6 +13521,12 @@ pub fn run_palette_row(s: &mut App, row: PaletteRow, tx: &mut Tx) {
             }
             "fold-all" => s.fold_all(true),
             "unfold-all" => s.fold_all(false),
+            "fold-at-cursor" => {
+                s.fold_at_caret(true);
+            }
+            "unfold-at-cursor" => {
+                s.fold_at_caret(false);
+            }
             "toggle-theme" => {
                 let dark_now = s.dark_override.unwrap_or_else(|| s.system_dark.get());
                 s.toggle_theme(dark_now);
@@ -13760,6 +13838,14 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if ev.is_command('b') {
         s.toggle_sidebar();
+        return true;
+    }
+    if ev.is_command('[') && ev.mods.alt {
+        s.fold_at_caret(true);
+        return true;
+    }
+    if ev.is_command(']') && ev.mods.alt {
+        s.fold_at_caret(false);
         return true;
     }
     if ev.is_command('\\') && !ev.mods.shift && !ev.mods.alt {
@@ -14445,6 +14531,47 @@ mod tests {
     }
 
     #[test]
+    fn fold_at_caret_targets_innermost_range_and_unfolds_it() {
+        let dir = temp_repo("fold-caret");
+        let code = "fn main() {\n    if true {\n        let x = 1;\n    }\n    let y = 2;\n}\n";
+        std::fs::write(dir.join("a.rs"), code).unwrap();
+        let mut app = App::load(dir.clone(), Some("a.rs".to_string()));
+        assert!(app.folds[&"a.rs".to_string()].iter().all(|f| !f.collapsed));
+        // Caret inside nested `if` body folds the innermost range first.
+        app.tabs[0].edit.set_caret(code.find("let x").unwrap());
+        assert!(app.fold_at_caret(true));
+        let list = &app.folds["a.rs"];
+        let inner = list.iter().find(|f| f.start_line == 1).unwrap();
+        let outer = list.iter().find(|f| f.start_line == 0).unwrap();
+        assert!(inner.collapsed && !outer.collapsed, "only innermost collapses: {list:?}");
+        // Folding again collapses the enclosing range outward.
+        assert!(app.fold_at_caret(true));
+        let list = &app.folds["a.rs"];
+        assert!(list.iter().all(|f| f.collapsed));
+        assert!(matches!(&app.status, Some((m, _)) if m.contains("Folded at line 1")));
+        // Unfold expands the innermost collapsed range first, then the outer one.
+        assert!(app.fold_at_caret(false));
+        let list = &app.folds["a.rs"];
+        let inner = list.iter().find(|f| f.start_line == 1).unwrap();
+        let outer = list.iter().find(|f| f.start_line == 0).unwrap();
+        assert!(!inner.collapsed && outer.collapsed, "inner unfolds first");
+        assert!(matches!(&app.status, Some((m, _)) if m.contains("Unfolded at line 2")));
+        assert!(app.fold_at_caret(false));
+        assert!(app.folds["a.rs"].iter().all(|f| !f.collapsed));
+        // With every range expanded there is nothing to unfold.
+        assert!(!app.fold_at_caret(false));
+        assert!(matches!(&app.status, Some((m, _)) if m.contains("Nothing collapsed")));
+        // Pressing fold on a line with no enclosing range reports no fold.
+        app.fold_all(true);
+        // Use a fresh file without folds for the no-target case.
+        std::fs::write(dir.join("one.txt"), "single line\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("one.txt".to_string()));
+        assert!(!app.fold_at_caret(true));
+        assert!(matches!(&app.status, Some((m, _)) if m.contains("No fold range")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn folds_cover_indented_blocks_and_markdown_headings_and_preserve_state() {
         let dir = temp_repo("folds");
         let code = "fn main() {\n    let x = 1;\n    if x > 0 {\n        println!(\"hi\");\n    }\n}\n";
@@ -14642,6 +14769,47 @@ mod tests {
         let f = app.find.as_ref().unwrap();
         assert_eq!(f.query.text, "beta");
         assert!(f.show_replace);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_and_reload_refresh_find_matches_and_workspace_symbols() {
+        let dir = temp_repo("replace-sync");
+        std::fs::write(dir.join("a.txt"), "one foo two foo\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        let mut tx = Tx::default();
+        app.open_replace(&mut tx);
+        app.find.as_mut().unwrap().query.replace_text("foo");
+        app.find.as_mut().unwrap().replace.replace_text("bar");
+        app.update_find(&mut tx);
+        app.workspace_symbols_gen = 10;
+        app.workspace_symbols_pending = true;
+        assert!(app.replace_current(&mut tx));
+        assert_eq!(app.tabs[0].edit.text, "one bar two foo\n");
+        assert_eq!(app.find.as_ref().unwrap().matches.len(), 1, "matches follow replacement");
+        assert_eq!(app.workspace_symbols_gen, 11, "workspace symbols invalidated");
+        assert!(!app.workspace_symbols_pending);
+
+        app.workspace_symbols_pending = true;
+        assert_eq!(app.replace_all(&mut tx), 1);
+        assert_eq!(app.tabs[0].edit.text, "one bar two bar\n");
+        assert_eq!(app.find.as_ref().unwrap().matches.len(), 0);
+        assert_eq!(app.workspace_symbols_gen, 12);
+        assert!(!app.workspace_symbols_pending);
+
+        // Reloading from disk refreshes find matches and invalidates workspace symbols.
+        app.find.as_mut().unwrap().query.replace_text("two");
+        app.update_find(&mut tx);
+        assert_eq!(app.find.as_ref().unwrap().matches.len(), 1);
+        assert!(app.save_active());
+        std::fs::write(dir.join("a.txt"), "prefix prefix two\n").unwrap();
+        app.workspace_symbols_pending = true;
+        app.reload_active();
+        assert_eq!(app.tabs[0].edit.text, "prefix prefix two\n");
+        let matches = &app.find.as_ref().unwrap().matches;
+        assert_eq!(matches.len(), 1, "reload refreshes find offsets");
+        assert_eq!(app.workspace_symbols_gen, 13);
+        assert!(!app.workspace_symbols_pending);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
