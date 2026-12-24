@@ -523,6 +523,8 @@ impl GitJob {
                 | GitJob::ContinueOperation(_)
                 | GitJob::AbortOperation(_)
                 | GitJob::SkipOperation(_)
+                | GitJob::Discard(_)
+                | GitJob::ResolveConflict { .. }
         )
     }
 
@@ -1321,6 +1323,8 @@ pub struct App {
     pub persist_path: Option<PathBuf>,
     /// Last global preference snapshot this window wrote/observed in prefs.conf.
     synced_prefs: Settings,
+    /// Last saved per-tab layout snapshot (caret/scroll/folds) for dirty detection.
+    saved_tab_layouts: Vec<TabLayout>,
     /// Persistent window identity: "main" or "secondary-N" (separate from Rune's transient key).
     pub window_id: String,
     /// Saved secondary windows waiting to be reopened by the main window's poll loop.
@@ -1533,6 +1537,7 @@ impl App {
             tab_drag_step: 132.0,
             persist_path: None,
             synced_prefs: Settings::default(),
+            saved_tab_layouts: Vec::new(),
             window_id: "main".to_string(),
             restore_queue: Vec::new(),
             window_placement: None,
@@ -1902,6 +1907,7 @@ impl App {
             self.apply_settings(&saved, true);
         }
         self.synced_prefs = self.snapshot_prefs();
+        self.saved_tab_layouts = self.snapshot_tab_layouts();
         self.load_replace_journal();
         self.settings_dirty = false;
     }
@@ -2234,7 +2240,7 @@ impl App {
 
     /// Merges local global-preference changes into prefs.conf and applies preference updates
     /// written by other windows, so every window sees the same authoritative preferences.
-    fn sync_preferences(&mut self, path: &Path) {
+    fn sync_preferences(&mut self, path: &Path) -> bool {
         let prefs_path = crate::settings::prefs_path(path);
         let prefs_file = Settings::load(&prefs_path);
         let current = self.snapshot_prefs();
@@ -2246,14 +2252,18 @@ impl App {
             if merged.save(&prefs_path).is_ok() {
                 self.apply_settings(&merged, false);
                 self.synced_prefs = merged;
+                return true;
             }
+            false
         } else {
             let mut disk = self.synced_prefs.clone();
             disk.apply_prefs(&prefs_file);
             if disk != self.synced_prefs {
                 self.apply_settings(&disk, false);
                 self.synced_prefs = disk;
+                return true;
             }
+            false
         }
     }
 
@@ -2310,18 +2320,23 @@ impl App {
         self.settings_dirty = true;
     }
 
-    /// Writes pending state now. Called from the periodic poll and by tests.
-    pub fn flush_settings(&mut self) {
+    /// Writes pending state now. Returns true when state changed from syncing preferences or
+    /// flushing data. Called from the periodic poll and by tests.
+    pub fn flush_settings(&mut self) -> bool {
         let Some(path) = self.persist_path.clone() else {
             self.settings_dirty = false;
-            return;
+            return false;
         };
         if self.demo {
-            return;
+            return false;
         }
-        self.sync_preferences(&path);
+        let mut changed = self.sync_preferences(&path);
+        let layouts = self.snapshot_tab_layouts();
+        if !self.settings_dirty && layouts != self.saved_tab_layouts {
+            self.settings_dirty = true;
+        }
         if !self.settings_dirty {
-            return;
+            return changed;
         }
         let session = self.snapshot_session_settings();
         let root = self.root.to_string_lossy().into_owned();
@@ -2335,7 +2350,10 @@ impl App {
         };
         if saved {
             self.settings_dirty = false;
+            self.saved_tab_layouts = layouts;
         }
+        changed |= saved;
+        changed
     }
 
     /// Records a native placement sample. Minimized/zero-size/bogus samples are ignored so a
@@ -2876,6 +2894,18 @@ impl App {
         self.focus_editor(tx);
     }
 
+    fn refresh_blame_after_save(&mut self, saved_rels: &[String]) {
+        if !self.show_history || self.git_pane_tab != GitPaneTab::Blame {
+            return;
+        }
+        let active_rel = self.active_tab().map(|t| t.rel.clone());
+        if let Some(rel) = active_rel {
+            if saved_rels.iter().any(|r| r == &rel) {
+                self.load_blame();
+            }
+        }
+    }
+
     fn write_tab(&mut self, idx: usize) -> Result<String, String> {
         let root = self.root.clone();
         let Some(tab) = self.tabs.get_mut(idx) else {
@@ -2893,6 +2923,8 @@ impl App {
                 self.lsp_save_rel(&rel);
                 self.set_status(format!("Saved {rel}"));
                 let _ = self.git_sig_update();
+                let saved = vec![rel];
+                self.refresh_blame_after_save(&saved);
                 true
             }
             Err(e) => {
@@ -2928,6 +2960,9 @@ impl App {
         }
         for rel in &saved_rels {
             self.lsp_save_rel(rel);
+        }
+        if !saved_rels.is_empty() {
+            self.refresh_blame_after_save(&saved_rels);
         }
         if saved == 0 && first_err.is_none() {
             self.set_status("No unsaved files");
@@ -3016,6 +3051,9 @@ impl App {
         }
         for rel in &saved_rels {
             self.lsp_save_rel(rel);
+        }
+        if !saved_rels.is_empty() {
+            self.refresh_blame_after_save(&saved_rels);
         }
         let mut changed = false;
         if saved > 0 {
@@ -4176,8 +4214,9 @@ impl App {
                 let frac = (line - pl) as f32 / span;
                 Some(pt + frac * (nt - pt))
             }
-            (Some(p), None) => Some(Self::line_anchor_top(blocks, p)),
-            (None, Some(n)) => Some(Self::line_anchor_top(blocks, n).min(0.0)),
+            // Beyond the capped line-anchor window: let the preview block/ratio fallback map it.
+            (Some(_), None) => None,
+            (None, Some(_)) => None,
             (None, None) => None,
         }
     }
@@ -4215,8 +4254,8 @@ impl App {
                 let line_span = (nl.saturating_sub(pl)).max(1) as f32;
                 Some(pl + (frac * line_span).round() as usize)
             }
-            (Some(p), None) => Some(spans[p].2),
-            (None, Some(n)) => Some(spans[n].2),
+            (Some(_), None) => None,
+            (None, Some(_)) => None,
             (None, None) => None,
         }
     }
@@ -7603,6 +7642,10 @@ impl App {
             return false;
         }
         self.open_file(&hit.rel);
+        if self.active_tab().map(|t| t.rel.as_str()) != Some(hit.rel.as_str()) {
+            self.set_status(format!("Could not open {} for replace", hit.rel));
+            return false;
+        }
         let template = self.search_replace.text.clone();
         let line = hit.line.saturating_sub(1);
         let Some(tab) = self.tabs.get_mut(self.active) else { return false };
@@ -7641,6 +7684,10 @@ impl App {
         let origin = self.current_nav_point();
         self.open_file(&hit.rel);
         self.search_selected = index;
+        if self.active_tab().map(|t| t.rel.as_str()) != Some(hit.rel.as_str()) {
+            self.set_status(format!("Could not open {}", hit.rel));
+            return;
+        }
         let query = self.search_query.text.clone();
         let opts = self.search_opts();
         let mut line = hit.line.saturating_sub(1);
@@ -7979,7 +8026,15 @@ impl App {
         if is_dir && new_rel.starts_with(&format!("{old_rel}/")) {
             return Err(format!("Cannot move {old_rel} inside itself"));
         }
-        if new_abs.exists() {
+        let same_file = if new_abs.exists() {
+            match (std::fs::canonicalize(&old_abs), std::fs::canonicalize(&new_abs)) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if new_abs.exists() && !same_file {
             return Err(format!("{new_rel} already exists"));
         }
         let was_expanded = is_dir && self.tree.is_expanded(old_rel);
@@ -7988,7 +8043,29 @@ impl App {
                 return Err(format!("Could not create folder for {new_rel}: {e}"));
             }
         }
-        if let Err(e) = std::fs::rename(&old_abs, &new_abs) {
+        let rename_result = if same_file {
+            // Case-only rename on a case-insensitive filesystem: move through a temporary name
+            // so the case change is recorded instead of being rejected as a collision.
+            let parent = new_abs.parent().map(Path::to_path_buf).unwrap_or_else(|| self.root.clone());
+            let stamp = SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let tmp = parent.join(format!(".tinta-rename-{}-{stamp}", std::process::id()));
+            match std::fs::rename(&old_abs, &tmp) {
+                Ok(()) => match std::fs::rename(&tmp, &new_abs) {
+                    Ok(()) => Ok(()),
+                    Err(e) => {
+                        let _ = std::fs::rename(&tmp, &old_abs);
+                        Err(e)
+                    }
+                },
+                Err(e) => Err(e),
+            }
+        } else {
+            std::fs::rename(&old_abs, &new_abs)
+        };
+        if let Err(e) = rename_result {
             return Err(format!("Could not move {old_rel} → {new_rel}: {e}"));
         }
         let prefix = format!("{old_rel}/");
@@ -8616,11 +8693,24 @@ impl App {
                 if let Some(tab) = self.tabs.get_mut(self.active) {
                     tab.rel = new_rel.clone();
                     tab.kind = kind_for(&new_rel);
-                    tab.saved = text;
+                    tab.saved = text.clone();
                     tab.mtime = mtime;
                     tab.disk_conflict = false;
                 }
                 self.prompt = None;
+                self.diagnostics.remove(&old_rel);
+                self.diagnostics.remove(&new_rel);
+                if self.lsp.is_enabled() {
+                    self.lsp.close_document(&old_rel);
+                    self.lsp.open_document(&new_rel, &text);
+                    self.lsp.save_document(&new_rel, Some(&text));
+                }
+                if let Some(folds) = self.folds.remove(&old_rel) {
+                    self.folds.insert(new_rel.clone(), folds);
+                }
+                self.sync_active_folds();
+                self.sync_find_after_edit();
+                self.invalidate_workspace_symbols();
                 self.refresh_files();
                 if !self.demo {
                     self.rebuild_changes();
@@ -16512,7 +16602,9 @@ pub fn poll(s: &mut App, dt: f64, tx: &mut Tx) -> bool {
         return changed;
     }
     s.poll_acc = 0.0;
-    s.flush_settings();
+    if s.flush_settings() {
+        changed = true;
+    }
     // Poll is also the only guaranteed clock tick for the logical-clock search debounce.
     if s.search_due.is_some_and(|due| tx.clock() + 1e-9 >= due) {
         s.search_due = None;
@@ -18322,6 +18414,8 @@ mod tests {
         app.submit_prompt(&mut tx);
         assert!(!dir.join("u.txt").exists());
         assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "b changed\n");
+        assert!(!app.files.iter().any(|f| f == "u.txt"), "discard refreshes explorer files");
+        assert!(app.tree.get("u.txt").is_none(), "discarded file leaves the tree");
 
         // Staged discard restores HEAD for that file only; b.txt stays modified.
         app.request_discard_file("a.txt", true, &mut tx);
@@ -19066,6 +19160,16 @@ mod tests {
         assert_eq!(blame.lines[1].summary, "second subject");
         assert_eq!(blame.lines[1].code, "TWO");
 
+        // Saving the active file while Blame is open reloads the blame view immediately.
+        app.tabs[app.active]
+            .edit
+            .replace_text("one\nTWO\nthree\n".to_string());
+        assert!(app.save_active());
+        let blame = app.blame.as_ref().expect("blame still open");
+        assert_eq!(blame.lines.len(), 3, "save refreshes blame line count");
+        assert_eq!(blame.lines[2].code, "three");
+        assert!(!blame.lines[2].summary.is_empty());
+
         // Async path wakes the runtime and ignores stale generations.
         let wakes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let wakes2 = wakes.clone();
@@ -19086,7 +19190,7 @@ mod tests {
             poll(&mut app, 0.016, &mut tx);
         }
         assert!(!app.blame.as_ref().is_some_and(|b| b.loading), "worker blame completes");
-        assert_eq!(app.blame.as_ref().unwrap().lines.len(), 2);
+        assert_eq!(app.blame.as_ref().unwrap().lines.len(), 3);
         assert!(wakes.load(std::sync::atomic::Ordering::SeqCst) >= 1, "blame worker wakes runtime");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -21590,8 +21694,11 @@ mod util {
             "secondary preference edits do not rewrite main workspace state.conf"
         );
 
-        // Main picks up the secondary's preference edit on its next flush/sync tick.
-        main.flush_settings();
+        // Main picks up the secondary's preference edit on its next poll/sync tick and reports
+        // the change so the runtime repaints.
+        let mut tx = Tx::default();
+        let changed = poll(&mut main, 1.0, &mut tx);
+        assert!(changed, "preference sync from another window reports a repaint");
         assert!(main.minimap, "main synced secondary minimap preference");
 
         // Main edits font size; secondary picks it up without re-running enable.
@@ -21878,6 +21985,129 @@ mod util {
         let file = std::fs::File::open(&path).unwrap();
         let mut reader = std::io::BufReader::new(file);
         assert!(read_replace_stacks(&mut reader, len - 1).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn stale_search_hits_do_not_open_or_replace_in_the_wrong_file() {
+        let dir = temp_repo("stale-search-hit");
+        std::fs::write(dir.join("a.txt"), "foo alpha\\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "foo beta\\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        let mut tx = Tx::default();
+        app.search_query = TextEdit::new("foo");
+        app.search_replace = TextEdit::new("bar");
+        app.run_search();
+        let b_idx = app.search_hits.iter().position(|h| h.rel == "b.txt").unwrap();
+        std::fs::remove_file(dir.join("b.txt")).unwrap();
+        app.search_selected = b_idx;
+        assert!(!app.replace_selected_search_hit(&mut tx), "stale hit cannot replace");
+        assert_eq!(app.tabs[app.active].rel, "a.txt");
+        assert_eq!(app.tabs[app.active].edit.text, "foo alpha\\n", "other file untouched");
+        assert!(matches!(&app.status, Some((m, _)) if m.contains("Could not open b.txt")));
+        app.search_selected = b_idx;
+        app.open_search_hit(b_idx, &mut tx);
+        assert_eq!(app.tabs[app.active].rel, "a.txt", "stale hit cannot switch files");
+        assert_eq!(app.tabs[app.active].edit.text, "foo alpha\\n");
+        assert!(matches!(&app.status, Some((m, _)) if m.contains("Could not open b.txt")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn case_only_rename_updates_disk_and_tab_path() {
+        let dir = temp_repo("case-rename");
+        std::fs::write(dir.join("Foo.rs"), "fn main() {}\\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("Foo.rs".to_string()));
+        app.move_path("Foo.rs", "foo.rs").expect("case-only rename succeeds");
+        assert_eq!(app.tabs[0].rel, "foo.rs");
+        assert_eq!(std::fs::read_to_string(dir.join("foo.rs")).unwrap(), "fn main() {}\\n");
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+            .collect();
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        assert!(names.iter().any(|n| n == "foo.rs"));
+        let _ = names;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn caret_change_marks_session_dirty_and_persists_layout() {
+        let dir = temp_repo("caret-persist");
+        let body: String = (0..20).map(|i| format!("line {i}\\n")).collect();
+        std::fs::write(dir.join("a.txt"), &body).unwrap();
+        let state = dir.join("state.conf");
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.enable_persistence(state.clone(), Settings::default(), false);
+        let mut tx = Tx::default();
+        app.go_to_line(7, 3, &mut tx);
+        let caret = app.tabs[0].edit.focus;
+        app.flush_settings();
+        let session = crate::settings::session_path(
+            &state,
+            "main",
+            &app.root.to_string_lossy(),
+        );
+        let saved = Settings::load(&session);
+        let layout = saved.tab_layouts.iter().find(|l| l.rel == "a.txt").expect("layout saved");
+        assert_eq!(layout.caret, Some(caret), "caret movement dirties session layout");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn markdown_scroll_sync_falls_back_beyond_line_anchor_cap() {
+        let text: String = (0..900).map(|i| format!("line {i}\n")).collect();
+        let anchors = markdown_line_anchors_g(&text, GroupId::Left);
+        assert_eq!(anchors.len(), 800, "line anchors are capped for rendering cost");
+        let mut app = App::skeleton(PathBuf::from("/tmp"), Vec::new(), build_tree(&[]));
+        app.sync[GroupId::Left.index()].preview_line_blocks = anchors
+            .iter()
+            .enumerate()
+            .map(|(line, _)| (line, vec![(line as f32 * 10.0, line as f32 * 10.0 + 8.0)]))
+            .collect();
+        assert!(app.preview_y_for_line(GroupId::Left, 799).is_some());
+        assert!(
+            app.preview_y_for_line(GroupId::Left, 800).is_none(),
+            "beyond anchors returns None so preview block/ratio fallback maps it"
+        );
+        assert!(app.preview_y_for_line(GroupId::Left, 890).is_none());
+        assert!(app.source_line_for_preview_y(GroupId::Left, 7995.0).is_some());
+        assert!(
+            app.source_line_for_preview_y(GroupId::Left, 10000.0).is_none(),
+            "preview position beyond anchors uses block fallback"
+        );
+    }
+
+    #[test]
+    fn save_as_remaps_diagnostics_folds_and_kind() {
+        let dir = temp_repo("save-as-remap");
+        let code = "fn main() {\n    let x = 1;\n}\n";
+        std::fs::write(dir.join("notes.txt"), code).unwrap();
+        let mut app = App::load(dir.clone(), Some("notes.txt".to_string()));
+        let mut tx = Tx::default();
+        app.diagnostics.insert(
+            "notes.txt".to_string(),
+            vec![lsp::Diagnostic {
+                range: lsp::Range {
+                    start: lsp::Position { line: 0, character: 0 },
+                    end: lsp::Position { line: 0, character: 1 },
+                },
+                severity: lsp::Severity::Warning,
+                message: "old diagnostic".to_string(),
+                source: "test".to_string(),
+                code: None,
+            }],
+        );
+        app.sync_active_folds();
+        app.open_save_as_prompt(&mut tx);
+        app.prompt.as_mut().unwrap().input.replace_text("notes.md".to_string());
+        app.submit_prompt(&mut tx);
+        assert_eq!(app.tabs[0].rel, "notes.md");
+        assert_eq!(app.tabs[0].kind, DocKind::Markdown);
+        assert!(!app.diagnostics.contains_key("notes.txt"), "old diagnostics removed");
+        assert!(!app.folds.contains_key("notes.txt"), "old folds removed");
+        assert_eq!(app.tabs[0].saved, code);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
