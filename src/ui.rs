@@ -4216,6 +4216,8 @@ fn palette_overlay(s: &App, k: &Kit) -> El {
         PaletteKind::QuickFixes => {
             if s.organize_imports_active() {
                 "Select organize imports action…"
+            } else if s.source_actions_active() {
+                "Select source action…"
             } else {
                 "Select a quick fix…"
             }
@@ -4266,6 +4268,8 @@ fn palette_overlay(s: &App, k: &Kit) -> El {
         } else if p.kind == PaletteKind::QuickFixes {
             if s.organize_imports_active() {
                 "No organize imports actions".to_string()
+            } else if s.source_actions_active() {
+                "No source actions".to_string()
             } else {
                 "No quick fixes".to_string()
             }
@@ -4343,7 +4347,7 @@ fn palette_overlay(s: &App, k: &Kit) -> El {
             ),
             PaletteRow::QuickFix { title, preferred, .. } => (
                 if *preferred { format!("★ {title}") } else { title.clone() },
-                if s.organize_imports_active() {
+                if s.organize_imports_active() || s.source_actions_active() {
                     "source action".to_string()
                 } else if *preferred {
                     "preferred".to_string()

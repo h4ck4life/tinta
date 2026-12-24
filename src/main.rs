@@ -5405,6 +5405,12 @@ while True:
                     {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}, "newText": "// organized\n"}
                 ]}}}
             ]})
+        elif "source" in only:
+            send({"jsonrpc": "2.0", "id": mid, "result": [
+                {"title": "Server source action", "kind": "source.refactor", "edit": {"changes": {main_uri: [
+                    {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}, "newText": "// refactored\n"}
+                ]}}}
+            ]})
         else:
             send({"jsonrpc": "2.0", "id": mid, "result": []})
     elif method == "workspace/symbol":
@@ -5615,6 +5621,25 @@ while True:
         assert!(app.quick_fixes.iter().any(|a| a.title == "Organize imports"));
         assert!(app.apply_quick_fix(0, &mut tx), "organize imports action applied");
         assert!(app.tabs[app.active].edit.text.starts_with("// organized\n"));
+        app.tabs[app.active].edit.undo();
+        app.close_palette(&mut tx);
+
+        // Generic server source actions open in the code-action palette and apply their edits.
+        app.open_file("main.rs");
+        assert!(app::COMMANDS.iter().any(|c| c.id == "source-actions"));
+        assert!(app.source_actions(&mut tx), "source actions request sent");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline
+            && !app.quick_fixes.iter().any(|a| a.title == "Server source action")
+        {
+            app::poll(&mut app, 0.016, &mut tx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.quick_fixes.iter().any(|a| a.title == "Server source action"));
+        assert!(app.palette.as_ref().is_some_and(|p| p.kind == app::PaletteKind::QuickFixes));
+        assert!(app.apply_quick_fix(0, &mut tx), "source action applied");
+        assert!(app.tabs[app.active].edit.text.starts_with("// refactored\n"));
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("Applied source action")));
         app.tabs[app.active].edit.undo();
         app.close_palette(&mut tx);
 

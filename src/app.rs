@@ -3,7 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::Write;
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::process::{Command, Stdio};
@@ -1014,6 +1014,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "go-implementation", label: "Go: Go to implementation", shortcut: "" },
     CommandSpec { id: "go-declaration", label: "Go: Go to declaration", shortcut: "" },
     CommandSpec { id: "organize-imports", label: "Editor: Organize imports", shortcut: "" },
+    CommandSpec { id: "source-actions", label: "Editor: Source actions…", shortcut: "" },
     CommandSpec { id: "nav-back", label: "Go: Back", shortcut: if cfg!(target_os = "macos") { "⌃-" } else { "⌥←" } },
     CommandSpec { id: "nav-forward", label: "Go: Forward", shortcut: if cfg!(target_os = "macos") { "⌃⇧-" } else { "⌥→" } },
     CommandSpec { id: "find-references", label: "Go: Find all references", shortcut: "⇧F12" },
@@ -1174,6 +1175,7 @@ pub struct App {
     /// Code actions returned for the current quick-fix request.
     pub quick_fixes: Vec<lsp::CodeAction>,
     lsp_code_action_organize: bool,
+    lsp_code_action_source: bool,
     lsp_quickfix_token: u64,
     lsp_quickfix_pending: Option<(u64, GroupId, String)>,
     /// Floating hover card for the focused editor, if present.
@@ -1421,6 +1423,7 @@ impl App {
             lsp_completion_pending: None,
             quick_fixes: Vec::new(),
             lsp_code_action_organize: false,
+            lsp_code_action_source: false,
             lsp_quickfix_token: 0,
             lsp_quickfix_pending: None,
             hover: None,
@@ -4894,6 +4897,7 @@ impl App {
             self.lsp_quickfix_token = self.lsp_quickfix_token.wrapping_add(1);
             self.lsp_quickfix_pending = None;
             self.lsp_code_action_organize = false;
+            self.lsp_code_action_source = false;
         }
         if self.hover.is_some() || self.hover_pending.is_some() || self.hover_due.is_some() {
             self.cancel_hover();
@@ -5104,6 +5108,7 @@ impl App {
         self.lsp_quickfix_token = self.lsp_quickfix_token.wrapping_add(1);
         let token = self.lsp_quickfix_token;
         self.lsp_code_action_organize = false;
+        self.lsp_code_action_source = false;
         let g = self.active_group;
         if self.lsp.request_code_actions(&rel, &text, range, &diags, token) {
             self.lsp_quickfix_pending = Some((token, g, rel));
@@ -5141,6 +5146,7 @@ impl App {
         self.lsp_quickfix_token = self.lsp_quickfix_token.wrapping_add(1);
         let token = self.lsp_quickfix_token;
         self.lsp_code_action_organize = true;
+        self.lsp_code_action_source = false;
         let g = self.active_group;
         if self.lsp.request_organize_imports(&rel, &text, token) {
             self.lsp_quickfix_pending = Some((token, g, rel));
@@ -5150,6 +5156,45 @@ impl App {
         } else {
             self.lsp_code_action_organize = false;
             self.set_status("Organize imports request failed");
+            false
+        }
+    }
+
+    /// Requests all server `source.*` refactor actions for the active file and opens the palette
+    /// with any returned workspace edits.
+    pub fn source_actions(&mut self, tx: &mut Tx) -> bool {
+        if self.show_changes
+            || self.show_history
+            || self.prompt.is_some()
+            || self.palette.is_some()
+            || self.completion.is_some()
+        {
+            return false;
+        }
+        let Some(tab) = self.active_tab() else { return false };
+        let rel = tab.rel.clone();
+        let Some(lang) = lsp::LspManager::language_for_rel(&rel) else {
+            self.set_status("No language server for this file");
+            return false;
+        };
+        if !self.lsp.is_ready(lang) {
+            self.set_status(format!("Language server for {lang} is not ready"));
+            return false;
+        }
+        let text = tab.edit.text.clone();
+        self.lsp_quickfix_token = self.lsp_quickfix_token.wrapping_add(1);
+        let token = self.lsp_quickfix_token;
+        self.lsp_code_action_source = true;
+        self.lsp_code_action_organize = false;
+        let g = self.active_group;
+        if self.lsp.request_source_actions(&rel, &text, token, &["source"]) {
+            self.lsp_quickfix_pending = Some((token, g, rel));
+            self.set_status("Finding source actions…");
+            let _ = tx;
+            true
+        } else {
+            self.lsp_code_action_source = false;
+            self.set_status("Source action request failed");
             false
         }
     }
@@ -5308,14 +5353,22 @@ impl App {
         self.lsp_code_action_organize
     }
 
+    pub fn source_actions_active(&self) -> bool {
+        self.lsp_code_action_source
+    }
+
     /// Applies a code action from the last code-action response to open buffers or workspace files.
     pub fn apply_quick_fix(&mut self, index: usize, tx: &mut Tx) -> bool {
         let Some(action) = self.quick_fixes.get(index).cloned() else { return false };
         let organize = self.lsp_code_action_organize;
+        let source = self.lsp_code_action_source;
         self.lsp_code_action_organize = false;
+        self.lsp_code_action_source = false;
         if action.edits.is_empty() {
             self.set_status(if organize {
                 "Organize imports action has no workspace edits"
+            } else if source {
+                "Source action has no workspace edits"
             } else {
                 "Quick fix has no workspace edits"
             });
@@ -5325,6 +5378,8 @@ impl App {
             Ok(n) if n > 0 => {
                 self.set_status(if organize {
                     format!("Applied code action: {}", action.title)
+                } else if source {
+                    format!("Applied source action: {}", action.title)
                 } else {
                     format!("Applied quick fix: {}", action.title)
                 });
@@ -5336,6 +5391,8 @@ impl App {
             Ok(_) => {
                 self.set_status(if organize {
                     "Organize imports made no changes"
+                } else if source {
+                    "Source action made no changes"
                 } else {
                     "Quick fix made no changes"
                 });
@@ -5444,6 +5501,8 @@ impl App {
                 if actions.is_empty() {
                     self.set_status(if self.lsp_code_action_organize {
                         "No organize imports action available"
+                    } else if self.lsp_code_action_source {
+                        "No source actions available"
                     } else {
                         "No quick fixes available"
                     });
@@ -5460,6 +5519,8 @@ impl App {
                 self.lsp_quickfix_pending = None;
                 self.set_status(if self.lsp_code_action_organize {
                     format!("Organize imports failed for {rel}: {message}")
+                } else if self.lsp_code_action_source {
+                    format!("Source action failed for {rel}: {message}")
                 } else {
                     format!("Quick fixes failed for {rel}: {message}")
                 });
@@ -7093,34 +7154,41 @@ impl App {
         Some(crate::settings::replace_journal_path(path, &self.window_id, &root))
     }
 
-    /// Persists the undo/redo stacks so workspace Replace All stays reversible across restarts.
+    /// Streams the undo/redo stacks to disk so workspace Replace All stays reversible across
+    /// restarts without buffering large file contents in memory.
     fn save_replace_journal(&self) {
         let Some(path) = self.replace_journal_path() else { return };
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let encoded = encode_replace_stacks(&self.workspace_undo_stack, &self.workspace_redo_stack);
-        match encoded {
-            Some(bytes)
-                if !self.workspace_undo_stack.is_empty()
-                    || !self.workspace_redo_stack.is_empty() =>
-            {
-                let tmp = path.with_extension("journal.tmp");
-                if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &path).is_err() {
-                    let _ = std::fs::write(&path, &bytes);
-                    let _ = std::fs::remove_file(&tmp);
-                }
-            }
-            _ => {
+        if self.workspace_undo_stack.is_empty() && self.workspace_redo_stack.is_empty() {
+            let _ = std::fs::remove_file(&path);
+            return;
+        }
+        let tmp = path.with_extension("journal.tmp");
+        let result = (|| -> std::io::Result<()> {
+            let file = std::fs::File::create(&tmp)?;
+            let mut writer = BufWriter::new(file);
+            write_replace_stacks(&mut writer, &self.workspace_undo_stack, &self.workspace_redo_stack)?;
+            writer.flush()?;
+            drop(writer);
+            if std::fs::rename(&tmp, &path).is_err() {
                 let _ = std::fs::remove_file(&path);
+                std::fs::rename(&tmp, &path)?;
             }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 
     fn load_replace_journal(&mut self) {
         let Some(path) = self.replace_journal_path() else { return };
-        let Ok(bytes) = std::fs::read(&path) else { return };
-        if let Some((undo, redo)) = decode_replace_stacks(&bytes) {
+        let Ok(file) = std::fs::File::open(&path) else { return };
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let mut reader = BufReader::new(file);
+        if let Some((undo, redo)) = read_replace_stacks(&mut reader, len) {
             self.workspace_undo_stack = undo;
             self.workspace_redo_stack = redo;
         }
@@ -14632,12 +14700,62 @@ fn workspace_symbols_scan(
     WorkspaceSymbolOutcome { hits, truncated, error: None }
 }
 
-fn parse_search_patterns(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
+fn trim_search_pattern(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut start = 0usize;
+    while start < chars.len() && chars[start].is_whitespace() {
+        start += 1;
+    }
+    let mut end = chars.len();
+    while end > start && chars[end - 1].is_whitespace() {
+        let mut backslashes = 0usize;
+        let mut i = end - 1;
+        while i > 0 && chars[i - 1] == '\\' {
+            backslashes += 1;
+            i -= 1;
+        }
+        if backslashes % 2 == 1 {
+            break;
+        }
+        end -= 1;
+    }
+    chars[start..end].iter().collect()
+}
+
+/// Parses comma-separated include/exclude patterns. Commas and braces inside escaped text or
+/// `{a,b}` alternatives stay intact; leading `!` marks a re-include (last match wins).
+fn parse_search_patterns(text: &str) -> Vec<(bool, String)> {
+    let mut out: Vec<(bool, String)> = Vec::new();
     let mut current = String::new();
     let mut depth = 0i32;
-    for ch in text.chars() {
+    let mut chars = text.chars();
+    let push_current = |current: &mut String, out: &mut Vec<(bool, String)>| {
+        let trimmed = trim_search_pattern(current);
+        current.clear();
+        if trimmed.is_empty() {
+            return;
+        }
+        let (negated, pat) = match trimmed.strip_prefix('!') {
+            Some(rest) if !rest.trim().is_empty() => (true, rest.trim().to_string()),
+            _ => (false, trimmed),
+        };
+        if !pat.is_empty() {
+            out.push((negated, pat.to_lowercase()));
+        }
+    };
+    while let Some(ch) = chars.next() {
         match ch {
+            '\\' => {
+                current.push(ch);
+                if let Some(next) = chars.next() {
+                    match next {
+                        '{' => depth += 1,
+                        '}' => depth = (depth - 1).max(0),
+                        _ => {}
+                    }
+                    current.push(next);
+                }
+            }
             '{' => {
                 depth += 1;
                 current.push(ch);
@@ -14646,20 +14764,11 @@ fn parse_search_patterns(text: &str) -> Vec<String> {
                 depth = (depth - 1).max(0);
                 current.push(ch);
             }
-            ',' if depth == 0 => {
-                let trimmed = current.trim();
-                if !trimmed.is_empty() {
-                    out.push(trimmed.to_lowercase());
-                }
-                current.clear();
-            }
+            ',' if depth == 0 => push_current(&mut current, &mut out),
             _ => current.push(ch),
         }
     }
-    let trimmed = current.trim();
-    if !trimmed.is_empty() {
-        out.push(trimmed.to_lowercase());
-    }
+    push_current(&mut current, &mut out);
     out
 }
 
@@ -14832,13 +14941,26 @@ fn search_filter_files(
 ) -> Vec<String> {
     let includes = parse_search_patterns(include);
     let excludes = parse_search_patterns(exclude);
+    let has_positive_include = includes.iter().any(|(negated, _)| !negated);
     files
         .filter(|rel| {
             let lower = rel.to_lowercase();
-            let included = includes.is_empty()
-                || includes.iter().any(|p| search_filter_matches(&lower, p));
-            let excluded = excludes.iter().any(|p| search_filter_matches(&lower, p));
-            included && !excluded
+            let mut included = !has_positive_include;
+            for (negated, pat) in &includes {
+                if search_filter_matches(&lower, pat) {
+                    included = !negated;
+                }
+            }
+            if !included {
+                return false;
+            }
+            let mut excluded = false;
+            for (negated, pat) in &excludes {
+                if search_filter_matches(&lower, pat) {
+                    excluded = !negated;
+                }
+            }
+            !excluded
         })
         .collect()
 }
@@ -14999,95 +15121,100 @@ fn replace_all_matches(
 }
 
 const REPLACE_JOURNAL_MAGIC: &[u8] = b"TINTA-WREPLACE-1\n";
-const REPLACE_JOURNAL_MAX_BYTES: usize = 64 * 1024 * 1024;
 
-fn push_u32(out: &mut Vec<u8>, v: u32) {
-    out.extend_from_slice(&v.to_le_bytes());
-}
-fn push_u64(out: &mut Vec<u8>, v: u64) {
-    out.extend_from_slice(&v.to_le_bytes());
-}
-fn push_str(out: &mut Vec<u8>, s: &str) {
-    push_u64(out, s.len() as u64);
-    out.extend_from_slice(s.as_bytes());
-}
-
-fn encode_replace_stacks(
+fn write_replace_stacks<W: Write>(
+    writer: &mut W,
     undo: &[WorkspaceReplaceUndo],
     redo: &[WorkspaceReplaceUndo],
-) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    out.extend_from_slice(REPLACE_JOURNAL_MAGIC);
+) -> std::io::Result<()> {
+    writer.write_all(REPLACE_JOURNAL_MAGIC)?;
     for stack in [undo, redo] {
         if stack.len() > 100 {
-            return None;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "journal stack too deep",
+            ));
         }
-        push_u32(&mut out, stack.len() as u32);
+        writer.write_all(&(stack.len() as u32).to_le_bytes())?;
         for group in stack {
             if group.entries.len() > 10_000 {
-                return None;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "journal group too large",
+                ));
             }
-            push_u32(&mut out, group.entries.len() as u32);
+            writer.write_all(&(group.entries.len() as u32).to_le_bytes())?;
             for entry in &group.entries {
-                push_str(&mut out, &entry.rel);
-                push_str(&mut out, &entry.before);
-                push_str(&mut out, &entry.after);
-                push_u32(&mut out, entry.count as u32);
-                out.push(u8::from(entry.was_open));
-                if out.len() > REPLACE_JOURNAL_MAX_BYTES {
-                    return None;
+                for text in [&entry.rel, &entry.before, &entry.after] {
+                    writer.write_all(&(text.len() as u64).to_le_bytes())?;
+                    writer.write_all(text.as_bytes())?;
                 }
+                writer.write_all(&(entry.count as u32).to_le_bytes())?;
+                writer.write_all(&[u8::from(entry.was_open)])?;
             }
         }
     }
-    Some(out)
+    Ok(())
 }
 
-fn decode_replace_stacks(bytes: &[u8]) -> Option<(Vec<WorkspaceReplaceUndo>, Vec<WorkspaceReplaceUndo>)> {
-    if !bytes.starts_with(REPLACE_JOURNAL_MAGIC) || bytes.len() > REPLACE_JOURNAL_MAX_BYTES {
-        return None;
+struct JournalReader<R: Read> {
+    inner: R,
+    remaining: u64,
+}
+
+impl<R: Read> JournalReader<R> {
+    fn read_exact(&mut self, buf: &mut [u8]) -> Option<()> {
+        if (buf.len() as u64) > self.remaining {
+            return None;
+        }
+        self.inner.read_exact(buf).ok()?;
+        self.remaining -= buf.len() as u64;
+        Some(())
     }
-    let mut pos = REPLACE_JOURNAL_MAGIC.len();
-    let read_u32 = |pos: &mut usize| -> Option<u32> {
-        let end = pos.checked_add(4)?;
-        let slice = bytes.get(*pos..end)?;
-        *pos = end;
-        Some(u32::from_le_bytes(slice.try_into().ok()?))
-    };
-    let read_u64 = |pos: &mut usize| -> Option<u64> {
-        let end = pos.checked_add(8)?;
-        let slice = bytes.get(*pos..end)?;
-        *pos = end;
-        Some(u64::from_le_bytes(slice.try_into().ok()?))
-    };
-    let read_str = |pos: &mut usize| -> Option<String> {
-        let len = read_u64(pos)?;
+
+    fn read_u32(&mut self) -> Option<u32> {
+        let mut buf = [0u8; 4];
+        self.read_exact(&mut buf)?;
+        Some(u32::from_le_bytes(buf))
+    }
+
+    fn read_u64(&mut self) -> Option<u64> {
+        let mut buf = [0u8; 8];
+        self.read_exact(&mut buf)?;
+        Some(u64::from_le_bytes(buf))
+    }
+
+    fn read_str(&mut self) -> Option<String> {
+        let len = self.read_u64()?;
+        if len > self.remaining {
+            return None;
+        }
         let len = usize::try_from(len).ok()?;
-        let end = pos.checked_add(len)?;
-        let slice = bytes.get(*pos..end)?;
-        *pos = end;
-        Some(String::from_utf8_lossy(slice).into_owned())
-    };
-    let read_stack = |pos: &mut usize| -> Option<Vec<WorkspaceReplaceUndo>> {
-        let groups = read_u32(pos)? as usize;
+        let mut bytes = vec![0u8; len];
+        self.read_exact(&mut bytes)?;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn read_stack(&mut self) -> Option<Vec<WorkspaceReplaceUndo>> {
+        let groups = self.read_u32()? as usize;
         if groups > 100 {
             return None;
         }
         let mut stack = Vec::with_capacity(groups);
         for _ in 0..groups {
-            let entries = read_u32(pos)? as usize;
+            let entries = self.read_u32()? as usize;
             if entries > 10_000 {
                 return None;
             }
             let mut group = Vec::with_capacity(entries);
             for _ in 0..entries {
-                let rel = read_str(pos)?;
-                let before = read_str(pos)?;
-                let after = read_str(pos)?;
-                let count = read_u32(pos)? as usize;
-                let open = *bytes.get(*pos)?;
-                *pos += 1;
-                if open > 1 || rel.is_empty() {
+                let rel = self.read_str()?;
+                let before = self.read_str()?;
+                let after = self.read_str()?;
+                let count = self.read_u32()? as usize;
+                let mut open = [0u8; 1];
+                self.read_exact(&mut open)?;
+                if open[0] > 1 || rel.is_empty() {
                     return None;
                 }
                 group.push(WorkspaceReplaceEntry {
@@ -15095,16 +15222,28 @@ fn decode_replace_stacks(bytes: &[u8]) -> Option<(Vec<WorkspaceReplaceUndo>, Vec
                     before,
                     after,
                     count,
-                    was_open: open == 1,
+                    was_open: open[0] == 1,
                 });
             }
             stack.push(WorkspaceReplaceUndo { entries: group });
         }
         Some(stack)
-    };
-    let undo = read_stack(&mut pos)?;
-    let redo = read_stack(&mut pos)?;
-    if pos != bytes.len() {
+    }
+}
+
+fn read_replace_stacks<R: Read>(
+    reader: &mut R,
+    total_len: u64,
+) -> Option<(Vec<WorkspaceReplaceUndo>, Vec<WorkspaceReplaceUndo>)> {
+    let mut jr = JournalReader { inner: reader, remaining: total_len };
+    let mut magic = vec![0u8; REPLACE_JOURNAL_MAGIC.len()];
+    jr.read_exact(&mut magic)?;
+    if magic != REPLACE_JOURNAL_MAGIC {
+        return None;
+    }
+    let undo = jr.read_stack()?;
+    let redo = jr.read_stack()?;
+    if jr.remaining != 0 {
         return None;
     }
     Some((undo, redo))
@@ -15835,6 +15974,9 @@ pub fn run_palette_row(s: &mut App, row: PaletteRow, tx: &mut Tx) {
             }
             "organize-imports" => {
                 s.organize_imports(tx);
+            }
+            "source-actions" => {
+                s.source_actions(tx);
             }
             "search-limits-default" => s.set_search_limits(SEARCH_MAX_FILES, SEARCH_MAX_HITS, tx),
             "search-limits-extended" => s.set_search_limits(10_000, 1_000, tx),
@@ -21564,7 +21706,8 @@ mod util {
         bad.search_replace = TextEdit::new("baz");
         assert_eq!(bad.replace_in_workspace(&mut tx), 3);
         let good = std::fs::read(&journal).expect("new valid journal overwrites corrupt data");
-        assert!(decode_replace_stacks(&good).is_some());
+        let mut cursor = &good[..];
+        assert!(read_replace_stacks(&mut cursor, good.len() as u64).is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -21631,6 +21774,45 @@ mod util {
         // Escaped wildcard matches a literal asterisk filename.
         assert!(search_filter_matches_single("weird*name.txt", "weird\\*name.txt", false));
         assert!(!search_filter_matches_single("weirdXname.txt", "weird\\*name.txt", false));
+        // Negation uses last-match-wins, including re-including earlier excludes.
+        assert_eq!(
+            names("!tests/**", ""),
+            vec![
+                "src/main.rs".to_string(),
+                "src/lib.rs".to_string(),
+                "src/util.rs".to_string(),
+                "docs/src/notes.md".to_string(),
+                "notes.txt".to_string()
+            ]
+        );
+        assert_eq!(
+            names("", "src/**,!src/main.rs"),
+            vec![
+                "src/main.rs".to_string(),
+                "docs/src/notes.md".to_string(),
+                "tests/test_a.js".to_string(),
+                "tests/test_b.ts".to_string(),
+                "notes.txt".to_string()
+            ]
+        );
+        assert_eq!(
+            names("src/{main,lib}.rs,!src/lib.rs", ""),
+            vec!["src/main.rs".to_string()]
+        );
+        // Escaped commas and whitespace stay literal in patterns.
+        let special = vec![
+            "weird,name.txt".to_string(),
+            "notes one.txt".to_string(),
+            "other.txt".to_string(),
+        ];
+        assert_eq!(
+            search_filter_files(special.clone().into_iter(), "weird\\,name.txt", ""),
+            vec!["weird,name.txt".to_string()]
+        );
+        assert_eq!(
+            search_filter_files(special.into_iter(), "notes\\ one.txt", ""),
+            vec!["notes one.txt".to_string()]
+        );
     }
 
     #[test]
@@ -21660,6 +21842,43 @@ mod util {
         assert!(COMMANDS.iter().any(|c| c.id == "search-limits-extended"));
         assert!(COMMANDS.iter().any(|c| c.id == "search-limits-max"));
         assert!(COMMANDS.iter().any(|c| c.id == "search-limits-default"));
+    }
+
+
+    #[test]
+    fn replace_journal_streams_large_entries_without_size_cap() {
+        let dir = temp_repo("journal-stream");
+        let big_before = "a".repeat(1024 * 1024);
+        let big_after = "b".repeat(1024 * 1024);
+        let undo = vec![WorkspaceReplaceUndo {
+            entries: vec![WorkspaceReplaceEntry {
+                rel: "big.txt".to_string(),
+                before: big_before.clone(),
+                after: big_after.clone(),
+                count: 1,
+                was_open: false,
+            }],
+        }];
+        let redo: Vec<WorkspaceReplaceUndo> = Vec::new();
+        let path = dir.join("large.journal");
+        {
+            let file = std::fs::File::create(&path).unwrap();
+            let mut writer = std::io::BufWriter::new(file);
+            write_replace_stacks(&mut writer, &undo, &redo).unwrap();
+            writer.flush().unwrap();
+        }
+        let len = std::fs::metadata(&path).unwrap().len();
+        assert!(len > 2 * 1024 * 1024, "journal streams multi-megabyte entries");
+        let file = std::fs::File::open(&path).unwrap();
+        let mut reader = std::io::BufReader::new(file);
+        let (read_undo, read_redo) = read_replace_stacks(&mut reader, len).expect("large journal decodes");
+        assert!(read_redo.is_empty());
+        assert_eq!(read_undo[0].entries[0].before.len(), 1024 * 1024);
+        assert_eq!(read_undo[0].entries[0].after, big_after);
+        let file = std::fs::File::open(&path).unwrap();
+        let mut reader = std::io::BufReader::new(file);
+        assert!(read_replace_stacks(&mut reader, len - 1).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }

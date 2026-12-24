@@ -2401,6 +2401,17 @@ impl LspManager {
 
     /// Requests source-organize-imports code actions for the whole document.
     pub fn request_organize_imports(&mut self, rel: &str, text: &str, token: u64) -> bool {
+        self.request_source_actions(rel, text, token, &["source.organizeImports"])
+    }
+
+    /// Requests server source actions limited to the given kinds (e.g. `["source"]` for all).
+    pub fn request_source_actions(
+        &mut self,
+        rel: &str,
+        text: &str,
+        token: u64,
+        only: &[&str],
+    ) -> bool {
         let language = match self.documents.get(rel) {
             Some(doc) => doc.language.clone(),
             None => match Self::language_for_rel(rel) {
@@ -2425,7 +2436,7 @@ impl LspManager {
                     ("diagnostics", Json::Array(Vec::new())),
                     (
                         "only",
-                        Json::Array(vec![jstr("source.organizeImports")]),
+                        Json::Array(only.iter().map(|kind| jstr(*kind)).collect()),
                     ),
                 ]),
             ),
