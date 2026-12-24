@@ -4,7 +4,7 @@
 use std::cell::Cell;
 
 use rune::{
-    Color, Cursor, Cx, Drag, DragPayload, El, Key, KeyEvent, Live, Phase, ScrollPos, ScrollSpec, Shape, TextStyle, Tx,
+    Color, Cursor, Cx, Drag, DragPayload, El, Key, KeyEvent, Live, Phase, ScrollPos, ScrollSpec, Shape, Span, TextStyle, Tx,
     canvas, col, el, icon, row, text,
 };
 use rune_kit::diff::{DiffMode, DiffView, FileStatus};
@@ -74,10 +74,10 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         layers.push(shortcuts_overlay(s, k));
     }
     if s.palette.is_some() {
-        layers.push(palette_overlay(s, k));
+        layers.push(palette_overlay(s, k, win_w, win_h));
     }
     if s.prompt.is_some() {
-        layers.push(prompt_overlay(s, k));
+        layers.push(prompt_overlay(s, k, win_w, win_h));
     }
     if s.hover.is_some() && !s.show_changes && !s.show_history {
         layers.push(hover_overlay(s, k, win_w, win_h));
@@ -4218,7 +4218,7 @@ fn shortcuts_overlay(_s: &App, k: &Kit) -> El {
         .child(card)
 }
 
-fn palette_overlay(s: &App, k: &Kit) -> El {
+fn palette_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
     let Some(p) = &s.palette else { return el(); };
     let rows = palette_rows(s);
     let placeholder = match p.kind {
@@ -4305,20 +4305,21 @@ fn palette_overlay(s: &App, k: &Kit) -> El {
         );
     }
     const MAX_ROWS: usize = 12;
-    let start = if rows.len() > MAX_ROWS {
-        sel.saturating_sub(MAX_ROWS / 2).min(rows.len() - MAX_ROWS)
+    let max_rows = (((win_h - 88.0 - 130.0) / 36.0).floor() as usize).clamp(3, MAX_ROWS);
+    let start = if rows.len() > max_rows {
+        sel.saturating_sub(max_rows / 2).min(rows.len() - max_rows)
     } else {
         0
     };
-    if rows.len() > MAX_ROWS {
+    if rows.len() > max_rows {
         list = list.child(
-            text(format!("{}–{} of {}", start + 1, (start + MAX_ROWS).min(rows.len()), rows.len()))
+            text(format!("{}–{} of {}", start + 1, (start + max_rows).min(rows.len()), rows.len()))
                 .font(k.ty.small)
                 .color(k.c.text_faint)
                 .px(10.0),
         );
     }
-    for (i, item) in rows.iter().enumerate().skip(start).take(MAX_ROWS) {
+    for (i, item) in rows.iter().enumerate().skip(start).take(max_rows) {
         let active = i == sel;
         let (title, meta) = match item {
             PaletteRow::File { rel } => (rel.clone(), "file".to_string()),
@@ -4395,9 +4396,18 @@ fn palette_overlay(s: &App, k: &Kit) -> El {
                         .font(k.ty.ui)
                         .color(if active { k.c.text_base } else { k.c.text_muted })
                         .max_lines(1)
-                        .grow(1.0),
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
                 )
-                .child(text(meta).font(k.ty.small).color(k.c.text_faint).max_lines(1)),
+                .child(
+                    text(meta)
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .max_lines(1)
+                        .truncate()
+                        .max_w(((win_w - 32.0).clamp(320.0, 620.0) * 0.42).clamp(100.0, 260.0)),
+                ),
         );
     }
 
@@ -4410,12 +4420,13 @@ fn palette_overlay(s: &App, k: &Kit) -> El {
         .child(text("↵ open").font(k.ty.small).color(k.c.text_faint))
         .child(text("esc close").font(k.ty.small).color(k.c.text_faint));
 
+    let card_w = 620.0_f32.min((win_w - 32.0).max(320.0));
     let card = col()
         .key("palette-card")
         .role("dialog")
         .label(placeholder)
         .modal_tx(true, |s: &mut App, tx: &mut Tx| s.close_palette(tx))
-        .w(620.0)
+        .w(card_w)
         .padding(10.0)
         .gap(8.0)
         .radius(12.0)
@@ -4439,6 +4450,25 @@ fn palette_overlay(s: &App, k: &Kit) -> El {
         .child(card)
 }
 
+/// Bounds for floating overlays: stay inside the active editor area when available, otherwise
+/// inside the window margins below the top bar and above the status bar.
+fn overlay_bounds(rect: [f32; 4], win_w: f32, win_h: f32) -> (f32, f32, f32, f32) {
+    let win_l = 8.0_f32;
+    let win_t = 48.0_f32;
+    let win_r = (win_w - 8.0).max(win_l + 80.0);
+    let win_b = (win_h - 30.0).max(win_t + 40.0);
+    if rect[2] > 80.0 && rect[3] > 60.0 {
+        let l = (rect[0] + 6.0).max(win_l);
+        let t = (rect[1] + 6.0).max(win_t);
+        let r = (rect[0] + rect[2] - 6.0).min(win_r);
+        let b = (rect[1] + rect[3] - 6.0).min(win_b);
+        if r - l > 80.0 && b - t > 40.0 {
+            return (l, t, r, b);
+        }
+    }
+    (win_l, win_t, win_r, win_b)
+}
+
 /// Floating hover card with Markdown type/docs from the language server, anchored near the
 /// hovered byte and non-focusing so typing/Escape stay in the editor.
 fn hover_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
@@ -4459,23 +4489,33 @@ fn hover_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
             (x, y)
         }
     };
-    let width = 480.0_f32.min((win_w - 16.0).max(240.0));
-    const MAX_BODY_H: f32 = 240.0;
-    let lines = hover.markdown.lines().count().max(1) as f32;
-    let body_h = (lines * 22.0 + 12.0).clamp(48.0, MAX_BODY_H);
+    let (left, top, right, bottom) = overlay_bounds(rect, win_w, win_h);
+    let width = 480.0_f32.min((right - left).max(200.0));
+    let max_body_h = (bottom - top - 42.0).clamp(48.0, 240.0);
+    // Estimate wrapped markdown height from line lengths so the card reserves enough room;
+    // the inner viewport scrolls any remainder.
+    let content_w = (width - 28.0).max(60.0);
+    let char_w = (k.ty.ui.size * 0.55).max(4.5);
+    let est_lines: usize = hover
+        .markdown
+        .lines()
+        .map(|line| {
+            let w = line.chars().count() as f32 * char_w;
+            (w / content_w).ceil().max(1.0) as usize
+        })
+        .sum::<usize>()
+        .max(1);
+    let body_h = (est_lines as f32 * (k.ty.ui.size * 1.55).max(16.0) + 12.0).clamp(48.0, max_body_h);
     let total_h = body_h + 42.0;
-    let mut x = (anchor_x - 12.0).clamp(8.0, (win_w - width - 8.0).max(8.0));
-    if rect[2] > 10.0 && rect[0] + rect[2] > 20.0 {
-        x = x
-            .min(rect[0] + rect[2] - width - 14.0)
-            .max(rect[0].min(win_w - width - 8.0))
-            .max(8.0);
-    }
-    let mut y = anchor_y + line_height + 6.0;
-    if y + total_h > win_h - 28.0 {
-        y = (anchor_y - total_h - 6.0).max(46.0);
-    }
-    let style = MarkdownStyle::from_kit(k).diagram_max_width(width - 28.0);
+    let x = (anchor_x - 12.0).clamp(left, (right - width).max(left));
+    let below = anchor_y + line_height + 6.0;
+    let above = anchor_y - total_h - 6.0;
+    let y = if below + total_h <= bottom || above < top {
+        below.min((bottom - total_h).max(top)).max(top)
+    } else {
+        above.clamp(top, (bottom - total_h).max(top))
+    };
+    let style = MarkdownStyle::from_kit(k).diagram_max_width((width - 28.0).max(40.0));
     let content = Markdown::new(hover.markdown.clone())
         .key("hover-content")
         .style(style)
@@ -4533,11 +4573,13 @@ fn completion_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
             (x, y)
         }
     };
-    const W: f32 = 336.0;
     const ROW_H: f32 = 27.0;
     const MAX_ROWS: usize = 9;
+    let (left, top, right, bottom) = overlay_bounds(rect, win_w, win_h);
+    let popup_w = 336.0_f32.min((right - left).max(160.0));
+    let max_rows_by_height = (((bottom - top - 30.0) / ROW_H).floor() as usize).max(1);
     let total = state.items.len();
-    let show = total.min(MAX_ROWS);
+    let show = total.min(MAX_ROWS.min(max_rows_by_height));
     let sel = state.selected.min(total - 1);
     let start = if total > show {
         sel.saturating_sub(show / 2).min(total - show)
@@ -4545,14 +4587,14 @@ fn completion_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
         0
     };
     let height = show as f32 * ROW_H + 30.0;
-    let mut x = anchor_x.clamp(8.0, (win_w - W - 8.0).max(8.0));
-    if rect[2] > 10.0 && rect[0] + rect[2] > 20.0 {
-        x = x.min(rect[0] + rect[2] - W - 14.0).max(rect[0].min(win_w - W - 8.0)).max(8.0);
-    }
-    let mut y = anchor_y + line_height + 4.0;
-    if y + height > win_h - 28.0 {
-        y = (anchor_y - height - 4.0).max(46.0);
-    }
+    let x = anchor_x.clamp(left, (right - popup_w).max(left));
+    let below = anchor_y + line_height + 4.0;
+    let above = anchor_y - height - 4.0;
+    let y = if below + height <= bottom || above < top {
+        below.min((bottom - height).max(top)).max(top)
+    } else {
+        above.clamp(top, (bottom - height).max(top))
+    };
     let mut list = col().key("completion-list").w_full().gap(1.0);
     if total > show {
         list = list.child(
@@ -4586,7 +4628,9 @@ fn completion_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
                         .font(k.ty.ui)
                         .color(if active { k.c.text_base } else { k.c.text_muted })
                         .max_lines(1)
-                        .grow(1.0),
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
                 )
                 .child(
                     text(item.kind.label())
@@ -4598,7 +4642,9 @@ fn completion_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
                     text(item.detail.clone())
                         .font(k.ty.small)
                         .color(k.c.text_faint)
-                        .max_lines(1),
+                        .max_lines(1)
+                        .truncate()
+                        .max_w((popup_w * 0.42).clamp(48.0, 150.0)),
                 ),
         );
     }
@@ -4607,11 +4653,18 @@ fn completion_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
         .px(9.0)
         .h(22.0)
         .items_center()
-        .child(text("↑↓ navigate · ↵/tab accept · esc dismiss").font(k.ty.small).color(k.c.text_faint));
+        .min_w(0.0)
+        .child(
+            text("↑↓ navigate · ↵/tab accept · esc dismiss")
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .max_lines(1)
+                .truncate(),
+        );
     col()
         .key("completion-popup")
         .absolute(x, y)
-        .w(W)
+        .w(popup_w)
         .padding(4.0)
         .radius(8.0)
         .fill(k.c.layer_02)
@@ -4623,6 +4676,7 @@ fn completion_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
 }
 
 /// Parameter hints anchored under the caret; non-focusing so typing stays in the editor.
+/// Long signatures wrap inside the active editor pane instead of overflowing it.
 fn signature_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
     let Some(sig) = &s.signature else { return el(); };
     let g = s.active_group;
@@ -4642,72 +4696,85 @@ fn signature_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
             (x, y)
         }
     };
-    let width = 520.0_f32.min((win_w - 16.0).max(240.0));
-    let height = 36.0;
-    let mut x = (anchor_x - 10.0).clamp(8.0, (win_w - width - 8.0).max(8.0));
-    if rect[2] > 10.0 && rect[0] + rect[2] > 20.0 {
-        x = x
-            .min(rect[0] + rect[2] - width - 14.0)
-            .max(rect[0].min(win_w - width - 8.0))
-            .max(8.0);
-    }
-    let mut y = anchor_y + line_height + 4.0;
-    if y + height > win_h - 28.0 {
-        y = (anchor_y - height - 4.0).max(46.0);
-    }
+    let (left, top, right, bottom) = overlay_bounds(rect, win_w, win_h);
+    let width = 520.0_f32.min((right - left).max(160.0));
+    let max_h = (bottom - top).max(44.0);
     let active = if sig.params.is_empty() {
         None
     } else {
         Some(sig.active_param.min(sig.params.len() - 1))
     };
-    let mut row_el = row()
-        .key("signature-content")
-        .gap(0.0)
-        .items_center()
-        .child(
-            text(sig.name.clone())
-                .font(k.ty.mono)
-                .color(k.c.text_accent)
-                .max_lines(1),
-        )
-        .child(text("(").font(k.ty.mono).color(k.c.text_muted));
+    let mut sig_text = sig.name.clone();
+    let mut spans = vec![Span::new(0, sig_text.len()).color(k.c.text_accent).weight(600.0)];
+    let open = sig_text.len();
+    sig_text.push('(');
+    spans.push(Span::new(open, sig_text.len()).color(k.c.text_muted));
     for (i, param) in sig.params.iter().enumerate() {
         if i > 0 {
-            row_el = row_el.child(text(", ").font(k.ty.mono).color(k.c.text_muted));
+            let sep = sig_text.len();
+            sig_text.push_str(", ");
+            spans.push(Span::new(sep, sig_text.len()).color(k.c.text_muted));
         }
-        let is_active = active == Some(i);
-        row_el = row_el.child(
-            text(param.clone())
-                .font(k.ty.mono)
-                .color(if is_active { k.c.text_accent } else { k.c.text_muted })
-                .max_lines(1),
-        );
+        let start = sig_text.len();
+        sig_text.push_str(param);
+        let end = sig_text.len();
+        let span = if active == Some(i) {
+            Span::new(start, end).color(k.c.text_accent).weight(600.0)
+        } else {
+            Span::new(start, end).color(k.c.text_muted)
+        };
+        spans.push(span);
     }
-    row_el = row_el.child(text(")").font(k.ty.mono).color(k.c.text_muted));
+    let close = sig_text.len();
+    sig_text.push(')');
+    spans.push(Span::new(close, sig_text.len()).color(k.c.text_muted));
     if let Some(ret) = &sig.return_type {
-        row_el = row_el.child(
-            text(format!(" -> {ret}"))
-                .font(k.ty.mono)
-                .color(k.c.text_faint)
-                .max_lines(1),
-        );
+        let start = sig_text.len();
+        sig_text.push_str(" -> ");
+        sig_text.push_str(ret);
+        spans.push(Span::new(start, sig_text.len()).color(k.c.text_faint));
     }
+    let mono_size = k.ty.mono.size.max(8.0);
+    let text_line_h = k.ty.mono.line_height.max(mono_size * 1.35);
+    let content_w = (width - 20.0).max(48.0);
+    let char_w = (mono_size * 0.62).max(4.0);
+    let chars_per_line = ((content_w / char_w).floor() as usize).max(8);
+    let chars = sig_text.chars().count();
+    let est_lines = chars.div_ceil(chars_per_line).max(1);
+    let est_h = (est_lines as f32 * text_line_h + 16.0).min(max_h);
+    let x = (anchor_x - 10.0).clamp(left, (right - width).max(left));
+    let below = anchor_y + line_height + 4.0;
+    let above = anchor_y - est_h - 4.0;
+    let y = if below + est_h <= bottom || above < top {
+        below.min((bottom - est_h).max(top)).max(top)
+    } else {
+        above.clamp(top, (bottom - est_h).max(top))
+    };
     col()
         .key("signature-popup")
         .absolute(x, y)
         .w(width)
-        .h(height)
+        .max_h(max_h)
         .px(10.0)
-        .items_center()
+        .py(8.0)
+        .gap(2.0)
         .radius(8.0)
         .fill(k.c.layer_02)
         .border(1.0, k.c.border_strong)
         .preserve_focus_on_press(true)
         .on_press(|_: &mut App| {})
-        .child(row_el)
+        .child(
+            text(sig_text)
+                .key("signature-text")
+                .font(k.ty.mono)
+                .color(k.c.text_muted)
+                .wrap()
+                .wrap_anywhere()
+                .spans(spans),
+        )
 }
 
-fn prompt_overlay(s: &App, k: &Kit) -> El {
+fn prompt_overlay(s: &App, k: &Kit, win_w: f32, _win_h: f32) -> El {
     let Some(p) = &s.prompt else { return el(); };
     let cancel_btn = |k: &Kit| {
         row().key("prompt-cancel").child(
@@ -4739,7 +4806,7 @@ fn prompt_overlay(s: &App, k: &Kit) -> El {
                 .key("prompt-card")
                 .focusable(true)
                 .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| s.prompt_key(ev, tx))
-                .w(560.0)
+                .w((win_w - 32.0).clamp(320.0, 560.0))
                 .padding(16.0)
                 .gap(10.0)
                 .radius(12.0)
@@ -4774,7 +4841,7 @@ fn prompt_overlay(s: &App, k: &Kit) -> El {
                 .key("prompt-card")
                 .focusable(true)
                 .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| s.prompt_key(ev, tx))
-                .w(540.0)
+                .w((win_w - 32.0).clamp(300.0, 540.0))
                 .padding(16.0)
                 .gap(10.0)
                 .radius(12.0)
@@ -4809,7 +4876,7 @@ fn prompt_overlay(s: &App, k: &Kit) -> El {
                 .key("prompt-card")
                 .focusable(true)
                 .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| s.prompt_key(ev, tx))
-                .w(540.0)
+                .w((win_w - 32.0).clamp(300.0, 540.0))
                 .padding(16.0)
                 .gap(10.0)
                 .radius(12.0)
@@ -4910,7 +4977,7 @@ fn prompt_overlay(s: &App, k: &Kit) -> El {
                 .key("prompt-card")
                 .focusable(true)
                 .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| s.prompt_key(ev, tx))
-                .w(560.0)
+                .w((win_w - 32.0).clamp(320.0, 560.0))
                 .padding(16.0)
                 .gap(10.0)
                 .radius(12.0)
@@ -4968,7 +5035,7 @@ fn prompt_overlay(s: &App, k: &Kit) -> El {
                 .key("prompt-card")
                 .focusable(true)
                 .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| s.prompt_key(ev, tx))
-                .w(560.0)
+                .w((win_w - 32.0).clamp(320.0, 560.0))
                 .padding(16.0)
                 .gap(10.0)
                 .radius(12.0)
@@ -5018,7 +5085,7 @@ fn prompt_overlay(s: &App, k: &Kit) -> El {
                 .key("prompt-card")
                 .focusable(true)
                 .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| s.prompt_key(ev, tx))
-                .w(560.0)
+                .w((win_w - 32.0).clamp(320.0, 560.0))
                 .padding(16.0)
                 .gap(10.0)
                 .radius(12.0)
@@ -5080,7 +5147,7 @@ fn prompt_overlay(s: &App, k: &Kit) -> El {
                 .key("prompt-card")
                 .focusable(true)
                 .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| s.prompt_key(ev, tx))
-                .w(540.0)
+                .w((win_w - 32.0).clamp(300.0, 540.0))
                 .padding(16.0)
                 .gap(10.0)
                 .radius(12.0)
@@ -5218,7 +5285,7 @@ fn prompt_overlay(s: &App, k: &Kit) -> El {
                 .role("dialog")
                 .label(title)
                 .modal_tx(true, |s: &mut App, tx: &mut Tx| s.cancel_prompt(tx))
-                .w(560.0)
+                .w((win_w - 32.0).clamp(320.0, 560.0))
                 .padding(16.0)
                 .gap(10.0)
                 .radius(12.0)

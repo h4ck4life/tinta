@@ -4070,6 +4070,78 @@ mod tests {
     }
 
     #[test]
+    fn long_signature_popup_wraps_and_clamps_inside_editor_pane() {
+        let dir = std::env::temp_dir().join(format!("tinta-long-sig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = "fn editor_pane(g: GroupId, tab: &Tab, k: &Kit, height: f32, font_size: f32, wrap: bool, indent_width: u32, use_tabs: bool, folds: &[FoldRange], highlights: Vec<rune::TextHighlight>, diags: &[Diagnostic], minimap: Option<(&Live<[f32; 2]>, &Cell<MinimapMetrics>)>) -> El {
+    el()
+}
+
+fn main() {
+    editor_pane(g, tab, k, 1.0, 2.0, true, 4, false, &folds, highlights, diags, minimap);
+}
+";
+        std::fs::write(dir.join("long.rs"), src).unwrap();
+        let mut app = App::load(dir.clone(), Some("long.rs".to_string()));
+        app.dark_override = Some(true);
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        let step = 1.0 / 60.0;
+        rt.frame(0.0);
+        for _ in 0..3 {
+            rt.update(|s, tx| {
+                app::poll(s, step, tx);
+            });
+            rt.frame(step);
+        }
+        let (ex, ey) = rt.find("editor").expect("editor element");
+        rt.pointer_down(ex + 160.0, ey + 160.0);
+        rt.pointer_up(ex + 160.0, ey + 160.0);
+        for _ in 0..2 {
+            rt.update(|s, tx| {
+                app::poll(s, step, tx);
+            });
+            rt.frame(step);
+        }
+        let call_arg = src.find("editor_pane(").unwrap() + "editor_pane(".len() + 2;
+        rt.update(|s, _| s.tabs[0].edit.set_caret(call_arg));
+        for _ in 0..4 {
+            rt.update(|s, tx| {
+                app::poll(s, step, tx);
+            });
+            rt.frame(step);
+        }
+        let sig = rt.state.signature.as_ref().expect("long signature help active");
+        assert_eq!(sig.name, "editor_pane");
+        let elements = rt.elements();
+        let popup = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("signature-popup"))
+            .expect("signature popup rendered")
+            .rect;
+        let text_el = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("signature-text"))
+            .expect("signature text rendered");
+        let area = rt.state.editor_rects[0];
+        assert!(area[2] > 0.0 && area[3] > 0.0, "editor area laid out: {area:?}");
+        assert!(popup[0] >= area[0] - 1.0, "popup starts inside editor: {popup:?} in {area:?}");
+        assert!(
+            popup[0] + popup[2] <= area[0] + area[2] + 1.0,
+            "popup width clamped to editor: {popup:?} in {area:?}"
+        );
+        assert!(
+            popup[1] + popup[3] <= area[1] + area[3] + 1.0,
+            "popup height clamped to editor: {popup:?} in {area:?}"
+        );
+        assert!(popup[3] > 36.0, "long signature wraps to multiple lines: {popup:?}");
+        assert!(text_el.rect[3] > 20.0, "signature text is wrapped: {:?}", text_el.rect);
+        let text = text_el.text.clone().unwrap_or_default();
+        assert!(text.contains("minimap: Option") && text.contains("-> El"), "full signature kept: {text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn signature_popup_tracks_arguments_and_hides_outside_calls() {
         let dir = std::env::temp_dir().join(format!("tinta-signature-ui-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -4104,8 +4176,10 @@ mod tests {
         assert_eq!(sig.active_param, 1);
         assert!(rt.find("signature-popup").is_some(), "signature popup rendered");
         let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
-        assert!(texts.iter().any(|t| t == "a: i32") && texts.iter().any(|t| t == "b: i32"));
-        assert!(texts.iter().any(|t| t.contains("-> i32")));
+        assert!(
+            texts.iter().any(|t| t.contains("add(a: i32, b: i32) -> i32")),
+            "signature text present: {texts:?}"
+        );
 
         let first_arg = src.find("add(1, ").unwrap() + "add(".len();
         rt.update(|s, _| s.tabs[0].edit.set_caret(first_arg));

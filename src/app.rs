@@ -11641,8 +11641,7 @@ fn split_signature_params(raw: &str) -> Vec<String> {
     out
 }
 
-fn clean_signature_return(raw: Option<regex::Match<'_>>) -> Option<String> {
-    let raw = raw?.as_str();
+fn clean_signature_return_text(raw: &str) -> Option<String> {
     let raw = raw.split(" where ").next().unwrap_or(raw).trim();
     let raw = raw.trim_end_matches(|c| c == '{' || c == ';').trim();
     if raw.is_empty() {
@@ -11652,20 +11651,84 @@ fn clean_signature_return(raw: Option<regex::Match<'_>>) -> Option<String> {
     }
 }
 
-fn push_signature(
+/// Given the index of an opening `(`, returns the index of its matching `)` in masked source.
+fn balanced_close_paren(masked: &str, open: usize) -> Option<usize> {
+    let bytes = masked.as_bytes();
+    if bytes.get(open) != Some(&b'(') {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut i = open;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            b'\0' => {}
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn signature_from_open(
+    masked: &str,
+    open: usize,
+    lang: &str,
+    require_body: bool,
+) -> Option<(Vec<String>, Option<String>)> {
+    let close = balanced_close_paren(masked, open)?;
+    let params = split_signature_params(&masked[open + 1..close]);
+    let line_end = masked[close + 1..]
+        .find('\n')
+        .map(|i| close + 1 + i)
+        .unwrap_or(masked.len());
+    let tail = &masked[close + 1..line_end];
+    if lang == "python" {
+        let header = tail.trim_start();
+        let ret = header.strip_prefix("->")?;
+        let ret = ret.split(':').next().unwrap_or("").trim();
+        return Some((params, clean_signature_return_text(ret)));
+    }
+    let body = tail.find('{').or_else(|| tail.find(';'));
+    if require_body && body.is_none() {
+        return None;
+    }
+    let before = match body {
+        Some(pos) => &tail[..pos],
+        None => tail,
+    }
+    .trim();
+    let ret = if let Some(r) = before.strip_prefix("->") {
+        Some(r.trim())
+    } else if let Some(r) = before.strip_prefix(':') {
+        Some(r.trim())
+    } else if lang == "go" {
+        Some(before)
+    } else {
+        None
+    };
+    Some((params, ret.and_then(clean_signature_return_text)))
+}
+
+fn push_signature_decl(
     out: &mut Vec<SignatureInfo>,
-    caps: &regex::Captures<'_>,
-    params_group: usize,
-    return_group: usize,
+    masked: &str,
+    name: &str,
+    open: usize,
+    lang: &str,
+    require_body: bool,
 ) {
-    let Some(name) = caps.get(1).map(|m| m.as_str().to_string()) else { return };
-    let params = caps
-        .get(params_group)
-        .map(|m| split_signature_params(m.as_str()))
-        .unwrap_or_default();
-    let return_type = clean_signature_return(caps.get(return_group));
+    let Some((params, return_type)) = signature_from_open(masked, open, lang, require_body) else {
+        return;
+    };
     if !out.iter().any(|s| s.name == name && s.params == params) {
-        out.push(SignatureInfo { name, params, return_type });
+        out.push(SignatureInfo { name: name.to_string(), params, return_type });
     }
 }
 
@@ -11681,35 +11744,38 @@ fn document_signatures(text: &str, lang: &str) -> Vec<SignatureInfo> {
     static JS_METHOD: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     static GO: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     static GENERIC: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let mut collect = |re: &Regex, require_body: bool| {
+        for caps in re.captures_iter(&masked) {
+            let Some(full) = caps.get(0) else { continue };
+            let Some(name) = caps.get(1).map(|m| m.as_str()) else { continue };
+            let open = full.end().saturating_sub(1);
+            push_signature_decl(&mut out, &masked, name, open, lang, require_body);
+        }
+    };
     match lang {
         "rust" => {
             let re = RUST.get_or_init(|| {
-                Regex::new(r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?(?:(?:const|async|unsafe|extern)\s+)*fn\s+([\p{Alphabetic}_][\p{Alphabetic}\p{Nd}_]*)\s*(?:<[^>{}]*>)?\s*\(([^)]*)\)\s*(?:->\s*([^\n{]+))?").unwrap()
+                Regex::new(r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?(?:(?:const|async|unsafe|extern)\s+)*fn\s+([\p{Alphabetic}_][\p{Alphabetic}\p{Nd}_]*)\s*(?:<[^>{}]*>)?\s*\(").unwrap()
             });
-            for caps in re.captures_iter(&masked) {
-                push_signature(&mut out, &caps, 2, 3);
-            }
+            collect(re, false);
         }
         "python" => {
             let re = PY.get_or_init(|| {
-                Regex::new(r"(?m)^\s*(?:async\s+)?def\s+([\p{Alphabetic}_][\p{Alphabetic}\p{Nd}_]*)\s*\(([^)]*)\)\s*(?:->\s*([^:\n]+))?").unwrap()
+                Regex::new(r"(?m)^\s*(?:async\s+)?def\s+([\p{Alphabetic}_][\p{Alphabetic}\p{Nd}_]*)\s*\(").unwrap()
             });
-            for caps in re.captures_iter(&masked) {
-                push_signature(&mut out, &caps, 2, 3);
-            }
+            collect(re, false);
         }
         "javascript" | "typescript" | "tsx" | "jsx" | "vue" | "svelte" => {
             let re = JS_FN.get_or_init(|| {
-                Regex::new(r"(?m)^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\*?\s+([\p{Alphabetic}_$][\p{Alphabetic}\p{Nd}_$]*)\s*\(([^)]*)\)\s*(?::\s*([^\n{]+))?").unwrap()
+                Regex::new(r"(?m)^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\*?\s+([\p{Alphabetic}_$][\p{Alphabetic}\p{Nd}_$]*)\s*\(").unwrap()
             });
-            for caps in re.captures_iter(&masked) {
-                push_signature(&mut out, &caps, 2, 3);
-            }
+            collect(re, false);
             let re_m = JS_METHOD.get_or_init(|| {
-                Regex::new(r"(?m)^\s*(?:(?:public|private|protected|static|async|readonly|override|abstract|get|set)\s+)*([\p{Alphabetic}_$][\p{Alphabetic}\p{Nd}_$]*)\s*\(([^)]*)\)\s*(?::\s*([^\n{]+))?\s*\{").unwrap()
+                Regex::new(r"(?m)^\s*(?:(?:public|private|protected|static|async|readonly|override|abstract|get|set)\s+)*([\p{Alphabetic}_$][\p{Alphabetic}\p{Nd}_$]*)\s*\(").unwrap()
             });
             for caps in re_m.captures_iter(&masked) {
-                let name = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                let Some(full) = caps.get(0) else { continue };
+                let Some(name) = caps.get(1).map(|m| m.as_str()) else { continue };
                 if matches!(
                     name,
                     "if" | "for" | "while" | "switch" | "catch" | "with" | "function" | "return"
@@ -11718,24 +11784,32 @@ fn document_signatures(text: &str, lang: &str) -> Vec<SignatureInfo> {
                 ) {
                     continue;
                 }
-                push_signature(&mut out, &caps, 2, 3);
+                // Method declarations have a body brace (possibly after a return annotation);
+                // plain calls are rejected by this check.
+                let open = full.end().saturating_sub(1);
+                let Some(close) = balanced_close_paren(&masked, open) else { continue };
+                let line_end = masked[close + 1..]
+                    .find('\n')
+                    .map(|i| close + 1 + i)
+                    .unwrap_or(masked.len());
+                let tail = &masked[close + 1..line_end];
+                if tail.find('{').is_none() {
+                    continue;
+                }
+                push_signature_decl(&mut out, &masked, name, open, lang, true);
             }
         }
         "go" => {
             let re = GO.get_or_init(|| {
-                Regex::new(r"(?m)^\s*func\s+(?:\([^)]*\)\s*)?([\p{Alphabetic}_][\p{Alphabetic}\p{Nd}_]*)\s*(?:\[[^\]]*\])?\s*\(([^)]*)\)\s*([^\n{]*)\{?").unwrap()
+                Regex::new(r"(?m)^\s*func\s+(?:\([^)]*\)\s*)?([\p{Alphabetic}_][\p{Alphabetic}\p{Nd}_]*)\s*(?:\[[^\]]*\])?\s*\(").unwrap()
             });
-            for caps in re.captures_iter(&masked) {
-                push_signature(&mut out, &caps, 2, 3);
-            }
+            collect(re, false);
         }
         _ => {
             let re = GENERIC.get_or_init(|| {
-                Regex::new(r"(?m)^\s*(?:(?:export|public|private|protected|static|async|pub)\s+)*(?:fn|fun|def|function|func|sub|proc)\s+([\p{Alphabetic}_][\p{Alphabetic}\p{Nd}_]*)\s*\(([^)]*)\)\s*(?::|->)?\s*([^\n{]*)\{?").unwrap()
+                Regex::new(r"(?m)^\s*(?:(?:export|public|private|protected|static|async|pub)\s+)*(?:fn|fun|def|function|func|sub|proc)\s+([\p{Alphabetic}_][\p{Alphabetic}\p{Nd}_]*)\s*\(").unwrap()
             });
-            for caps in re.captures_iter(&masked) {
-                push_signature(&mut out, &caps, 2, 3);
-            }
+            collect(re, false);
         }
     }
     out
