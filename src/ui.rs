@@ -58,6 +58,9 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     if s.prompt.is_some() {
         layers.push(prompt_overlay(s, k));
     }
+    if s.hover.is_some() && !s.show_changes && !s.show_history {
+        layers.push(hover_overlay(s, k, win_w, win_h));
+    }
     if s.completion.is_some() {
         layers.push(completion_overlay(s, k, win_w, win_h));
     }
@@ -1960,6 +1963,9 @@ fn editor_pane(
         .markers(markers)
         .gutter_marker_lanes(marker_lanes)
         .folds(folds)
+        .on_hover_offset(move |s: &mut App, off: Option<usize>, tx: &mut Tx| {
+            s.hover_pointer_moved(g, off, tx);
+        })
         .on_fold_toggle(move |s: &mut App, start_line, _tx: &mut Tx| {
             s.toggle_fold_in(g, start_line)
         })
@@ -1990,6 +1996,10 @@ fn editor_pane(
         .on_key(move |s: &mut App, ev: &KeyEvent, tx: &mut Tx| {
             if s.active_group != g {
                 s.focus_group(g);
+            }
+            if matches!(ev.key, Key::Escape) && s.hover.is_some() {
+                s.dismiss_hover();
+                return true;
             }
             if s.completion.as_ref().is_some_and(|c| c.group == g) {
                 let plain = ev.mods.is_empty();
@@ -2986,6 +2996,7 @@ fn shortcuts_overlay(_s: &App, k: &Kit) -> El {
                 ("Ctrl+G", "Go to line (line or line:column)"),
                 ("⇧⌘O", "Go to symbol in file"),
                 ("Ctrl+Space", "Trigger completion popup"),
+                ("⌘I", "Show hover / type info"),
                 ("⌘.", "Quick fix at caret"),
                 ("F8 / ⇧F8", "Next / previous problem"),
                 ("⇧⌘M", "Show Problems"),
@@ -3255,6 +3266,72 @@ fn palette_overlay(s: &App, k: &Kit) -> El {
         .fill(k.c.scrim)
         .on_press(|s: &mut App, tx: &mut Tx| s.close_palette(tx))
         .child(card)
+}
+
+/// Floating hover card with Markdown type/docs from the language server, anchored near the
+/// hovered byte and non-focusing so typing/Escape stay in the editor.
+fn hover_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
+    let Some(hover) = &s.hover else { return el(); };
+    let g = hover.group;
+    let gi = g.index();
+    let line_height = (s.font_size * 1.55).round().max(1.0);
+    let tab = s.active_tab_in(g);
+    let local = tab.and_then(|t| t.layout.position_for_byte(hover.anchor_byte));
+    let text_rect = tab.and_then(|t| t.layout.text_rect());
+    let rect = s.editor_rects[gi];
+    let (anchor_x, anchor_y) = match (local, text_rect) {
+        (Some([x, y]), Some([rx, ry, rw, rh])) if rw > 0.0 && rh > 0.0 => (rx + x, ry + y),
+        _ => {
+            let scroll_y = tab.map(|t| t.layout.scroll_offset()[1]).unwrap_or(0.0);
+            let x = rect[0] + 62.0 + local.map(|p| p[0]).unwrap_or(0.0);
+            let y = rect[1] + 12.0 + local.map(|p| p[1]).unwrap_or(0.0) - scroll_y;
+            (x, y)
+        }
+    };
+    let width = 480.0_f32.min((win_w - 16.0).max(240.0));
+    const MAX_BODY_H: f32 = 240.0;
+    let lines = hover.markdown.lines().count().max(1) as f32;
+    let body_h = (lines * 22.0 + 12.0).clamp(48.0, MAX_BODY_H);
+    let total_h = body_h + 42.0;
+    let mut x = (anchor_x - 12.0).clamp(8.0, (win_w - width - 8.0).max(8.0));
+    if rect[2] > 10.0 && rect[0] + rect[2] > 20.0 {
+        x = x
+            .min(rect[0] + rect[2] - width - 14.0)
+            .max(rect[0].min(win_w - width - 8.0))
+            .max(8.0);
+    }
+    let mut y = anchor_y + line_height + 6.0;
+    if y + total_h > win_h - 28.0 {
+        y = (anchor_y - total_h - 6.0).max(46.0);
+    }
+    let style = MarkdownStyle::from_kit(k).diagram_max_width(width - 28.0);
+    let content = Markdown::new(hover.markdown.clone())
+        .key("hover-content")
+        .style(style)
+        .selectable(true)
+        .build(k);
+    col()
+        .key("hover-popup")
+        .absolute(x, y)
+        .w(width)
+        .h(total_h)
+        .padding(10.0)
+        .gap(4.0)
+        .radius(8.0)
+        .fill(k.c.layer_02)
+        .border(1.0, k.c.border_strong)
+        .preserve_focus_on_press(true)
+        .on_press(|_: &mut App| {})
+        .child(
+            col()
+                .key("hover-scroll")
+                .w_full()
+                .h(body_h)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(content)
+                .scroll_bar(k),
+        )
+        .child(text("esc close").font(k.ty.small).color(k.c.text_faint))
 }
 
 /// Floating completion list anchored just below the caret in the focused editor. It is rendered
@@ -3839,7 +3916,9 @@ fn prompt_overlay(s: &App, k: &Kit) -> El {
                 ),
                 PromptKind::RenameSymbol { old } => (
                     "Rename symbol",
-                    if old.is_empty() {
+                    if s.rename_lsp.is_some() {
+                        "Rename this symbol across the workspace with the language server."
+                    } else if old.is_empty() {
                         "Rename whole-word occurrences of the identifier in the active file."
                     } else {
                         "Rename whole-word occurrences in the active file as one undoable edit."

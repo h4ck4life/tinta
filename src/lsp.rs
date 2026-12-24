@@ -94,6 +94,18 @@ pub struct CodeAction {
     pub edits: Vec<FileEdits>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hover {
+    pub markdown: String,
+    pub range: Option<Range>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenameTarget {
+    pub range: Range,
+    pub placeholder: String,
+}
+
 #[derive(Debug)]
 #[allow(dead_code)] // fields stay part of the public event contract used by tests/UI extensions
 pub enum Event {
@@ -129,6 +141,24 @@ pub enum Event {
         language: String,
         rel: String,
         message: String,
+    },
+    Hover {
+        token: u64,
+        language: String,
+        rel: String,
+        result: Result<Option<Hover>, String>,
+    },
+    PrepareRename {
+        token: u64,
+        language: String,
+        rel: String,
+        result: Result<Option<RenameTarget>, String>,
+    },
+    Rename {
+        token: u64,
+        language: String,
+        rel: String,
+        result: Result<Vec<FileEdits>, String>,
     },
     ServerUnavailable {
         language: String,
@@ -1322,6 +1352,88 @@ fn parse_code_actions(root: &Path, result: &Json) -> Vec<ParsedCodeAction> {
     out
 }
 
+fn collect_hover_parts(value: &Json, parts: &mut Vec<String>) {
+    match value {
+        Json::String(text) => {
+            if !text.is_empty() {
+                parts.push(text.clone());
+            }
+        }
+        Json::Array(items) => {
+            for item in items {
+                collect_hover_parts(item, parts);
+            }
+        }
+        Json::Object(_) => {
+            if value.get("kind").and_then(|v| v.as_str()).is_some() {
+                // MarkupContent: { kind, value }
+                if let Some(text) = value.get("value").and_then(|v| v.as_str()) {
+                    if !text.is_empty() {
+                        parts.push(text.to_string());
+                    }
+                }
+            } else if let Some(language) = value.get("language").and_then(|v| v.as_str()) {
+                // MarkedString with language: fenced code block
+                if let Some(code) = value.get("value").and_then(|v| v.as_str()) {
+                    if !code.is_empty() {
+                        parts.push(format!("```{}\n{}\n```", language, code));
+                    }
+                }
+            } else if let Some(text) = value.get("value").and_then(|v| v.as_str()) {
+                if !text.is_empty() {
+                    parts.push(text.to_string());
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_hover_result(result: &Json) -> Option<Hover> {
+    if result.is_null() || !result.is_object() {
+        return None;
+    }
+    let contents = result.get("contents")?;
+    let mut parts = Vec::new();
+    collect_hover_parts(contents, &mut parts);
+    if parts.is_empty() {
+        return None;
+    }
+    let markdown = parts.join("\n\n");
+    if markdown.is_empty() {
+        return None;
+    }
+    let range = result.get("range").and_then(parse_range);
+    Some(Hover { markdown, range })
+}
+
+fn parse_prepare_rename_result(result: &Json) -> Option<RenameTarget> {
+    if !result.is_object() {
+        return None;
+    }
+    if let Some(range_value) = result.get("range") {
+        let range = parse_range(range_value)?;
+        let placeholder = result
+            .get("placeholder")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        return Some(RenameTarget { range, placeholder });
+    }
+    let range = parse_range(result)?;
+    Some(RenameTarget {
+        range,
+        placeholder: String::new(),
+    })
+}
+
+fn parse_rename_result(root: &Path, result: &Json) -> Vec<FileEdits> {
+    if result.is_null() {
+        return Vec::new();
+    }
+    parse_workspace_edit(root, result)
+}
+
 fn json_error_message(value: &Json) -> String {
     if let Some(message) = value.get("message").and_then(|v| v.as_str()) {
         return message.to_string();
@@ -1445,6 +1557,21 @@ enum Pending {
     Resolve {
         group_id: u64,
         index: usize,
+    },
+    Hover {
+        token: u64,
+        language: String,
+        rel: String,
+    },
+    PrepareRename {
+        token: u64,
+        language: String,
+        rel: String,
+    },
+    Rename {
+        token: u64,
+        language: String,
+        rel: String,
     },
 }
 
@@ -2023,6 +2150,134 @@ impl LspManager {
         true
     }
 
+    pub fn request_hover(
+        &mut self,
+        rel: &str,
+        text: &str,
+        byte: usize,
+        token: u64,
+    ) -> bool {
+        let language = match self.documents.get(rel) {
+            Some(doc) => doc.language.clone(),
+            None => match Self::language_for_rel(rel) {
+                Some(language) => language.to_string(),
+                None => return false,
+            },
+        };
+        if !self.is_ready(&language) {
+            return false;
+        }
+        let pos = byte_to_position(text, byte);
+        let uri = rel_to_uri(&self.root, rel);
+        let params = jobj(vec![
+            ("textDocument", jobj(vec![("uri", jstr(uri))])),
+            ("position", position_json(pos)),
+        ]);
+        let Some(server) = self.servers.get_mut(&language) else {
+            return false;
+        };
+        let id = server.alloc_id();
+        let request = make_request(id, "textDocument/hover", params);
+        if !send_json(&server.stdin, &request) {
+            return false;
+        }
+        server.pending.insert(
+            id,
+            Pending::Hover {
+                token,
+                language,
+                rel: rel.to_string(),
+            },
+        );
+        true
+    }
+
+    pub fn request_prepare_rename(
+        &mut self,
+        rel: &str,
+        text: &str,
+        byte: usize,
+        token: u64,
+    ) -> bool {
+        let language = match self.documents.get(rel) {
+            Some(doc) => doc.language.clone(),
+            None => match Self::language_for_rel(rel) {
+                Some(language) => language.to_string(),
+                None => return false,
+            },
+        };
+        if !self.is_ready(&language) {
+            return false;
+        }
+        let pos = byte_to_position(text, byte);
+        let uri = rel_to_uri(&self.root, rel);
+        let params = jobj(vec![
+            ("textDocument", jobj(vec![("uri", jstr(uri))])),
+            ("position", position_json(pos)),
+        ]);
+        let Some(server) = self.servers.get_mut(&language) else {
+            return false;
+        };
+        let id = server.alloc_id();
+        let request = make_request(id, "textDocument/prepareRename", params);
+        if !send_json(&server.stdin, &request) {
+            return false;
+        }
+        server.pending.insert(
+            id,
+            Pending::PrepareRename {
+                token,
+                language,
+                rel: rel.to_string(),
+            },
+        );
+        true
+    }
+
+    pub fn request_rename(
+        &mut self,
+        rel: &str,
+        text: &str,
+        byte: usize,
+        new_name: &str,
+        token: u64,
+    ) -> bool {
+        let language = match self.documents.get(rel) {
+            Some(doc) => doc.language.clone(),
+            None => match Self::language_for_rel(rel) {
+                Some(language) => language.to_string(),
+                None => return false,
+            },
+        };
+        if !self.is_ready(&language) {
+            return false;
+        }
+        let pos = byte_to_position(text, byte);
+        let uri = rel_to_uri(&self.root, rel);
+        let params = jobj(vec![
+            ("textDocument", jobj(vec![("uri", jstr(uri))])),
+            ("position", position_json(pos)),
+            ("newName", jstr(new_name)),
+        ]);
+        let Some(server) = self.servers.get_mut(&language) else {
+            return false;
+        };
+        let id = server.alloc_id();
+        let request = make_request(id, "textDocument/rename", params);
+        if !send_json(&server.stdin, &request) {
+            return false;
+        }
+        server.pending.insert(
+            id,
+            Pending::Rename {
+                token,
+                language,
+                rel: rel.to_string(),
+            },
+        );
+        true
+    }
+
     pub fn poll(&mut self) -> Vec<Event> {
         let mut out: Vec<Event> = self.events.drain(..).collect();
         let mut exited: Vec<(String, String, String)> = Vec::new();
@@ -2227,6 +2482,61 @@ impl LspManager {
                         }
                     }
                     finish_resolve(server, group_id, &mut out);
+                }
+                Pending::Hover {
+                    token,
+                    language: pending_language,
+                    rel,
+                } => {
+                    let result = match error {
+                        Some(error) => Err(json_error_message(error)),
+                        None => Ok(parse_hover_result(
+                            message.get("result").unwrap_or(&Json::Null),
+                        )),
+                    };
+                    out.push(Event::Hover {
+                        token,
+                        language: pending_language,
+                        rel,
+                        result,
+                    });
+                }
+                Pending::PrepareRename {
+                    token,
+                    language: pending_language,
+                    rel,
+                } => {
+                    let result = match error {
+                        Some(error) => Err(json_error_message(error)),
+                        None => Ok(parse_prepare_rename_result(
+                            message.get("result").unwrap_or(&Json::Null),
+                        )),
+                    };
+                    out.push(Event::PrepareRename {
+                        token,
+                        language: pending_language,
+                        rel,
+                        result,
+                    });
+                }
+                Pending::Rename {
+                    token,
+                    language: pending_language,
+                    rel,
+                } => {
+                    let result = match error {
+                        Some(error) => Err(json_error_message(error)),
+                        None => Ok(parse_rename_result(
+                            &root,
+                            message.get("result").unwrap_or(&Json::Null),
+                        )),
+                    };
+                    out.push(Event::Rename {
+                        token,
+                        language: pending_language,
+                        rel,
+                        result,
+                    });
                 }
             }
         }
@@ -3244,6 +3554,387 @@ while True:
         });
         assert!(!manager.change_document("src/main.rs", "x"));
         assert!(!manager.save_document("src/main.rs", None));
+
+        manager.shutdown();
+        drop(manager);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parses_hover_results() {
+        let hover = |input: &str| parse_hover_result(&parse_json(input).unwrap());
+
+        let plain = hover(r#"{"contents":"plain text"}"#).unwrap();
+        assert_eq!(plain.markdown, "plain text");
+        assert_eq!(plain.range, None);
+
+        let ranged = hover(
+            r#"{"contents":"**bold**","range":{"start":{"line":1,"character":2},"end":{"line":1,"character":6}}}"#,
+        )
+        .unwrap();
+        assert_eq!(ranged.markdown, "**bold**");
+        assert_eq!(ranged.range, Some(range(1, 2, 1, 6)));
+
+        let markup = hover(r##"{"contents":{"kind":"markdown","value":"# Title\nbody"}}"##).unwrap();
+        assert_eq!(markup.markdown, "# Title\nbody");
+        assert_eq!(markup.range, None);
+
+        let marked = hover(r#"{"contents":{"language":"rust","value":"let x = 1;"}}"#).unwrap();
+        assert_eq!(marked.markdown, "```rust\nlet x = 1;\n```");
+
+        let array = hover(
+            r#"{"contents":["","Intro",{"kind":"plaintext","value":"Details"},{"language":"rs","value":"fn f() {}"},{"kind":"markdown","value":""}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            array.markdown,
+            "Intro\n\nDetails\n\n```rs\nfn f() {}\n```"
+        );
+
+        let strings = hover(r#"{"contents":["one","two"]}"#).unwrap();
+        assert_eq!(strings.markdown, "one\n\ntwo");
+
+        assert_eq!(hover("null"), None);
+        assert_eq!(hover(r#"{"contents":""}"#), None);
+        assert_eq!(hover(r#"{"contents":[]}"#), None);
+        assert_eq!(hover(r#"{"contents":[""]}"#), None);
+        assert_eq!(hover(r#"{"contents":{"kind":"markdown","value":""}}"#), None);
+        assert_eq!(hover(r#"{"contents":{"kind":"markdown"}}"#), None);
+        assert_eq!(hover(r#"{"contents":null}"#), None);
+        assert_eq!(hover("{}"), None);
+        assert_eq!(hover("[]"), None);
+        assert_eq!(
+            parse_hover_result(&parse_json(r#""not an object""#).unwrap()),
+            None
+        );
+    }
+
+    #[test]
+    fn parses_prepare_rename_results() {
+        let prepare = |input: &str| parse_prepare_rename_result(&parse_json(input).unwrap());
+
+        assert_eq!(
+            prepare(
+                r#"{"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":4}},"placeholder":"foo"}"#,
+            ),
+            Some(RenameTarget {
+                range: range(0, 1, 0, 4),
+                placeholder: "foo".into(),
+            })
+        );
+        assert_eq!(
+            prepare(
+                r#"{"range":{"start":{"line":2,"character":0},"end":{"line":2,"character":3}}}"#,
+            ),
+            Some(RenameTarget {
+                range: range(2, 0, 2, 3),
+                placeholder: String::new(),
+            })
+        );
+        assert_eq!(
+            prepare(r#"{"start":{"line":5,"character":1},"end":{"line":5,"character":2}}"#),
+            Some(RenameTarget {
+                range: range(5, 1, 5, 2),
+                placeholder: String::new(),
+            })
+        );
+        assert_eq!(
+            prepare(
+                r#"{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"placeholder":7}"#,
+            ),
+            Some(RenameTarget {
+                range: range(0, 0, 0, 1),
+                placeholder: String::new(),
+            })
+        );
+        assert_eq!(prepare("null"), None);
+        assert_eq!(prepare("{}"), None);
+        assert_eq!(prepare("[]"), None);
+        assert_eq!(prepare(r#"{"range":null}"#), None);
+        assert_eq!(prepare(r#"{"placeholder":"x"}"#), None);
+        assert_eq!(
+            prepare(r#"{"range":{"start":{"line":0,"character":0}}}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn parses_rename_workspace_edits() {
+        let root = Path::new("/proj");
+        let parse = |input: &str| parse_rename_result(root, &parse_json(input).unwrap());
+
+        assert!(parse("null").is_empty());
+        assert!(parse("{}").is_empty());
+        assert!(parse("[]").is_empty());
+        assert!(parse(r#"{"changes":{}}"#).is_empty());
+        assert!(parse(r#"{"changes":{"file:///proj/a.rs":[]}}"#).is_empty());
+        assert!(parse(r#"{"changes":{"file:///proj/a.rs":[{"newText":"x"}]}}"#).is_empty());
+
+        let changes = parse(
+            r#"{"changes":{
+              "file:///proj/src/a.rs":[
+                {"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":3}},"newText":"bar"},
+                {"range":{"start":{"line":2,"character":4},"end":{"line":2,"character":7}},"newText":"bar"}
+              ],
+              "file:///other/b.rs":[
+                {"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"newText":"no"}
+              ]
+            }}"#,
+        );
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].rel, "src/a.rs");
+        assert_eq!(changes[0].edits.len(), 2);
+        assert_eq!(changes[0].edits[0].range, range(0, 0, 0, 3));
+        assert_eq!(changes[0].edits[0].new_text, "bar");
+        assert_eq!(changes[0].edits[1].range, range(2, 4, 2, 7));
+        assert_eq!(changes[0].edits[1].new_text, "bar");
+
+        let document_changes = parse(
+            r#"{"documentChanges":[
+              {"textDocument":{"uri":"file:///proj/src/a.rs","version":2},"edits":[
+                {"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"newText":"x"}
+              ]},
+              {"kind":"rename","oldUri":"file:///proj/src/a.rs","newUri":"file:///proj/src/b.rs"},
+              {"textDocument":{"uri":"file:///proj/src/b%20c.rs"},"edits":[
+                {"range":{"start":{"line":1,"character":0},"end":{"line":1,"character":2}},"newText":"y"}
+              ]},
+              {"textDocument":{"uri":"file:///outside/c.rs"},"edits":[
+                {"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"newText":"no"}
+              ]}
+            ]}"#,
+        );
+        assert_eq!(document_changes.len(), 2);
+        assert_eq!(document_changes[0].rel, "src/a.rs");
+        assert_eq!(document_changes[0].edits[0].new_text, "x");
+        assert_eq!(document_changes[1].rel, "src/b c.rs");
+        assert_eq!(document_changes[1].edits[0].new_text, "y");
+    }
+
+    #[test]
+    fn hover_and_rename_requests_require_ready_server() {
+        let root = std::env::temp_dir().join(format!(
+            "tinta-lsp-hover-guard-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::create_dir_all(&root);
+        let mut manager = LspManager::new(root.clone());
+
+        assert!(!manager.request_hover("src/main.rs", "fn main() {}", 0, 1));
+        assert!(!manager.request_prepare_rename("src/main.rs", "fn main() {}", 0, 2));
+        assert!(!manager.request_rename("src/main.rs", "fn main() {}", 0, "new", 3));
+        assert!(!manager.request_hover("README.md", "x", 0, 4));
+
+        manager.set_enabled(false);
+        assert!(!manager.open_document("src/main.rs", "fn main() {}"));
+        assert!(!manager.request_hover("src/main.rs", "fn main() {}", 0, 5));
+
+        manager.set_enabled(true);
+        let missing = root
+            .join("definitely-not-a-real-lsp-binary")
+            .to_string_lossy()
+            .into_owned();
+        manager.set_server_override("rust", missing, Vec::new());
+        assert!(!manager.open_document("src/main.rs", "fn main() {}"));
+        assert!(!manager.request_hover("src/main.rs", "fn main() {}", 0, 6));
+        assert!(!manager.request_prepare_rename("src/main.rs", "fn main() {}", 0, 7));
+        assert!(!manager.request_rename("src/main.rs", "fn main() {}", 0, "new", 8));
+        let events = manager.poll();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(events[0], Event::ServerUnavailable { .. }));
+
+        manager.shutdown();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fake_server_hover_rename_roundtrip() {
+        if Command::new("python3").arg("--version").output().is_err() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!(
+            "tinta-lsp-hover-fake-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src")).unwrap();
+        let script_path = root.join("fake_hover_lsp.py");
+        let script = r#"
+import sys, json
+
+stdin = sys.stdin.buffer
+stdout = sys.stdout.buffer
+
+def read_msg():
+    headers = {}
+    while True:
+        line = stdin.readline()
+        if not line:
+            return None
+        if line in (b"\r\n", b"\n"):
+            break
+        text = line.decode("utf-8", "replace").strip()
+        if ":" in text:
+            k, v = text.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    length = int(headers.get("content-length", "0"))
+    body = stdin.read(length)
+    if len(body) < length:
+        return None
+    try:
+        return json.loads(body.decode("utf-8"))
+    except Exception:
+        return None
+
+def send(msg):
+    body = json.dumps(msg).encode("utf-8")
+    stdout.write(("Content-Length: %d\r\n\r\n" % len(body)).encode("ascii"))
+    stdout.write(body)
+    stdout.flush()
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    if "method" not in msg:
+        continue
+    method = msg.get("method")
+    mid = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"capabilities": {}}})
+    elif method == "textDocument/hover":
+        pos = params.get("position", {})
+        line = pos.get("line", 0)
+        char = pos.get("character", 0)
+        if char == 4:
+            send({"jsonrpc": "2.0", "id": mid, "result": None})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "result": {"contents": {"kind": "markdown", "value": "hover at %s:%s" % (line, char)}, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}}})
+    elif method == "textDocument/prepareRename":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}}, "placeholder": "foo"}})
+    elif method == "textDocument/rename":
+        new_name = params.get("newName")
+        if new_name == "boom":
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": "rename boom"}})
+        else:
+            uri = params.get("textDocument", {}).get("uri")
+            send({"jsonrpc": "2.0", "id": mid, "result": {"changes": {uri: [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}, "newText": new_name}]}}})
+    elif method == "shutdown":
+        if mid is not None:
+            send({"jsonrpc": "2.0", "id": mid, "result": None})
+    elif method == "exit":
+        break
+"#;
+        fs::write(&script_path, script).unwrap();
+
+        let mut manager = LspManager::new(root.clone());
+        manager.set_server_override(
+            "rust",
+            "python3".to_string(),
+            vec![script_path.to_string_lossy().into_owned()],
+        );
+        assert!(manager.open_document("src/main.rs", "a😀b"));
+        drive_until(&mut manager, 5000, |events| {
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Initialized { language } if language == "rust"))
+        });
+        assert!(manager.is_ready("rust"));
+
+        // Byte 5 is after "a😀" => line 0, UTF-16 character 3.
+        assert!(manager.request_hover("src/main.rs", "a😀b", 5, 10));
+        let events = drive_until(&mut manager, 5000, |events| {
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Hover { token: 10, .. }))
+        });
+        let hover = events
+            .iter()
+            .find_map(|e| match e {
+                Event::Hover {
+                    token: 10,
+                    language,
+                    rel,
+                    result,
+                } => Some((language, rel, result)),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(hover.0, "rust");
+        assert_eq!(hover.1, "src/main.rs");
+        assert_eq!(
+            hover.2,
+            &Ok(Some(Hover {
+                markdown: "hover at 0:3".into(),
+                range: Some(range(0, 0, 0, 1)),
+            }))
+        );
+
+        assert!(manager.request_hover("src/main.rs", "a😀b", 100, 99));
+        let events = drive_until(&mut manager, 5000, |events| {
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Hover { token: 99, .. }))
+        });
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::Hover {
+                token: 99,
+                result: Ok(None),
+                ..
+            }
+        )));
+
+        assert!(manager.request_prepare_rename("src/main.rs", "a😀b", 0, 11));
+        let events = drive_until(&mut manager, 5000, |events| {
+            events
+                .iter()
+                .any(|e| matches!(e, Event::PrepareRename { token: 11, .. }))
+        });
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::PrepareRename {
+                token: 11,
+                result: Ok(Some(target)),
+                ..
+            } if target.range == range(0, 0, 0, 3) && target.placeholder == "foo"
+        )));
+
+        assert!(manager.request_rename("src/main.rs", "a😀b", 0, "renamed", 12));
+        let events = drive_until(&mut manager, 5000, |events| {
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Rename { token: 12, .. }))
+        });
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::Rename {
+                token: 12,
+                language,
+                rel,
+                result: Ok(edits),
+            } if language == "rust"
+                && rel == "src/main.rs"
+                && edits.len() == 1
+                && edits[0].rel == "src/main.rs"
+                && edits[0].edits[0].new_text == "renamed"
+        )));
+
+        assert!(manager.request_rename("src/main.rs", "a😀b", 0, "boom", 13));
+        let events = drive_until(&mut manager, 5000, |events| {
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Rename { token: 13, .. }))
+        });
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::Rename {
+                token: 13,
+                result: Err(message),
+                ..
+            } if message == "rename boom"
+        )));
 
         manager.shutdown();
         drop(manager);

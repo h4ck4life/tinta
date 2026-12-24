@@ -89,6 +89,8 @@ fn editor_spec(init: fn() -> App) -> AppSpec<App> {
             ("rebase-conflict", scene_rebase_conflict),
             ("problems", scene_problems),
             ("quick-fix", scene_quick_fix),
+            ("hover", scene_hover),
+            ("rename", scene_rename),
             ("python", scene_python),
             ("typescript", scene_typescript),
             ("bigfont", scene_bigfont),
@@ -714,6 +716,56 @@ fn scene_quick_fix(s: &mut App) {
         query,
         sel: 0,
     });
+}
+
+fn scene_hover(s: &mut App) {
+    s.show_changes = false;
+    s.show_history = false;
+    s.find = None;
+    s.palette = None;
+    s.prompt = None;
+    s.sidebar_open = true;
+    if let Some(i) = s.tabs.iter().position(|t| t.rel == "src/main.rs") {
+        s.activate_tab(i);
+        let anchor = s.tabs[i].edit.text.find("PathBuf::from").unwrap_or(0);
+        s.tabs[i].edit.set_caret(anchor);
+        s.editor_rects[0] = [270.0, 84.0, 910.0, 652.0];
+        s.hover = Some(app::HoverState {
+            markdown: "```rust\nfn from(path: impl Into<PathBuf>) -> PathBuf\n```\n\n**`PathBuf`** · `std::path::PathBuf`\n\nA path buffer that owns an OS path. Use `PathBuf::from(...)` to build one from a string or path.\n\n---\n*std · struct PathBuf*".to_string(),
+            range: None,
+            anchor_byte: anchor,
+            group: app::GroupId::Left,
+            rel: "src/main.rs".to_string(),
+            sticky: true,
+        });
+    }
+}
+
+fn scene_rename(s: &mut App) {
+    s.show_changes = false;
+    s.show_history = false;
+    s.find = None;
+    s.palette = None;
+    s.hover = None;
+    s.sidebar_open = true;
+    if let Some(i) = s.tabs.iter().position(|t| t.rel == "src/main.rs") {
+        s.activate_tab(i);
+        let anchor = s.tabs[i].edit.text.find("let root").map(|p| p + 4).unwrap_or(0);
+        s.tabs[i].edit.set_caret(anchor);
+        s.editor_rects[0] = [270.0, 84.0, 910.0, 652.0];
+        s.rename_lsp = Some(app::RenameContext {
+            rel: "src/main.rs".to_string(),
+            byte: anchor,
+        });
+        let mut input = TextEdit::new("root");
+        input.focused = true;
+        input.set_selection(0, 4);
+        s.prompt = Some(app::Prompt {
+            kind: app::PromptKind::RenameSymbol { old: "root".to_string() },
+            input,
+            error: None,
+        });
+    }
 }
 
 fn open_demo_tab(s: &mut App, rel: &str) {
@@ -3219,6 +3271,158 @@ while True:
         let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
         assert!(texts.iter().any(|t| t.contains("Wrap with PathBuf")), "quick fix title rendered: {texts:?}");
         assert!(texts.iter().any(|t| t == "preferred"), "preferred marker rendered: {texts:?}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn lsp_hover_and_cross_file_rename() {
+        let dir = std::env::temp_dir().join(format!("tinta-lsp-rename-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let main_src = "fn main() {\n    let old_name = 1;\n    println!(\"{old_name}\");\n}\n";
+        let lib_src = "pub fn old_name() -> i32 { 1 }\n";
+        std::fs::write(dir.join("main.rs"), main_src).unwrap();
+        std::fs::write(dir.join("lib.rs"), lib_src).unwrap();
+        let script = dir.join("fake_lsp_hover.py");
+        std::fs::write(
+            &script,
+            r#"import sys, json
+def read_msg():
+    headers = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        if line in (b"\r\n", b"\n"):
+            break
+        k, v = line.decode().split(":", 1)
+        headers[k.lower()] = v.strip()
+    n = int(headers.get("content-length", "0"))
+    return json.loads(sys.stdin.buffer.read(n))
+def send(obj):
+    b = json.dumps(obj).encode()
+    sys.stdout.buffer.write(b"Content-Length: " + str(len(b)).encode() + b"\r\n\r\n" + b)
+    sys.stdout.buffer.flush()
+main_uri = None
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method")
+    mid = msg.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"capabilities": {"hoverProvider": True, "renameProvider": {"prepareProvider": True}}}})
+    elif method == "textDocument/didOpen":
+        main_uri = msg["params"]["textDocument"]["uri"]
+    elif method == "textDocument/hover":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"contents": {"kind": "markdown", "value": "```rust\nfn old_name() -> i32\n```\n\n**old_name** — returns a value."}, "range": {"start": {"line": 1, "character": 8}, "end": {"line": 1, "character": 16}}}})
+    elif method == "textDocument/prepareRename":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"range": {"start": {"line": 1, "character": 8}, "end": {"line": 1, "character": 16}}, "placeholder": "old_name"}})
+    elif method == "textDocument/rename":
+        base = main_uri.rsplit("/", 1)[0]
+        lib_uri = base + "/lib.rs"
+        send({"jsonrpc": "2.0", "id": mid, "result": {"changes": {
+            main_uri: [
+                {"range": {"start": {"line": 1, "character": 8}, "end": {"line": 1, "character": 16}}, "newText": "new_name"},
+                {"range": {"start": {"line": 2, "character": 15}, "end": {"line": 2, "character": 23}}, "newText": "new_name"}
+            ],
+            lib_uri: [
+                {"range": {"start": {"line": 0, "character": 7}, "end": {"line": 0, "character": 15}}, "newText": "new_name"}
+            ]
+        }}})
+    elif method == "shutdown":
+        send({"jsonrpc": "2.0", "id": mid, "result": None})
+    elif method == "exit":
+        break
+"#,
+        )
+        .unwrap();
+        let mut app = App::load(dir.clone(), Some("main.rs".to_string()));
+        app.dark_override = Some(true);
+        let script_arg = script.to_string_lossy().into_owned();
+        app.set_lsp_server_override("rust", "python3", &[script_arg.as_str()]);
+        app.enable_lsp();
+        let mut tx = rune::Tx::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline && !app.lsp.is_ready("rust") {
+            app::poll(&mut app, 0.016, &mut tx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.lsp.is_ready("rust"), "fake language server initialized");
+
+        // Cmd+I hover requests Markdown from the server.
+        let old_pos = app.tabs[0].edit.text.find("old_name").unwrap();
+        app.tabs[0].edit.set_caret(old_pos + 2);
+        let hover_key = KeyEvent { key: Key::Command('i'), mods: Mods::CMD };
+        assert!(app::on_key(&mut app, &hover_key, &mut tx), "Cmd+I handled");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline && app.hover.is_none() {
+            app::poll(&mut app, 0.016, &mut tx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let hover = app.hover.as_ref().expect("hover card populated");
+        assert!(hover.markdown.contains("fn old_name() -> i32"), "hover markdown: {}", hover.markdown);
+        assert!(hover.markdown.contains("returns a value"));
+        assert!(hover.range.is_some());
+        assert!(hover.sticky);
+
+        // PrepareRename opens the prompt; submitting Rename applies workspace edits across files.
+        app.tabs[0].edit.set_caret(old_pos + 2);
+        app.open_rename_symbol_prompt(&mut tx);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline && app.prompt.is_none() {
+            app::poll(&mut app, 0.016, &mut tx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let prompt = app.prompt.as_ref().expect("rename prompt opened");
+        assert!(matches!(&prompt.kind, app::PromptKind::RenameSymbol { old } if old == "old_name"));
+        assert_eq!(prompt.input.text, "old_name");
+        assert!(app.rename_lsp.is_some(), "LSP rename context active");
+        app.prompt.as_mut().unwrap().input.replace_text("new_name".to_string());
+        app.submit_prompt(&mut tx);
+        assert!(app.prompt.is_none());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline && app.renaming_in_flight() {
+            app::poll(&mut app, 0.016, &mut tx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!app.renaming_in_flight(), "rename response delivered");
+        assert!(app.tabs[0].edit.text.contains("let new_name = 1;"), "open buffer edited: {:?}", app.tabs[0].edit.text);
+        assert!(app.tabs[0].edit.text.contains("println!(\"{new_name}\");"));
+        assert!(app.tabs[0].dirty());
+        assert_eq!(std::fs::read_to_string(dir.join("lib.rs")).unwrap(), "pub fn new_name() -> i32 { 1 }\n");
+        assert!(
+            app.status.as_ref().is_some_and(|(m, _)| m.contains("Renamed old_name") && m.contains("2 files")),
+            "status: {:?}",
+            app.status
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hover_and_rename_scenes_render_headlessly() {
+        let mut rt = runtime();
+        rt.update(|s, _| scene_hover(s));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("hover-popup").is_some(), "hover card rendered");
+        assert!(rt.find("hover-scroll").is_some(), "hover content scroll rendered");
+        let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+        let joined = texts.join(" ");
+        assert!(joined.contains("PathBuf"), "hover content rendered: {joined:?}");
+        assert!(joined.contains("path buffer"), "hover docs rendered: {joined:?}");
+
+        let mut rt = runtime();
+        rt.update(|s, _| scene_rename(s));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("prompt-card").is_some(), "rename prompt rendered");
+        assert!(rt.find("prompt-input").is_some(), "rename input rendered");
+        assert!(rt.state.rename_lsp.is_some());
+        let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+        let joined = texts.join(" ");
+        assert!(joined.contains("Rename this symbol across the workspace"), "LSP rename hint: {joined:?}");
     }
 
     #[test]

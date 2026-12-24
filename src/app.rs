@@ -30,6 +30,8 @@ const SEARCH_DEBOUNCE: f64 = 0.09;
 const SEARCH_WAKE: WakeKey = WakeKey::new(1);
 const AUTO_SAVE_DELAY: f64 = 1.0;
 const AUTO_SAVE_WAKE: WakeKey = WakeKey::new(2);
+const HOVER_DEBOUNCE: f64 = 0.22;
+const HOVER_WAKE: WakeKey = WakeKey::new(3);
 
 #[derive(Clone, Debug)]
 struct SearchOutcome {
@@ -677,6 +679,25 @@ pub struct CompletionState {
     pub group: GroupId,
 }
 
+/// Floating type/documentation card returned by a language server for a source position.
+#[derive(Clone, Debug)]
+pub struct HoverState {
+    pub markdown: String,
+    pub range: Option<lsp::Range>,
+    pub anchor_byte: usize,
+    pub group: GroupId,
+    pub rel: String,
+    /// True for an explicit keyboard/Cmd+I request, which stays until Escape or editing.
+    pub sticky: bool,
+}
+
+/// Prepared language-server rename target shown in the rename prompt.
+#[derive(Clone, Debug)]
+pub struct RenameContext {
+    pub rel: String,
+    pub byte: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignatureHelp {
     pub name: String,
@@ -726,6 +747,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "go-to-symbol", label: "Go to symbol in file…", shortcut: "⇧⌘O" },
     CommandSpec { id: "workspace-symbol", label: "Go to symbol in workspace…", shortcut: "⌘T" },
     CommandSpec { id: "trigger-completion", label: "Editor: Trigger completion", shortcut: "Ctrl+Space" },
+    CommandSpec { id: "show-hover", label: "Editor: Show hover", shortcut: "⌘I" },
     CommandSpec { id: "quick-fix", label: "Editor: Quick Fix…", shortcut: "⌘." },
     CommandSpec { id: "next-problem", label: "View: Go to next problem", shortcut: "F8" },
     CommandSpec { id: "previous-problem", label: "View: Go to previous problem", shortcut: "⇧F8" },
@@ -842,6 +864,16 @@ pub struct App {
     pub quick_fixes: Vec<lsp::CodeAction>,
     lsp_quickfix_token: u64,
     lsp_quickfix_pending: Option<(u64, GroupId, String)>,
+    /// Floating hover card for the focused editor, if present.
+    pub hover: Option<HoverState>,
+    hover_token: u64,
+    hover_pending: Option<(u64, GroupId, String, usize, bool)>,
+    hover_due: Option<(f64, GroupId, String, usize)>,
+    /// Language-server rename context active while the rename prompt is open.
+    pub rename_lsp: Option<RenameContext>,
+    lsp_rename_token: u64,
+    lsp_rename_prepare_pending: Option<(u64, GroupId, String, usize)>,
+    lsp_rename_pending: Option<(u64, String, String, String)>,
     pub commit_msg: TextEdit,
     /// When enabled, the next commit amends HEAD (`git commit --amend -m …`).
     pub commit_amend: bool,
@@ -983,6 +1015,14 @@ impl App {
             quick_fixes: Vec::new(),
             lsp_quickfix_token: 0,
             lsp_quickfix_pending: None,
+            hover: None,
+            hover_token: 0,
+            hover_pending: None,
+            hover_due: None,
+            rename_lsp: None,
+            lsp_rename_token: 0,
+            lsp_rename_prepare_pending: None,
+            lsp_rename_pending: None,
             commit_msg: TextEdit::new(""),
             commit_amend: false,
             font_size: FONT_DEFAULT,
@@ -1193,6 +1233,7 @@ impl App {
         }
         if self.active_group != g {
             self.swap_focus_storage(g);
+            self.cancel_hover();
             self.find = None;
             self.tab_menu = None;
             self.completion = None;
@@ -1646,6 +1687,7 @@ impl App {
     pub fn activate_tab(&mut self, i: usize) {
         if i < self.tabs.len() {
             self.active = i;
+            self.cancel_hover();
             self.show_changes = false;
             self.show_history = false;
             self.find = None;
@@ -1662,6 +1704,7 @@ impl App {
     }
 
     pub fn open_file(&mut self, rel: &str) {
+        self.cancel_hover();
         if let Some((g, i)) = self.find_tab(rel) {
             if g != self.active_group {
                 self.swap_focus_storage(g);
@@ -1772,6 +1815,7 @@ impl App {
         if idx >= self.tabs.len() {
             return;
         }
+        self.cancel_hover();
         let closing_active = idx == self.active;
         let only_tab = self.tabs.len() == 1;
         let removed = self.tabs.remove(idx);
@@ -3242,6 +3286,14 @@ impl App {
             self.lsp_quickfix_token = self.lsp_quickfix_token.wrapping_add(1);
             self.lsp_quickfix_pending = None;
         }
+        if self.hover.is_some() || self.hover_pending.is_some() || self.hover_due.is_some() {
+            self.cancel_hover();
+        }
+        if self.lsp_rename_prepare_pending.is_some() || self.lsp_rename_pending.is_some() {
+            self.lsp_rename_token = self.lsp_rename_token.wrapping_add(1);
+            self.lsp_rename_prepare_pending = None;
+            self.lsp_rename_pending = None;
+        }
         if self.show_changes || self.show_history || self.demo || !self.lsp.is_enabled() {
             return;
         }
@@ -3645,6 +3697,114 @@ impl App {
                 self.lsp_quickfix_pending = None;
                 self.set_status(format!("Quick fixes failed for {rel}: {message}"));
             }
+            lsp::Event::Hover { token, rel, result, .. } => {
+                let Some((_, g, pending_rel, anchor, sticky)) = self.hover_pending.clone() else {
+                    return;
+                };
+                if token != self.hover_token {
+                    return;
+                }
+                self.hover_pending = None;
+                if pending_rel != rel
+                    || self.active_tab_in(g).map(|t| t.rel.as_str()) != Some(rel.as_str())
+                {
+                    return;
+                }
+                match result {
+                    Ok(Some(h)) if !h.markdown.trim().is_empty() => {
+                        self.hover = Some(HoverState {
+                            markdown: h.markdown,
+                            range: h.range,
+                            anchor_byte: anchor,
+                            group: g,
+                            rel,
+                            sticky,
+                        });
+                    }
+                    Ok(_) => {
+                        self.hover = None;
+                        if sticky {
+                            self.set_status("No hover information");
+                        }
+                    }
+                    Err(e) => {
+                        self.hover = None;
+                        if sticky {
+                            self.set_status(format!("Hover failed: {e}"));
+                        }
+                    }
+                }
+            }
+            lsp::Event::PrepareRename { token, rel, result, .. } => {
+                let Some((_, g, pending_rel, byte)) = self.lsp_rename_prepare_pending.clone() else {
+                    return;
+                };
+                if token != self.lsp_rename_token {
+                    return;
+                }
+                self.lsp_rename_prepare_pending = None;
+                if pending_rel != rel || self.active_group != g {
+                    return;
+                }
+                let computed: Result<Option<String>, String> = {
+                    let Some(tab) = self.active_tab_in(g) else { return };
+                    if tab.rel != rel || tab.edit.focus != byte {
+                        return;
+                    }
+                    match result {
+                        Ok(Some(target)) => {
+                            let (a, b) = lsp::range_to_bytes(&tab.edit.text, &target.range);
+                            let old = if !target.placeholder.trim().is_empty() {
+                                target.placeholder
+                            } else {
+                                tab.edit.text.get(a..b).unwrap_or("").to_string()
+                            };
+                            let old = if old.is_empty() {
+                                identifier_at_caret(&tab.edit.text, byte)
+                                    .map(|(_, _, name)| name)
+                                    .unwrap_or_default()
+                            } else {
+                                old
+                            };
+                            Ok((!old.is_empty()).then_some(old))
+                        }
+                        Ok(None) => Ok(None),
+                        Err(e) => Err(e),
+                    }
+                };
+                match computed {
+                    Ok(Some(old)) => {
+                        self.rename_lsp = Some(RenameContext { rel, byte });
+                        self.open_rename_symbol_input(old, tx);
+                    }
+                    Ok(None) => self.set_status("Cannot rename this element"),
+                    Err(e) => self.set_status(format!("Rename failed: {e}")),
+                }
+            }
+            lsp::Event::Rename { token, result, .. } => {
+                let Some((_, rel, old, new)) = self.lsp_rename_pending.clone() else { return };
+                if token != self.lsp_rename_token {
+                    return;
+                }
+                self.lsp_rename_pending = None;
+                match result {
+                    Ok(edits) if !edits.is_empty() => match self.apply_workspace_edits(&edits) {
+                        Ok(n) if n > 0 => {
+                            self.set_status(format!(
+                                "Renamed {old} → {new} in {n} file{}",
+                                if n == 1 { "" } else { "s" }
+                            ));
+                            if !self.show_changes && self.active_tab().is_some() {
+                                self.focus_editor(tx);
+                            }
+                        }
+                        Ok(_) => self.set_status(format!("No rename edits applied for {rel}")),
+                        Err(e) => self.set_status(e),
+                    },
+                    Ok(_) => self.set_status(format!("No rename edits returned for {rel}")),
+                    Err(e) => self.set_status(format!("Rename failed: {e}")),
+                }
+            }
             lsp::Event::ServerUnavailable { language, command, message } => {
                 self.lsp_unavailable.insert(language.clone(), format!("{command}: {message}"));
                 if self.lsp_completion_pending.is_some() {
@@ -3654,6 +3814,12 @@ impl App {
                 if self.lsp_quickfix_pending.is_some() {
                     self.lsp_quickfix_token = self.lsp_quickfix_token.wrapping_add(1);
                     self.lsp_quickfix_pending = None;
+                }
+                self.cancel_hover();
+                if self.lsp_rename_prepare_pending.is_some() || self.lsp_rename_pending.is_some() {
+                    self.lsp_rename_token = self.lsp_rename_token.wrapping_add(1);
+                    self.lsp_rename_prepare_pending = None;
+                    self.lsp_rename_pending = None;
                 }
                 self.set_status(format!("Language server {command} unavailable for {language}"));
             }
@@ -3853,36 +4019,187 @@ impl App {
         }
     }
 
-    /// Starts the rename-symbol prompt using the selected identifier or the word at the caret.
-    pub fn open_rename_symbol_prompt(&mut self, tx: &mut Tx) {
-        if self.show_changes || self.show_history {
+    // ---- hover and language-server rename ----
+
+    fn cancel_hover(&mut self) {
+        self.hover = None;
+        self.hover_due = None;
+        self.hover_pending = None;
+        self.hover_token = self.hover_token.wrapping_add(1);
+    }
+
+    pub fn dismiss_hover(&mut self) {
+        self.cancel_hover();
+    }
+
+    #[cfg(test)]
+    pub fn renaming_in_flight(&self) -> bool {
+        self.lsp_rename_pending.is_some()
+    }
+
+    /// Called by CodeEditor when the pointer enters, moves over, or leaves source text.
+    pub fn hover_pointer_moved(&mut self, g: GroupId, off: Option<usize>, tx: &mut Tx) {
+        if self.show_changes || self.show_history || self.prompt.is_some() || self.palette.is_some() {
             return;
         }
-        let Some(tab) = self.active_tab() else { return };
-        let text = &tab.edit.text;
-        let rel = tab.rel.clone();
-        let selected = tab.edit.selected();
-        if is_in_masked_region(text, &rel, tab.edit.focus)
-            || (!selected.is_empty() && is_in_masked_region(text, &rel, tab.edit.anchor))
-        {
-            self.set_status("Cannot rename inside a string or comment");
-            return;
-        }
-        let old = if valid_identifier(selected) {
-            selected.to_string()
-        } else {
-            match identifier_at_caret(text, tab.edit.focus) {
-                Some((_, _, name)) => name,
-                None => {
-                    self.set_status("Place the caret on an identifier to rename");
-                    return;
-                }
+        let Some(anchor) = off else {
+            self.hover_due = None;
+            if self.hover_pending.as_ref().is_some_and(|p| !p.4) {
+                self.hover_pending = None;
+                self.hover_token = self.hover_token.wrapping_add(1);
             }
+            if self.hover.as_ref().is_some_and(|h| !h.sticky) {
+                self.hover = None;
+            }
+            return;
         };
+        let (rel, within, ready) = {
+            let Some(tab) = self.active_tab_in(g) else { return };
+            let rel = tab.rel.clone();
+            let within = self.hover.as_ref().is_some_and(|h| {
+                h.group == g
+                    && h.rel == rel
+                    && h.range.is_some_and(|range| {
+                        let (a, b) = lsp::range_to_bytes(&tab.edit.text, &range);
+                        anchor >= a && anchor <= b
+                    })
+            });
+            let ready = lsp::LspManager::language_for_rel(&rel)
+                .is_some_and(|lang| self.lsp.is_ready(lang));
+            (rel, within, ready)
+        };
+        if within {
+            return;
+        }
+        if self.hover_pending.as_ref().is_some_and(|p| !p.4) {
+            self.hover_pending = None;
+            self.hover_token = self.hover_token.wrapping_add(1);
+        }
+        if self.hover.as_ref().is_some_and(|h| !h.sticky) {
+            self.hover = None;
+        }
+        if !ready || !self.lsp.is_enabled() {
+            return;
+        }
+        let due = tx.clock() + HOVER_DEBOUNCE;
+        self.hover_due = Some((due, g, rel, anchor));
+        tx.wake_at_key(HOVER_WAKE, due);
+    }
+
+    fn request_hover_in(&mut self, g: GroupId, rel: &str, anchor: usize, sticky: bool) -> bool {
+        if !self.lsp.is_enabled() {
+            return false;
+        }
+        let Some(lang) = lsp::LspManager::language_for_rel(rel) else { return false };
+        if !self.lsp.is_ready(lang) {
+            return false;
+        }
+        let text = {
+            let Some(tab) = self.active_tab_in(g) else { return false };
+            if tab.rel != rel {
+                return false;
+            }
+            tab.edit.text.clone()
+        };
+        self.hover_token = self.hover_token.wrapping_add(1);
+        let token = self.hover_token;
+        if self.lsp.request_hover(rel, &text, anchor, token) {
+            self.hover_pending = Some((token, g, rel.to_string(), anchor, sticky));
+            self.hover_due = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Shows language-server hover information for the active caret position (Cmd+I).
+    pub fn show_hover_at_caret(&mut self, tx: &mut Tx) -> bool {
+        if self.show_changes
+            || self.show_history
+            || self.prompt.is_some()
+            || self.palette.is_some()
+            || self.completion.is_some()
+        {
+            return false;
+        }
+        let g = self.active_group;
+        let Some(tab) = self.active_tab_in(g) else { return false };
+        let rel = tab.rel.clone();
+        let focus = tab.edit.focus;
+        let Some(lang) = lsp::LspManager::language_for_rel(&rel) else {
+            self.set_status("No language server for this file");
+            return false;
+        };
+        if !self.lsp.is_ready(lang) {
+            self.set_status(format!("Language server for {lang} is not ready"));
+            return false;
+        }
+        self.hover = None;
+        if self.request_hover_in(g, &rel, focus, true) {
+            let _ = tx;
+            true
+        } else {
+            self.set_status("No hover information");
+            false
+        }
+    }
+
+    fn open_rename_symbol_input(&mut self, old: String, tx: &mut Tx) {
         let mut input = TextEdit::new(old.clone());
         input.focused = true;
         input.set_selection(0, old.len());
         self.open_prompt(Prompt { kind: PromptKind::RenameSymbol { old }, input, error: None }, tx);
+    }
+
+    /// Starts rename: asks a ready language server to prepare a workspace rename, otherwise
+    /// falls back to the local in-file symbol rename prompt.
+    pub fn open_rename_symbol_prompt(&mut self, tx: &mut Tx) {
+        if self.show_changes || self.show_history {
+            return;
+        }
+        let found = {
+            let Some(tab) = self.active_tab() else { return };
+            let text = &tab.edit.text;
+            let rel = tab.rel.clone();
+            let selected = tab.edit.selected();
+            if is_in_masked_region(text, &rel, tab.edit.focus)
+                || (!selected.is_empty() && is_in_masked_region(text, &rel, tab.edit.anchor))
+            {
+                self.set_status("Cannot rename inside a string or comment");
+                return;
+            }
+            let (range_start, range_end) = tab.edit.range();
+            let byte = if valid_identifier(selected) { range_start } else { tab.edit.focus };
+            let old = if valid_identifier(selected) {
+                selected.to_string()
+            } else {
+                match identifier_at_caret(text, tab.edit.focus) {
+                    Some((_, _, name)) => name,
+                    None => {
+                        self.set_status("Place the caret on an identifier to rename");
+                        return;
+                    }
+                }
+            };
+            let _ = range_end;
+            (rel, text.clone(), old, byte)
+        };
+        let (rel, text, old, byte) = found;
+        if let Some(lang) = lsp::LspManager::language_for_rel(&rel) {
+            if self.lsp.is_ready(lang) {
+                self.lsp_rename_token = self.lsp_rename_token.wrapping_add(1);
+                let token = self.lsp_rename_token;
+                if self.lsp.request_prepare_rename(&rel, &text, byte, token) {
+                    self.lsp_rename_prepare_pending =
+                        Some((token, self.active_group, rel, byte));
+                    self.set_status("Preparing rename…");
+                    let _ = tx;
+                    return;
+                }
+            }
+        }
+        self.rename_lsp = None;
+        self.open_rename_symbol_input(old, tx);
     }
 
     /// Renames every whole-word occurrence of `old` in the focused tab as one undoable edit.
@@ -3951,6 +4268,7 @@ impl App {
         if self.show_changes || self.show_history || self.prompt.is_some() || self.palette.is_some() {
             return false;
         }
+        self.cancel_hover();
         let g = self.active_group;
         let Some(tab) = self.active_tab_in(g) else { return false };
         if is_in_masked_region(&tab.edit.text, &tab.rel, tab.edit.focus) {
@@ -4434,6 +4752,10 @@ impl App {
     // ---- prompt (new file / folder, rename, delete) ----
 
     fn open_prompt(&mut self, prompt: Prompt, tx: &mut Tx) {
+        if !matches!(prompt.kind, PromptKind::RenameSymbol { .. }) {
+            self.rename_lsp = None;
+        }
+        self.cancel_hover();
         self.palette = None;
         self.completion = None;
         self.tree_menu = None;
@@ -4543,6 +4865,7 @@ impl App {
 
     pub fn cancel_prompt(&mut self, tx: &mut Tx) {
         self.prompt = None;
+        self.rename_lsp = None;
         if !self.show_changes && self.tabs.get(self.active).is_some() {
             self.focus_editor(tx);
         } else {
@@ -4798,12 +5121,39 @@ impl App {
                 let new = input_text.trim().to_string();
                 if new == old {
                     self.prompt = None;
+                    self.rename_lsp = None;
                     self.focus_editor(tx);
                     return;
+                }
+                if !valid_identifier(&new) {
+                    self.prompt_error(
+                        "Enter a valid identifier (letters, digits, _ or $, not starting with a digit)",
+                    );
+                    return;
+                }
+                if let Some(ctx) = self.rename_lsp.take() {
+                    let text = self
+                        .find_tab(&ctx.rel)
+                        .and_then(|(g, i)| self.tab_in(g, i))
+                        .map(|t| t.edit.text.clone());
+                    if let Some(text) = text {
+                        self.lsp_rename_token = self.lsp_rename_token.wrapping_add(1);
+                        let token = self.lsp_rename_token;
+                        if self.lsp.request_rename(&ctx.rel, &text, ctx.byte, &new, token) {
+                            self.prompt = None;
+                            self.completion = None;
+                            self.lsp_rename_pending =
+                                Some((token, ctx.rel, old.clone(), new.clone()));
+                            self.set_status(format!("Renaming {old} → {new}…"));
+                            self.focus_editor(tx);
+                            return;
+                        }
+                    }
                 }
                 match self.rename_symbol_in_active(&old, &new) {
                     Ok(count) => {
                         self.prompt = None;
+                        self.rename_lsp = None;
                         self.completion = None;
                         self.sync_find_after_edit();
                         self.sync_active_folds();
@@ -5970,6 +6320,7 @@ impl App {
         if kind != PaletteKind::WorkspaceSymbols {
             self.invalidate_workspace_symbols();
         }
+        self.cancel_hover();
         self.completion = None;
         let mut query = TextEdit::new("");
         query.focused = true;
@@ -9688,6 +10039,9 @@ pub fn run_palette_row(s: &mut App, row: PaletteRow, tx: &mut Tx) {
                     s.focus_editor(tx);
                 }
             }
+            "show-hover" => {
+                s.show_hover_at_caret(tx);
+            }
             "quick-fix" => {
                 s.request_quick_fix(tx);
             }
@@ -9872,6 +10226,10 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return false;
     }
+    if matches!(ev.key, Key::Escape) && s.hover.is_some() {
+        s.cancel_hover();
+        return true;
+    }
     if ev.is_command('p') {
         let kind = if ev.mods.shift { PaletteKind::Commands } else { PaletteKind::Files };
         s.open_palette(kind, tx);
@@ -9887,6 +10245,10 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if is_ctrl_space(ev) {
         s.open_completion(tx);
+        return true;
+    }
+    if ev.is_command('i') && !ev.mods.alt && !ev.mods.shift {
+        s.show_hover_at_caret(tx);
         return true;
     }
     if ev.is_command('.') && !ev.mods.alt && !ev.mods.shift {
@@ -10099,6 +10461,13 @@ pub fn poll(s: &mut App, dt: f64, tx: &mut Tx) -> bool {
         s.search_due = None;
         s.spawn_search_job();
         changed = true;
+    }
+    if let Some((due, g, rel, anchor)) = s.hover_due.clone() {
+        if now + 1e-9 >= due {
+            s.hover_due = None;
+            s.request_hover_in(g, &rel, anchor, false);
+            changed = true;
+        }
     }
     // Per-frame work: keep Markdown split scroll positions in sync and the completion popup
     // consistent with caret moves/clicks that do not fire an editor change.
