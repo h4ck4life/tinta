@@ -54,7 +54,9 @@ cask "tinta" do
 end
 RB
 
-cat > "$SCOOP_DIR/bucket/tinta.json" <<JSON
+# Publish under a non-colliding app name (Scoop Extras already has an unrelated `tinta` app).
+rm -f "$SCOOP_DIR/bucket/tinta.json"
+cat > "$SCOOP_DIR/bucket/tinta-editor.json" <<JSON
 {
     "version": "$VERSION",
     "description": "Lean keyboard-first text editor with Git and Markdown/Mermaid preview",
