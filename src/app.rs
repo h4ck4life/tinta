@@ -24447,6 +24447,7 @@ mod util {
         let _ = std::fs::remove_dir_all(&outside);
     }
 
+    #[cfg(unix)]
     #[test]
     fn save_as_export_and_copy_refuse_symlink_destinations() {
         use std::os::unix::fs::symlink;
