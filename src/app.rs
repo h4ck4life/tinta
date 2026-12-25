@@ -2781,7 +2781,7 @@ impl App {
                         tab.mtime = meta;
                         tab.disk_conflict = false;
                         if text != tab.saved {
-                            tab.edit.replace_text(text.clone());
+                            replace_text_preserving_carets(&mut tab.edit, text.clone());
                             tab.saved = text;
                             reloaded += 1;
                             reloaded_rels.push(tab.rel.clone());
@@ -3207,15 +3207,24 @@ impl App {
         }
         let abs = self.root.join(&closed.rel);
         let mtime = std::fs::metadata(&abs).ok().and_then(|m| m.modified().ok());
+        let was_clean = closed.text == closed.saved;
+        let (text, saved, disk_conflict) = match read_text_bounded(&abs) {
+            Ok(disk) if was_clean => (disk.clone(), disk, false),
+            Ok(disk) => {
+                let conflict = disk != closed.saved;
+                (closed.text, closed.saved, conflict)
+            }
+            Err(_) => (closed.text, closed.saved, true),
+        };
         self.tabs.push(Tab {
             rel: closed.rel,
-            edit: TextEdit::new(closed.text),
-            saved: closed.saved,
+            edit: TextEdit::new(text),
+            saved,
             kind: closed.kind,
             view: closed.view,
             diagram_style: closed.diagram_style,
             mtime,
-            disk_conflict: false,
+            disk_conflict,
             layout: CodeLayoutHandle::new(),
             scroll_line: None,
             pending_scroll: None,
@@ -3479,7 +3488,7 @@ impl App {
             let rel_name = tab.rel.clone();
             match read_text_bounded(&abs) {
                 Ok(text) => {
-                    tab.edit.replace_text(text.clone());
+                    replace_text_preserving_carets(&mut tab.edit, text.clone());
                     tab.saved = text;
                     tab.mtime = std::fs::metadata(&abs).ok().and_then(|m| m.modified().ok());
                     tab.disk_conflict = false;
@@ -4241,10 +4250,10 @@ impl App {
         self.set_status(if collapsed { "Folded all ranges" } else { "Unfolded all ranges" });
     }
 
-    /// 0-based line containing the primary (last) caret in the active tab.
+    /// 0-based line containing the primary caret in the active tab.
     pub fn caret_line(&self) -> usize {
         let Some(tab) = self.tabs.get(self.active) else { return 0 };
-        let off = tab.edit.carets().last().map(|c| c.focus).unwrap_or(0).min(tab.edit.text.len());
+        let off = tab.edit.carets().first().map(|c| c.focus).unwrap_or(0).min(tab.edit.text.len());
         tab.edit.text[..off].bytes().filter(|b| *b == b'\n').count()
     }
 
@@ -4339,21 +4348,9 @@ impl App {
         if converted == text {
             return false;
         }
-        let pos = tab.edit.focus.min(text.len());
-        let line = text[..pos].matches('\n').count();
-        let line_start = text[..pos].rfind('\n').map(|i| i + 1).unwrap_or(0);
-        let col = text[line_start..pos].chars().count();
-        let original_len = text.len();
-        let mut caret = byte_at_line_col(&converted, line, col);
-        caret = caret.min(converted.len());
-        while caret > 0 && !converted.is_char_boundary(caret) {
-            caret -= 1;
-        }
-        tab.edit.undo_group(|edit| {
-            edit.set_selection(0, original_len);
-            edit.insert(&converted);
-            edit.set_caret(caret);
-        });
+        let carets = tab.edit.carets();
+        let mapped = map_carets_via_lines(&carets, &text, &converted, |_end, line, col| (line, col));
+        apply_text_with_carets(&mut tab.edit, converted, mapped);
         self.after_editor_command(tx);
         self.set_status(if has_crlf {
             "Converted line endings to LF"
@@ -4881,6 +4878,10 @@ impl App {
         match crate::theme::render_svg(k, preset, &src) {
             Ok(svg) => {
                 let out_rel = swap_ext(&rel, "svg");
+                if let Err(e) = ensure_no_symlink_path(&self.root, &out_rel) {
+                    self.set_status(format!("Export failed: {e}"));
+                    return false;
+                }
                 let abs = self.root.join(&out_rel);
                 if let Some(parent) = abs.parent() {
                     let _ = std::fs::create_dir_all(parent);
@@ -9138,10 +9139,13 @@ impl App {
                 format!("{target_dir}/{name}")
             }
         };
+        let occupied = |rel: &str| {
+            std::fs::symlink_metadata(self.root.join(rel)).is_ok() || self.tree.get(rel).is_some()
+        };
         let wants_copy_name = src_parent == target_dir;
         if !wants_copy_name {
             let plain = join(base);
-            if !self.root.join(&plain).exists() && self.tree.get(&plain).is_none() {
+            if !occupied(&plain) {
                 return plain;
             }
         }
@@ -9163,7 +9167,7 @@ impl App {
                 format!("{base}{suffix}")
             };
             let dest = join(&candidate);
-            if !self.root.join(&dest).exists() && self.tree.get(&dest).is_none() {
+            if !occupied(&dest) {
                 return dest;
             }
         }
@@ -9519,12 +9523,16 @@ impl App {
                     self.prompt_error(format!("{new_rel} is already open in another tab"));
                     return;
                 }
+                if let Err(e) = ensure_no_symlink_path(&self.root, &new_rel) {
+                    self.prompt_error(e);
+                    return;
+                }
                 let abs = self.root.join(&new_rel);
                 if abs.is_dir() {
                     self.prompt_error(format!("{new_rel} is a folder"));
                     return;
                 }
-                if abs.exists() {
+                if std::fs::symlink_metadata(&abs).is_ok() {
                     self.prompt_error(format!("{new_rel} already exists"));
                     return;
                 }
@@ -14790,6 +14798,21 @@ fn apply_text_with_carets(
     true
 }
 
+/// Replaces buffer text from disk while preserving each caret/selection by line and byte column.
+/// `TextEdit::replace_text` moves carets to EOF, which is wrong for reloads.
+fn replace_text_preserving_carets(edit: &mut TextEdit, new_text: String) {
+    if new_text == edit.text {
+        return;
+    }
+    let old_text = edit.text.clone();
+    let carets = edit.carets();
+    let mapped = map_carets_via_lines(&carets, &old_text, &new_text, |_end, line, col| (line, col));
+    edit.replace_text(new_text);
+    let primary = mapped.first().copied().unwrap_or_else(|| rune::edit::Caret::caret(0));
+    let secondary: Vec<rune::edit::Caret> = mapped.into_iter().skip(1).collect();
+    edit.set_carets(primary, secondary);
+}
+
 fn map_col_with_edits(mut col: usize, edits: &[(usize, usize, usize)]) -> usize {
     let mut sorted: Vec<(usize, usize, usize)> = edits.to_vec();
     sorted.sort_unstable_by_key(|e| e.0);
@@ -15130,7 +15153,8 @@ fn copy_workspace_entry(root: &Path, src_rel: &str, dest_rel: &str) -> Result<()
     if src == dest {
         return Err("Cannot copy a path onto itself".to_string());
     }
-    if dest.exists() {
+    ensure_no_symlink_path(root, dest_rel)?;
+    if std::fs::symlink_metadata(&dest).is_ok() {
         return Err(format!("{dest_rel} already exists"));
     }
     let result = copy_entry_inner(&src, &dest);
@@ -17799,7 +17823,7 @@ pub fn poll(s: &mut App, dt: f64, tx: &mut Tx) -> bool {
                     tab.mtime = m;
                     tab.disk_conflict = false;
                     if text != tab.saved {
-                        tab.edit.replace_text(text.clone());
+                        replace_text_preserving_carets(&mut tab.edit, text.clone());
                         tab.saved = text;
                         reloaded += 1;
                         reloaded_rels.push(tab.rel.clone());
@@ -23944,6 +23968,151 @@ mod util {
             app.hover.as_ref().is_some_and(|h| h.sticky && h.markdown.contains("never read")),
             "sticky Cmd+I hover is not replaced by pointer movement"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_as_export_and_copy_refuse_symlink_destinations() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_repo("write-symlink");
+        let outside = temp_repo("write-symlink-outside");
+        std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
+        std::fs::write(dir.join("diagram.mmd"), "graph TD\nA-->B\n").unwrap();
+        let outside_file = outside.join("escaped.txt");
+        let outside_svg = outside.join("escaped.svg");
+        symlink(&outside_file, dir.join("link.txt")).unwrap();
+        symlink(&outside, dir.join("linkdir")).unwrap();
+        symlink(&outside_svg, dir.join("diagram.svg")).unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        let mut tx = Tx::default();
+
+        app.open_save_as_prompt(&mut tx);
+        app.prompt.as_mut().unwrap().input = TextEdit::new("link.txt");
+        app.submit_prompt(&mut tx);
+        assert!(app.prompt.as_ref().and_then(|p| p.error.as_ref()).is_some());
+        assert!(!outside_file.exists(), "dangling Save As symlink not followed");
+        app.prompt.as_mut().unwrap().input = TextEdit::new("linkdir/out.txt");
+        app.submit_prompt(&mut tx);
+        assert!(app.prompt.as_ref().and_then(|p| p.error.as_ref()).is_some());
+        assert!(!outside.join("out.txt").exists(), "symlinked Save As parent not followed");
+        app.prompt = None;
+
+        app.open_file("diagram.mmd");
+        let k = rune_kit::Kit::neutral(true);
+        assert!(!app.export_active_diagram_svg(&k));
+        assert!(!outside_svg.exists(), "SVG export does not follow symlink");
+
+        assert!(copy_workspace_entry(&dir, "a.txt", "link.txt").is_err());
+        assert!(!outside_file.exists());
+        app.refresh_files();
+        assert!(app.copy_tree_entry("a.txt", "", &mut tx));
+        assert!(!outside_file.exists(), "copy skips dangling symlink destination");
+        assert_eq!(std::fs::read_to_string(dir.join("a copy.txt")).unwrap(), "hello\n");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn reopen_closed_tab_reloads_clean_disk_content_and_flags_dirty_conflicts() {
+        let dir = temp_repo("reopen-closed");
+        std::fs::write(dir.join("a.txt"), "old\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        let mut tx = Tx::default();
+        app.close_tab(0);
+        std::fs::write(dir.join("a.txt"), "new\n").unwrap();
+        app.reopen_closed_tab(&mut tx);
+        assert_eq!(app.tabs[0].edit.text, "new\n", "clean reopened tab takes current disk text");
+        assert_eq!(app.tabs[0].saved, "new\n");
+        assert!(!app.tabs[0].dirty());
+        assert!(!app.tabs[0].disk_conflict);
+
+        std::fs::write(dir.join("b.txt"), "base\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("b.txt".to_string()));
+        app.tabs[0].edit.replace_text("local\n".to_string());
+        app.close_tab(0);
+        std::fs::write(dir.join("b.txt"), "external\n").unwrap();
+        app.reopen_closed_tab(&mut tx);
+        assert_eq!(app.tabs[0].edit.text, "local\n", "dirty reopened tab preserves unsaved text");
+        assert_eq!(app.tabs[0].saved, "base\n");
+        assert!(app.tabs[0].dirty());
+        assert!(app.tabs[0].disk_conflict, "external disk change on dirty closed tab is flagged");
+
+        // Clean closed tab whose file vanished still restores text but is marked conflicted.
+        std::fs::write(dir.join("gone.txt"), "gone\n").unwrap();
+        let mut gone = App::load(dir.clone(), Some("gone.txt".to_string()));
+        gone.close_tab(0);
+        std::fs::remove_file(dir.join("gone.txt")).unwrap();
+        gone.reopen_closed_tab(&mut tx);
+        assert_eq!(gone.tabs[0].edit.text, "gone\n");
+        assert!(gone.tabs[0].disk_conflict);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reload_preserves_caret_and_selection_by_line_col() {
+        let dir = temp_repo("reload-caret");
+        std::fs::write(dir.join("a.txt"), "alpha\nbeta\ngamma\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        let mut tx = Tx::default();
+        let beta = app.tabs[0].edit.text.find("beta").unwrap();
+        app.tabs[0].edit.set_caret(beta + 2);
+        std::fs::write(dir.join("a.txt"), "zero\nalpha\nbeta\ngamma\n").unwrap();
+        poll(&mut app, 2.0, &mut tx);
+        assert_eq!(app.tabs[0].edit.text, "zero\nalpha\nbeta\ngamma\n");
+        assert_eq!(
+            line_col_at(&app.tabs[0].edit.text, app.tabs[0].edit.focus),
+            (1, 2),
+            "external reload preserves line/column instead of jumping to EOF"
+        );
+        assert_eq!(app.tabs[0].edit.carets().len(), 1);
+
+        // Manual reload preserves a forward selection mapped by line/column.
+        let beta = app.tabs[0].edit.text.find("beta").unwrap();
+        app.tabs[0].edit.set_selection(beta + 1, beta + 4);
+        std::fs::write(dir.join("a.txt"), "zero\nalpha\nbeta\ngamma\nextra\n").unwrap();
+        app.reload_active();
+        assert_eq!(app.tabs[0].edit.selected(), "eta");
+        assert_eq!(app.tabs[0].edit.carets().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn toggle_line_endings_preserves_unicode_carets_and_selection() {
+        let dir = temp_repo("eol-unicode");
+        std::fs::write(dir.join("a.rs"), "éx\nfoo\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.rs".to_string()));
+        let mut tx = Tx::default();
+        app.tabs[0]
+            .edit
+            .set_carets(rune::edit::Caret::selection(0, 3), [rune::edit::Caret::caret(5)]);
+        assert!(app.toggle_line_endings(&mut tx));
+        assert_eq!(app.tabs[0].edit.text, "éx\r\nfoo\r\n");
+        let carets = app.tabs[0].edit.carets();
+        assert_eq!(carets.len(), 2, "secondary caret preserved");
+        assert_eq!(carets[0], rune::edit::Caret::selection(0, 3), "unicode selection preserved");
+        assert_eq!(carets[1], rune::edit::Caret::caret(6), "secondary caret mapped by line/col");
+        app.tabs[0].edit.undo();
+        assert_eq!(app.tabs[0].edit.text, "éx\nfoo\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fold_at_caret_uses_primary_caret_with_multi_cursor() {
+        let dir = temp_repo("fold-primary");
+        let code = "fn main() {\n    if true {\n        let x = 1;\n    }\n    let y = 2;\n}\n";
+        std::fs::write(dir.join("a.rs"), code).unwrap();
+        let mut app = App::load(dir.clone(), Some("a.rs".to_string()));
+        app.tabs[0].edit.set_caret(0);
+        assert!(app.add_caret_below());
+        assert!(app.add_caret_below());
+        assert_eq!(app.tabs[0].edit.carets().len(), 3);
+        assert_eq!(app.caret_line(), 0, "caret_line reports the primary caret");
+        assert!(app.fold_at_caret(true));
+        let list = &app.folds["a.rs"];
+        let outer = list.iter().find(|f| f.start_line == 0).unwrap();
+        let inner = list.iter().find(|f| f.start_line == 1).unwrap();
+        assert!(outer.collapsed && !inner.collapsed, "fold follows primary line 0: {list:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
