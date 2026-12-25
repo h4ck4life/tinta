@@ -18,6 +18,7 @@
 mod app;
 mod demo;
 mod lsp;
+mod paths;
 mod settings;
 mod theme;
 mod trash;
@@ -193,7 +194,7 @@ fn restore_plan(
         if !seen.insert(record.id.clone()) {
             continue;
         }
-        let Ok(canon) = std::fs::canonicalize(&record.root) else { continue };
+        let Some(canon) = paths::canonicalize_existing(&record.root) else { continue };
         if !canon.is_dir() {
             continue;
         }
@@ -251,7 +252,7 @@ fn open_editor_window(
     open_rel: Option<String>,
     persist_path: Option<PathBuf>,
 ) -> Result<(), String> {
-    let root = std::fs::canonicalize(&root).unwrap_or(root);
+    let root = paths::canonicalize(&root);
     let root_str = root.to_string_lossy().into_owned();
     let record = if let Some(path) = &persist_path {
         settings::register_open_window(path, &root_str, open_rel.as_deref())?
@@ -1277,6 +1278,32 @@ mod tests {
     use super::*;
     use rune::{Env, Key, Mods, PhysicalInput, PointerButton};
 
+    fn test_git() -> std::process::Command {
+        let mut cmd = std::process::Command::new("git");
+        cmd.args(["-c", "core.autocrlf=false", "-c", "core.eol=lf", "-c", "init.defaultBranch=main"]);
+        cmd
+    }
+
+    fn test_python() -> Option<String> {
+        let candidates: &[&str] = if cfg!(windows) {
+            &["python", "python3"]
+        } else {
+            &["python3", "python"]
+        };
+        for candidate in candidates {
+            let probe = std::process::Command::new(candidate)
+                .args([
+                    "-c",
+                    "import sys; raise SystemExit(0 if sys.version_info[0] == 3 else 1)",
+                ])
+                .output();
+            if matches!(probe, Ok(out) if out.status.success()) {
+                return Some((*candidate).to_string());
+            }
+        }
+        None
+    }
+
     fn runtime() -> rune::Runtime<App> {
         let mut rt = build_app(true).headless_runtime((1180.0, 760.0), Env::new(true, 1.0));
         rt.frame(0.0);
@@ -1921,10 +1948,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let run = |args: &[&str]| {
-            let out = std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().expect("git runs");
+            let out = test_git().arg("-C").arg(&dir).args(args).output().expect("git runs");
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         };
-        run(&["init", "-q"]);
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "core.autocrlf", "false"]);
         run(&["config", "user.email", "t@example.com"]);
         run(&["config", "user.name", "T"]);
         std::fs::write(dir.join("README.md"), "# Main\n").unwrap();
@@ -1972,11 +2000,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let run = |args: &[&str]| -> String {
-            let out = std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().expect("git runs");
+            let out = test_git().arg("-C").arg(&dir).args(args).output().expect("git runs");
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
             String::from_utf8_lossy(&out.stdout).into_owned()
         };
-        run(&["init", "-q"]);
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "core.autocrlf", "false"]);
         run(&["config", "user.email", "t@example.com"]);
         run(&["config", "user.name", "T"]);
         std::fs::write(dir.join("README.md"), "# One\n").unwrap();
@@ -2028,11 +2057,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let run = |args: &[&str]| -> String {
-            let out = std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().expect("git runs");
+            let out = test_git().arg("-C").arg(&dir).args(args).output().expect("git runs");
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
             String::from_utf8_lossy(&out.stdout).into_owned()
         };
-        run(&["init", "-q"]);
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "core.autocrlf", "false"]);
         run(&["config", "user.email", "t@example.com"]);
         run(&["config", "user.name", "T"]);
         std::fs::write(dir.join("a.txt"), "one\n").unwrap();
@@ -2394,10 +2424,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let run = |args: &[&str]| {
-            let out = std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().expect("git runs");
+            let out = test_git().arg("-C").arg(&dir).args(args).output().expect("git runs");
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         };
-        run(&["init", "-q"]);
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "core.autocrlf", "false"]);
         run(&["config", "user.email", "t@example.com"]);
         run(&["config", "user.name", "T"]);
         std::fs::write(dir.join("a.txt"), "one\n").unwrap();
@@ -2784,11 +2815,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let run = |args: &[&str]| {
-            let out = std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().expect("git runs");
+            let out = test_git().arg("-C").arg(&dir).args(args).output().expect("git runs");
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         };
         let base: String = (0..30).map(|i| format!("line {i:02}\n")).collect();
-        run(&["init", "-q"]);
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "core.autocrlf", "false"]);
         run(&["config", "user.email", "t@example.com"]);
         run(&["config", "user.name", "T"]);
         std::fs::write(dir.join("a.txt"), &base).unwrap();
@@ -2841,7 +2873,7 @@ mod tests {
         rt.frame(1.0 / 60.0);
         rt.frame(1.0 / 60.0);
         assert!(rt.state.staged.iter().any(|e| e.rel == "a.txt"), "hunk staged via UI");
-        let index = std::process::Command::new("git")
+        let index = test_git()
             .arg("-C")
             .arg(&dir)
             .args(["show", ":a.txt"])
@@ -2859,11 +2891,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let run = |args: &[&str]| {
-            let out = std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().expect("git runs");
+            let out = test_git().arg("-C").arg(&dir).args(args).output().expect("git runs");
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         };
         let base: String = (0..20).map(|i| format!("line {i:02}\n")).collect();
-        run(&["init", "-q"]);
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "core.autocrlf", "false"]);
         run(&["config", "user.email", "t@example.com"]);
         run(&["config", "user.name", "T"]);
         std::fs::write(dir.join("a.txt"), &base).unwrap();
@@ -2894,7 +2927,7 @@ mod tests {
         rt.pointer_up(sx, sy);
         rt.frame(1.0 / 60.0);
         rt.frame(1.0 / 60.0);
-        let index = std::process::Command::new("git")
+        let index = test_git()
             .arg("-C")
             .arg(&dir)
             .args(["show", ":a.txt"])
@@ -2916,7 +2949,7 @@ mod tests {
         rt.pointer_up(ux, uy);
         rt.frame(1.0 / 60.0);
         rt.frame(1.0 / 60.0);
-        let index = std::process::Command::new("git")
+        let index = test_git()
             .arg("-C")
             .arg(&dir)
             .args(["show", ":a.txt"])
@@ -3015,10 +3048,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let run = |args: &[&str]| {
-            let out = std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().expect("git runs");
+            let out = test_git().arg("-C").arg(&dir).args(args).output().expect("git runs");
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         };
-        run(&["init", "-q"]);
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "core.autocrlf", "false"]);
         run(&["config", "user.email", "t@example.com"]);
         run(&["config", "user.name", "T"]);
         std::fs::write(dir.join("a.txt"), "one\n").unwrap();
@@ -3077,10 +3111,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let run = |args: &[&str]| {
-            let out = std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().expect("git runs");
+            let out = test_git().arg("-C").arg(&dir).args(args).output().expect("git runs");
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         };
-        run(&["init", "-q"]);
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "core.autocrlf", "false"]);
         run(&["config", "user.email", "t@example.com"]);
         run(&["config", "user.name", "T"]);
         std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
@@ -3256,17 +3291,18 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let run = |args: &[&str]| {
-                let out = std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().expect("git runs");
+                let out = test_git().arg("-C").arg(&dir).args(args).output().expect("git runs");
                 assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
             };
-            run(&["init", "-q"]);
+            run(&["init", "-q", "-b", "main"]);
+            run(&["config", "core.autocrlf", "false"]);
             run(&["config", "user.email", "t@example.com"]);
             run(&["config", "user.name", "T"]);
             std::fs::write(dir.join("a.txt"), "line 1\ncommon\nline 3\n").unwrap();
             run(&["add", "."]);
             run(&["commit", "-q", "-m", "base"]);
             let branch = String::from_utf8_lossy(
-                &std::process::Command::new("git").arg("-C").arg(&dir).args(["rev-parse", "--abbrev-ref", "HEAD"]).output().unwrap().stdout,
+                &test_git().arg("-C").arg(&dir).args(["rev-parse", "--abbrev-ref", "HEAD"]).output().unwrap().stdout,
             )
             .trim()
             .to_string();
@@ -3278,7 +3314,7 @@ mod tests {
             std::fs::write(dir.join("a.txt"), "line 1\nOURS\nline 3\n").unwrap();
             run(&["add", "."]);
             run(&["commit", "-q", "-m", "ours"]);
-            let out = std::process::Command::new("git").arg("-C").arg(&dir).args(["merge", "--no-edit", "feature"]).output().unwrap();
+            let out = test_git().arg("-C").arg(&dir).args(["merge", "--no-edit", "feature"]).output().unwrap();
             assert!(!out.status.success(), "merge conflicts");
             dir
         };
@@ -3351,17 +3387,18 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let run = |args: &[&str]| {
-                let out = std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().expect("git runs");
+                let out = test_git().arg("-C").arg(&dir).args(args).output().expect("git runs");
                 assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
             };
-            run(&["init", "-q"]);
+            run(&["init", "-q", "-b", "main"]);
+            run(&["config", "core.autocrlf", "false"]);
             run(&["config", "user.email", "t@example.com"]);
             run(&["config", "user.name", "T"]);
             std::fs::write(dir.join("a.txt"), "base\n").unwrap();
             run(&["add", "."]);
             run(&["commit", "-q", "-m", "base"]);
             let base_branch = String::from_utf8_lossy(
-                &std::process::Command::new("git").arg("-C").arg(&dir).args(["rev-parse", "--abbrev-ref", "HEAD"]).output().unwrap().stdout,
+                &test_git().arg("-C").arg(&dir).args(["rev-parse", "--abbrev-ref", "HEAD"]).output().unwrap().stdout,
             )
             .trim()
             .to_string();
@@ -3370,7 +3407,7 @@ mod tests {
             run(&["add", "."]);
             run(&["commit", "-q", "-m", "side change"]);
             let side = String::from_utf8_lossy(
-                &std::process::Command::new("git").arg("-C").arg(&dir).args(["rev-parse", "HEAD"]).output().unwrap().stdout,
+                &test_git().arg("-C").arg(&dir).args(["rev-parse", "HEAD"]).output().unwrap().stdout,
             )
             .trim()
             .to_string();
@@ -3378,7 +3415,7 @@ mod tests {
             std::fs::write(dir.join("a.txt"), "main\n").unwrap();
             run(&["add", "."]);
             run(&["commit", "-q", "-m", "main change"]);
-            let out = std::process::Command::new("git").arg("-C").arg(&dir).args(["cherry-pick", &side]).output().unwrap();
+            let out = test_git().arg("-C").arg(&dir).args(["cherry-pick", &side]).output().unwrap();
             assert!(!out.status.success(), "cherry-pick conflicts");
             dir
         };
@@ -3416,7 +3453,7 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.git_operation, app::GitOperation::None);
         assert!(rt.find("git-operation").is_none());
-        let log = std::process::Command::new("git")
+        let log = test_git()
             .arg("-C")
             .arg(&dir)
             .args(["log", "-1", "--format=%s"])
@@ -3428,7 +3465,7 @@ mod tests {
 
         // Abort button cancels the operation and leaves HEAD/worktree intact.
         let dir = make_cherry_conflict("abort");
-        let before = std::process::Command::new("git")
+        let before = test_git()
             .arg("-C")
             .arg(&dir)
             .args(["rev-parse", "HEAD"])
@@ -3451,7 +3488,7 @@ mod tests {
         assert_eq!(rt.state.git_operation, app::GitOperation::None);
         assert!(rt.state.conflicts.is_empty());
         assert!(rt.find("git-operation").is_none());
-        let after = std::process::Command::new("git")
+        let after = test_git()
             .arg("-C")
             .arg(&dir)
             .args(["rev-parse", "HEAD"])
@@ -3468,10 +3505,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let run = |args: &[&str]| {
-            let out = std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().expect("git runs");
+            let out = test_git().arg("-C").arg(&dir).args(args).output().expect("git runs");
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         };
-        run(&["init", "-q"]);
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "core.autocrlf", "false"]);
         run(&["config", "user.email", "t@example.com"]);
         run(&["config", "user.name", "T"]);
         std::fs::write(dir.join("a.txt"), "base\n").unwrap();
@@ -3479,7 +3517,7 @@ mod tests {
         run(&["add", "."]);
         run(&["commit", "-q", "-m", "base"]);
         let base_branch = String::from_utf8_lossy(
-            &std::process::Command::new("git").arg("-C").arg(&dir).args(["rev-parse", "--abbrev-ref", "HEAD"]).output().unwrap().stdout,
+            &test_git().arg("-C").arg(&dir).args(["rev-parse", "--abbrev-ref", "HEAD"]).output().unwrap().stdout,
         )
         .trim()
         .to_string();
@@ -3496,7 +3534,7 @@ mod tests {
         run(&["add", "."]);
         run(&["commit", "-q", "-m", "main change"]);
         run(&["checkout", "-q", "feature"]);
-        let out = std::process::Command::new("git").arg("-C").arg(&dir).args(["rebase", "main"]).output().unwrap();
+        let out = test_git().arg("-C").arg(&dir).args(["rebase", "main"]).output().unwrap();
         assert!(!out.status.success(), "rebase conflicts");
 
         let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
@@ -3584,10 +3622,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let run = |args: &[&str]| {
-            let out = std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().expect("git runs");
+            let out = test_git().arg("-C").arg(&dir).args(args).output().expect("git runs");
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         };
-        run(&["init", "-q"]);
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "core.autocrlf", "false"]);
         run(&["config", "user.email", "t@example.com"]);
         run(&["config", "user.name", "T"]);
         std::fs::write(dir.join("a.txt"), "one\n").unwrap();
@@ -3835,10 +3874,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let run = |args: &[&str]| {
-            let out = std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().expect("git runs");
+            let out = test_git().arg("-C").arg(&dir).args(args).output().expect("git runs");
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         };
-        run(&["init", "-q"]);
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "core.autocrlf", "false"]);
         run(&["config", "user.email", "t@example.com"]);
         run(&["config", "user.name", "T"]);
         std::fs::write(dir.join("img.bin"), [0u8, 1, 2, 3]).unwrap();
@@ -4309,7 +4349,7 @@ fn main() {
         std::fs::write(dir.join("a.txt"), "alpha\n").unwrap();
         std::fs::write(dir.join("sub/c.txt"), "gamma\n").unwrap();
         let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
-        let canon = std::fs::canonicalize(&dir).unwrap();
+        let canon = crate::paths::canonicalize_existing(&dir).unwrap();
         app.open_active_in_new_window();
         let (root, rel) = app.window_request.take().expect("file window request");
         assert_eq!(root, canon);
@@ -4347,7 +4387,7 @@ fn main() {
         app.prompt.as_mut().unwrap().input.replace_text("sub".to_string());
         app.submit_prompt(&mut tx);
         let (root, rel) = app.window_request.take().expect("new window request");
-        assert_eq!(root, std::fs::canonicalize(dir.join("sub")).unwrap());
+        assert_eq!(root, crate::paths::canonicalize_existing(dir.join("sub")).unwrap());
         assert_eq!(rel, None);
         assert!(app.prompt.is_none(), "prompt closes after valid folder");
 
@@ -4367,14 +4407,14 @@ fn main() {
 
         // Absolute paths open directly.
         app.prompt.as_mut().unwrap().input.replace_text(
-            std::fs::canonicalize(dir.join("other"))
+            crate::paths::canonicalize_existing(dir.join("other"))
                 .unwrap()
                 .to_string_lossy()
                 .into_owned(),
         );
         app.submit_prompt(&mut tx);
         let (root, rel) = app.window_request.take().expect("absolute folder request");
-        assert_eq!(root, std::fs::canonicalize(dir.join("other")).unwrap());
+        assert_eq!(root, crate::paths::canonicalize_existing(dir.join("other")).unwrap());
         assert_eq!(rel, None);
 
         // The prompt renders its folder-specific title and placeholder.
@@ -4412,7 +4452,7 @@ fn main() {
         let ws = base.join("ws");
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::write(ws.join("file.txt"), "x\n").unwrap();
-        let canon = std::fs::canonicalize(&ws).unwrap();
+        let canon = crate::paths::canonicalize_existing(&ws).unwrap();
         let missing = base.join("missing");
         let registry = settings::WindowRegistry {
             next_secondary: 9,
@@ -4464,7 +4504,7 @@ fn main() {
 
     fn native_restore_init() -> App {
         let root = native_restore_fixture_root();
-        let canon = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        let canon = crate::paths::canonicalize(&root);
         let state = root.join("state.conf");
         let saved = settings::Settings::load(&state);
         let mut app = App::load(root, Some("main.txt".to_string()));
@@ -4488,7 +4528,7 @@ fn main() {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("main.txt"), "main window content\n").unwrap();
         std::fs::write(root.join("restored.txt"), "restored window content\n").unwrap();
-        let canon = std::fs::canonicalize(&root).unwrap();
+        let canon = crate::paths::canonicalize_existing(&root).unwrap();
         let state = root.join("state.conf");
         settings::Settings::default().save(&state).unwrap();
         let session = settings::session_path(&state, "secondary-1", &canon.to_string_lossy());
@@ -5160,10 +5200,11 @@ fn main() {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let run = |args: &[&str]| {
-            let out = std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().expect("git runs");
+            let out = test_git().arg("-C").arg(&dir).args(args).output().expect("git runs");
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         };
-        run(&["init", "-q"]);
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "core.autocrlf", "false"]);
         run(&["config", "user.email", "t@example.com"]);
         run(&["config", "user.name", "T"]);
         std::fs::write(dir.join("a.txt"), "a\n").unwrap();
@@ -5181,6 +5222,9 @@ fn main() {
     #[test]
     #[cfg(unix)]
     fn lsp_diagnostics_completion_quick_fix_and_problems_ui() {
+        let Some(python) = test_python() else {
+            return;
+        };
         let dir = std::env::temp_dir().join(format!("tinta-lsp-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -5238,7 +5282,7 @@ while True:
         let mut app = App::load(dir.clone(), Some("main.rs".to_string()));
         app.dark_override = Some(true);
         let script_arg = script.to_string_lossy().into_owned();
-        app.set_lsp_server_override("rust", "python3", &[script_arg.as_str()]);
+        app.set_lsp_server_override("rust", &python, &[script_arg.as_str()]);
         app.enable_lsp();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while std::time::Instant::now() < deadline {
@@ -5344,9 +5388,9 @@ while True:
     #[test]
     #[cfg(unix)]
     fn lsp_document_formatting_shortcut_undo_stale_and_errors() {
-        if std::process::Command::new("python3").arg("--version").output().is_err() {
+        let Some(python) = test_python() else {
             return;
-        }
+        };
         let dir = std::env::temp_dir().join(format!("tinta-lsp-format-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -5412,7 +5456,7 @@ while True:
         let mut app = App::load(dir.clone(), Some("main.rs".to_string()));
         app.dark_override = Some(true);
         let script_arg = script.to_string_lossy().into_owned();
-        app.set_lsp_server_override("rust", "python3", &[script_arg.as_str()]);
+        app.set_lsp_server_override("rust", &python, &[script_arg.as_str()]);
         app.enable_lsp();
         let mut tx = rune::Tx::default();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -5542,9 +5586,9 @@ while True:
 
     #[test]
     fn lsp_definition_references_navigation_palette_and_stale_discard() {
-        if std::process::Command::new("python3").arg("--version").output().is_err() {
+        let Some(python) = test_python() else {
             return;
-        }
+        };
         let dir = std::env::temp_dir().join(format!("tinta-lsp-nav-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -5657,7 +5701,7 @@ while True:
         let mut app = App::load(dir.clone(), Some("main.rs".to_string()));
         app.dark_override = Some(true);
         let script_arg = script.to_string_lossy().into_owned();
-        app.set_lsp_server_override("rust", "python3", &[script_arg.as_str()]);
+        app.set_lsp_server_override("rust", &python, &[script_arg.as_str()]);
         app.enable_lsp();
         let mut tx = rune::Tx::default();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -5936,6 +5980,9 @@ while True:
     #[test]
     #[cfg(unix)]
     fn lsp_hover_and_cross_file_rename() {
+        let Some(python) = test_python() else {
+            return;
+        };
         let dir = std::env::temp_dir().join(format!("tinta-lsp-rename-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -6000,7 +6047,7 @@ while True:
         let mut app = App::load(dir.clone(), Some("main.rs".to_string()));
         app.dark_override = Some(true);
         let script_arg = script.to_string_lossy().into_owned();
-        app.set_lsp_server_override("rust", "python3", &[script_arg.as_str()]);
+        app.set_lsp_server_override("rust", &python, &[script_arg.as_str()]);
         app.enable_lsp();
         let mut tx = rune::Tx::default();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -6477,7 +6524,7 @@ while True:
         assert_eq!(registry.windows.len(), 1);
         assert_eq!(
             registry.windows[0].root,
-            std::fs::canonicalize(&valid).unwrap().to_string_lossy()
+            crate::paths::canonicalize_existing(&valid).unwrap().to_string_lossy()
         );
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -6571,7 +6618,7 @@ while True:
         let text: String = (0..220).map(|i| format!("line {i:03}\n")).collect();
         std::fs::write(dir.join("a.txt"), &text).unwrap();
         std::fs::write(dir.join("b.txt"), &text).unwrap();
-        let canon = std::fs::canonicalize(&dir).unwrap().to_string_lossy().into_owned();
+        let canon = crate::paths::canonicalize_existing(&dir).unwrap().to_string_lossy().into_owned();
         let state = dir.join("config/state.conf");
         let session = settings::session_path(&state, "main", &canon);
         let session_settings = settings::Settings {

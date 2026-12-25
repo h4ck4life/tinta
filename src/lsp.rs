@@ -5,7 +5,6 @@
 //! wakes the UI; `LspManager::poll` turns responses/notifications into `Event`s.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -884,6 +883,7 @@ fn percent_decode(input: &str) -> String {
 }
 
 fn path_to_uri(path: &Path) -> String {
+    let path = crate::paths::strip_verbatim_prefix(path);
     let raw = path.to_string_lossy().replace('\\', "/");
     if let Some(rest) = raw.strip_prefix("//") {
         let (host, tail) = match rest.split_once('/') {
@@ -1932,7 +1932,7 @@ pub struct LspManager {
 
 impl LspManager {
     pub fn new(root: PathBuf) -> LspManager {
-        let root = fs::canonicalize(&root).unwrap_or(root);
+        let root = crate::paths::canonicalize(&root);
         let root_uri = path_to_uri(&root);
         LspManager {
             root,
@@ -3422,6 +3422,7 @@ fn finish_resolve(server: &mut Server, group_id: u64, out: &mut Vec<Event>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn pos(line: u32, character: u32) -> Position {
         Position { line, character }
@@ -3646,6 +3647,10 @@ mod tests {
             "file:///tmp/my%20root/a%20b%23c%25d/%C3%A9.rs"
         );
         assert_eq!(uri_to_path(&uri).unwrap(), path);
+        assert_eq!(
+            path_to_uri(Path::new(r"\\?\C:\Users\a b\main.rs")),
+            "file:///C:/Users/a%20b/main.rs"
+        );
 
         assert_eq!(
             uri_to_path("file:///tmp/a%20b/%23/%25").unwrap(),
@@ -4075,6 +4080,26 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    fn test_python() -> Option<String> {
+        let candidates: &[&str] = if cfg!(windows) {
+            &["python", "python3"]
+        } else {
+            &["python3", "python"]
+        };
+        for candidate in candidates {
+            let probe = Command::new(candidate)
+                .args([
+                    "-c",
+                    "import sys; raise SystemExit(0 if sys.version_info[0] == 3 else 1)",
+                ])
+                .output();
+            if matches!(probe, Ok(out) if out.status.success()) {
+                return Some((*candidate).to_string());
+            }
+        }
+        None
+    }
+
     fn drive_until<F: Fn(&[Event]) -> bool>(
         manager: &mut LspManager,
         timeout_ms: u64,
@@ -4098,9 +4123,9 @@ mod tests {
     #[test]
     fn fake_server_roundtrip() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        if Command::new("python3").arg("--version").output().is_err() {
+        let Some(python) = test_python() else {
             return;
-        }
+        };
         let root = std::env::temp_dir().join(format!(
             "tinta-lsp-fake-test-{}",
             std::process::id()
@@ -4218,7 +4243,7 @@ while True:
         }));
         manager.set_server_override(
             "rust",
-            "python3".to_string(),
+            python,
             vec![script_path.to_string_lossy().into_owned()],
         );
 
@@ -4673,9 +4698,9 @@ while True:
 
     #[test]
     fn fake_server_hover_rename_roundtrip() {
-        if Command::new("python3").arg("--version").output().is_err() {
+        let Some(python) = test_python() else {
             return;
-        }
+        };
         let root = std::env::temp_dir().join(format!(
             "tinta-lsp-hover-fake-test-{}",
             std::process::id()
@@ -4761,7 +4786,7 @@ while True:
         let mut manager = LspManager::new(root.clone());
         manager.set_server_override(
             "rust",
-            "python3".to_string(),
+            python,
             vec![script_path.to_string_lossy().into_owned()],
         );
         assert!(manager.open_document("src/main.rs", "a😀b"));
@@ -4978,9 +5003,9 @@ while True:
 
     #[test]
     fn dead_reader_reports_unavailable_and_override_can_restart_server() {
-        if Command::new("python3").arg("--version").output().is_err() {
+        let Some(python) = test_python() else {
             return;
-        }
+        };
         let root = std::env::temp_dir().join(format!(
             "tinta-lsp-dead-reader-{}",
             std::process::id()
@@ -5039,7 +5064,7 @@ while True:
         let mut manager = LspManager::new(root.clone());
         manager.set_server_override(
             "rust",
-            "python3".into(),
+            python.clone(),
             vec![bad_script.to_string_lossy().into_owned()],
         );
         assert!(manager.open_document("src/main.rs", "fn main() {}"));
@@ -5061,7 +5086,7 @@ while True:
 
         manager.set_server_override(
             "rust",
-            "python3".into(),
+            python,
             vec![good_script.to_string_lossy().into_owned()],
         );
         assert!(manager.open_document("src/main.rs", "fn main() {}"), "override respawns server");

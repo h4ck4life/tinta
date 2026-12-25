@@ -202,8 +202,8 @@ impl ImageStore {
             None => root.to_path_buf(),
         };
         let candidate = doc_dir.join(&decoded);
-        let canon = std::fs::canonicalize(&candidate).ok()?;
-        let root_canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let canon = crate::paths::canonicalize_existing(&candidate)?;
+        let root_canon = crate::paths::canonicalize(root);
         if !canon.starts_with(&root_canon) || !canon.is_file() {
             return None;
         }
@@ -1988,7 +1988,7 @@ impl App {
 
     /// Loads a real workspace directory.
     pub fn load(root: PathBuf, open_rel: Option<String>) -> App {
-        let root = std::fs::canonicalize(&root).unwrap_or(root);
+        let root = crate::paths::canonicalize(&root);
         let files = list_files(&root);
         let folders = list_folders(&root);
         let tree = build_tree_with_dirs(&files, &folders);
@@ -2608,7 +2608,7 @@ impl App {
     /// another workspace open a new window rooted at their parent folder.
     pub fn open_recent_file(&mut self, path: &str, tx: &mut Tx) {
         let raw = PathBuf::from(path);
-        let abs = std::fs::canonicalize(&raw).unwrap_or(raw);
+        let abs = crate::paths::canonicalize(&raw);
         if !abs.is_file() {
             self.forget_recent(path, false);
             self.set_status(format!("Recent file no longer exists: {path}"));
@@ -2642,7 +2642,7 @@ impl App {
             self.set_status(format!("Recent folder no longer exists: {path}"));
             return;
         }
-        let canonical = std::fs::canonicalize(&p).unwrap_or(p);
+        let canonical = crate::paths::canonicalize(&p);
         let canonical = canonical.to_string_lossy().into_owned();
         self.remember_recent_folder(&canonical);
         if let Err(e) = self.open_folder_in_new_window(&canonical) {
@@ -8927,8 +8927,10 @@ impl App {
         } else {
             self.root.join(expanded)
         };
-        let abs = std::fs::canonicalize(&candidate)
-            .map_err(|e| format!("Cannot open {}: {e}", candidate.display()))?;
+        let abs = match std::fs::canonicalize(&candidate) {
+            Ok(abs) => crate::paths::strip_verbatim_prefix(&abs),
+            Err(e) => return Err(format!("Cannot open {}: {e}", candidate.display())),
+        };
         if !abs.is_dir() {
             return Err(format!("{} is not a folder", abs.display()));
         }
@@ -9095,8 +9097,11 @@ impl App {
         let new_exists = new_meta.is_some();
         let same_file = match &new_meta {
             Some(meta) if !meta.file_type().is_symlink() => {
-                match (std::fs::canonicalize(&old_abs), std::fs::canonicalize(&new_abs)) {
-                    (Ok(a), Ok(b)) => a == b,
+                match (
+                    crate::paths::canonicalize_existing(&old_abs),
+                    crate::paths::canonicalize_existing(&new_abs),
+                ) {
+                    (Some(a), Some(b)) => a == b,
                     _ => false,
                 }
             }
@@ -15464,11 +15469,11 @@ fn rebase_todo_rel_at(root: &Path) -> Option<String> {
     }
     let path = PathBuf::from(raw);
     let abs = if path.is_absolute() { path } else { root.join(path) };
-    let abs = std::fs::canonicalize(abs).ok()?;
+    let abs = crate::paths::canonicalize_existing(&abs)?;
     if !abs.is_file() {
         return None;
     }
-    let root_canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let root_canon = crate::paths::canonicalize(root);
     let rel = relative_path(&root_canon, &abs);
     Some(rel.to_string_lossy().replace('\\', "/"))
 }
@@ -17490,15 +17495,11 @@ fn open_save_guard_prompt(s: &mut App, kind: PromptKind, tx: &mut Tx) {
     tx.focus_when_shown("prompt-save", true);
 }
 
-/// Ctrl+Space arrives as `Text(" ")`; Windows/Linux also set `mods.cmd` for Ctrl.
+/// Ctrl+Space arrives as `Text(" ")` (some hosts also report `Command(' ')`). Accept the
+/// physical Ctrl flag on every platform; primary modifiers and Alt/Shift/Logo stay excluded.
 pub fn is_ctrl_space(ev: &KeyEvent) -> bool {
     let space = matches!(&ev.key, Key::Text(t) if t == " ") || matches!(ev.key, Key::Command(' '));
-    space
-        && ev.mods.ctrl
-        && !ev.mods.alt
-        && !ev.mods.shift
-        && !ev.mods.logo
-        && if cfg!(target_os = "macos") { !ev.mods.cmd } else { ev.mods.cmd }
+    space && ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift && !ev.mods.logo
 }
 
 pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -18121,6 +18122,12 @@ mod tests {
     use super::*;
     use rune::Mods;
 
+    fn test_git() -> std::process::Command {
+        let mut cmd = std::process::Command::new("git");
+        cmd.args(["-c", "core.autocrlf=false", "-c", "core.eol=lf", "-c", "init.defaultBranch=main"]);
+        cmd
+    }
+
     #[test]
     fn fuzzy_ranks_basename_prefix_first() {
         let files = vec![
@@ -18338,10 +18345,11 @@ mod tests {
     fn working_tree_changes_builds_diffs_for_modified_added_and_deleted() {
         let dir = temp_repo("git");
         let run = |args: &[&str]| {
-            let out = Command::new("git").arg("-C").arg(&dir).args(args).output().expect("git runs");
+            let out = test_git().arg("-C").arg(&dir).args(args).output().expect("git runs");
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         };
-        run(&["init", "-q"]);
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "core.autocrlf", "false"]);
         run(&["config", "user.email", "t@example.com"]);
         run(&["config", "user.name", "T"]);
         std::fs::write(dir.join("keep.rs"), "fn main() {\n    println!(\"hi\");\n}\n").unwrap();
@@ -18404,11 +18412,12 @@ mod tests {
     fn stage_unstage_and_commit_flow_keeps_status_in_sync() {
         let dir = temp_repo("ops");
         let run = |args: &[&str]| -> String {
-            let out = Command::new("git").arg("-C").arg(&dir).args(args).output().expect("git runs");
+            let out = test_git().arg("-C").arg(&dir).args(args).output().expect("git runs");
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
             String::from_utf8_lossy(&out.stdout).into_owned()
         };
-        run(&["init", "-q"]);
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "core.autocrlf", "false"]);
         run(&["config", "user.email", "t@example.com"]);
         run(&["config", "user.name", "T"]);
         std::fs::write(dir.join("README.md"), "# One\n").unwrap();
@@ -18464,11 +18473,12 @@ mod tests {
     fn branch_list_and_checkout_switches_branch() {
         let dir = temp_repo("branch");
         let run = |args: &[&str]| -> String {
-            let out = Command::new("git").arg("-C").arg(&dir).args(args).output().expect("git runs");
+            let out = test_git().arg("-C").arg(&dir).args(args).output().expect("git runs");
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
             String::from_utf8_lossy(&out.stdout).into_owned()
         };
-        run(&["init", "-q"]);
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "core.autocrlf", "false"]);
         run(&["config", "user.email", "t@example.com"]);
         run(&["config", "user.name", "T"]);
         std::fs::write(dir.join("a.txt"), "main\n").unwrap();
@@ -18520,10 +18530,11 @@ mod tests {
     fn poll_reloads_clean_tabs_and_picks_up_new_changes() {
         let dir = temp_repo("poll");
         let run = |args: &[&str]| {
-            let out = Command::new("git").arg("-C").arg(&dir).args(args).output().expect("git runs");
+            let out = test_git().arg("-C").arg(&dir).args(args).output().expect("git runs");
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         };
-        run(&["init", "-q"]);
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "core.autocrlf", "false"]);
         run(&["config", "user.email", "t@example.com"]);
         run(&["config", "user.name", "T"]);
         std::fs::write(dir.join("README.md"), "# One\n").unwrap();
@@ -19144,11 +19155,12 @@ mod tests {
     fn git_repo(tag: &str, files: &[(&str, &str)]) -> PathBuf {
         let dir = temp_repo(tag);
         let run = |args: &[&str]| -> String {
-            let out = Command::new("git").arg("-C").arg(&dir).args(args).output().expect("git runs");
+            let out = test_git().arg("-C").arg(&dir).args(args).output().expect("git runs");
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
             String::from_utf8_lossy(&out.stdout).into_owned()
         };
-        run(&["init", "-q"]);
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "core.autocrlf", "false"]);
         run(&["config", "user.email", "t@example.com"]);
         run(&["config", "user.name", "T"]);
         for (rel, body) in files {
@@ -19383,7 +19395,7 @@ mod tests {
         std::fs::write(dir.join(rel), ours).unwrap();
         run_in(&dir, &["add", "."]);
         run_in(&dir, &["commit", "-q", "-m", "main change"]);
-        let out = Command::new("git")
+        let out = test_git()
             .arg("-C")
             .arg(&dir)
             .args(["merge", "--no-edit", "feature"])
@@ -19458,7 +19470,7 @@ mod tests {
         let ours = "line 1\nOURS\nline 3\n";
         let theirs = "line 1\nTHEIRS\nline 3\n";
         let everything = |dir: &Path| {
-            let out = Command::new("git")
+            let out = test_git()
                 .arg("-C")
                 .arg(dir)
                 .args(["ls-files", "-u", "--", "a.txt"])
@@ -19552,7 +19564,8 @@ mod tests {
 
         // Modify/delete conflict: Theirs resolves to deletion; Ours/Both keep our modified file.
         let dir = temp_repo("conflict-delete");
-        run_in(&dir, &["init", "-q"]);
+        run_in(&dir, &["init", "-q", "-b", "main"]);
+        run_in(&dir, &["config", "core.autocrlf", "false"]);
         run_in(&dir, &["config", "user.email", "t@example.com"]);
         run_in(&dir, &["config", "user.name", "T"]);
         std::fs::write(dir.join("gone.txt"), "base\n").unwrap();
@@ -19567,7 +19580,7 @@ mod tests {
         std::fs::write(dir.join("gone.txt"), "modified by us\n").unwrap();
         run_in(&dir, &["add", "."]);
         run_in(&dir, &["commit", "-q", "-m", "modify file"]);
-        let out = Command::new("git").arg("-C").arg(&dir).args(["merge", "--no-edit", "remove"]).output().unwrap();
+        let out = test_git().arg("-C").arg(&dir).args(["merge", "--no-edit", "remove"]).output().unwrap();
         assert!(!out.status.success(), "modify/delete merge conflicts");
         let mut app = App::load(dir.clone(), None);
         app.rebuild_changes();
@@ -19798,7 +19811,7 @@ mod tests {
         let dir = git_repo("discard", &[("a.txt", "one\ntwo\n"), ("b.txt", "b\n")]);
         std::fs::write(dir.join("a.txt"), "one\ntwo\nstaged\n").unwrap();
         let run = |args: &[&str]| -> String {
-            let out = Command::new("git").arg("-C").arg(&dir).args(args).output().expect("git runs");
+            let out = test_git().arg("-C").arg(&dir).args(args).output().expect("git runs");
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
             String::from_utf8_lossy(&out.stdout).into_owned()
         };
@@ -19869,7 +19882,7 @@ mod tests {
     }
 
     fn run_in(dir: &Path, args: &[&str]) -> String {
-        let out = Command::new("git").arg("-C").arg(dir).args(args).output().expect("git runs");
+        let out = test_git().arg("-C").arg(dir).args(args).output().expect("git runs");
         assert!(out.status.success(), "git -C {} {args:?}: {}", dir.display(), String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
@@ -19877,6 +19890,7 @@ mod tests {
     fn init_repo_at(dir: &Path) {
         std::fs::create_dir_all(dir).unwrap();
         run_in(dir, &["init", "-q", "-b", "main"]);
+        run_in(dir, &["config", "core.autocrlf", "false"]);
         run_in(dir, &["config", "user.email", "t@example.com"]);
         run_in(dir, &["config", "user.name", "T"]);
     }
@@ -19886,11 +19900,11 @@ mod tests {
         let base = temp_repo("remote-flow");
         let bare = base.join("remote.git");
         let run_base = |args: &[&str]| {
-            let out = Command::new("git").arg("-C").arg(&base).args(args).output().expect("git runs");
+            let out = test_git().arg("-C").arg(&base).args(args).output().expect("git runs");
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
             String::from_utf8_lossy(&out.stdout).into_owned()
         };
-        run_base(&["init", "--bare", "-q", "remote.git"]);
+        run_base(&["init", "--bare", "-q", "-b", "main", "remote.git"]);
         let a = base.join("a");
         init_repo_at(&a);
         std::fs::write(a.join("a.txt"), "one\n").unwrap();
@@ -19912,6 +19926,7 @@ mod tests {
         // Clone B, commit and push through app B.
         let b = base.join("b");
         run_base(&["clone", "-q", "remote.git", "b"]);
+        run_in(&b, &["config", "core.autocrlf", "false"]);
         run_in(&b, &["config", "user.email", "t@example.com"]);
         run_in(&b, &["config", "user.name", "T"]);
         let mut app_b = App::load(b.clone(), Some("a.txt".to_string()));
@@ -20079,7 +20094,7 @@ mod tests {
             run_in(&dir, &["add", "."]);
             run_in(&dir, &["commit", "-q", "-m", "main change"]);
             run_in(&dir, &["checkout", "-q", "feature"]);
-            let out = Command::new("git").arg("-C").arg(&dir).args(["rebase", "main"]).output().unwrap();
+            let out = test_git().arg("-C").arg(&dir).args(["rebase", "main"]).output().unwrap();
             assert!(!out.status.success(), "rebase must conflict");
             (dir, feature_head)
         };
@@ -20141,7 +20156,7 @@ mod tests {
             std::fs::write(dir.join("a.txt"), "main\n").unwrap();
             run_in(&dir, &["add", "."]);
             run_in(&dir, &["commit", "-q", "-m", "main change"]);
-            let out = Command::new("git")
+            let out = test_git()
                 .arg("-C")
                 .arg(&dir)
                 .args(["cherry-pick", &side])
@@ -20187,7 +20202,7 @@ mod tests {
         std::fs::write(dir.join("a.txt"), "three\n").unwrap();
         run_in(&dir, &["add", "."]);
         run_in(&dir, &["commit", "-q", "-m", "three"]);
-        let out = Command::new("git")
+        let out = test_git()
             .arg("-C")
             .arg(&dir)
             .args(["revert", "--no-edit", &two])
@@ -20210,7 +20225,7 @@ mod tests {
         let base = temp_repo("remotebranches");
         let bare = base.join("remote.git");
         std::fs::create_dir_all(&bare).unwrap();
-        run_in(&bare, &["init", "--bare", "-q"]);
+        run_in(&bare, &["init", "--bare", "-q", "-b", "main"]);
         let seed = base.join("seed");
         init_repo_at(&seed);
         std::fs::write(seed.join("a.txt"), "one\n").unwrap();
@@ -20220,10 +20235,11 @@ mod tests {
         run_in(&seed, &["push", "-q", "-u", "origin", "main"]);
         let other = base.join("other");
         let clone_cmd = |args: &[&str], dest: &Path| {
-            let out = Command::new("git").arg("clone").arg("-q").arg(&bare).arg(dest).args(args).output().unwrap();
+            let out = test_git().arg("clone").arg("-q").arg(&bare).arg(dest).args(args).output().unwrap();
             assert!(out.status.success(), "clone: {}", String::from_utf8_lossy(&out.stderr));
         };
         clone_cmd(&[], &other);
+        run_in(&other, &["config", "core.autocrlf", "false"]);
         run_in(&other, &["config", "user.email", "t@example.com"]);
         run_in(&other, &["config", "user.name", "T"]);
         run_in(&other, &["checkout", "-q", "-b", "feature/remote"]);
@@ -20234,6 +20250,7 @@ mod tests {
 
         let local = base.join("local");
         clone_cmd(&[], &local);
+        run_in(&local, &["config", "core.autocrlf", "false"]);
         run_in(&local, &["config", "user.email", "t@example.com"]);
         run_in(&local, &["config", "user.name", "T"]);
         let mut app = App::load(local.clone(), Some("a.txt".to_string()));
@@ -20280,7 +20297,7 @@ mod tests {
         let base = temp_repo("pullmodes");
         let bare = base.join("remote.git");
         std::fs::create_dir_all(&bare).unwrap();
-        run_in(&bare, &["init", "--bare", "-q"]);
+        run_in(&bare, &["init", "--bare", "-q", "-b", "main"]);
         let a = base.join("a");
         init_repo_at(&a);
         std::fs::write(a.join("a.txt"), "one\n").unwrap();
@@ -20289,8 +20306,9 @@ mod tests {
         run_in(&a, &["remote", "add", "origin", bare.to_str().unwrap()]);
         run_in(&a, &["push", "-q", "-u", "origin", "main"]);
         let b = base.join("b");
-        let out = Command::new("git").arg("clone").arg("-q").arg(&bare).arg(&b).output().unwrap();
+        let out = test_git().arg("clone").arg("-q").arg(&bare).arg(&b).output().unwrap();
         assert!(out.status.success());
+        run_in(&b, &["config", "core.autocrlf", "false"]);
         run_in(&b, &["config", "user.email", "t@example.com"]);
         run_in(&b, &["config", "user.name", "T"]);
 
@@ -20675,7 +20693,7 @@ mod tests {
         app.commit_msg = TextEdit::new("amended subject");
         assert!(app.commit_staged(), "amend commit succeeds");
         assert!(!app.commit_amend, "amend flag resets after commit");
-        let out = Command::new("git")
+        let out = test_git()
             .arg("-C")
             .arg(&dir)
             .args(["log", "-1", "--pretty=%s"])
@@ -21269,10 +21287,11 @@ mod util {
     fn clicking_a_change_selects_its_own_staged_or_unstaged_diff() {
         let dir = temp_repo("difffilter");
         let run = |args: &[&str]| {
-            let out = Command::new("git").arg("-C").arg(&dir).args(args).output().expect("git runs");
+            let out = test_git().arg("-C").arg(&dir).args(args).output().expect("git runs");
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         };
-        run(&["init", "-q"]);
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "core.autocrlf", "false"]);
         run(&["config", "user.email", "t@example.com"]);
         run(&["config", "user.name", "T"]);
         std::fs::write(dir.join("README.md"), "one\ntwo\n").unwrap();
@@ -21391,7 +21410,7 @@ mod util {
 
         let base = temp_repo("pushopts-remote");
         let bare = base.join("remote.git");
-        run_in(&base, &["init", "--bare", "-q", "remote.git"]);
+        run_in(&base, &["init", "--bare", "-q", "-b", "main", "remote.git"]);
         run_in(&bare, &["config", "receive.advertisePushOptions", "true"]);
         let log = bare.join("push-options.log");
         let hook = bare.join("hooks/pre-receive");
@@ -21477,7 +21496,7 @@ mod util {
             run_in(&dir, &["add", "."]);
             run_in(&dir, &["commit", "-q", "-m", "main change"]);
             run_in(&dir, &["checkout", "-q", "feature"]);
-            let out = Command::new("git").arg("-C").arg(&dir).args(["rebase", "main"]).output().unwrap();
+            let out = test_git().arg("-C").arg(&dir).args(["rebase", "main"]).output().unwrap();
             assert!(!out.status.success(), "rebase must conflict");
             dir
         };
@@ -21546,7 +21565,7 @@ mod util {
         std::fs::write(dir.join("a.txt"), "main\n").unwrap();
         run_in(&dir, &["add", "."]);
         run_in(&dir, &["commit", "-q", "-m", "main change"]);
-        let out = Command::new("git")
+        let out = test_git()
             .arg("-C")
             .arg(&dir)
             .args(["cherry-pick", &side])
@@ -21572,7 +21591,7 @@ mod util {
         std::fs::write(dir.join("a.txt"), "three\n").unwrap();
         run_in(&dir, &["add", "."]);
         run_in(&dir, &["commit", "-q", "-m", "three"]);
-        let out = Command::new("git")
+        let out = test_git()
             .arg("-C")
             .arg(&dir)
             .args(["revert", "--no-edit", &two])
@@ -21808,7 +21827,7 @@ mod util {
             run_in(&dir, &["add", "."]);
             run_in(&dir, &["commit", "-q", "-m", "main"]);
             run_in(&dir, &["checkout", "-q", "feature"]);
-            let out = Command::new("git")
+            let out = test_git()
                 .arg("-C")
                 .arg(&dir)
                 .args(["rebase", "-i", "main"])
@@ -21906,7 +21925,7 @@ mod util {
         ));
         let _ = std::fs::remove_dir_all(&wt);
         run_in(&dir, &["worktree", "add", "-q", wt.to_str().unwrap(), "feature"]);
-        let out = Command::new("git")
+        let out = test_git()
             .arg("-C")
             .arg(&wt)
             .args(["rebase", &base_branch])
@@ -21964,7 +21983,8 @@ mod util {
         assert!(app.tree.get("assets/img").is_some_and(|n| n.dir));
 
         // Git repository: tracked parents work, untracked empty dirs are found, ignored dirs are hidden.
-        run_in(&dir, &["init", "-q"]);
+        run_in(&dir, &["init", "-q", "-b", "main"]);
+        run_in(&dir, &["config", "core.autocrlf", "false"]);
         run_in(&dir, &["config", "user.email", "t@example.com"]);
         run_in(&dir, &["config", "user.name", "T"]);
         std::fs::create_dir_all(dir.join("src")).unwrap();
@@ -22113,7 +22133,7 @@ mod util {
         clamped.apply_settings(&Settings::parse("split_ratio=9\n"), false);
         assert_eq!(clamped.split_ratio, SPLIT_MAX);
         let mut styles = App::load(dir.clone(), None);
-        let saved_root = styles.root.to_string_lossy().into_owned();
+        let saved_root = crate::settings::escape(&styles.root.to_string_lossy());
         let text = format!(
             "root={saved_root}\nsession_saved=true\nopen_file=b.mmd\ntab_layout=b.mmd\tpreview\t999\n"
         );
@@ -22142,7 +22162,7 @@ mod util {
         // Legacy state without session_saved and no tabs keeps default loading behavior.
         let mut legacy = App::load(dir.clone(), None);
         let before = legacy.tabs.len();
-        let legacy_text = format!("root={}\n", legacy.root.to_string_lossy());
+        let legacy_text = format!("root={}\n", crate::settings::escape(&legacy.root.to_string_lossy()));
         legacy.apply_settings(&Settings::parse(&legacy_text), true);
         assert_eq!(legacy.tabs.len(), before, "legacy empty state keeps default tab");
         let _ = std::fs::remove_dir_all(&dir);
@@ -22212,7 +22232,7 @@ mod util {
         app_a.enable_persistence(state.clone(), Settings::default(), false);
         app_a.mark_settings_dirty();
         app_a.flush_settings();
-        let session_a = crate::settings::session_path(&state, "main", &a.canonicalize().unwrap().to_string_lossy());
+        let session_a = crate::settings::session_path(&state, "main", &crate::paths::canonicalize(&a).to_string_lossy());
         assert!(session_a.is_file(), "main workspace session file written");
 
         // Switching to workspace B replaces the legacy slot but keeps A's session file.
@@ -22227,8 +22247,8 @@ mod util {
             vec!["b1.md".to_string(), "b2.md".to_string()],
             "legacy mirror tracks the most recent main workspace"
         );
-        let canon_a = std::fs::canonicalize(&a).unwrap();
-        let canon_b = std::fs::canonicalize(&b).unwrap();
+        let canon_a = crate::paths::canonicalize_existing(&a).unwrap();
+        let canon_b = crate::paths::canonicalize_existing(&b).unwrap();
         let session_a = crate::settings::session_path(&state, "main", &canon_a.to_string_lossy());
         let session_b = crate::settings::session_path(&state, "main", &canon_b.to_string_lossy());
         assert!(session_a.is_file() && session_b.is_file());
@@ -22433,7 +22453,7 @@ mod util {
         assert_eq!(secondary_restored.tabs[0].rel, "a2.txt");
 
         // Closing a secondary window individually flushes and unregisters it + its session file.
-        let canon = std::fs::canonicalize(&ws).unwrap().to_string_lossy().into_owned();
+        let canon = crate::paths::canonicalize_existing(&ws).unwrap().to_string_lossy().into_owned();
         let record = crate::settings::register_open_window(&state, &canon, None).unwrap();
         assert_eq!(record.id, "secondary-1");
         let mut win = App::load(ws.clone(), Some("a1.txt".to_string()));
@@ -22530,6 +22550,26 @@ mod util {
     }
 
     #[test]
+    fn ctrl_space_accepts_physical_control_and_rejects_other_chords() {
+        let key = |mods| KeyEvent { key: Key::Text(" ".into()), mods };
+        assert!(is_ctrl_space(&key(Mods::CTRL)), "Ctrl+Space on every platform");
+        assert!(
+            is_ctrl_space(&key(Mods { ctrl: true, cmd: true, ..Mods::default() })),
+            "Windows hosts set cmd alongside ctrl for Control"
+        );
+        assert!(
+            is_ctrl_space(&KeyEvent { key: Key::Command(' '), mods: Mods::CTRL }),
+            "normalized Command event"
+        );
+        assert!(!is_ctrl_space(&key(Mods::CMD)), "primary modifier without Ctrl is not Ctrl+Space");
+        assert!(!is_ctrl_space(&key(Mods::default())), "plain space");
+        assert!(!is_ctrl_space(&key(Mods { ctrl: true, shift: true, ..Mods::default() })));
+        assert!(!is_ctrl_space(&key(Mods { ctrl: true, alt: true, ..Mods::default() })));
+        assert!(!is_ctrl_space(&key(Mods { ctrl: true, logo: true, ..Mods::default() })));
+        assert!(!is_ctrl_space(&KeyEvent { key: Key::Text("x".into()), mods: Mods::CTRL }));
+    }
+
+    #[test]
     fn navigation_history_goes_back_and_forward_across_files() {
         let dir = temp_repo("nav-history");
         std::fs::write(dir.join("a.txt"), "alpha\nsecond\nthird\n").unwrap();
@@ -22608,7 +22648,7 @@ mod util {
             "collapsed fold restored"
         );
         // A caret beyond a shortened file clamps to a valid char boundary.
-        let saved_root = restored.root.to_string_lossy().into_owned();
+        let saved_root = crate::settings::escape(&restored.root.to_string_lossy());
         let text = format!(
             "root={saved_root}\nsession_saved=true\nopen_file=a.rs\ntab_layout=a.rs\tsource\t0\t99999\t-\t-\n"
         );
@@ -22946,7 +22986,7 @@ mod util {
             .unwrap();
         assert!(app.drain_picker_results());
         let (root, open) = app.window_request.take().expect("folder window request");
-        assert_eq!(root, std::fs::canonicalize(&folder).unwrap());
+        assert_eq!(root, crate::paths::canonicalize_existing(&folder).unwrap());
         assert!(open.is_none());
 
         app.picker_tx
@@ -23720,6 +23760,7 @@ mod util {
 
         let dir = temp_repo("history-unborn");
         run_in(&dir, &["init", "-q", "-b", "main"]);
+        run_in(&dir, &["config", "core.autocrlf", "false"]);
         let mut app = App::load(dir.clone(), Some("missing.txt".to_string()));
         app.show_history_view();
         assert!(app.history.is_empty());
@@ -23732,10 +23773,10 @@ mod util {
         let base = temp_repo("pull-conflict-refresh");
         let bare = base.join("remote.git");
         let run_base = |args: &[&str]| {
-            let out = Command::new("git").arg("-C").arg(&base).args(args).output().expect("git runs");
+            let out = test_git().arg("-C").arg(&base).args(args).output().expect("git runs");
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         };
-        run_base(&["init", "--bare", "-q", "remote.git"]);
+        run_base(&["init", "--bare", "-q", "-b", "main", "remote.git"]);
         let a = base.join("a");
         init_repo_at(&a);
         std::fs::write(a.join("a.txt"), "base\n").unwrap();
@@ -23745,6 +23786,7 @@ mod util {
         run_in(&a, &["push", "-q", "-u", "origin", "main"]);
         run_in(&base, &["clone", "-q", "remote.git", "b"]);
         let b = base.join("b");
+        run_in(&b, &["config", "core.autocrlf", "false"]);
         run_in(&b, &["config", "user.email", "t@example.com"]);
         run_in(&b, &["config", "user.name", "T"]);
         std::fs::write(b.join("a.txt"), "upstream\n").unwrap();
@@ -23854,7 +23896,7 @@ mod util {
         let dir = temp_repo("corrupt-session");
         std::fs::write(dir.join("a.txt"), "a\n").unwrap();
         std::fs::write(dir.join("b.txt"), "b\n").unwrap();
-        let canon = std::fs::canonicalize(&dir).unwrap();
+        let canon = crate::paths::canonicalize_existing(&dir).unwrap();
         let canon_str = canon.to_string_lossy().into_owned();
         let state = dir.join("config/state.conf");
         let mut saved = Settings::default();
@@ -24095,7 +24137,7 @@ mod util {
         let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
         app.enable_persistence(state.clone(), Settings::default(), false);
         app.open_file("a.txt");
-        let root = std::fs::canonicalize(&dir).unwrap();
+        let root = crate::paths::canonicalize_existing(&dir).unwrap();
         assert_eq!(app.recent_folders.first().map(String::as_str), Some(root.to_string_lossy().as_ref()));
         app.open_file("b.txt");
         assert!(app.recent_files[0].ends_with("b.txt"));
@@ -24111,7 +24153,7 @@ mod util {
         second.palette = Some(Palette { kind: PaletteKind::Recent, query: TextEdit::new("b.txt"), sel: 0 });
         let rows = palette_rows(&second);
         assert!(rows.iter().any(|r| matches!(r, PaletteRow::RecentFile { path } if path.ends_with("b.txt"))));
-        let other_abs = std::fs::canonicalize(&other_file).unwrap().to_string_lossy().into_owned();
+        let other_abs = crate::paths::canonicalize_existing(&other_file).unwrap().to_string_lossy().into_owned();
         second.open_recent_file(&other_abs, &mut Tx::default());
         assert!(second.window_request.is_some(), "file outside workspace opens a window");
         let missing = other.join("gone.txt").to_string_lossy().into_owned();

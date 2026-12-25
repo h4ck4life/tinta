@@ -840,7 +840,7 @@ fn parse_bool(s: &str) -> Option<bool> {
     }
 }
 
-fn escape(s: &str) -> String {
+pub(crate) fn escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {

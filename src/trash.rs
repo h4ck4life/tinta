@@ -45,7 +45,7 @@ fn move_to_trash_with_override(path: &Path, override_program: Option<&Path>) -> 
     match override_program {
         Some(program) => {
             let target = if cfg!(windows) {
-                strip_verbatim_prefix(&resolved)
+                crate::paths::strip_verbatim_prefix(&resolved)
             } else {
                 resolved
             };
@@ -61,11 +61,14 @@ fn resolve_trash_target(path: &Path) -> Result<PathBuf, String> {
     if path.as_os_str().is_empty() {
         return Err("cannot move an empty path to the Trash".to_string());
     }
-    let Some(name) = path.file_name().filter(|name| !name.is_empty()) else {
-        return Err(format!(
-            "refusing to move {} to the Trash: it has no file name (filesystem root, '.' or '..')",
-            path.display()
-        ));
+    let name = match path.components().next_back() {
+        Some(std::path::Component::Normal(name)) if !name.is_empty() => name,
+        _ => {
+            return Err(format!(
+                "refusing to move {} to the Trash: it has no file name (filesystem root, '.' or '..')",
+                path.display()
+            ));
+        }
     };
     fs::symlink_metadata(path).map_err(|err| {
         format!("cannot move {} to the Trash: {err}", path.display())
@@ -76,13 +79,7 @@ fn resolve_trash_target(path: &Path) -> Result<PathBuf, String> {
         _ => std::env::current_dir()
             .map_err(|err| format!("cannot determine the current directory: {err}"))?,
     };
-    let canonical_parent = fs::canonicalize(&parent).map_err(|err| {
-        format!(
-            "cannot resolve the parent directory {} of {}: {err}",
-            parent.display(),
-            path.display()
-        )
-    })?;
+    let canonical_parent = crate::paths::canonicalize(&parent);
     let resolved = canonical_parent.join(name);
 
     if resolved.parent().is_none() {
@@ -93,8 +90,7 @@ fn resolve_trash_target(path: &Path) -> Result<PathBuf, String> {
     }
     let cwd = std::env::current_dir()
         .map_err(|err| format!("cannot determine the current directory: {err}"))?;
-    let cwd = fs::canonicalize(&cwd)
-        .map_err(|err| format!("cannot resolve the current directory: {err}"))?;
+    let cwd = crate::paths::canonicalize(&cwd);
     let target_is_symlink = fs::symlink_metadata(&resolved)
         .map(|meta| meta.file_type().is_symlink())
         .unwrap_or(false);
@@ -159,7 +155,7 @@ fn cwd_relation(cwd: &Path, target: &Path, target_is_symlink: bool) -> CwdRelati
     if target_is_symlink {
         return CwdRelation::None;
     }
-    let canonical = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    let canonical = crate::paths::canonicalize(target);
     let fold = |path: &Path| -> Vec<String> {
         path.components()
             .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
@@ -335,21 +331,8 @@ try {
 exit 0
 "#;
 
-/// Strips the `\\?\` prefix `fs::canonicalize` adds on Windows; the Visual Basic file APIs and
-/// PowerShell expect ordinary drive or UNC paths.
-fn strip_verbatim_prefix(path: &Path) -> PathBuf {
-    let text = path.as_os_str().to_string_lossy();
-    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-        PathBuf::from(format!(r"\\{rest}"))
-    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
-        PathBuf::from(rest)
-    } else {
-        path.to_path_buf()
-    }
-}
-
 fn trash_windows(path: &Path) -> Result<(), String> {
-    let target = strip_verbatim_prefix(path);
+    let target = crate::paths::strip_verbatim_prefix(path);
     let mut attempts = Vec::new();
     for shell in ["powershell", "pwsh"] {
         let output = Command::new(shell)
@@ -390,6 +373,7 @@ fn trash_windows(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::paths::strip_verbatim_prefix;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
