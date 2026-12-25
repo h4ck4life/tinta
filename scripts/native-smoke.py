@@ -35,6 +35,8 @@ EXPECTED_MARKS = [
     "scale-reset",
     "goto-dialog-open",
     "goto-dialog-submitted",
+    "close-guard-open",
+    "close-guard-saved",
     "done",
 ]
 
@@ -66,10 +68,16 @@ def window_script():
         {"t": 8.3, "type": "mark", "name": "scale-reset"},
         {"t": 8.5, "type": "tap", "key": "status-cursor"},
         {"t": 8.9, "type": "mark", "name": "goto-dialog-open"},
-        {"t": 9.1, "type": "type", "text": "1:1", "every": 0.02},
+        {"t": 9.1, "type": "type", "text": "1:99", "every": 0.02},
         {"t": 9.4, "type": "key", "name": "Enter"},
         {"t": 9.7, "type": "mark", "name": "goto-dialog-submitted"},
-        {"t": 10.0, "type": "mark", "name": "done"},
+        {"t": 10.0, "focus_key": "editor", "ring": False},
+        {"t": 10.2, "type": "type", "text": " updated", "every": 0.02},
+        {"t": 10.6, "type": "key", "name": "w", "cmd": True},
+        {"t": 10.9, "type": "mark", "name": "close-guard-open"},
+        {"t": 11.2, "type": "key", "name": "Enter"},
+        {"t": 11.6, "type": "mark", "name": "close-guard-saved"},
+        {"t": 11.9, "type": "mark", "name": "done"},
     ]
 
 
@@ -168,10 +176,12 @@ def run_session(binary, size, theme, timeout, keep):
         failures.append(f"note.txt content expected 'start\\\\nbeta', got {note_text!r}")
     dialog = workspace / "dialog-note.md"
     dialog_text = dialog.read_text() if dialog.exists() else None
-    if dialog_text != "# Native smoke":
-        failures.append(f"dialog-note.md content expected '# Native smoke', got {dialog_text!r}")
+    if dialog_text != "# Native smoke updated":
+        failures.append(f"dialog-note.md content expected '# Native smoke updated', got {dialog_text!r}")
 
     state_text = config.read_text() if config.exists() else ""
+    if "open_file=dialog-note.md" in state_text or "active_file=note.txt" not in state_text:
+        failures.append("dirty close guard should save and close dialog-note.md, leaving note.txt active")
     expected_dark = "true" if theme == "light" else "false"
     if f"dark_override={expected_dark}" not in state_text:
         failures.append(f"theme preference dark_override={expected_dark} not persisted")

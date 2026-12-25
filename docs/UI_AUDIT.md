@@ -78,11 +78,15 @@ It runs two isolated sessions (`900×560` dark and `1100×700` light) with an is
 - editor focus, typing, `Cmd+S` save, `Cmd+Z` undo, re-typing, and save produce
   `note.txt == "start\nbeta"` (alpha was saved, undone, and replaced by beta);
 - `Cmd+N` opens the New File prompt, accepts keyboard input, creates and opens
-  `dialog-note.md`, and `Cmd+S` saves `# Native smoke`;
+  `dialog-note.md`, and `Cmd+S` saves `# Native smoke`; later the dirty close guard
+  (`Cmd+W`, Enter on the focused Save action) saves `# Native smoke updated` and closes that
+  tab, leaving `note.txt` active;
 - `Cmd+Shift+P` opens the command palette, filters `Toggle light / dark theme`, runs it, and
   persists `dark_override` in `state.conf`;
 - native runtime `text_scale` changes to 1.25× and back to 1.0× complete without errors;
-- pointer-clicking `status-cursor` opens the Go to Line dialog, which accepts `1:1` and Enter.
+- pointer-clicking `status-cursor` opens the Go to Line dialog, which accepts `1:99`
+  (clamped to the line end) and Enter; typing ` updated`, then `Cmd+W` on the dirty buffer
+  opens the close guard and Enter on the focused Save action saves and closes it.
 
 Recorded result on macOS 27.2.1 / Apple M1 Pro (2× Retina native display scale):
 
@@ -90,13 +94,13 @@ Recorded result on macOS 27.2.1 / Apple M1 Pro (2× Retina native display scale)
 native smoke 900x560 dark:
   window_placement=828,292,1800,1120,2,0,0
   note.txt: 'start\nbeta'
-  dialog-note.md: '# Native smoke'
+  dialog-note.md: '# Native smoke updated'
   theme persisted: True
   PASS
 native smoke 1100x700 light:
   window_placement=628,222,2200,1400,2,0,0
   note.txt: 'start\nbeta'
-  dialog-note.md: '# Native smoke'
+  dialog-note.md: '# Native smoke updated'
   theme persisted: True
   PASS
 native-smoke: PASS (2 native window sessions)
@@ -105,7 +109,8 @@ native-smoke: PASS (2 native window sessions)
 ## Remaining unverified / manual checks
 
 - The macOS native smoke above exercises the real window, GPU, pointer script, keyboard
-  shortcuts, dialogs, theme, native 2× scale, and runtime text-scale changes. Human manual
+  shortcuts, New File and dirty-close save guards, Go to Line, theme, native 2× scale, and
+  runtime text-scale changes. Human manual
   pointer/trackpad sessions and visual review on additional monitor/DPI/scaling configurations
   remain unverified.
 - Windows CI runs all headless layout, snapshot, interaction, and release-build checks
