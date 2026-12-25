@@ -3045,7 +3045,25 @@ fn diagram_pane(s: &App, g: GroupId, tab: &Tab, k: &Kit, dark: bool) -> El {
     let _ = dark;
     let src = tab.edit.text.as_str();
     let preset = tab.diagram_style.min(DIAGRAM_PRESETS.len() - 1);
-    let style = diagram_style(k, preset, s.font_size);
+    let group_w = if s.right.is_some() {
+        let total = (s.split_width.get() - 7.0).max(1.0);
+        let ratio = s.split_ratio.clamp(crate::app::SPLIT_MIN, crate::app::SPLIT_MAX);
+        total * if g == GroupId::Left { ratio } else { 1.0 - ratio }
+    } else {
+        s.split_width.get()
+    };
+    let pane_w = if tab.view == ViewMode::Split {
+        ((group_w - 1.0).max(1.0)) * 0.5
+    } else {
+        group_w
+    };
+    // Pane padding (12 pt each side) and card padding (22 pt each side) leave this much for the
+    // diagram card itself; ask Mermaid to lay out within it and allow shrink-to-fit so narrow
+    // split panes never clip the drawing horizontally.
+    let fit_w = (pane_w - 24.0 - 44.0 - 2.0).max(120.0);
+    let mut style = diagram_style(k, preset, s.font_size);
+    style.max_width = fit_w;
+    style = style.min_scale(0.0);
     let (hover, hover_color) = rune_kit::mermaid::diagram_hover(&MarkdownStyle::from_kit(k));
     let viewer = match rune_kit::mermaid::try_render_drawing(src, &style, hover, hover_color) {
         Ok(drawing) => col()
@@ -4177,7 +4195,7 @@ fn status_bar(s: &App, k: &Kit) -> El {
             s.adjust_font(1.0)
         }));
     row()
-        .key("status")
+        .key("status-bar")
         .w_full()
         .h(24.0)
         .px(10.0)
@@ -4195,14 +4213,19 @@ fn shortcuts_overlay(_s: &App, k: &Kit, win_h: f32) -> El {
             &[
                 ("⌘P", "Jump to file"),
                 ("⌘⇧P / F1", "Command palette"),
-                ("⌘/ / ⌥↑↓ / ⇧⌥↑↓ / ⇧⌘K", "Toggle comment / move, copy or delete line"),
+                ("⌘/", "Toggle line comment"),
+                ("⌥↑ / ⌥↓", "Move line up / down"),
+                ("⇧⌥↑ / ⇧⌥↓", "Copy line up / down"),
+                ("⇧⌘K", "Delete line"),
                 ("⌘T", "Go to symbol in workspace"),
                 ("⌘N / ⌘⇧N", "New file / folder"),
                 ("F2 / ⌘⌫", "Rename symbol or tree row / move to Trash"),
                 ("⌘S / ⌘⇧S", "Save / save as"),
                 ("⌥⌘S", "Save all"),
                 ("⌘W / ⌘⇧T", "Close tab / reopen closed tab"),
-                ("⌘1 … ⌘9 / Ctrl+Tab", "Switch to tab / next or previous tab"),
+                ("⌘1 … ⌘9", "Switch to tab"),
+                ("Ctrl+Tab", "Next tab"),
+                ("Ctrl+Shift+Tab", "Previous tab"),
             ],
         ),
         (
@@ -4238,8 +4261,8 @@ fn shortcuts_overlay(_s: &App, k: &Kit, win_h: f32) -> El {
             ],
         ),
     ];
-    let key_col_w = if cfg!(target_os = "macos") { 132.0 } else { 210.0 };
-    let card_w = if cfg!(target_os = "macos") { 620.0 } else { 720.0 };
+    let key_col_w = if cfg!(target_os = "macos") { 140.0 } else { 250.0 };
+    let card_w = if cfg!(target_os = "macos") { 660.0 } else { 780.0 };
     let mut list = col().w_full().gap(14.0);
     for (heading, rows) in groups {
         let mut section = col().w_full().gap(4.0).child(
@@ -4261,9 +4284,15 @@ fn shortcuts_overlay(_s: &App, k: &Kit, win_h: f32) -> El {
                             .center()
                             .fill(k.c.layer_02)
                             .border(1.0, k.c.border_weak)
-                            .child(text(key_label(keys)).font(k.ty.mono).color(k.c.text_base).max_lines(1)),
+                            .child(
+                                text(key_label(keys))
+                                    .font(k.ty.mono)
+                                    .color(k.c.text_base)
+                                    .max_lines(1)
+                                    .truncate(),
+                            ),
                     )
-                    .child(text(*what).font(k.ty.ui).color(k.c.text_muted).max_lines(1)),
+                    .child(text(*what).font(k.ty.ui).color(k.c.text_muted).max_lines(1).truncate()),
             );
         }
         list = list.child(section);

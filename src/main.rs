@@ -66,67 +66,69 @@ fn init_demo() -> App {
     demo::demo_app()
 }
 
+const DEMO_SCENES: &[(&str, fn(&mut App))] = &[
+    ("source", scene_source),
+    ("minimap", scene_minimap),
+    ("preview", scene_preview),
+    ("guide", scene_guide),
+    ("diagram", scene_diagram),
+    ("diagram-paper", scene_diagram_paper),
+    ("diff", scene_diff),
+    ("diff-split", scene_diff_split),
+    ("diff-one", scene_diff_one),
+    ("find", scene_find),
+    ("replace", scene_replace),
+    ("goto", scene_goto),
+    ("markdown-split", scene_markdown_split),
+    ("split", scene_split),
+    ("split-ratio", scene_split_ratio),
+    ("completion", scene_completion),
+    ("symbols", scene_symbols),
+    ("workspace-symbols", scene_workspace_symbols),
+    ("snippets", scene_snippets),
+    ("signature", scene_signature),
+    ("shortcuts", scene_shortcuts),
+    ("history", scene_history),
+    ("git-graph", scene_git_graph),
+    ("blame", scene_blame),
+    ("search", scene_search),
+    ("search-progress", scene_search_progress),
+    ("newfile", scene_newfile),
+    ("delete", scene_delete),
+    ("palette", scene_palette),
+    ("commands", scene_commands),
+    ("branches", scene_branches),
+    ("pull-mode", scene_pull_mode),
+    ("push-options", scene_push_options),
+    ("scm", scene_scm),
+    ("conflict", scene_conflict),
+    ("rebase-conflict", scene_rebase_conflict),
+    ("rebase-todo", scene_rebase_todo),
+    ("problems", scene_problems),
+    ("quick-fix", scene_quick_fix),
+    ("formatting", scene_formatting),
+    ("hover", scene_hover),
+    ("rename", scene_rename),
+    ("tree-rename", scene_tree_rename),
+    ("tree-drag", scene_tree_drag),
+    ("tree-copy", scene_tree_copy),
+    ("python", scene_python),
+    ("typescript", scene_typescript),
+    ("bigfont", scene_bigfont),
+    ("bigpreview", scene_bigpreview),
+    ("light", scene_light),
+    ("light-diff", scene_light_diff),
+    ("light-source", scene_light_source),
+    ("folded", scene_folded),
+    ("wrap", scene_wrap),
+    ("multicursor", scene_multicursor),
+    ("save-guard", scene_save_guard),
+];
+
 fn editor_spec(init: fn() -> App) -> AppSpec<App> {
     AppSpec {
         min_size: Some((900.0, 560.0)),
-        scenes: &[
-            ("source", scene_source),
-            ("minimap", scene_minimap),
-            ("preview", scene_preview),
-            ("guide", scene_guide),
-            ("diagram", scene_diagram),
-            ("diagram-paper", scene_diagram_paper),
-            ("diff", scene_diff),
-            ("diff-split", scene_diff_split),
-            ("diff-one", scene_diff_one),
-            ("find", scene_find),
-            ("replace", scene_replace),
-            ("goto", scene_goto),
-            ("markdown-split", scene_markdown_split),
-            ("split", scene_split),
-            ("split-ratio", scene_split_ratio),
-            ("completion", scene_completion),
-            ("symbols", scene_symbols),
-            ("workspace-symbols", scene_workspace_symbols),
-            ("snippets", scene_snippets),
-            ("signature", scene_signature),
-            ("shortcuts", scene_shortcuts),
-            ("history", scene_history),
-            ("git-graph", scene_git_graph),
-            ("blame", scene_blame),
-            ("search", scene_search),
-            ("search-progress", scene_search_progress),
-            ("newfile", scene_newfile),
-            ("delete", scene_delete),
-            ("palette", scene_palette),
-            ("commands", scene_commands),
-            ("branches", scene_branches),
-            ("pull-mode", scene_pull_mode),
-            ("push-options", scene_push_options),
-            ("scm", scene_scm),
-            ("conflict", scene_conflict),
-            ("rebase-conflict", scene_rebase_conflict),
-            ("rebase-todo", scene_rebase_todo),
-            ("problems", scene_problems),
-            ("quick-fix", scene_quick_fix),
-            ("formatting", scene_formatting),
-            ("hover", scene_hover),
-            ("rename", scene_rename),
-            ("tree-rename", scene_tree_rename),
-            ("tree-drag", scene_tree_drag),
-            ("tree-copy", scene_tree_copy),
-            ("python", scene_python),
-            ("typescript", scene_typescript),
-            ("bigfont", scene_bigfont),
-            ("bigpreview", scene_bigpreview),
-            ("light", scene_light),
-            ("light-diff", scene_light_diff),
-            ("light-source", scene_light_source),
-            ("folded", scene_folded),
-            ("wrap", scene_wrap),
-            ("multicursor", scene_multicursor),
-            ("save-guard", scene_save_guard),
-        ],
+        scenes: DEMO_SCENES,
         fonts: rune_theme_opencode::FONTS,
         families: rune_theme_opencode::FAMILIES,
         setup: Some(setup),
@@ -7330,6 +7332,221 @@ while True:
         println!("BENCH workspace_search_files={search_files} hits={search_hits}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    fn ui_rect_inside(rect: [f32; 4], bounds: [f32; 4]) -> bool {
+        rect[0] >= bounds[0] - 0.75
+            && rect[1] >= bounds[1] - 0.75
+            && rect[2] <= bounds[2] + 0.75
+            && rect[3] <= bounds[3] + 0.75
+    }
+
+    #[test]
+    fn ui_audit_scenes_fit_min_large_themes_scales_and_font_sizes() {
+        struct AuditConfig {
+            name: &'static str,
+            w: f32,
+            h: f32,
+            dark: bool,
+            scale: f32,
+            font: f32,
+        }
+        let configs = [
+            AuditConfig { name: "min-dark-1x", w: 900.0, h: 560.0, dark: true, scale: 1.0, font: 13.0 },
+            AuditConfig { name: "large-light-1x", w: 1600.0, h: 1000.0, dark: false, scale: 1.0, font: 13.0 },
+            AuditConfig { name: "min-light-1.5x-font18", w: 900.0, h: 560.0, dark: false, scale: 1.5, font: 18.0 },
+            AuditConfig { name: "large-dark-2x", w: 1440.0, h: 900.0, dark: true, scale: 2.0, font: 13.0 },
+        ];
+        let overlay_keys = [
+            "prompt-card",
+            "palette-card",
+            "shortcuts-card",
+            "hover-popup",
+            "completion-popup",
+            "signature-popup",
+            "conflict-bar",
+            "find-bar",
+        ];
+        let mut failures: Vec<String> = Vec::new();
+        for (scene_name, scene) in DEMO_SCENES {
+            for cfg in &configs {
+                let mut rt = build_app(true)
+                    .headless_runtime((cfg.w, cfg.h), Env::new(cfg.dark, cfg.scale));
+                rt.update(|s, _| {
+                    scene(s);
+                    if cfg.font != 13.0 {
+                        s.font_size = cfg.font;
+                    }
+                });
+                rt.frame(0.0);
+                rt.frame(1.0 / 60.0);
+                rt.frame(1.0 / 60.0);
+                let elements = rt.elements();
+                let live = |key: &str| {
+                    elements
+                        .iter()
+                        .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+                };
+                let window = [0.0, 0.0, cfg.w, cfg.h];
+                let where_ = || format!("{scene_name} [{}]", cfg.name);
+                if let Some(app) = live("app") {
+                    let r = app.rect;
+                    if (r[0]).abs() > 0.75
+                        || (r[1]).abs() > 0.75
+                        || (r[2] - cfg.w).abs() > 1.0
+                        || (r[3] - cfg.h).abs() > 1.0
+                    {
+                        failures.push(format!("{} app rect {r:?} != window {window:?}", where_()));
+                    }
+                } else {
+                    failures.push(format!("{} missing app root", where_()));
+                }
+                let mut top_bottom = None;
+                let mut body_range = None;
+                let mut status_top = None;
+                for (key, label) in [("top", "top bar"), ("body", "body"), ("status-bar", "status bar")] {
+                    if let Some(el) = live(key) {
+                        if el.rect[2] <= 0.0 || el.rect[3] <= 0.0 || !ui_rect_inside(el.rect, window) {
+                            failures.push(format!("{} {label} out of window: {:?}", where_(), el.rect));
+                        }
+                        match key {
+                            "top" => top_bottom = Some(el.rect[1] + el.rect[3]),
+                            "body" => {
+                                body_range = Some((
+                                    el.rect[1],
+                                    el.rect[1] + el.rect[3],
+                                    el.rect[0],
+                                    el.rect[0] + el.rect[2],
+                                ))
+                            }
+                            "status-bar" => status_top = Some(el.rect[1]),
+                            _ => {}
+                        }
+                    } else {
+                        failures.push(format!("{} missing {label}", where_()));
+                    }
+                }
+                if let (Some(tb), Some((bt, bb, _, _))) = (top_bottom, body_range) {
+                    if bt < tb - 0.75 {
+                        failures.push(format!("{} top bar overlaps body: {tb} > {bt}", where_()));
+                    }
+                    if bb > status_top.unwrap_or(cfg.h) + 0.75 {
+                        failures.push(format!(
+                            "{} body overlaps status bar: body bottom {bb} > status top {:?}",
+                            where_(),
+                            status_top
+                        ));
+                    }
+                }
+                if let (Some((bt, bb, bl, br)), Some(side)) = (body_range, live("sidebar")) {
+                    let bounds = [bl, bt, br, bb];
+                    if !ui_rect_inside(side.rect, bounds) {
+                        failures.push(format!(
+                            "{} sidebar {:?} outside body {bounds:?}",
+                            where_(),
+                            side.rect
+                        ));
+                    }
+                }
+                if let (Some((bt, bb, bl, br)), Some(main)) = (body_range, live("main")) {
+                    let bounds = [bl, bt, br, bb];
+                    if !ui_rect_inside(main.rect, bounds) || main.rect[2] <= 0.0 || main.rect[3] <= 0.0 {
+                        failures.push(format!("{} main pane {:?} outside body {bounds:?}", where_(), main.rect));
+                    }
+                }
+                for key in overlay_keys {
+                    if let Some(el) = live(key) {
+                        if el.rect[2] <= 0.0 || el.rect[3] <= 0.0 || !ui_rect_inside(el.rect, window) {
+                            failures.push(format!(
+                                "{} overlay {key} out of window: {:?}",
+                                where_(),
+                                el.rect
+                            ));
+                        }
+                    }
+                }
+                if let Some(card) = live("diagram-card") {
+                    let viewport = live("md-scroll")
+                        .or_else(|| live("md-scroll-1"))
+                        .map(|e| e.rect);
+                    if let Some(vp) = viewport {
+                        let card_right = card.rect[0] + card.rect[2];
+                        let vp_right = vp[0] + vp[2];
+                        if card.rect[0] < vp[0] - 1.0 || card_right > vp_right + 1.0 {
+                            failures.push(format!(
+                                "{} diagram card clips horizontally: card {:?} vs viewport {vp:?}",
+                                where_(),
+                                card.rect
+                            ));
+                        }
+                    }
+                }
+                if live("shortcuts-card").is_some() {
+                    for el in &elements {
+                        if el.exiting || !el.path.contains("shortcuts-card") || el.text.is_none() {
+                            continue;
+                        }
+                        if el.text_cut {
+                            failures.push(format!(
+                                "{} shortcuts text clipped: {:?} in {}",
+                                where_(),
+                                el.text,
+                                el.path
+                            ));
+                        }
+                    }
+                }
+                if live("prompt-card").is_some()
+                    || live("palette-card").is_some()
+                    || live("shortcuts-card").is_some()
+                {
+                    let focused = elements
+                        .iter()
+                        .find(|e| e.focused && !e.exiting && !e.inert);
+                    match focused {
+                        Some(el) => {
+                            if !ui_rect_inside(el.rect, window) {
+                                failures.push(format!(
+                                    "{} modal focused element {} out of window: {:?}",
+                                    where_(),
+                                    el.path,
+                                    el.rect
+                                ));
+                            }
+                        }
+                        None => failures.push(format!("{} modal open without focus", where_())),
+                    }
+                }
+                // Any visible interactive button must have a real drawn box inside the window.
+                for el in &elements {
+                    if el.exiting || el.inert || el.role != "button" {
+                        continue;
+                    }
+                    if el.rect[2] <= 0.0 || el.rect[3] <= 0.0 {
+                        failures.push(format!(
+                            "{} button {} zero-sized rect {:?}",
+                            where_(),
+                            el.path,
+                            el.rect
+                        ));
+                    } else if !ui_rect_inside(el.rect, window) && el.visible[2] > 0.5 && el.visible[3] > 0.5 {
+                        failures.push(format!(
+                            "{} visible button {} spills outside window: {:?}",
+                            where_(),
+                            el.path,
+                            el.rect
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "UI audit found {} issue(s):\n{}",
+            failures.len(),
+            failures.iter().take(80).cloned().collect::<Vec<_>>().join("\n")
+        );
     }
 
 

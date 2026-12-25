@@ -79,7 +79,7 @@ TINTA_DEMO=1 cargo run -- --snap /tmp/tinta.png --scene markdown-split --size 11
 - Files must be UTF-8 text under 8 MB. Workspace search skips files over 512 KB and defaults to 3,000 files / 200 hits (configurable up to 50,000 / 5,000). Workspace symbols index up to 2,000 files under 128 KB each; the Explorer lists up to 20,000 files / 10,000 folders.
 - System pickers use `osascript` on macOS, PowerShell on Windows, and `zenity` or `kdialog` on Linux. Git push options require server support; interactive rebase requires Git's merge backend.
 - Up to 8 secondary windows restore on normal launch. Window placement is native-only, and on Wayland it is compositor-owned. macOS arm64 is the primary target; CI also builds Windows x64/ARM64 and Intel macOS.
-- Performance numbers are measured with Rune's headless runtime on macOS arm64 (see `docs/PERFORMANCE.md`); Windows performance, native GPU frame timing, and exhaustive manual UI/visual checks across every theme and display scale are not yet benchmarked or fully verified.
+- Performance numbers are measured with Rune's headless runtime on macOS arm64 (see `docs/PERFORMANCE.md`); Windows performance and native GPU frame timing are not yet benchmarked. Automated headless UI layout/snapshot audits cover all demo scenes across minimum/large windows, light/dark themes, font scaling, and 1×/1.5×/2× scales (see `docs/UI_AUDIT.md`); physical manual pointer/keyboard sessions on every Windows/macOS display configuration remain unverified.
 
 ## License
 
