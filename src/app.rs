@@ -12871,6 +12871,9 @@ pub fn signature_help_at(text: &str, rel: &str, caret: usize) -> Option<Signatur
 }
 
 fn write_tab_to_disk(root: &Path, tab: &mut Tab) -> Result<String, String> {
+    // A workspace path can be replaced by a symlink after it was opened. Refuse to follow it on
+    // save so an ordinary save never overwrites a file outside the workspace.
+    ensure_no_symlink_path(root, &tab.rel)?;
     let abs = root.join(&tab.rel);
     match std::fs::write(&abs, tab.edit.text.as_bytes()) {
         Ok(()) => {
@@ -24403,6 +24406,33 @@ mod util {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn saving_refuses_a_tab_path_replaced_by_a_symlink() {
+        let dir = temp_repo("save-symlink-tab");
+        let outside = temp_repo("save-symlink-tab-outside");
+        std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
+        let outside_file = outside.join("target.txt");
+        std::fs::write(&outside_file, "keep\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.tabs[0].edit.replace_text("edited\n".to_string());
+        std::fs::remove_file(dir.join("a.txt")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_file, dir.join("a.txt")).unwrap();
+        #[cfg(unix)]
+        {
+            assert!(!app.save_active(), "saving through a swapped-in symlink is refused");
+            assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "keep\n");
+            assert!(app.tabs[0].dirty(), "the failed save keeps the buffer dirty");
+            assert!(
+                app.status.as_ref().is_some_and(|(m, _)| m.contains("symbolic link")),
+                "status explains the refusal: {:?}",
+                app.status
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
     #[test]
     fn save_as_export_and_copy_refuse_symlink_destinations() {
         use std::os::unix::fs::symlink;

@@ -65,7 +65,7 @@ command palette, completion popup, hover card, save-guard dialog, light theme, a
 
 `scripts/native-smoke.py` launches the real Tinta window with Rune's `--window-script`
 wall-clock input replay and verifies interactive behavior outside the offscreen headless runtime
-on macOS and Windows:
+(macOS verified; Windows script ready but requires a real desktop session):
 
 ```sh
 cargo build
@@ -109,8 +109,12 @@ native-smoke: PASS (2 native window sessions)
   pointer/trackpad sessions and visual review on additional monitor/DPI/scaling configurations
   remain unverified.
 - Windows CI runs all headless layout, snapshot, interaction, and release-build checks
-  successfully, and the CI workflow runs the same native window-script smoke on `windows-latest`
-  when the hosted runner provides a desktop/GPU session; a physical manual Windows desktop
-  session on local hardware has not been recorded in this environment.
+  successfully. The same native window-script smoke script is cross-platform
+  (`scripts/native-smoke.py`, defaulting to `target/debug/tinta.exe` on Windows), but the hosted
+  `windows-latest` runner cannot draw a window frame for Rune's window-script replay: an attempted
+  CI job failed with `rune-script-error 0 10.001 no frame was drawn within 10 s: the script never
+  started`, so no physical Windows desktop interaction has been recorded in this environment.
+  Run the script on a real Windows desktop (`python scripts/native-smoke.py --bin
+  target/debug/tinta.exe`) to validate that path.
 - Pixel-diff visual regression baselines are not checked into the repository; snapshots are
   validated for structure, bounds, dimensions, and representative manual review.
