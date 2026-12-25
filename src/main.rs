@@ -7158,4 +7158,179 @@ while True:
         }
     }
 
+    fn current_rss_mib() -> Option<f64> {
+        #[cfg(unix)]
+        {
+            let out = std::process::Command::new("ps")
+                .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+                .output()
+                .ok()?;
+            let kb: f64 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+            return Some(kb / 1024.0);
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
+    fn percentile(sorted: &[f64], p: f64) -> f64 {
+        if sorted.is_empty() {
+            return 0.0;
+        }
+        let idx = ((sorted.len() - 1) as f64 * p).round() as usize;
+        sorted[idx]
+    }
+
+    #[test]
+    #[ignore = "performance benchmark; run with cargo test --release benchmark_core_workflows -- --ignored --nocapture"]
+    fn benchmark_core_workflows() {
+        let dir = std::env::temp_dir().join(format!("tinta-bench-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        {
+            let mut file = String::new();
+            for line in 0..80 {
+                if line == 40 {
+                    file.push_str("let needle_value: usize = 42;\n");
+                } else {
+                    file.push_str(&format!(
+                        "fn helper_{line}(value: usize) -> usize {{ value.wrapping_mul(31).wrapping_add({line}) }}\n"
+                    ));
+                }
+            }
+            for n in 0..260 {
+                std::fs::write(dir.join(format!("src/file_{n:03}.rs")), &file).unwrap();
+            }
+            let mut big = String::with_capacity(1024 * 1024);
+            let mut line_no = 0usize;
+            while big.len() < 1024 * 1024 {
+                big.push_str(&format!(
+                    "{line_no:05}: The quick brown fox jumps over the lazy dog near the river bank; ordinary text line for editing.\n"
+                ));
+                line_no += 1;
+            }
+            std::fs::write(dir.join("big.txt"), big).unwrap();
+            let mut markdown = String::new();
+            for n in 0..120 {
+                markdown.push_str(&format!(
+                    "## Section {n}\n\nParagraph {n} with **bold**, `code`, and enough text to wrap across several lines in the preview pane.\n\n- item one\n- item two\n\n"
+                ));
+            }
+            std::fs::write(dir.join("doc.md"), markdown).unwrap();
+        }
+
+        let rss_before = current_rss_mib();
+        let t = std::time::Instant::now();
+        let mut app = App::load(dir.clone(), Some("src/file_000.rs".to_string()));
+        let startup_load_ms = t.elapsed().as_secs_f64() * 1000.0;
+        app.dark_override = Some(true);
+        let t = std::time::Instant::now();
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let startup_frame_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let rss_startup = current_rss_mib();
+
+        // File open + first layout frame for a 1 MiB text file.
+        let t = std::time::Instant::now();
+        rt.update(|s, _| s.open_file("big.txt"));
+        let file_open_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let t = std::time::Instant::now();
+        rt.frame(1.0 / 60.0);
+        let file_open_frame_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let rss_big = current_rss_mib();
+        let big_len = rt.state.active_tab().map(|t| t.edit.text.len()).unwrap_or(0);
+        assert!(big_len >= 1024 * 1024, "benchmark file open: {big_len}");
+
+        // Steady-state typing latency on the 1 MiB buffer.
+        let (ex, ey) = rt.find("editor").expect("editor element");
+        rt.pointer_down(ex + 110.0, ey + 70.0);
+        rt.pointer_up(ex + 110.0, ey + 70.0);
+        rt.frame(1.0 / 60.0);
+        for _ in 0..5 {
+            rt.key(KeyEvent { key: Key::Text("w".into()), mods: Mods::NONE });
+            rt.frame(1.0 / 60.0);
+        }
+        let mut key_ms = Vec::new();
+        for _ in 0..60 {
+            let t = std::time::Instant::now();
+            rt.key(KeyEvent { key: Key::Text("x".into()), mods: Mods::NONE });
+            rt.frame(1.0 / 60.0);
+            key_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        let key_avg = key_ms.iter().sum::<f64>() / key_ms.len() as f64;
+        let mut key_sorted = key_ms.clone();
+        key_sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let key_p95 = percentile(&key_sorted, 0.95);
+
+        // Code editor scrolling.
+        let mut scroll_ms = Vec::new();
+        for _ in 0..60 {
+            rt.wheel(ex, ey, -48.0);
+            let t = std::time::Instant::now();
+            rt.frame(1.0 / 60.0);
+            scroll_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        let scroll_avg = scroll_ms.iter().sum::<f64>() / scroll_ms.len() as f64;
+        let mut scroll_sorted = scroll_ms.clone();
+        scroll_sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let scroll_p95 = percentile(&scroll_sorted, 0.95);
+
+        // Markdown split preview scrolling (layout + two-way sync work per frame).
+        rt.update(|s, _| {
+            s.open_file("doc.md");
+            if let Some(tab) = s.tabs.get_mut(s.active) {
+                tab.view = app::ViewMode::Split;
+            }
+            s.scroll_sync = true;
+            s.reset_scroll_sync();
+        });
+        for _ in 0..6 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (mx, my) = rt.find("md-scroll").expect("markdown preview");
+        let mut md_scroll_ms = Vec::new();
+        for _ in 0..40 {
+            rt.wheel(mx, my, -64.0);
+            let t = std::time::Instant::now();
+            rt.frame(1.0 / 60.0);
+            md_scroll_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        let md_scroll_avg = md_scroll_ms.iter().sum::<f64>() / md_scroll_ms.len() as f64;
+        let mut md_sorted = md_scroll_ms.clone();
+        md_sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let md_scroll_p95 = percentile(&md_sorted, 0.95);
+
+        // Workspace search across the generated files.
+        let t = std::time::Instant::now();
+        rt.update(|s, _| {
+            s.search_query = rune::TextEdit::new("needle");
+            s.run_search();
+        });
+        let search_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let search_hits = rt.state.search_hits.len();
+        let search_files = rt.state.search_files;
+        assert!(search_hits > 0, "benchmark search produced hits");
+
+        println!("BENCH rss_before_mib={:?}", rss_before);
+        println!("BENCH startup_load_ms={startup_load_ms:.2}");
+        println!("BENCH startup_first_frame_ms={startup_frame_ms:.2}");
+        println!("BENCH rss_startup_mib={:?}", rss_startup);
+        println!("BENCH file_open_1mib_ms={file_open_ms:.2}");
+        println!("BENCH file_open_first_frame_ms={file_open_frame_ms:.2}");
+        println!("BENCH rss_big_file_mib={:?}", rss_big);
+        println!("BENCH typing_avg_ms={key_avg:.3}");
+        println!("BENCH typing_p95_ms={key_p95:.3}");
+        println!("BENCH editor_scroll_avg_ms={scroll_avg:.3}");
+        println!("BENCH editor_scroll_p95_ms={scroll_p95:.3}");
+        println!("BENCH markdown_scroll_avg_ms={md_scroll_avg:.3}");
+        println!("BENCH markdown_scroll_p95_ms={md_scroll_p95:.3}");
+        println!("BENCH workspace_search_ms={search_ms:.2}");
+        println!("BENCH workspace_search_files={search_files} hits={search_hits}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
 }

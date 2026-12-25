@@ -1995,9 +1995,11 @@ impl App {
         let mut app = App::skeleton(root.clone(), files, tree);
         app.folders = folders;
         app.is_git = git(&root, &["rev-parse", "--git-dir"]).is_some();
-        app.read_branch();
-        app.load_branches();
-        app.rebuild_changes();
+        if app.is_git {
+            app.read_branch_name();
+            app.load_branches();
+            app.rebuild_changes();
+        }
         if let Some(rel) = open_rel {
             app.open_file(&rel);
         } else if app.files.iter().any(|f| f == "README.md") {
@@ -2722,15 +2724,17 @@ impl App {
         }
     }
 
-    fn read_branch(&mut self) {
-        self.is_git = git(&self.root, &["rev-parse", "--git-dir"]).is_some();
+    fn read_branch_name(&mut self) {
         self.branch = if self.is_git {
-            git(&self.root, &["rev-parse", "--abbrev-ref", "HEAD"])
-                .map(|s| s.trim().trim_end_matches('\n').to_string())
-                .unwrap_or_default()
+            read_branch_at(&self.root)
         } else {
             String::new()
         };
+    }
+
+    fn read_branch(&mut self) {
+        self.is_git = git(&self.root, &["rev-parse", "--git-dir"]).is_some();
+        self.read_branch_name();
     }
 
     pub fn change_count(&self) -> usize {
@@ -10102,8 +10106,13 @@ impl App {
 
     pub fn rebuild_changes(&mut self) {
         self.is_git = git(&self.root, &["rev-parse", "--git-dir"]).is_some();
+        if !self.is_git {
+            self.clear_git_state();
+            self.git_state_gen = self.git_state_gen.wrapping_add(1);
+            return;
+        }
         self.git_sig = status_sig(&self.root);
-        self.read_branch();
+        self.branch = read_branch_at(&self.root);
         self.git_operation = detect_git_operation(&self.root);
         self.merge_in_progress = self.git_operation == GitOperation::Merge;
         self.rebase_todo = rebase_todo_rel_at(&self.root);
@@ -10111,13 +10120,30 @@ impl App {
         self.git_state_gen = self.git_state_gen.wrapping_add(1);
     }
 
+    /// Drops Git-derived UI state when a workspace is not a repository. Avoids probing Git
+    /// status/operations for plain folders, which otherwise costs several subprocesses on load.
+    fn clear_git_state(&mut self) {
+        self.is_git = false;
+        self.git_sig.clear();
+        self.branch.clear();
+        self.branches.clear();
+        self.git_operation = GitOperation::None;
+        self.merge_in_progress = false;
+        self.rebase_todo = None;
+        self.staged.clear();
+        self.unstaged.clear();
+        self.conflicts.clear();
+        self.diff_all.clear();
+        self.diff_staged.clear();
+        self.diff_unstaged.clear();
+        self.apply_change_filter();
+    }
+
     fn rebuild_changes_inner(&mut self) {
         let set = working_tree_changes(&self.root);
         self.staged = set.staged;
         self.unstaged = set.unstaged;
         self.conflicts = set.conflicts;
-        self.git_operation = detect_git_operation(&self.root);
-        self.merge_in_progress = self.git_operation == GitOperation::Merge;
         self.diff_all = set.all_diffs;
         self.diff_staged = set.staged_diffs;
         self.diff_unstaged = set.unstaged_diffs;
@@ -13771,6 +13797,12 @@ fn git_network(root: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 fn read_branch_at(root: &Path) -> String {
+    let current = git(root, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .map(|s| s.trim().trim_end_matches('\n').to_string())
+        .unwrap_or_default();
+    if !current.is_empty() && current != "HEAD" {
+        return current;
+    }
     // During a rebase HEAD is detached; Git records the branch being rebased in head-name.
     for state in ["rebase-merge/head-name", "rebase-apply/head-name"] {
         if let Some(out) = git(root, &["rev-parse", "--git-path", state]) {
@@ -13787,9 +13819,7 @@ fn read_branch_at(root: &Path) -> String {
             }
         }
     }
-    git(root, &["rev-parse", "--abbrev-ref", "HEAD"])
-        .map(|s| s.trim().trim_end_matches('\n').to_string())
-        .unwrap_or_default()
+    current
 }
 
 fn list_branches_at(root: &Path) -> Vec<BranchInfo> {
@@ -18322,6 +18352,39 @@ mod tests {
         assert!(app.delete_line(&mut tx));
         assert_eq!(app.tabs[app.active].edit.text, "b\nd\n");
         assert_eq!(app.tabs[app.active].edit.carets().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_git_workspace_clears_stale_git_state_on_rebuild() {
+        let dir = temp_repo("plain-folder");
+        std::fs::write(dir.join("a.txt"), "plain\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        assert!(!app.is_git);
+        app.branch = "stale".into();
+        app.branches.push(BranchInfo {
+            name: "stale".into(),
+            current: true,
+            remote: false,
+        });
+        app.git_operation = GitOperation::Rebase;
+        app.merge_in_progress = true;
+        app.rebase_todo = Some("rebase-todo".into());
+        app.staged.push(ChangedEntry {
+            rel: "stale.txt".into(),
+            status: 'M',
+            added: 1,
+            deleted: 0,
+            binary: false,
+        });
+        app.rebuild_changes();
+        assert!(!app.is_git);
+        assert!(app.branch.is_empty());
+        assert!(app.branches.is_empty());
+        assert!(app.staged.is_empty() && app.unstaged.is_empty() && app.conflicts.is_empty());
+        assert_eq!(app.git_operation, GitOperation::None);
+        assert!(!app.merge_in_progress);
+        assert!(app.rebase_todo.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
