@@ -18,8 +18,10 @@ brew install --cask tinta
 
 ```powershell
 scoop bucket add tinta https://github.com/h4ck4life/scoop-tinta
-scoop install tinta
+scoop install tinta/tinta
 ```
+
+Use the bucket-qualified `tinta/tinta` name: Scoop's Extras bucket also contains an unrelated app called `tinta`.
 
 Pre-built downloads are on the [releases page](https://github.com/h4ck4life/tinta/releases).
 
