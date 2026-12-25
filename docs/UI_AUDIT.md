@@ -61,11 +61,54 @@ pixel dimensions, and GPU initialization/first-frame logs were emitted by Rune's
 Visual inspection of representative captures verified the diagram split fix, shortcuts dialog,
 command palette, completion popup, hover card, save-guard dialog, light theme, and large layout.
 
+## Native interactive smoke (macOS)
+
+`scripts/native-smoke-macos.py` launches the real Tinta window with Rune's `--window-script`
+wall-clock input replay and verifies interactive behavior outside the offscreen headless runtime:
+
+```sh
+cargo build
+python3 scripts/native-smoke-macos.py --bin target/debug/tinta
+```
+
+It runs two isolated sessions (`900×560` dark and `1100×700` light) with an isolated
+`TINTA_CONFIG`, `TINTA_ROOT`, and `TINTA_OPEN`. Each session verifies:
+- the native window opens and accepts scripted input (`rune-script-window main`);
+- editor focus, typing, `Cmd+S` save, `Cmd+Z` undo, re-typing, and save produce
+  `note.txt == "start\nbeta"` (alpha was saved, undone, and replaced by beta);
+- `Cmd+N` opens the New File prompt, accepts keyboard input, creates and opens
+  `dialog-note.md`, and `Cmd+S` saves `# Native smoke`;
+- `Cmd+Shift+P` opens the command palette, filters `Toggle light / dark theme`, runs it, and
+  persists `dark_override` in `state.conf`;
+- native runtime `text_scale` changes to 1.25× and back to 1.0× complete without errors;
+- pointer-clicking `status-cursor` opens the Go to Line dialog, which accepts `1:1` and Enter.
+
+Recorded result on macOS 27.2.1 / Apple M1 Pro (2× Retina native display scale):
+
+```text
+native smoke 900x560 dark:
+  window_placement=828,292,1800,1120,2,0,0
+  note.txt: 'start\nbeta'
+  dialog-note.md: '# Native smoke'
+  theme persisted: True
+  PASS
+native smoke 1100x700 light:
+  window_placement=628,222,2200,1400,2,0,0
+  note.txt: 'start\nbeta'
+  dialog-note.md: '# Native smoke'
+  theme persisted: True
+  PASS
+native-smoke-macos: PASS (2 native window sessions)
+```
+
 ## Remaining unverified / manual checks
 
-- These checks run headlessly (Rune GPU offscreen rendering and CPU layout); native interactive
-  pointer/keyboard sessions on physical macOS and Windows displays are not automated here.
-- Windows CI runs the same headless layout matrix and rendering tests, but no physical Windows
-  window/display-scaling session has been manually recorded in this environment.
+- The macOS native smoke above exercises the real window, GPU, pointer script, keyboard
+  shortcuts, dialogs, theme, native 2× scale, and runtime text-scale changes. Human manual
+  pointer/trackpad sessions and visual review on additional monitor/DPI/scaling configurations
+  remain unverified.
+- Windows CI runs all headless layout, snapshot, interaction, and release-build checks
+  successfully, but a native real-window smoke session on a physical Windows desktop has not been
+  recorded in this environment.
 - Pixel-diff visual regression baselines are not checked into the repository; snapshots are
   validated for structure, bounds, dimensions, and representative manual review.
