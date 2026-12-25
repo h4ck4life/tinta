@@ -16658,7 +16658,10 @@ impl<R: Read> JournalReader<R> {
                 let count = self.read_u32()? as usize;
                 let mut open = [0u8; 1];
                 self.read_exact(&mut open)?;
-                if open[0] > 1 || rel.is_empty() {
+                if open[0] > 1
+                    || rel.is_empty()
+                    || normalize_rel(&rel, false).ok().as_deref() != Some(rel.as_str())
+                {
                     return None;
                 }
                 group.push(WorkspaceReplaceEntry {
@@ -23571,6 +23574,28 @@ mod util {
         assert!(COMMANDS.iter().any(|c| c.id == "search-limits-default"));
     }
 
+
+    #[test]
+    fn replace_journal_rejects_unsafe_entry_paths() {
+        for bad in ["../escape.txt", "sub/../../escape.txt", "/etc/passwd", ".git/config", "sub/.git/x"] {
+            let undo = vec![WorkspaceReplaceUndo {
+                entries: vec![WorkspaceReplaceEntry {
+                    rel: bad.to_string(),
+                    before: "a".into(),
+                    after: "b".into(),
+                    count: 1,
+                    was_open: false,
+                }],
+            }];
+            let mut bytes = Vec::new();
+            write_replace_stacks(&mut bytes, &undo, &[]).unwrap();
+            let mut cursor = &bytes[..];
+            assert!(
+                read_replace_stacks(&mut cursor, bytes.len() as u64).is_none(),
+                "unsafe journal path {bad:?} must be rejected"
+            );
+        }
+    }
 
     #[test]
     fn replace_journal_streams_large_entries_without_size_cap() {
