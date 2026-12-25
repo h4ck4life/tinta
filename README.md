@@ -21,7 +21,7 @@ scoop bucket add tinta https://github.com/h4ck4life/scoop-tinta
 scoop install tinta/tinta
 ```
 
-Use the bucket-qualified `tinta/tinta` name: Scoop's Extras bucket also contains an unrelated app called `tinta`.
+Use the bucket-qualified `tinta/tinta` name: Scoop's Extras bucket also contains an unrelated app called `tinta`. If you already installed that app, run `scoop uninstall tinta` first.
 
 Pre-built downloads are on the [releases page](https://github.com/h4ck4life/tinta/releases).
 
