@@ -408,7 +408,7 @@ mod tests {
             let _ = fs::remove_dir_all(&raw);
             fs::create_dir_all(&raw).unwrap();
             TempDir {
-                path: fs::canonicalize(&raw).unwrap(),
+                path: crate::paths::canonicalize_existing(&raw).unwrap(),
             }
         }
 
@@ -458,7 +458,7 @@ mod tests {
         let err = move_to_trash_with_override(&dotdot, Some(&no_override)).unwrap_err();
         assert!(err.contains("no file name"), "{err}");
 
-        let cwd = fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let cwd = crate::paths::canonicalize_existing(std::env::current_dir().unwrap()).unwrap();
         let err = move_to_trash_with_override(&cwd, Some(&no_override)).unwrap_err();
         assert!(err.contains("current working directory"), "{err}");
 
@@ -479,7 +479,7 @@ mod tests {
     fn rejects_cwd_and_ancestor_with_different_letter_case_on_case_insensitive_fs() {
         let dir = TempDir::new("case");
         let no_override = missing_program(&dir);
-        let cwd = fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let cwd = crate::paths::canonicalize_existing(std::env::current_dir().unwrap()).unwrap();
 
         let lower_cwd = PathBuf::from(cwd.to_string_lossy().to_lowercase());
         if lower_cwd != cwd && fs::symlink_metadata(&lower_cwd).is_ok() {
