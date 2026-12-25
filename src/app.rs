@@ -16843,10 +16843,16 @@ pub fn normalize_rel(input: &str, allow_dir: bool) -> Result<String, String> {
         match part {
             "" | "." => {}
             ".." => return Err("Path cannot contain ..".into()),
-            ".git" => return Err("Cannot modify .git".into()),
             p => {
                 if p.contains('\0') {
                     return Err("Invalid character in path".into());
+                }
+                // Protect the Git metadata directory on every filesystem. Case variants and
+                // Windows trailing dot/space spellings resolve to `.git` on case-insensitive or
+                // Windows filesystems, so compare the trimmed, case-folded component.
+                let stem = p.trim_end_matches([' ', '.']);
+                if stem.eq_ignore_ascii_case(".git") {
+                    return Err("Cannot modify .git".into());
                 }
                 parts.push(p);
             }
@@ -18997,7 +19003,37 @@ mod tests {
         assert!(normalize_rel("a/../b", false).is_err());
         assert!(normalize_rel(".git/config", false).is_err());
         assert!(normalize_rel("sub/.git", true).is_err());
+        assert!(normalize_rel(".GIT/config", false).is_err());
+        assert!(normalize_rel("sub/.Git", true).is_err());
+        assert!(normalize_rel(".git./config", false).is_err());
+        assert!(normalize_rel(".git /config", false).is_err());
+        assert_eq!(normalize_rel(".gitignore", false).unwrap(), ".gitignore");
         assert!(normalize_rel("   ", false).is_err());
+    }
+
+    #[test]
+    fn new_file_prompt_does_not_write_into_git_metadata_on_case_insensitive_fs() {
+        let dir = temp_repo("git-case-guard");
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(dir.join(".git/config"), "[core]\n").unwrap();
+        std::fs::write(dir.join("note.md"), "# Note\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("note.md".to_string()));
+        let mut tx = Tx::default();
+        app.open_new_file_prompt(None, &mut tx);
+        app.prompt.as_mut().unwrap().input.replace_text(".GIT/evil.txt".to_string());
+        app.submit_prompt(&mut tx);
+        assert!(app.prompt.is_some(), "prompt remains open with an error");
+        assert!(
+            app.prompt
+                .as_ref()
+                .and_then(|p| p.error.as_deref())
+                .is_some_and(|e| e.contains(".git")),
+            "error mentions protected Git metadata: {:?}",
+            app.prompt.as_ref().and_then(|p| p.error.clone())
+        );
+        assert!(!dir.join(".git/evil.txt").exists(), "no file created inside .git");
+        assert_eq!(std::fs::read_to_string(dir.join(".git/config")).unwrap(), "[core]\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
