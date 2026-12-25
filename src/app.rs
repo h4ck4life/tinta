@@ -177,6 +177,7 @@ pub struct ImageStore {
     cache: rune::ImageCache,
     images: RefCell<HashMap<PathBuf, rune::Image>>,
     states: RefCell<HashMap<PathBuf, bool>>,
+    stamps: RefCell<HashMap<PathBuf, (u64, Option<SystemTime>)>>,
 }
 
 impl ImageStore {
@@ -185,6 +186,7 @@ impl ImageStore {
             cache: rune::ImageCache::new(waker),
             images: RefCell::new(HashMap::new()),
             states: RefCell::new(HashMap::new()),
+            stamps: RefCell::new(HashMap::new()),
         }
     }
 
@@ -205,9 +207,17 @@ impl ImageStore {
         if !canon.starts_with(&root_canon) || !canon.is_file() {
             return None;
         }
-        if let Some(img) = self.images.borrow().get(&canon) {
-            return Some(img.clone());
+        let meta = std::fs::metadata(&canon).ok()?;
+        let stamp = (meta.len(), meta.modified().ok());
+        if self.stamps.borrow().get(&canon) == Some(&stamp) {
+            if let Some(img) = self.images.borrow().get(&canon) {
+                return Some(img.clone());
+            }
         }
+        // The file changed (or was replaced/fixed): drop the stale decoded/error handle.
+        self.images.borrow_mut().remove(&canon);
+        self.states.borrow_mut().remove(&canon);
+        self.stamps.borrow_mut().insert(canon.clone(), stamp);
         let img = self.cache.file_scaled(&canon, 720.0, 2.0);
         self.images.borrow_mut().insert(canon, img.clone());
         Some(img)
@@ -1091,7 +1101,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "open-file-picker", label: "File: Open file (system picker)…", shortcut: "" },
     CommandSpec { id: "open-recent", label: "File: Open Recent…", shortcut: "" },
     CommandSpec { id: "clear-recent", label: "File: Clear Recent", shortcut: "" },
-    CommandSpec { id: "reveal-file", label: "File: Reveal active file in Finder", shortcut: "" },
+    CommandSpec { id: "reveal-file", label: "File: Reveal active file in file manager", shortcut: "" },
     CommandSpec { id: "copy-path", label: "File: Copy path of active file", shortcut: "" },
     CommandSpec { id: "copy-relative-path", label: "File: Copy relative path of active file", shortcut: "" },
     CommandSpec { id: "rename", label: "File: Rename…", shortcut: "F2" },
@@ -1825,7 +1835,8 @@ impl App {
             self.cancel_hover();
             self.sync_find_after_edit();
             self.tab_menu = None;
-            self.completion = None;
+            self.dismiss_completion();
+            self.cancel_pending_quickfix();
             self.mark_settings_dirty();
         }
         if let Some(rel) = self.active_rel() {
@@ -2435,7 +2446,9 @@ impl App {
     /// written by other windows, so every window sees the same authoritative preferences.
     fn sync_preferences(&mut self, path: &Path) -> bool {
         let prefs_path = crate::settings::prefs_path(path);
-        let _lock = crate::settings::acquire_file_lock(&prefs_path.with_extension("lock"));
+        let Some(_lock) = crate::settings::acquire_file_lock(&prefs_path.with_extension("lock")) else {
+            return false;
+        };
         let prefs_file = Settings::load(&prefs_path);
         let current = self.snapshot_prefs();
         if current != self.synced_prefs {
@@ -2800,6 +2813,7 @@ impl App {
             self.sync_find_after_edit();
             self.invalidate_workspace_symbols();
             for rel in &reloaded_rels {
+                self.cancel_pending_lsp_for_rel(rel);
                 self.lsp_sync_rel(rel);
             }
         }
@@ -2843,6 +2857,8 @@ impl App {
         if i < self.tabs.len() {
             self.active = i;
             self.cancel_hover();
+            self.dismiss_completion();
+            self.cancel_pending_quickfix();
             self.show_changes = false;
             self.show_history = false;
             self.shortcuts_open = false;
@@ -2985,7 +3001,7 @@ impl App {
                 input: TextEdit::new(""),
                 error: None,
             });
-            tx.focus_when_shown("prompt-card", true);
+            tx.focus_when_shown("prompt-save", true);
         } else {
             self.close_tab(idx);
         }
@@ -3505,6 +3521,7 @@ impl App {
         self.signature_cache = None;
         if reloaded {
             if let Some(rel) = rel.as_deref() {
+                self.cancel_pending_lsp_for_rel(rel);
                 self.lsp_sync_rel(rel);
             }
             self.sync_find_after_edit();
@@ -4457,12 +4474,14 @@ impl App {
             let st = &mut self.sync[g.index()];
             st.preview_line_keys.clear();
             st.preview_anchors_rel.clear();
+            st.preview_line_blocks.clear();
             return;
         };
         if tab.kind != DocKind::Markdown {
             let st = &mut self.sync[g.index()];
             st.preview_line_keys.clear();
             st.preview_anchors_rel.clear();
+            st.preview_line_blocks.clear();
             return;
         }
         let keys: Vec<(usize, String)> = markdown_line_anchors_g(&tab.edit.text, g)
@@ -4471,6 +4490,9 @@ impl App {
             .collect();
         let rel = tab.rel.clone();
         let st = &mut self.sync[g.index()];
+        if keys.is_empty() {
+            st.preview_line_blocks.clear();
+        }
         st.preview_line_keys = keys;
         st.preview_anchors_rel = rel;
     }
@@ -4482,6 +4504,7 @@ impl App {
             return;
         }
         if self.sync[g.index()].preview_line_keys.is_empty() {
+            self.sync[g.index()].preview_line_blocks.clear();
             return;
         }
         let keys: Vec<String> =
@@ -5296,6 +5319,63 @@ impl App {
         self.lsp.is_enabled()
     }
 
+    fn cancel_pending_completion(&mut self) {
+        if self.lsp_completion_pending.take().is_some() {
+            self.lsp_completion_token = self.lsp_completion_token.wrapping_add(1);
+        }
+        self.completion_due = None;
+        self.lsp_completion_auto = false;
+    }
+
+    /// Cancels any in-flight quick-fix/code-action request so a late response cannot open UI.
+    pub fn cancel_pending_quickfix(&mut self) {
+        if self.lsp_quickfix_pending.take().is_some() {
+            self.lsp_quickfix_token = self.lsp_quickfix_token.wrapping_add(1);
+            self.lsp_code_action_organize = false;
+            self.lsp_code_action_source = false;
+        }
+    }
+
+    /// Drops pending language-server work tied to a file whose text was replaced/reloaded or
+    /// which was closed, so late responses cannot apply stale ranges to the new buffer.
+    fn cancel_pending_lsp_for_rel(&mut self, rel: &str) {
+        let completion_matches = self.lsp_completion_pending.as_ref().is_some_and(|(_, g)| {
+            self.active_tab_in(*g).is_some_and(|t| t.rel == rel)
+        });
+        if completion_matches {
+            self.cancel_pending_completion();
+        }
+        if self.lsp_quickfix_pending.as_ref().is_some_and(|(_, _, r)| r == rel) {
+            self.cancel_pending_quickfix();
+        }
+        if self.hover_pending.as_ref().is_some_and(|(_, _, r, _, _)| r == rel)
+            || self.hover.as_ref().is_some_and(|h| h.rel == rel)
+        {
+            self.cancel_hover();
+        }
+        if self.lsp_rename_prepare_pending.as_ref().is_some_and(|(_, _, r, _)| r == rel)
+            || self.lsp_rename_pending.as_ref().is_some_and(|(_, r, _, _)| r == rel)
+        {
+            self.lsp_rename_token = self.lsp_rename_token.wrapping_add(1);
+            self.lsp_rename_prepare_pending = None;
+            self.lsp_rename_pending = None;
+        }
+        if self.rename_lsp.as_ref().is_some_and(|c| c.rel == rel) {
+            self.rename_lsp = None;
+        }
+        if self.lsp_format_pending.as_ref().is_some_and(|p| p.rel == rel) {
+            self.cancel_formatting();
+        }
+        if self.lsp_definition_pending.as_ref().is_some_and(|p| p.rel == rel) {
+            self.lsp_definition_token = self.lsp_definition_token.wrapping_add(1);
+            self.lsp_definition_pending = None;
+        }
+        if self.lsp_references_pending.as_ref().is_some_and(|p| p.rel == rel) {
+            self.lsp_references_token = self.lsp_references_token.wrapping_add(1);
+            self.lsp_references_pending = None;
+        }
+    }
+
     #[allow(dead_code)] // used by tests and explicit language-server configuration
     pub fn set_lsp_server_override(&mut self, language: &str, program: &str, args: &[&str]) {
         self.lsp.set_server_override(
@@ -5366,6 +5446,7 @@ impl App {
             .chain(self.right.iter().flat_map(|r| r.tabs.iter()))
             .any(|t| t.rel == rel);
         if !still_open {
+            self.cancel_pending_lsp_for_rel(rel);
             self.lsp.close_document(rel);
         }
     }
@@ -5805,6 +5886,9 @@ impl App {
         }
         match self.apply_workspace_edits(&action.edits) {
             Ok(n) if n > 0 => {
+                self.sync_find_after_edit();
+                self.invalidate_workspace_symbols();
+                self.note_edit(tx);
                 self.set_status(if organize {
                     format!("Applied code action: {}", action.title)
                 } else if source {
@@ -5853,6 +5937,9 @@ impl App {
                 }
                 self.lsp_completion_pending = None;
                 self.lsp_completion_auto = false;
+                if g != self.active_group {
+                    return;
+                }
                 let Some(tab) = self.active_tab_in(g) else { return };
                 if tab.rel != rel {
                     return;
@@ -5930,7 +6017,10 @@ impl App {
                     return;
                 }
                 self.lsp_quickfix_pending = None;
-                if pending_rel != rel || self.active_tab_in(g).map(|t| t.rel.as_str()) != Some(rel.as_str()) {
+                if g != self.active_group
+                    || pending_rel != rel
+                    || self.active_tab_in(g).map(|t| t.rel.as_str()) != Some(rel.as_str())
+                {
                     return;
                 }
                 let actions: Vec<lsp::CodeAction> =
@@ -6021,10 +6111,22 @@ impl App {
                 }
                 let computed: Result<Option<String>, String> = {
                     let Some(tab) = self.active_tab_in(g) else { return };
-                    if tab.rel != rel || tab.edit.focus != byte {
+                    let (sel_start, sel_end) = tab.edit.range();
+                    let still_at = if sel_start < sel_end {
+                        byte >= sel_start && byte <= sel_end
+                    } else {
+                        tab.edit.focus == byte
+                    };
+                    if tab.rel != rel || !still_at {
                         return;
                     }
                     match result {
+                        Ok(Some(target)) if target.default_behavior => {
+                            let old = identifier_at_caret(&tab.edit.text, byte)
+                                .map(|(_, _, name)| name)
+                                .unwrap_or_default();
+                            Ok((!old.is_empty()).then_some(old))
+                        }
                         Ok(Some(target)) => {
                             let (a, b) = lsp::range_to_bytes(&tab.edit.text, &target.range);
                             let old = if !target.placeholder.trim().is_empty() {
@@ -6051,7 +6153,25 @@ impl App {
                         self.open_rename_symbol_input(old, tx);
                     }
                     Ok(None) => self.set_status("Cannot rename this element"),
-                    Err(e) => self.set_status(format!("Rename failed: {e}")),
+                    Err(_) => {
+                        // Servers that lack prepareRename or reject it can still rename; fall back
+                        // to the local prompt (with LSP rename when the server supports it).
+                        let old = self
+                            .active_tab_in(g)
+                            .filter(|t| t.rel == rel)
+                            .and_then(|t| identifier_at_caret(&t.edit.text, byte))
+                            .map(|(_, _, name)| name);
+                        if let Some(old) = old {
+                            let supports_rename = self.lsp.rename_support(&rel).0;
+                            self.rename_lsp = supports_rename.then(|| RenameContext {
+                                rel: rel.clone(),
+                                byte,
+                            });
+                            self.open_rename_symbol_input(old, tx);
+                        } else {
+                            self.set_status("Cannot rename this element");
+                        }
+                    }
                 }
             }
             lsp::Event::Rename { token, result, .. } => {
@@ -6063,6 +6183,9 @@ impl App {
                 match result {
                     Ok(edits) if !edits.is_empty() => match self.apply_workspace_edits(&edits) {
                         Ok(n) if n > 0 => {
+                            self.sync_find_after_edit();
+                            self.invalidate_workspace_symbols();
+                            self.note_edit(tx);
                             self.set_status(format!(
                                 "Renamed {old} → {new} in {n} file{}",
                                 if n == 1 { "" } else { "s" }
@@ -6264,25 +6387,57 @@ impl App {
             }
             lsp::Event::ServerUnavailable { language, command, message } => {
                 self.lsp_unavailable.insert(language.clone(), format!("{command}: {message}"));
-                if self.lsp_completion_pending.is_some() {
-                    self.lsp_completion_token = self.lsp_completion_token.wrapping_add(1);
-                    self.lsp_completion_pending = None;
+                let same_lang = |rel: &str| lsp::LspManager::language_for_rel(rel) == Some(language.as_str());
+                let completion_matches = self.lsp_completion_pending.as_ref().is_some_and(|(_, g)| {
+                    self.active_tab_in(*g).is_some_and(|t| same_lang(&t.rel))
+                });
+                if completion_matches {
+                    self.cancel_pending_completion();
                 }
-                if self.lsp_quickfix_pending.is_some() {
-                    self.lsp_quickfix_token = self.lsp_quickfix_token.wrapping_add(1);
-                    self.lsp_quickfix_pending = None;
+                if self.lsp_quickfix_pending.as_ref().is_some_and(|(_, _, rel)| same_lang(rel)) {
+                    self.cancel_pending_quickfix();
                 }
-                self.cancel_hover();
-                if self.lsp_rename_prepare_pending.is_some() || self.lsp_rename_pending.is_some() {
+                let hover_matches = self.hover_pending.as_ref().is_some_and(|(_, _, rel, _, _)| same_lang(rel))
+                    || self.hover.as_ref().is_some_and(|h| same_lang(&h.rel));
+                if hover_matches {
+                    self.cancel_hover();
+                }
+                let rename_matches = self
+                    .lsp_rename_prepare_pending
+                    .as_ref()
+                    .is_some_and(|(_, _, rel, _)| same_lang(rel))
+                    || self.lsp_rename_pending.as_ref().is_some_and(|(_, rel, _, _)| same_lang(rel));
+                if rename_matches {
                     self.lsp_rename_token = self.lsp_rename_token.wrapping_add(1);
                     self.lsp_rename_prepare_pending = None;
                     self.lsp_rename_pending = None;
                 }
-                self.cancel_formatting();
-                self.lsp_definition_token = self.lsp_definition_token.wrapping_add(1);
-                self.lsp_definition_pending = None;
-                self.lsp_references_token = self.lsp_references_token.wrapping_add(1);
-                self.lsp_references_pending = None;
+                if self.rename_lsp.as_ref().is_some_and(|ctx| same_lang(&ctx.rel)) {
+                    self.rename_lsp = None;
+                }
+                if self.lsp_format_pending.as_ref().is_some_and(|p| same_lang(&p.rel)) {
+                    self.cancel_formatting();
+                }
+                if self.lsp_definition_pending.as_ref().is_some_and(|p| same_lang(&p.rel)) {
+                    self.lsp_definition_token = self.lsp_definition_token.wrapping_add(1);
+                    self.lsp_definition_pending = None;
+                }
+                if self.lsp_references_pending.as_ref().is_some_and(|p| same_lang(&p.rel)) {
+                    self.lsp_references_token = self.lsp_references_token.wrapping_add(1);
+                    self.lsp_references_pending = None;
+                }
+                if self.lsp_symbols_pending.as_ref().is_some_and(|(_, rel, _)| same_lang(rel)) {
+                    self.lsp_symbols_pending = None;
+                }
+                let dead_diags: Vec<String> = self
+                    .diagnostics
+                    .keys()
+                    .filter(|rel| same_lang(rel))
+                    .cloned()
+                    .collect();
+                for rel in dead_diags {
+                    self.diagnostics.remove(&rel);
+                }
                 self.set_status(format!("Language server {command} unavailable for {language}"));
             }
             lsp::Event::ServerError { language, message } => {
@@ -7154,20 +7309,18 @@ impl App {
             (rel, text.clone(), old, byte)
         };
         let (rel, text, old, byte) = found;
-        if let Some(lang) = lsp::LspManager::language_for_rel(&rel) {
-            if self.lsp.is_ready(lang) {
-                self.lsp_rename_token = self.lsp_rename_token.wrapping_add(1);
-                let token = self.lsp_rename_token;
-                if self.lsp.request_prepare_rename(&rel, &text, byte, token) {
-                    self.lsp_rename_prepare_pending =
-                        Some((token, self.active_group, rel, byte));
-                    self.set_status("Preparing rename…");
-                    let _ = tx;
-                    return;
-                }
+        let (supports_rename, supports_prepare) = self.lsp.rename_support(&rel);
+        if supports_rename && supports_prepare {
+            self.lsp_rename_token = self.lsp_rename_token.wrapping_add(1);
+            let token = self.lsp_rename_token;
+            if self.lsp.request_prepare_rename(&rel, &text, byte, token) {
+                self.lsp_rename_prepare_pending = Some((token, self.active_group, rel, byte));
+                self.set_status("Preparing rename…");
+                let _ = tx;
+                return;
             }
         }
-        self.rename_lsp = None;
+        self.rename_lsp = supports_rename.then(|| RenameContext { rel, byte });
         self.open_rename_symbol_input(old, tx);
     }
 
@@ -7490,8 +7643,7 @@ impl App {
 
     pub fn dismiss_completion(&mut self) {
         self.completion = None;
-        self.completion_due = None;
-        self.lsp_completion_auto = false;
+        self.cancel_pending_completion();
     }
 
     /// Dismisses parameter hints and drops the cached caret snapshot (used on editor blur).
@@ -8576,11 +8728,12 @@ impl App {
         }
         self.cancel_hover();
         self.palette = None;
-        self.completion = None;
+        self.dismiss_completion();
+        self.cancel_pending_quickfix();
         self.tree_menu = None;
         self.tab_menu = None;
         self.shortcuts_open = false;
-        let focus_card = matches!(
+        let confirmation = matches!(
             prompt.kind,
             PromptKind::Delete { .. }
                 | PromptKind::Discard { .. }
@@ -8591,9 +8744,17 @@ impl App {
                 | PromptKind::Quit
                 | PromptKind::CloseWindow
         );
+        let primary = if matches!(
+            prompt.kind,
+            PromptKind::CloseTab { .. } | PromptKind::Quit | PromptKind::CloseWindow
+        ) {
+            "prompt-save"
+        } else {
+            "prompt-confirm"
+        };
         self.prompt = Some(prompt);
-        if focus_card {
-            tx.focus_when_shown("prompt-card", true);
+        if confirmation {
+            tx.focus_when_shown(primary, true);
         } else {
             tx.focus_when_shown("prompt-input", true);
         }
@@ -8623,14 +8784,21 @@ impl App {
         );
     }
 
-    /// Dismisses the quit dialog and exits, discarding unsaved buffers intentionally.
+    /// Dismisses the quit dialog and continues quitting, discarding unsaved buffers intentionally.
     pub fn discard_quit(&mut self, tx: &mut Tx) {
         if !matches!(self.prompt.as_ref().map(|p| &p.kind), Some(PromptKind::Quit)) {
             return;
         }
         self.prompt = None;
+        // Mark these buffers intentionally discarded so re-run quit hooks can move on to
+        // unsaved buffers in other windows instead of prompting this window again.
+        for tab in self.tabs.iter_mut().chain(self.right.iter_mut().flat_map(|r| r.tabs.iter_mut())) {
+            if tab.dirty() {
+                tab.saved = tab.edit.text.clone();
+            }
+        }
         self.flush_settings();
-        tx.quit();
+        tx.request_quit();
     }
 
     /// Dismisses the close-window save dialog and closes only this window.
@@ -8774,7 +8942,9 @@ impl App {
                     || lower.contains("user canceled")
                     || lower.contains("-128")
                     || lower.contains("exit 255")
-                    || lower.contains("exit 1");
+                    || lower.contains("exit 1")
+                    || lower.contains("exit status: 1")
+                    || lower.contains("exit status: 255");
                 if cancelled {
                     self.set_status("Picker cancelled");
                 } else {
@@ -9240,8 +9410,12 @@ impl App {
     }
 
     pub fn cancel_prompt(&mut self, tx: &mut Tx) {
+        let was_quit = matches!(self.prompt.as_ref().map(|p| &p.kind), Some(PromptKind::Quit));
         self.prompt = None;
         self.rename_lsp = None;
+        if was_quit {
+            tx.cancel_quit();
+        }
         if !self.show_changes && self.tabs.get(self.active).is_some() {
             self.focus_editor(tx);
         } else {
@@ -9726,7 +9900,9 @@ impl App {
                 if closing_window {
                     tx.close_window();
                 } else {
-                    tx.quit();
+                    // Re-run quit consent across every window so another window's dirty buffers
+                    // cannot be skipped after this one is resolved.
+                    tx.request_quit();
                 }
             }
         }
@@ -10680,7 +10856,10 @@ impl App {
             return false;
         }
         self.focus_editor(tx);
-        self.set_status("Edit the rebase todo, save (⌘S), then Continue or Abort");
+        self.set_status(format!(
+            "Edit the rebase todo, save ({}), then Continue or Abort",
+            crate::ui::key_label("⌘S")
+        ));
         true
     }
 
@@ -11082,7 +11261,8 @@ impl App {
             self.invalidate_workspace_symbols();
         }
         self.cancel_hover();
-        self.completion = None;
+        self.dismiss_completion();
+        self.cancel_pending_quickfix();
         let mut query = TextEdit::new("");
         query.focused = true;
         self.tree_menu = None;
@@ -17213,8 +17393,7 @@ fn set_active_view(s: &mut App, view: ViewMode) {
 // ---- global key handling ----
 
 fn tree_has_focus(tx: &Tx) -> bool {
-    tx.focused()
-        .is_some_and(|k| k == "files" || k == "files-edit" || k == "files-filter" || k == "files-panel")
+    tx.focused().is_some_and(|k| k == "files" || k == "files-edit" || k == "files-panel")
 }
 
 /// Quit guard: stops an interactive quit while unsaved buffers exist and offers
@@ -17243,8 +17422,12 @@ fn open_save_guard_prompt(s: &mut App, kind: PromptKind, tx: &mut Tx) {
     s.tree_menu = None;
     s.tab_menu = None;
     s.shortcuts_open = false;
+    s.cancel_hover();
+    s.dismiss_completion();
+    s.cancel_pending_quickfix();
+    s.clear_signature();
     s.prompt = Some(Prompt { kind, input: TextEdit::new(""), error: None });
-    tx.focus_when_shown("prompt-card", true);
+    tx.focus_when_shown("prompt-save", true);
 }
 
 /// Ctrl+Space arrives as `Text(" ")`; Windows/Linux also set `mods.cmd` for Ctrl.
@@ -17287,7 +17470,11 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 | PromptKind::CloseWindow
         ) && matches!(ev.key, Key::Enter)
         {
-            return s.prompt_key(ev, tx);
+            // Focused buttons handle Enter themselves; only the card/default focus confirms.
+            return match tx.focused() {
+                None | Some("prompt-card") => s.prompt_key(ev, tx),
+                _ => false,
+            };
         }
         return false;
     }
@@ -17842,6 +18029,7 @@ pub fn poll(s: &mut App, dt: f64, tx: &mut Tx) -> bool {
     if reloaded > 0 {
         s.recompute_all_folds();
         for rel in &reloaded_rels {
+            s.cancel_pending_lsp_for_rel(rel);
             s.lsp_sync_rel(rel);
         }
         s.sync_find_after_edit();
@@ -22725,6 +22913,14 @@ mod util {
         app.picker_tx
             .send(PickerOutcome {
                 kind: NativePickerKind::Folder,
+                result: Err("picker exited with status exit status: 1".into()),
+            })
+            .unwrap();
+        assert!(app.drain_picker_results());
+        assert!(matches!(&app.status, Some((m, _)) if m.contains("Picker cancelled")));
+        app.picker_tx
+            .send(PickerOutcome {
+                kind: NativePickerKind::Folder,
                 result: Ok(base.join("missing").display().to_string()),
             })
             .unwrap();
@@ -24113,6 +24309,102 @@ mod util {
         let outer = list.iter().find(|f| f.start_line == 0).unwrap();
         let inner = list.iter().find(|f| f.start_line == 1).unwrap();
         assert!(outer.collapsed && !inner.collapsed, "fold follows primary line 0: {list:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dismissing_completion_and_reloading_cancel_stale_lsp_requests() {
+        let dir = temp_repo("lsp-stale-cancel");
+        std::fs::write(dir.join("a.rs"), "fn main() {}\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.rs".to_string()));
+        app.lsp_completion_pending = Some((5, GroupId::Left));
+        app.lsp_completion_token = 5;
+        app.lsp_completion_auto = true;
+        app.completion_due = Some(1.0);
+        app.dismiss_completion();
+        assert!(app.completion.is_none());
+        assert!(app.lsp_completion_pending.is_none());
+        assert_eq!(app.lsp_completion_token, 6);
+        assert!(!app.lsp_completion_auto);
+        assert!(app.completion_due.is_none());
+
+        app.lsp_quickfix_pending = Some((2, GroupId::Left, "a.rs".into()));
+        app.lsp_quickfix_token = 2;
+        app.lsp_rename_pending = Some((3, "a.rs".into(), "old".into(), "new".into()));
+        app.lsp_rename_token = 3;
+        app.lsp_definition_pending = Some(NavPending {
+            token: 4,
+            rel: "a.rs".into(),
+            text_len: 1,
+            text_hash: 1,
+        });
+        app.lsp_definition_token = 4;
+        app.cancel_pending_lsp_for_rel("a.rs");
+        assert!(app.lsp_quickfix_pending.is_none());
+        assert_eq!(app.lsp_quickfix_token, 3);
+        assert!(app.lsp_rename_pending.is_none());
+        assert_eq!(app.lsp_rename_token, 4);
+        assert!(app.lsp_definition_pending.is_none());
+        assert_eq!(app.lsp_definition_token, 5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn server_unavailable_only_cancels_matching_language_state() {
+        let dir = temp_repo("lsp-lang-isolation");
+        std::fs::write(dir.join("a.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(dir.join("b.py"), "print(1)\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.rs".to_string()));
+        let diag = |msg: &str| vec![lsp::Diagnostic {
+            range: lsp::Range {
+                start: lsp::Position { line: 0, character: 0 },
+                end: lsp::Position { line: 0, character: 1 },
+            },
+            severity: lsp::Severity::Warning,
+            message: msg.into(),
+            source: "test".into(),
+            code: None,
+        }];
+        app.diagnostics.insert("a.rs".into(), diag("rust"));
+        app.diagnostics.insert("b.py".into(), diag("python"));
+        app.lsp_quickfix_pending = Some((10, GroupId::Left, "b.py".into()));
+        app.lsp_quickfix_token = 10;
+        app.lsp_rename_pending = Some((11, "b.py".into(), "old".into(), "new".into()));
+        app.lsp_rename_token = 11;
+        app.lsp_definition_pending = Some(NavPending { token: 12, rel: "b.py".into(), text_len: 1, text_hash: 1 });
+        app.lsp_definition_token = 12;
+        let mut tx = Tx::default();
+        app.handle_lsp_event(
+            lsp::Event::ServerUnavailable {
+                language: "rust".into(),
+                command: "rust-analyzer".into(),
+                message: "exited".into(),
+            },
+            &mut tx,
+        );
+        assert!(!app.diagnostics.contains_key("a.rs"), "dead server diagnostics cleared");
+        assert!(app.diagnostics.contains_key("b.py"), "other language diagnostics kept");
+        assert!(app.lsp_quickfix_pending.as_ref().is_some_and(|(t, _, r)| *t == 10 && r == "b.py"));
+        assert_eq!(app.lsp_quickfix_token, 10);
+        assert!(app.lsp_rename_pending.as_ref().is_some_and(|(t, r, _, _)| *t == 11 && r == "b.py"));
+        assert_eq!(app.lsp_rename_token, 11);
+        assert!(app.lsp_definition_pending.as_ref().is_some_and(|p| p.token == 12));
+        assert_eq!(app.lsp_definition_token, 12);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_line_blocks_clear_when_document_has_no_anchors() {
+        let dir = temp_repo("preview-empty-anchors");
+        std::fs::write(dir.join("doc.md"), "# Heading\n\nBody text\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("doc.md".to_string()));
+        app.sync_preview_anchors();
+        assert!(!app.sync[0].preview_line_keys.is_empty());
+        app.sync[0].preview_line_blocks = vec![(0, vec![(0.0, 20.0)])];
+        app.tabs[0].edit.replace_text("\n\n".to_string());
+        app.sync_preview_anchors();
+        assert!(app.sync[0].preview_line_keys.is_empty());
+        assert!(app.sync[0].preview_line_blocks.is_empty(), "stale preview rows cleared");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

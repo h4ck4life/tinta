@@ -3,10 +3,12 @@
 //! Tinta deliberately avoids a serialization dependency: the file is a flat `key=value` list
 //! with escaped strings. Unknown keys are ignored so older/newer builds can share the file.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+static LOCK_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Persisted per-tab display state (view mode, diagram preset, caret and fold/scroll position)
 /// keyed by relative path.
@@ -641,7 +643,9 @@ pub fn recent_path(state_path: &Path) -> PathBuf {
 /// Serialized read-modify-write of the shared recent list.
 pub fn update_recent(state_path: &Path, update: impl FnOnce(&mut RecentLists)) -> RecentLists {
     let path = recent_path(state_path);
-    let _lock = acquire_file_lock(&path.with_extension("lock"));
+    let Some(_lock) = acquire_file_lock(&path.with_extension("lock")) else {
+        return RecentLists::load(&path);
+    };
     let mut lists = RecentLists::load(&path);
     update(&mut lists);
     let _ = lists.save(&path);
@@ -660,11 +664,15 @@ pub fn record_recent_folder(state_path: &Path, path: &str) -> RecentLists {
 /// 30 seconds are reclaimed so a crashed process cannot block persistence forever.
 pub struct FileLock {
     path: PathBuf,
+    token: String,
 }
 
 impl Drop for FileLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        // Only remove the lock if it is still ours; a stale-lock reclaimer may have replaced it.
+        if std::fs::read_to_string(&self.path).ok().as_deref() == Some(self.token.as_str()) {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -672,22 +680,41 @@ pub fn acquire_file_lock(lock_path: &Path) -> Option<FileLock> {
     if let Some(parent) = lock_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    let token = format!(
+        "{}-{}",
+        std::process::id(),
+        LOCK_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
     for _ in 0..400 {
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(lock_path)
         {
-            Ok(_) => return Some(FileLock { path: lock_path.to_path_buf() }),
+            Ok(mut file) => {
+                if file.write_all(token.as_bytes()).is_err() {
+                    let _ = std::fs::remove_file(lock_path);
+                    return None;
+                }
+                return Some(FileLock {
+                    path: lock_path.to_path_buf(),
+                    token,
+                });
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 if let Ok(meta) = std::fs::metadata(lock_path) {
-                    if meta
+                    let stale = meta
                         .modified()
                         .ok()
                         .and_then(|m| m.elapsed().ok())
-                        .is_some_and(|age| age.as_secs() > 30)
-                    {
-                        let _ = std::fs::remove_file(lock_path);
+                        .is_some_and(|age| age.as_secs() > 30);
+                    if stale {
+                        // Re-check age right before reclaiming to narrow the stale-lock race.
+                        if let Ok(again) = std::fs::metadata(lock_path)
+                            && again.modified().ok() == meta.modified().ok()
+                        {
+                            let _ = std::fs::remove_file(lock_path);
+                        }
                         continue;
                     }
                 }
@@ -724,7 +751,9 @@ pub fn register_open_window(
     open_rel: Option<&str>,
 ) -> Result<WindowRecord, String> {
     let path = windows_path(state_path);
-    let _lock = acquire_file_lock(&path.with_extension("lock"));
+    let Some(_lock) = acquire_file_lock(&path.with_extension("lock")) else {
+        return Err("Could not lock the window registry; try again".to_string());
+    };
     let mut registry = WindowRegistry::load(&path);
     let Some(id) = registry.allocate_id() else {
         return Err(format!(
@@ -750,7 +779,9 @@ pub fn remove_window_record(state_path: &Path, window_id: &str) -> bool {
         return false;
     }
     let path = windows_path(state_path);
-    let _lock = acquire_file_lock(&path.with_extension("lock"));
+    let Some(_lock) = acquire_file_lock(&path.with_extension("lock")) else {
+        return false;
+    };
     let mut registry = WindowRegistry::load(&path);
     let Some(pos) = registry.windows.iter().position(|w| w.id == window_id) else {
         return false;
@@ -764,7 +795,7 @@ fn take_window_record(state_path: &Path, window_id: &str) -> Option<WindowRecord
         return None;
     }
     let path = windows_path(state_path);
-    let _lock = acquire_file_lock(&path.with_extension("lock"));
+    let _lock = acquire_file_lock(&path.with_extension("lock"))?;
     let mut registry = WindowRegistry::load(&path);
     let pos = registry.windows.iter().position(|w| w.id == window_id)?;
     let removed = registry.windows.remove(pos);
@@ -1216,6 +1247,22 @@ mod tests {
         });
         assert!(cleared.files.is_empty() && cleared.folders.is_empty());
         assert!(RecentLists::load(&recent_path(&state)).files.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_lock_drop_does_not_remove_a_replaced_owner_lock() {
+        let dir = std::env::temp_dir().join(format!("tinta-lock-token-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.lock");
+        let lock = acquire_file_lock(&path).expect("lock acquired");
+        assert!(std::fs::read_to_string(&path).is_ok_and(|t| t == lock.token));
+        // Simulate stale-lock reclamation replacing the file with a new owner's token.
+        std::fs::write(&path, "new-owner-token").unwrap();
+        drop(lock);
+        assert!(path.is_file(), "old owner must not remove new owner's lock");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new-owner-token");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

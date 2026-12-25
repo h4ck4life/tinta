@@ -23,6 +23,32 @@ use crate::app::{
 use crate::lsp::{self, Diagnostic, Severity};
 use crate::theme::{DIAGRAM_PRESETS, diagram_style};
 
+/// User-facing label for revealing an item in the platform file manager.
+pub(crate) fn reveal_in_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Reveal in Finder"
+    } else if cfg!(target_os = "windows") {
+        "Reveal in File Explorer"
+    } else {
+        "Reveal in File Manager"
+    }
+}
+
+/// Formats shortcut hints with platform-appropriate modifier names. The tables stay authored
+/// with macOS glyphs for readability; Windows/Linux render Ctrl/Alt/Shift words instead.
+pub(crate) fn key_label(keys: &str) -> String {
+    if cfg!(target_os = "macos") {
+        return keys.to_string();
+    }
+    keys.replace('⌘', "Ctrl+")
+        .replace('⌥', "Alt+")
+        .replace('⇧', "Shift+")
+        .replace('⌃', "Ctrl+")
+        .replace('⌫', "Backspace")
+        .replace('↩', "Enter")
+        .replace('↵', "Enter")
+}
+
 #[cfg(test)]
 thread_local! {
     static VIEW_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -70,15 +96,6 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         .child(top_bar(s, k, dark, titlebar_inset, &mut layers))
         .child(body_row)
         .child(status_bar(s, k));
-    if s.shortcuts_open {
-        layers.push(shortcuts_overlay(s, k));
-    }
-    if s.palette.is_some() {
-        layers.push(palette_overlay(s, k, win_w, win_h));
-    }
-    if s.prompt.is_some() {
-        layers.push(prompt_overlay(s, k, win_w, win_h));
-    }
     if s.hover.is_some() && !s.show_changes && !s.show_history {
         layers.push(hover_overlay(s, k, win_w, win_h));
     }
@@ -87,6 +104,15 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     if s.signature.is_some() {
         layers.push(signature_overlay(s, k, win_w, win_h));
+    }
+    if s.shortcuts_open {
+        layers.push(shortcuts_overlay(s, k, win_h));
+    }
+    if s.palette.is_some() {
+        layers.push(palette_overlay(s, k, win_w, win_h));
+    }
+    if s.prompt.is_some() {
+        layers.push(prompt_overlay(s, k, win_w, win_h));
     }
     rune_kit::root(body, layers)
 }
@@ -175,13 +201,7 @@ fn tree_context_menu(s: &App, sidebar: El, k: &Kit, layers: &mut Vec<El>) -> El 
                 }),
         )
         .item(
-            MenuItem::new(if cfg!(target_os = "macos") {
-                "Reveal in Finder"
-            } else if cfg!(target_os = "windows") {
-                "Reveal in File Explorer"
-            } else {
-                "Reveal in File Manager"
-            })
+            MenuItem::new(reveal_in_label())
             .on_select_tx(move |s: &mut App, _tx: &mut Tx| {
                 s.tree_menu = None;
                 s.reveal_in_file_manager(&reveal_target);
@@ -305,7 +325,7 @@ fn tab_strip(s: &App, g: GroupId, k: &Kit, layers: &mut Vec<El>) -> El {
                 }),
         )
         .item(
-            MenuItem::new("Reveal in Explorer")
+            MenuItem::new(reveal_in_label())
                 .on_select_tx(move |s: &mut App, _tx: &mut Tx| s.reveal_tab_in_explorer_in(g, target)),
         )
         .item(
@@ -720,7 +740,7 @@ fn files_panel(s: &App, k: &Kit) -> El {
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
                             .icon(&rune_kit::glyphs::FILE_TEXT)
-                            .help("New file (⌘N)")
+                            .help(key_label("New file (⌘N)"))
                             .on_press(move |s: &mut App, tx: &mut Tx| {
                                 let hint = (!new_file_dir.is_empty()).then_some(new_file_dir.as_str());
                                 s.open_new_file_prompt(hint, tx);
@@ -732,7 +752,7 @@ fn files_panel(s: &App, k: &Kit) -> El {
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
                             .icon(&rune_kit::glyphs::FOLDER)
-                            .help("New folder (⌘⇧N)")
+                            .help(key_label("New folder (⌘⇧N)"))
                             .on_press(move |s: &mut App, tx: &mut Tx| {
                                 let hint = (!new_folder_dir.is_empty()).then_some(new_folder_dir.as_str());
                                 s.open_new_folder_prompt(hint, tx);
@@ -1401,7 +1421,7 @@ fn scm_panel(s: &App, k: &Kit) -> El {
     // Commit box (same pattern as VS Code's Source Control view): Enter adds a body line,
     // Cmd/Ctrl+Enter commits.
     let commit_input = TextArea::new(&s.commit_msg)
-        .placeholder("Commit message (⌘↩ to commit)")
+        .placeholder(key_label("Commit message (⌘↩ to commit)"))
         .label("Commit message")
         .width(None)
         .auto_grow(1, 6)
@@ -1423,8 +1443,8 @@ fn scm_panel(s: &App, k: &Kit) -> El {
         .variant(if can_commit { ButtonVariant::Submit } else { ButtonVariant::Outline })
         .control_size(ControlSize::Small)
         .disabled(!can_commit || git_busy)
-        .shortcut("⌘⏎")
-        .help("Commit staged changes (⌘⏎)")
+        .shortcut(key_label("⌘⏎"))
+        .help(key_label("Commit staged changes (⌘⏎)"))
         .on_press(|s: &mut App| {
             s.commit_staged();
         })
@@ -2245,6 +2265,7 @@ fn find_bar(find: &FindState, k: &Kit) -> El {
 
 fn welcome(s: &App, k: &Kit) -> El {
     let mut hints = col().gap(10.0).items_center();
+    let hint_w = if cfg!(target_os = "macos") { 76.0 } else { 118.0 };
     for (keys, what) in [
         ("⌘P", "Jump to any file"),
         ("⌘⇧P", "Run a command"),
@@ -2257,13 +2278,13 @@ fn welcome(s: &App, k: &Kit) -> El {
                 .items_center()
                 .child(
                     row()
-                        .w(64.0)
+                        .w(hint_w)
                         .h(24.0)
                         .radius(5.0)
                         .center()
                         .fill(k.c.layer_02)
                         .border(1.0, k.c.border_weak)
-                        .child(text(keys).font(k.ty.mono).color(k.c.text_base)),
+                        .child(text(key_label(keys)).font(k.ty.mono).color(k.c.text_base).max_lines(1)),
                 )
                 .child(text(what).font(k.ty.ui).color(k.c.text_muted)),
         );
@@ -2276,7 +2297,11 @@ fn welcome(s: &App, k: &Kit) -> El {
         .gap(18.0)
         .child(text("tinta").font(TextStyle::new(30.0, 650.0)).color(k.c.text_base))
         .child(
-            text(format!("{} is open. Pick a file from the tree or jump with ⌘P.", s.project_name))
+            text(format!(
+                "{} is open. Pick a file from the tree or jump with {}.",
+                s.project_name,
+                key_label("⌘P")
+            ))
                 .font(k.ty.ui)
                 .color(k.c.text_muted),
         )
@@ -2574,8 +2599,9 @@ fn editor_pane(
             }
             if !focused {
                 if s.completion.as_ref().is_some_and(|c| c.group == g) {
-                    s.completion = None;
+                    s.dismiss_completion();
                 }
+                s.cancel_pending_quickfix();
                 s.cancel_auto_completion();
                 s.clear_signature();
             }
@@ -3958,7 +3984,14 @@ fn changes_body(s: &App, k: &Kit) -> El {
                 "No conflicts remain. Press Continue to finish or Abort.",
             )
         } else {
-            ("Working tree clean", "Edit a file or save a new one, then press Refresh (or ⌘R).")
+            (
+                "Working tree clean",
+                if cfg!(target_os = "macos") {
+                    "Edit a file or save a new one, then press Refresh (or ⌘R)."
+                } else {
+                    "Edit a file or save a new one, then press Refresh (or Ctrl+R)."
+                },
+            )
         };
         return col()
             .key("changes-empty")
@@ -4152,7 +4185,7 @@ fn status_bar(s: &App, k: &Kit) -> El {
         .child(right)
 }
 
-fn shortcuts_overlay(_s: &App, k: &Kit) -> El {
+fn shortcuts_overlay(_s: &App, k: &Kit, win_h: f32) -> El {
     let groups: &[(&str, &[(&str, &str)])] = &[
         (
             "Files & tabs",
@@ -4202,6 +4235,8 @@ fn shortcuts_overlay(_s: &App, k: &Kit) -> El {
             ],
         ),
     ];
+    let key_col_w = if cfg!(target_os = "macos") { 132.0 } else { 210.0 };
+    let card_w = if cfg!(target_os = "macos") { 620.0 } else { 720.0 };
     let mut list = col().w_full().gap(14.0);
     for (heading, rows) in groups {
         let mut section = col().w_full().gap(4.0).child(
@@ -4216,26 +4251,28 @@ fn shortcuts_overlay(_s: &App, k: &Kit) -> El {
                     .items_center()
                     .child(
                         row()
-                            .w(132.0)
+                            .w(key_col_w)
                             .h(22.0)
                             .px(6.0)
                             .radius(5.0)
                             .center()
                             .fill(k.c.layer_02)
                             .border(1.0, k.c.border_weak)
-                            .child(text(*keys).font(k.ty.mono).color(k.c.text_base).max_lines(1)),
+                            .child(text(key_label(keys)).font(k.ty.mono).color(k.c.text_base).max_lines(1)),
                     )
                     .child(text(*what).font(k.ty.ui).color(k.c.text_muted).max_lines(1)),
             );
         }
         list = list.child(section);
     }
+    let shortcuts_top = (win_h * 0.095).clamp(16.0, 72.0);
+    let shortcuts_list_h = ((win_h - shortcuts_top - 24.0) - 36.0 - 46.0).clamp(140.0, 500.0);
     let card = col()
         .key("shortcuts-card")
         .role("dialog")
         .label("Keyboard shortcuts")
         .modal_tx(true, |s: &mut App, _tx: &mut Tx| s.shortcuts_open = false)
-        .w(620.0)
+        .w(card_w)
         .padding(18.0)
         .gap(12.0)
         .radius(12.0)
@@ -4261,7 +4298,7 @@ fn shortcuts_overlay(_s: &App, k: &Kit) -> El {
         .child(
             col()
                 .w_full()
-                .max_h(500.0)
+                .max_h(shortcuts_list_h)
                 .scroll(ScrollSpec { stick_bottom: false })
                 .child(list)
                 .scroll_bar(k),
@@ -4272,7 +4309,7 @@ fn shortcuts_overlay(_s: &App, k: &Kit) -> El {
         .w_full()
         .h_full()
         .items_center()
-        .pt(72.0)
+        .pt(shortcuts_top)
         .fill(k.c.scrim)
         .on_press(|s: &mut App| s.shortcuts_open = false)
         .child(card)
@@ -4399,7 +4436,7 @@ fn palette_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
                     PaletteRow::Command { label, .. } => label,
                     _ => "",
                 };
-                (label.to_string(), shortcut.to_string())
+                (label.to_string(), key_label(shortcut))
             }
             PaletteRow::Branch { name, current, remote } => (
                 if *current {
@@ -4676,7 +4713,7 @@ fn completion_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
     const MAX_ROWS: usize = 9;
     let (left, top, right, bottom) = overlay_bounds(rect, win_w, win_h);
     let popup_w = 336.0_f32.min((right - left).max(160.0));
-    let max_rows_by_height = (((bottom - top - 30.0) / ROW_H).floor() as usize).max(1);
+    let max_rows_by_height = (((bottom - top - 46.0) / (ROW_H + 1.0)).floor() as usize).max(1);
     let total = state.items.len();
     let show = total.min(MAX_ROWS.min(max_rows_by_height));
     let sel = state.selected.min(total - 1);
@@ -4685,7 +4722,10 @@ fn completion_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
     } else {
         0
     };
-    let height = show as f32 * ROW_H + 30.0;
+    let height = show as f32 * ROW_H
+        + show.saturating_sub(1) as f32
+        + 30.0
+        + if total > show { 17.0 } else { 0.0 };
     let x = anchor_x.clamp(left, (right - popup_w).max(left));
     let below = anchor_y + line_height + 4.0;
     let above = anchor_y - height - 4.0;
@@ -4877,13 +4917,14 @@ fn signature_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
         )
 }
 
-fn prompt_overlay(s: &App, k: &Kit, win_w: f32, _win_h: f32) -> El {
+fn prompt_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
     let Some(p) = &s.prompt else { return el(); };
     let cancel_btn = |k: &Kit| {
         row().key("prompt-cancel").child(
             Button::new("Cancel")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
+                .press_on_return(true)
                 .on_press(|s: &mut App, tx: &mut Tx| s.cancel_prompt(tx))
                 .build(k),
         )
@@ -4902,13 +4943,18 @@ fn prompt_overlay(s: &App, k: &Kit, win_w: f32, _win_h: f32) -> El {
                 Button::new("Force delete branch")
                     .variant(ButtonVariant::Danger)
                     .control_size(ControlSize::Small)
+                    .press_on_return(true)
                     .on_press(|s: &mut App, tx: &mut Tx| s.submit_prompt(tx))
                     .build(k),
             );
             col()
                 .key("prompt-card")
+                .role("dialog")
+                .label(format!("Force delete branch {name}?"))
+                .modal_tx(true, |s: &mut App, tx: &mut Tx| s.cancel_prompt(tx))
                 .focusable(true)
-                .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| s.prompt_key(ev, tx))
+                .preserve_focus_on_press(true)
+                .on_background_press(|_: &mut App| {})
                 .w((win_w - 32.0).clamp(320.0, 560.0))
                 .padding(16.0)
                 .gap(10.0)
@@ -4937,13 +4983,18 @@ fn prompt_overlay(s: &App, k: &Kit, win_w: f32, _win_h: f32) -> El {
                 Button::new("Delete branch")
                     .variant(ButtonVariant::Danger)
                     .control_size(ControlSize::Small)
+                    .press_on_return(true)
                     .on_press(|s: &mut App, tx: &mut Tx| s.submit_prompt(tx))
                     .build(k),
             );
             col()
                 .key("prompt-card")
+                .role("dialog")
+                .label(format!("Delete branch {name}?"))
+                .modal_tx(true, |s: &mut App, tx: &mut Tx| s.cancel_prompt(tx))
                 .focusable(true)
-                .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| s.prompt_key(ev, tx))
+                .preserve_focus_on_press(true)
+                .on_background_press(|_: &mut App| {})
                 .w((win_w - 32.0).clamp(300.0, 540.0))
                 .padding(16.0)
                 .gap(10.0)
@@ -4972,13 +5023,18 @@ fn prompt_overlay(s: &App, k: &Kit, win_w: f32, _win_h: f32) -> El {
                 Button::new("Move to Trash")
                     .variant(ButtonVariant::Danger)
                     .control_size(ControlSize::Small)
+                    .press_on_return(true)
                     .on_press(|s: &mut App, tx: &mut Tx| s.submit_prompt(tx))
                     .build(k),
             );
             col()
                 .key("prompt-card")
+                .role("dialog")
+                .label("Move to Trash?")
+                .modal_tx(true, |s: &mut App, tx: &mut Tx| s.cancel_prompt(tx))
                 .focusable(true)
-                .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| s.prompt_key(ev, tx))
+                .preserve_focus_on_press(true)
+                .on_background_press(|_: &mut App| {})
                 .w((win_w - 32.0).clamp(300.0, 540.0))
                 .padding(16.0)
                 .gap(10.0)
@@ -5073,13 +5129,18 @@ fn prompt_overlay(s: &App, k: &Kit, win_w: f32, _win_h: f32) -> El {
                 Button::new(confirm_label)
                     .variant(ButtonVariant::Danger)
                     .control_size(ControlSize::Small)
+                    .press_on_return(true)
                     .on_press(|s: &mut App, tx: &mut Tx| s.submit_prompt(tx))
                     .build(k),
             );
             let mut card = col()
                 .key("prompt-card")
+                .role("dialog")
+                .label(title.clone())
+                .modal_tx(true, |s: &mut App, tx: &mut Tx| s.cancel_prompt(tx))
                 .focusable(true)
-                .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| s.prompt_key(ev, tx))
+                .preserve_focus_on_press(true)
+                .on_background_press(|_: &mut App| {})
                 .w((win_w - 32.0).clamp(320.0, 560.0))
                 .padding(16.0)
                 .gap(10.0)
@@ -5131,13 +5192,18 @@ fn prompt_overlay(s: &App, k: &Kit, win_w: f32, _win_h: f32) -> El {
                 Button::new(confirm_label)
                     .variant(ButtonVariant::Danger)
                     .control_size(ControlSize::Small)
+                    .press_on_return(true)
                     .on_press(|s: &mut App, tx: &mut Tx| s.submit_prompt(tx))
                     .build(k),
             );
             let mut card = col()
                 .key("prompt-card")
+                .role("dialog")
+                .label(title.clone())
+                .modal_tx(true, |s: &mut App, tx: &mut Tx| s.cancel_prompt(tx))
                 .focusable(true)
-                .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| s.prompt_key(ev, tx))
+                .preserve_focus_on_press(true)
+                .on_background_press(|_: &mut App| {})
                 .w((win_w - 32.0).clamp(320.0, 560.0))
                 .padding(16.0)
                 .gap(10.0)
@@ -5168,6 +5234,7 @@ fn prompt_overlay(s: &App, k: &Kit, win_w: f32, _win_h: f32) -> El {
                 Button::new("Don't Save")
                     .variant(ButtonVariant::Danger)
                     .control_size(ControlSize::Small)
+                    .press_on_return(true)
                     .on_press(move |s: &mut App, tx: &mut Tx| {
                         if closing {
                             s.discard_close_window(tx);
@@ -5181,13 +5248,22 @@ fn prompt_overlay(s: &App, k: &Kit, win_w: f32, _win_h: f32) -> El {
                 Button::new(if closing { "Save All & Close" } else { "Save All & Quit" })
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
+                    .press_on_return(true)
                     .on_press(|s: &mut App, tx: &mut Tx| s.submit_prompt(tx))
                     .build(k),
             );
             let mut card = col()
                 .key("prompt-card")
+                .role("dialog")
+                .label(if closing {
+                        "Save changes before closing this window?"
+                    } else {
+                        "Save changes before quitting?"
+                    })
+                .modal_tx(true, |s: &mut App, tx: &mut Tx| s.cancel_prompt(tx))
                 .focusable(true)
-                .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| s.prompt_key(ev, tx))
+                .preserve_focus_on_press(true)
+                .on_background_press(|_: &mut App| {})
                 .w((win_w - 32.0).clamp(320.0, 560.0))
                 .padding(16.0)
                 .gap(10.0)
@@ -5236,6 +5312,7 @@ fn prompt_overlay(s: &App, k: &Kit, win_w: f32, _win_h: f32) -> El {
                 Button::new("Don't Save")
                     .variant(ButtonVariant::Danger)
                     .control_size(ControlSize::Small)
+                    .press_on_return(true)
                     .on_press(|s: &mut App, tx: &mut Tx| s.discard_close_prompt(tx))
                     .build(k),
             );
@@ -5243,13 +5320,18 @@ fn prompt_overlay(s: &App, k: &Kit, win_w: f32, _win_h: f32) -> El {
                 Button::new("Save")
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
+                    .press_on_return(true)
                     .on_press(|s: &mut App, tx: &mut Tx| s.submit_prompt(tx))
                     .build(k),
             );
             let mut card = col()
                 .key("prompt-card")
+                .role("dialog")
+                .label("Save changes before closing?")
+                .modal_tx(true, |s: &mut App, tx: &mut Tx| s.cancel_prompt(tx))
                 .focusable(true)
-                .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| s.prompt_key(ev, tx))
+                .preserve_focus_on_press(true)
+                .on_background_press(|_: &mut App| {})
                 .w((win_w - 32.0).clamp(300.0, 540.0))
                 .padding(16.0)
                 .gap(10.0)
@@ -5380,6 +5462,7 @@ fn prompt_overlay(s: &App, k: &Kit, win_w: f32, _win_h: f32) -> El {
                 Button::new(confirm_label)
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
+                    .press_on_return(true)
                     .on_press(|s: &mut App, tx: &mut Tx| s.submit_prompt(tx))
                     .build(k),
             );
@@ -5416,16 +5499,24 @@ fn prompt_overlay(s: &App, k: &Kit, win_w: f32, _win_h: f32) -> El {
     };
 
     let _ = danger;
+    let top_pad = (win_h * 0.10).clamp(12.0, 110.0);
+    let max_card_h = (win_h - top_pad - 12.0).max(200.0);
     col()
         .key("prompt-scrim")
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
         .items_center()
-        .pt(110.0)
+        .pt(top_pad)
         .fill(k.c.scrim)
         .on_press(|s: &mut App, tx: &mut Tx| s.cancel_prompt(tx))
-        .child(card)
+        .child(
+            col()
+                .key("prompt-viewport")
+                .max_h(max_card_h)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(card),
+        )
 }
 
 /// Small helper shared with the palette: display name for a row, used by tests.

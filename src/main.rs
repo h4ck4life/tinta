@@ -49,10 +49,11 @@ fn init() -> App {
         app.enable_persistence(path.clone(), saved, !explicit_file);
         if !explicit_file {
             let registry_path = settings::windows_path(&path);
+            let _lock = settings::acquire_file_lock(&registry_path.with_extension("lock"));
             let mut registry = settings::WindowRegistry::load(&registry_path);
             let before = registry.windows.clone();
             app.restore_queue = prune_registry(&mut registry);
-            if registry.windows != before {
+            if _lock.is_some() && registry.windows != before {
                 let _ = registry.save(&registry_path);
             }
         }
@@ -318,10 +319,25 @@ fn resolve_root() -> (PathBuf, Option<String>) {
         }
     }
     let path = picked.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    if path.is_file() {
-        let parent = path.parent().map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-        let name = path.file_name().map(|n| n.to_string_lossy().replace('\\', "/"));
+    let is_file = path.is_file();
+    resolve_picked_path(path, is_file)
+}
+
+fn resolve_picked_path(path: PathBuf, is_file: bool) -> (PathBuf, Option<String>) {
+    if is_file {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let raw = path.file_name().map(|n| n.to_string_lossy().into_owned());
+        #[cfg(windows)]
+        let name = raw.map(|n| n.replace('\\', "/"));
+        #[cfg(not(windows))]
+        let name = raw;
         (parent, name)
+    } else if path.as_os_str().is_empty() {
+        (PathBuf::from("."), None)
     } else {
         (path, None)
     }
@@ -1160,7 +1176,11 @@ fn scene_folded(s: &mut App) {
             f.collapsed = true;
         }
     }
-    s.set_status("Folded regions · ⌥⌘[ fold at cursor · ⌥⌘] unfold");
+    s.set_status(format!(
+        "Folded regions · {} fold at cursor · {} unfold",
+        ui::key_label("⌥⌘["),
+        ui::key_label("⌥⌘]")
+    ));
 }
 
 fn scene_wrap(s: &mut App) {
@@ -4778,7 +4798,10 @@ fn main() {
         assert_eq!(rt.state.tab_menu.as_ref().map(|(i, _)| *i), Some(0));
         let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
         assert!(texts.iter().any(|t| t.contains("Close Other Tabs")), "tab menu rendered: {texts:?}");
-        assert!(texts.iter().any(|t| t.contains("Reveal in Explorer")), "reveal item rendered");
+        assert!(
+            texts.iter().any(|t| t.contains(ui::reveal_in_label())),
+            "reveal item rendered: {texts:?}"
+        );
         rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
         rt.frame(1.0 / 60.0);
         rt.frame(1.0 / 60.0);
@@ -5510,7 +5533,10 @@ while True:
         let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
         let joined = texts.join(" ");
         assert!(joined.contains("Format document"), "format command visible: {joined:?}");
-        assert!(joined.contains("⇧⌥⌘F"), "format shortcut visible: {joined:?}");
+        assert!(
+            joined.contains(&ui::key_label("⇧⌥⌘F")),
+            "format shortcut visible: {joined:?}"
+        );
         assert!(joined.contains("Formatted src/main.rs"), "formatted status visible: {joined:?}");
     }
 
@@ -5999,6 +6025,22 @@ while True:
         assert!(hover.markdown.contains("returns a value"));
         assert!(hover.range.is_some());
         assert!(hover.sticky);
+
+        // A forward-selected identifier still prepares rename instead of being discarded.
+        app.tabs[0]
+            .edit
+            .set_selection(old_pos, old_pos + "old_name".len());
+        app.open_rename_symbol_prompt(&mut tx);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline && app.prompt.is_none() {
+            app::poll(&mut app, 0.016, &mut tx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            matches!(app.prompt.as_ref().map(|p| &p.kind), Some(app::PromptKind::RenameSymbol { old }) if old == "old_name"),
+            "selected identifier prepares rename"
+        );
+        app.cancel_prompt(&mut tx);
 
         // PrepareRename opens the prompt; submitting Rename applies workspace edits across files.
         app.tabs[0].edit.set_caret(old_pos + 2);
@@ -6886,6 +6928,71 @@ while True:
         advance(&mut rt, 3);
         assert!(rt.state.hover.is_none(), "scrolling hides the pointer hover card");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn confirmation_dialog_traps_focus_and_enter_on_cancel_does_not_confirm() {
+        let dir = std::env::temp_dir().join(format!("tinta-confirm-focus-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "alpha\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.tabs[0].edit.replace_text("changed\n".to_string());
+        app.dark_override = Some(true);
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        let step = 1.0 / 60.0;
+        rt.frame(0.0);
+        rt.frame(step);
+        rt.update(|s, tx| s.request_close_tab(0, tx));
+        rt.frame(step);
+        rt.frame(step);
+        assert!(matches!(rt.state.prompt.as_ref().map(|p| &p.kind), Some(app::PromptKind::CloseTab { index: 0 })));
+        let tab = KeyEvent { key: Key::Tab, mods: Mods::default() };
+        let mut cancel_focused = false;
+        for _ in 0..10 {
+            rt.key(tab.clone());
+            rt.frame(step);
+            rt.frame(step);
+            let focused = rt.elements().into_iter().find(|e| e.focused);
+            if let Some(el) = &focused {
+                assert!(
+                    el.path.contains("prompt-card"),
+                    "Tab focus stays trapped in dialog: {}",
+                    el.path
+                );
+                if el.path.contains("prompt-cancel") {
+                    cancel_focused = true;
+                    break;
+                }
+            }
+        }
+        assert!(cancel_focused, "Tab reaches the Cancel button");
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+        rt.frame(step);
+        rt.frame(step);
+        assert!(rt.state.prompt.is_none(), "Enter on Cancel closes the dialog");
+        assert_eq!(rt.state.tabs.len(), 1, "tab stays open");
+        assert_eq!(rt.state.tabs[0].edit.text, "changed\n");
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "alpha\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_picked_path_handles_bare_relative_filenames() {
+        let (root, name) = resolve_picked_path(PathBuf::from("note.md"), true);
+        assert_eq!(root, PathBuf::from("."));
+        assert_eq!(name.as_deref(), Some("note.md"));
+        let (root, name) = resolve_picked_path(PathBuf::from("docs/note.md"), true);
+        assert_eq!(root, PathBuf::from("docs"));
+        assert_eq!(name.as_deref(), Some("note.md"));
+        let (root, name) = resolve_picked_path(PathBuf::from(""), false);
+        assert_eq!(root, PathBuf::from("."));
+        assert!(name.is_none());
+        #[cfg(unix)]
+        {
+            let (_, name) = resolve_picked_path(PathBuf::from(r"a\b.txt"), true);
+            assert_eq!(name.as_deref(), Some(r"a\b.txt"), "Unix backslash filename preserved");
+        }
     }
 
 }

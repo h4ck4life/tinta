@@ -131,6 +131,9 @@ pub struct WorkspaceSymbolEntry {
 pub struct RenameTarget {
     pub range: Range,
     pub placeholder: String,
+    /// LSP 3.16 `{ defaultBehavior: true }` means the server supports rename at this position
+    /// but leaves the range/placeholder to the client.
+    pub default_behavior: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1495,12 +1498,27 @@ fn parse_prepare_rename_result(result: &Json) -> Option<RenameTarget> {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        return Some(RenameTarget { range, placeholder });
+        return Some(RenameTarget {
+            range,
+            placeholder,
+            default_behavior: false,
+        });
+    }
+    if result.get("defaultBehavior").and_then(|v| v.as_bool()) == Some(true) {
+        return Some(RenameTarget {
+            range: Range {
+                start: Position { line: 0, character: 0 },
+                end: Position { line: 0, character: 0 },
+            },
+            placeholder: String::new(),
+            default_behavior: true,
+        });
     }
     let range = parse_range(result)?;
     Some(RenameTarget {
         range,
         placeholder: String::new(),
+        default_behavior: false,
     })
 }
 
@@ -1853,6 +1871,8 @@ struct Server {
     stdin: Arc<Mutex<ChildStdin>>,
     initialized: bool,
     init_failed: bool,
+    supports_rename: bool,
+    supports_prepare_rename: bool,
     reader_dead: Arc<AtomicBool>,
     next_id: i64,
     pending: HashMap<i64, Pending>,
@@ -2202,6 +2222,8 @@ impl LspManager {
             stdin,
             initialized: false,
             init_failed: false,
+            supports_rename: false,
+            supports_prepare_rename: false,
             reader_dead,
             next_id: 2,
             pending: HashMap::new(),
@@ -2543,6 +2565,22 @@ impl LspManager {
             },
         );
         true
+    }
+
+    /// Whether the ready server for `rel` advertises rename and prepareRename support.
+    pub fn rename_support(&self, rel: &str) -> (bool, bool) {
+        let language = self
+            .documents
+            .get(rel)
+            .map(|d| d.language.as_str())
+            .or_else(|| Self::language_for_rel(rel));
+        let Some(server) = language.and_then(|lang| self.servers.get(lang)) else {
+            return (false, false);
+        };
+        if !server.initialized || server.init_failed {
+            return (false, false);
+        }
+        (server.supports_rename, server.supports_prepare_rename)
     }
 
     pub fn request_prepare_rename(
@@ -2971,6 +3009,23 @@ impl LspManager {
                     continue;
                 }
                 server.initialized = true;
+                let rename_provider = message
+                    .get("result")
+                    .and_then(|r| r.get("capabilities"))
+                    .and_then(|c| c.get("renameProvider"));
+                match rename_provider {
+                    Some(Json::Bool(true)) => {
+                        server.supports_rename = true;
+                    }
+                    Some(Json::Object(_)) => {
+                        server.supports_rename = true;
+                        server.supports_prepare_rename = rename_provider
+                            .and_then(|v| v.get("prepareProvider"))
+                            .and_then(|v| v.as_bool())
+                            == Some(true);
+                    }
+                    _ => {}
+                }
                 out.push(Event::Initialized {
                     language: language.clone(),
                 });
@@ -4400,6 +4455,7 @@ while True:
             Some(RenameTarget {
                 range: range(0, 1, 0, 4),
                 placeholder: "foo".into(),
+                default_behavior: false,
             })
         );
         assert_eq!(
@@ -4409,6 +4465,7 @@ while True:
             Some(RenameTarget {
                 range: range(2, 0, 2, 3),
                 placeholder: String::new(),
+                default_behavior: false,
             })
         );
         assert_eq!(
@@ -4416,6 +4473,7 @@ while True:
             Some(RenameTarget {
                 range: range(5, 1, 5, 2),
                 placeholder: String::new(),
+                default_behavior: false,
             })
         );
         assert_eq!(
@@ -4425,6 +4483,15 @@ while True:
             Some(RenameTarget {
                 range: range(0, 0, 0, 1),
                 placeholder: String::new(),
+                default_behavior: false,
+            })
+        );
+        assert_eq!(
+            prepare(r#"{"defaultBehavior":true}"#),
+            Some(RenameTarget {
+                range: range(0, 0, 0, 0),
+                placeholder: String::new(),
+                default_behavior: true,
             })
         );
         assert_eq!(prepare("null"), None);

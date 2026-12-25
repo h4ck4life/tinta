@@ -43,7 +43,14 @@ pub fn move_to_trash(path: &Path) -> Result<(), String> {
 fn move_to_trash_with_override(path: &Path, override_program: Option<&Path>) -> Result<(), String> {
     let resolved = resolve_trash_target(path)?;
     match override_program {
-        Some(program) => run_override(program, &resolved),
+        Some(program) => {
+            let target = if cfg!(windows) {
+                strip_verbatim_prefix(&resolved)
+            } else {
+                resolved
+            };
+            run_override(program, &target)
+        }
         None => native_move_to_trash(&resolved),
     }
 }
@@ -316,8 +323,7 @@ try {
     Add-Type -AssemblyName Microsoft.VisualBasic
     $attrs = [System.IO.File]::GetAttributes($p)
     $isDir = ($attrs -band [System.IO.FileAttributes]::Directory) -ne 0
-    $isLink = ($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0
-    if ($isDir -and -not $isLink) {
+    if ($isDir) {
         [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($p, [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs, [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin, [Microsoft.VisualBasic.FileIO.UICancelOption]::ThrowException)
     } else {
         [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($p, [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs, [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin, [Microsoft.VisualBasic.FileIO.UICancelOption]::ThrowException)
@@ -618,4 +624,17 @@ exit 7
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         assert!(platform_supported());
     }
+    #[test]
+    fn strip_verbatim_prefix_handles_windows_drive_and_unc_paths() {
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\C:\Users\a\note.txt")),
+            PathBuf::from(r"C:\Users\a\note.txt")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\note.txt")),
+            PathBuf::from(r"\\server\share\note.txt")
+        );
+        assert_eq!(strip_verbatim_prefix(Path::new("plain/path")), PathBuf::from("plain/path"));
+    }
+
 }
