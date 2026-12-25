@@ -5845,6 +5845,7 @@ impl App {
         // Validate and prepare every target first, so a missing/unwritable target cannot leave
         // earlier open buffers half-renamed.
         for fe in edits {
+            ensure_no_symlink_path(&self.root, &fe.rel)?;
             if let Some((g, i)) = self.find_tab(&fe.rel) {
                 let normalized = {
                     let Some(tab) = self.tab_in(g, i) else { continue };
@@ -8494,6 +8495,10 @@ impl App {
         let mut redo_entries: Vec<WorkspaceReplaceEntry> = Vec::new();
         for entry in undo.entries {
             let redo_entry = entry.clone();
+            if ensure_no_symlink_path(&self.root, &entry.rel).is_err() {
+                skipped += entry.count;
+                continue;
+            }
             let open_now = self
                 .tabs
                 .iter()
@@ -8602,6 +8607,10 @@ impl App {
         let mut undo_entries: Vec<WorkspaceReplaceEntry> = Vec::new();
         for entry in redo.entries {
             let undo_entry = entry.clone();
+            if ensure_no_symlink_path(&self.root, &entry.rel).is_err() {
+                skipped += entry.count;
+                continue;
+            }
             let open_now = self
                 .tabs
                 .iter()
@@ -16729,6 +16738,11 @@ fn run_workspace_replace_job(
     let mut entries: Vec<WorkspaceReplaceEntry> = Vec::new();
     let mut failures = 0usize;
     for rel in files {
+        // Never follow a symlink inside the workspace into a file outside it when replacing.
+        if ensure_no_symlink_path(root, rel).is_err() {
+            failures += 1;
+            continue;
+        }
         if let Some(text) = open.get(rel) {
             let Ok(matches) = find_matches_with(text, query, opts) else { continue };
             if matches.is_empty() {
@@ -24800,6 +24814,63 @@ mod util {
         assert_eq!(std::fs::read_to_string(dir.join("a.rs")).unwrap(), "abc\n");
         assert!(!dir.join("missing.rs").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_edits_replace_and_undo_refuse_symlink_targets() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_repo("workspace-edit-symlink");
+        let outside = temp_repo("workspace-edit-symlink-outside");
+        let outside_file = outside.join("target.rs");
+        std::fs::write(&outside_file, "outside\n").unwrap();
+        symlink(&outside_file, dir.join("link.rs")).unwrap();
+        std::fs::write(dir.join("a.rs"), "abc\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.rs".to_string()));
+
+        // LSP workspace edit targeting a symlink file is rejected before touching anything.
+        let edits = vec![lsp::FileEdits {
+            rel: "link.rs".into(),
+            edits: vec![lsp::TextEdit {
+                range: lsp::Range {
+                    start: lsp::Position { line: 0, character: 0 },
+                    end: lsp::Position { line: 0, character: 5 },
+                },
+                new_text: "changed".into(),
+            }],
+        }];
+        assert!(app.apply_workspace_edits(&edits).is_err());
+        assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "outside\n");
+
+        // Workspace replace skips the symlink target and reports the failure.
+        let done = run_workspace_replace_job(
+            &dir,
+            &["link.rs".to_string()],
+            &std::collections::BTreeMap::new(),
+            "outside",
+            MatchOpts::default(),
+            "changed",
+        );
+        assert!(done.entries.is_empty());
+        assert_eq!(done.failures, 1);
+        assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "outside\n");
+
+        // Undo/redo skip entries whose path has become a symlink instead of writing through it.
+        app.workspace_undo_stack.push(WorkspaceReplaceUndo {
+            entries: vec![WorkspaceReplaceEntry {
+                rel: "link.rs".into(),
+                before: "outside\n".into(),
+                after: "changed\n".into(),
+                count: 1,
+                was_open: false,
+            }],
+        });
+        let mut tx = Tx::default();
+        assert_eq!(app.undo_workspace_replace(&mut tx), 0);
+        assert!(app.workspace_redo_stack.is_empty());
+        assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "outside\n");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 
 }
