@@ -2074,36 +2074,47 @@ impl App {
 
     /// Per-tab display/navigation state shared by the session and full snapshots.
     fn snapshot_tab_layouts(&self) -> Vec<TabLayout> {
-        self.group_tabs(GroupId::Left)
-            .iter()
-            .chain(self.group_tabs(GroupId::Right).iter())
-            .map(|tab| TabLayout {
-                rel: tab.rel.clone(),
-                view: match tab.view {
-                    ViewMode::Source => "source",
-                    ViewMode::Split => "split",
-                    ViewMode::Preview => "preview",
-                }
-                .to_string(),
-                diagram_style: tab.diagram_style,
-                caret: Some(tab.edit.focus.min(tab.edit.text.len())),
-                scroll_line: if tab.pending_scroll.is_some() {
-                    tab.scroll_line.or(tab.pending_scroll)
-                } else {
-                    tab.layout.read_anchor().map(|a| a.line).or(tab.scroll_line)
-                },
-                collapsed_folds: self
-                    .folds
-                    .get(&tab.rel)
-                    .map(|list| {
-                        list.iter()
-                            .filter(|f| f.collapsed)
-                            .map(|f| f.start_line)
-                            .collect()
+        let mut out = Vec::new();
+        for g in [GroupId::Left, GroupId::Right] {
+            for tab in self.group_tabs(g) {
+                let preview_scroll = if tab.view == ViewMode::Preview {
+                    tab.preview_scroll_y.or_else(|| {
+                        let y = self.sync[g.index()].preview_scroll_y;
+                        (y.is_finite() && y > 0.0).then_some(y)
                     })
-                    .unwrap_or_default(),
-            })
-            .collect()
+                } else {
+                    None
+                };
+                out.push(TabLayout {
+                    rel: tab.rel.clone(),
+                    view: match tab.view {
+                        ViewMode::Source => "source",
+                        ViewMode::Split => "split",
+                        ViewMode::Preview => "preview",
+                    }
+                    .to_string(),
+                    diagram_style: tab.diagram_style,
+                    caret: Some(tab.edit.focus.min(tab.edit.text.len())),
+                    scroll_line: if tab.pending_scroll.is_some() {
+                        tab.scroll_line.or(tab.pending_scroll)
+                    } else {
+                        tab.layout.read_anchor().map(|a| a.line).or(tab.scroll_line)
+                    },
+                    collapsed_folds: self
+                        .folds
+                        .get(&tab.rel)
+                        .map(|list| {
+                            list.iter()
+                                .filter(|f| f.collapsed)
+                                .map(|f| f.start_line)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    preview_scroll,
+                });
+            }
+        }
+        out
     }
 
     /// Session-only part of the snapshot written to the per-workspace session file.
@@ -2234,6 +2245,10 @@ impl App {
                     None => (default_view, 0),
                 };
                 let mtime = std::fs::metadata(&abs).ok().and_then(|m| m.modified().ok());
+                let preview_scroll = layout
+                    .and_then(|l| l.preview_scroll)
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .map(|v| v.max(0.0));
                 let mut edit = TextEdit::new(text.clone());
                 if let Some(caret) = layout.and_then(|l| l.caret) {
                     let mut off = caret.min(edit.text.len());
@@ -2254,8 +2269,8 @@ impl App {
                     layout: CodeLayoutHandle::new(),
                     scroll_line: layout.and_then(|l| l.scroll_line),
                     pending_scroll: None,
-                    preview_scroll_y: None,
-                    pending_preview_restore: false,
+                    preview_scroll_y: preview_scroll,
+                    pending_preview_restore: view == ViewMode::Preview && preview_scroll.is_some(),
                 })
             };
             let restored: Vec<Tab> = saved.open_files.iter().filter_map(load_tab).collect();
@@ -4800,14 +4815,35 @@ impl App {
 
     /// Mirrors editor scrolling into each split Markdown preview (called every frame from `poll`).
     fn poll_scroll_sync(&mut self, tx: &mut Tx) -> bool {
-        if !self.scroll_sync {
-            return false;
-        }
         let mut changed = false;
         let groups: Vec<GroupId> = match &self.right {
             Some(_) => vec![GroupId::Left, GroupId::Right],
             None => vec![GroupId::Left],
         };
+        // Preview-only restored tabs need one viewport measurement even when split scroll sync
+        // is disabled.
+        for &g in &groups {
+            if self.active_tab_in(g).is_some_and(|t| {
+                t.view == ViewMode::Preview && t.pending_preview_restore
+            }) && !self.sync[g.index()].preview_max_known
+            {
+                let key = g.md_scroll_key();
+                tx.read_scroll_offset(
+                    key,
+                    move |s: &mut App, pos: Option<ScrollPos>, _tx: &mut Tx| {
+                        if let Some(pos) = pos {
+                            let st = &mut s.sync[g.index()];
+                            st.preview_scroll_max = pos.max[1];
+                            st.preview_scroll_y = pos.offset[1];
+                            st.preview_max_known = true;
+                        }
+                    },
+                );
+            }
+        }
+        if !self.scroll_sync {
+            return changed;
+        }
         for g in groups {
             if !self.is_markdown_split(g) {
                 // Preview-only tabs have no split sync, but still need the viewport measured
@@ -5793,9 +5829,16 @@ impl App {
     }
 
     fn apply_workspace_edits(&mut self, edits: &[lsp::FileEdits]) -> Result<usize, String> {
-        let mut changed_files = 0usize;
-        let mut changed_rels: Vec<String> = Vec::new();
-        let mut disk_changed = false;
+        struct PreparedOpen {
+            g: GroupId,
+            i: usize,
+            rel: String,
+            normalized: Vec<(std::ops::Range<usize>, String)>,
+        }
+        let mut open_edits: Vec<PreparedOpen> = Vec::new();
+        let mut disk_edits: Vec<(String, String)> = Vec::new();
+        // Validate and prepare every target first, so a missing/unwritable target cannot leave
+        // earlier open buffers half-renamed.
         for fe in edits {
             if let Some((g, i)) = self.find_tab(&fe.rel) {
                 let normalized = {
@@ -5805,18 +5848,7 @@ impl App {
                 if normalized.is_empty() {
                     continue;
                 }
-                if let Some(tab) = self.tab_mut_in(g, i) {
-                    let min_start = normalized.last().map(|(r, _)| r.start).unwrap_or(0);
-                    tab.edit.undo_group(|edit| {
-                        for (range, new_text) in &normalized {
-                            edit.set_selection(range.start, range.end);
-                            edit.insert(new_text);
-                        }
-                        edit.set_caret(min_start.min(edit.text.len()));
-                    });
-                }
-                changed_rels.push(fe.rel.clone());
-                changed_files += 1;
+                open_edits.push(PreparedOpen { g, i, rel: fe.rel.clone(), normalized });
             } else {
                 let abs = self.root.join(&fe.rel);
                 let text = std::fs::read_to_string(&abs)
@@ -5836,9 +5868,34 @@ impl App {
                     }
                     new_text.replace_range(range.clone(), new_text_part);
                 }
-                std::fs::write(&abs, new_text)
-                    .map_err(|e| format!("Could not write {}: {e}", fe.rel))?;
-                disk_changed = true;
+                disk_edits.push((fe.rel.clone(), new_text));
+            }
+        }
+        let mut changed_files = 0usize;
+        let mut changed_rels: Vec<String> = Vec::new();
+        let mut disk_changed = false;
+        let mut write_error = None;
+        for (rel, new_text) in disk_edits {
+            let abs = self.root.join(&rel);
+            if let Err(e) = std::fs::write(&abs, new_text) {
+                write_error = Some(format!("Could not write {rel}: {e}"));
+                break;
+            }
+            disk_changed = true;
+            changed_files += 1;
+        }
+        if write_error.is_none() {
+            for prepared in open_edits {
+                let Some(tab) = self.tab_mut_in(prepared.g, prepared.i) else { continue };
+                let min_start = prepared.normalized.last().map(|(r, _)| r.start).unwrap_or(0);
+                tab.edit.undo_group(|edit| {
+                    for (range, new_text) in &prepared.normalized {
+                        edit.set_selection(range.start, range.end);
+                        edit.insert(new_text);
+                    }
+                    edit.set_caret(min_start.min(edit.text.len()));
+                });
+                changed_rels.push(prepared.rel);
                 changed_files += 1;
             }
         }
@@ -5855,6 +5912,9 @@ impl App {
             if !self.demo {
                 self.rebuild_changes();
             }
+        }
+        if let Some(err) = write_error {
+            return Err(err);
         }
         Ok(changed_files)
     }
@@ -24405,6 +24465,64 @@ mod util {
         app.sync_preview_anchors();
         assert!(app.sync[0].preview_line_keys.is_empty());
         assert!(app.sync[0].preview_line_blocks.is_empty(), "stale preview rows cleared");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_only_scroll_persists_through_session_snapshot() {
+        let dir = temp_repo("preview-scroll-session");
+        let body: String = (0..120).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(dir.join("doc.md"), body).unwrap();
+        let mut app = App::load(dir.clone(), Some("doc.md".to_string()));
+        app.tabs[0].view = ViewMode::Preview;
+        app.tabs[0].preview_scroll_y = Some(240.0);
+        let snapshot = app.snapshot_session_settings();
+        let layout = snapshot.tab_layouts.iter().find(|l| l.rel == "doc.md").expect("layout saved");
+        assert_eq!(layout.preview_scroll, Some(240.0));
+        let round = Settings::parse(&snapshot.render());
+        assert_eq!(
+            round.tab_layouts.iter().find(|l| l.rel == "doc.md").and_then(|l| l.preview_scroll),
+            Some(240.0)
+        );
+        let mut restored = App::load(dir.clone(), None);
+        restored.apply_settings(&round, true);
+        assert_eq!(restored.tabs[0].view, ViewMode::Preview);
+        assert_eq!(restored.tabs[0].preview_scroll_y, Some(240.0));
+        assert!(restored.tabs[0].pending_preview_restore);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_edits_validate_all_targets_before_mutating_buffers() {
+        let dir = temp_repo("workspace-edit-atomic");
+        std::fs::write(dir.join("a.rs"), "abc\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.rs".to_string()));
+        let edits = vec![
+            lsp::FileEdits {
+                rel: "a.rs".into(),
+                edits: vec![lsp::TextEdit {
+                    range: lsp::Range {
+                        start: lsp::Position { line: 0, character: 0 },
+                        end: lsp::Position { line: 0, character: 1 },
+                    },
+                    new_text: "X".into(),
+                }],
+            },
+            lsp::FileEdits {
+                rel: "missing.rs".into(),
+                edits: vec![lsp::TextEdit {
+                    range: lsp::Range {
+                        start: lsp::Position { line: 0, character: 0 },
+                        end: lsp::Position { line: 0, character: 1 },
+                    },
+                    new_text: "Y".into(),
+                }],
+            },
+        ];
+        assert!(app.apply_workspace_edits(&edits).is_err());
+        assert_eq!(app.tabs[0].edit.text, "abc\n", "open buffer untouched on validation failure");
+        assert_eq!(std::fs::read_to_string(dir.join("a.rs")).unwrap(), "abc\n");
+        assert!(!dir.join("missing.rs").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

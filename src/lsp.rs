@@ -816,8 +816,8 @@ pub fn normalize_edits_for_text(
     edits: &[TextEdit],
     text: &str,
 ) -> Vec<(std::ops::Range<usize>, String)> {
-    let mut normalized: Vec<(std::ops::Range<usize>, String)> = Vec::new();
-    for edit in edits {
+    let mut normalized: Vec<(usize, std::ops::Range<usize>, String)> = Vec::new();
+    for (index, edit) in edits.iter().enumerate() {
         if !position_is_valid(text, edit.range.start)
             || !position_is_valid(text, edit.range.end)
         {
@@ -828,13 +828,18 @@ pub fn normalize_edits_for_text(
         if start > end {
             continue;
         }
-        normalized.push((start..end, edit.new_text.clone()));
+        normalized.push((index, start..end, edit.new_text.clone()));
     }
+    // Apply right-to-left so earlier byte offsets stay valid. Equal-position zero-length
+    // inserts are reversed so applying them in list order preserves the server's input order.
     normalized.sort_by(|a, b| {
-        b.0.start
-            .cmp(&a.0.start)
-            .then_with(|| b.0.end.cmp(&a.0.end))
+        b.1.start
+            .cmp(&a.1.start)
+            .then_with(|| b.1.end.cmp(&a.1.end))
+            .then_with(|| b.0.cmp(&a.0))
     });
+    let normalized: Vec<(std::ops::Range<usize>, String)> =
+        normalized.into_iter().map(|(_, range, text)| (range, text)).collect();
     // Overlapping edits cannot be applied safely as byte-range replacements; reject the batch.
     if normalized.windows(2).any(|w| w[1].0.end > w[0].0.start) {
         return Vec::new();
@@ -1015,6 +1020,7 @@ fn reader_loop(
     inbox: Arc<Mutex<VecDeque<Incoming>>>,
     waker: Arc<Mutex<Option<Waker>>>,
     language: String,
+    generation: u64,
     reader_dead: Arc<AtomicBool>,
 ) {
     let mut reader = BufReader::new(stdout);
@@ -1093,6 +1099,7 @@ fn reader_loop(
             };
             queue.push_back(Incoming {
                 language: language.clone(),
+                generation,
                 message,
             });
         }
@@ -1799,6 +1806,8 @@ struct Document {
     version: i64,
     #[allow(dead_code)]
     text: String,
+    /// Server spawn generation this document was last opened/changed on.
+    synced_generation: Option<u64>,
 }
 
 enum Pending {
@@ -1868,6 +1877,7 @@ struct ResolveGroup {
 struct Server {
     child: Child,
     command: String,
+    generation: u64,
     stdin: Arc<Mutex<ChildStdin>>,
     initialized: bool,
     init_failed: bool,
@@ -1902,6 +1912,7 @@ impl Server {
 
 struct Incoming {
     language: String,
+    generation: u64,
     message: Json,
 }
 
@@ -1914,6 +1925,7 @@ pub struct LspManager {
     unavailable: HashSet<String>,
     documents: HashMap<String, Document>,
     overrides: HashMap<String, (String, Vec<String>)>,
+    next_generation: u64,
     inbox: Arc<Mutex<VecDeque<Incoming>>>,
     events: Vec<Event>,
 }
@@ -1931,6 +1943,7 @@ impl LspManager {
             unavailable: HashSet::new(),
             documents: HashMap::new(),
             overrides: HashMap::new(),
+            next_generation: 1,
             inbox: Arc::new(Mutex::new(VecDeque::new())),
             events: Vec::new(),
         }
@@ -2205,6 +2218,8 @@ impl LspManager {
         let reader_language = language.to_string();
         let reader_dead = Arc::new(AtomicBool::new(false));
         let reader_dead_thread = Arc::clone(&reader_dead);
+        let generation = self.next_generation;
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
         thread::spawn(move || {
             reader_loop(
                 stdout,
@@ -2212,6 +2227,7 @@ impl LspManager {
                 inbox,
                 waker,
                 reader_language,
+                generation,
                 reader_dead_thread,
             )
         });
@@ -2219,6 +2235,7 @@ impl LspManager {
         let mut server = Server {
             child,
             command: program,
+            generation,
             stdin,
             initialized: false,
             init_failed: false,
@@ -2260,9 +2277,15 @@ impl LspManager {
             return false;
         }
         let uri = rel_to_uri(&self.root, rel);
-        let already_open = self.documents.contains_key(rel);
+        let server_generation = self.servers.get(language).map(|s| s.generation);
+        let already_open = server_generation.is_some()
+            && self
+                .documents
+                .get(rel)
+                .is_some_and(|d| d.synced_generation == server_generation);
         let version = if let Some(doc) = self.documents.get_mut(rel) {
-            doc.version = doc.version.saturating_add(1);
+            doc.language = language.to_string();
+            doc.version = if already_open { doc.version.saturating_add(1) } else { 1 };
             doc.text = text.to_string();
             doc.version
         } else {
@@ -2272,6 +2295,7 @@ impl LspManager {
                     language: language.to_string(),
                     version: 1,
                     text: text.to_string(),
+                    synced_generation: None,
                 },
             );
             1
@@ -2285,7 +2309,11 @@ impl LspManager {
             Some(server) => server.send_or_queue(notification),
             None => false,
         };
-        if !sent {
+        if sent {
+            if let Some(doc) = self.documents.get_mut(rel) {
+                doc.synced_generation = server_generation;
+            }
+        } else {
             self.events.push(Event::ServerError {
                 language: language.to_string(),
                 message: "failed to send document notification".into(),
@@ -2302,19 +2330,30 @@ impl LspManager {
         let Some(server) = self.servers.get_mut(&language) else {
             return false;
         };
+        let generation = server.generation;
+        let already_open = self
+            .documents
+            .get(rel)
+            .is_some_and(|d| d.synced_generation == Some(generation));
         let Some(doc) = self.documents.get_mut(rel) else {
             return false;
         };
-        doc.version = doc.version.saturating_add(1);
+        doc.version = if already_open { doc.version.saturating_add(1) } else { 1 };
         doc.text = text.to_string();
         let version = doc.version;
         let uri = rel_to_uri(&self.root, rel);
-        let notification = did_change_notification(&uri, version, text);
+        let notification = if already_open {
+            did_change_notification(&uri, version, text)
+        } else {
+            did_open_notification(&uri, &doc.language, version, text)
+        };
         let sent = server.send_or_queue(notification);
-        if !sent {
+        if sent {
+            doc.synced_generation = Some(generation);
+        } else {
             self.events.push(Event::ServerError {
                 language,
-                message: "failed to send didChange".into(),
+                message: "failed to send document change".into(),
             });
         }
         sent
@@ -2956,6 +2995,12 @@ impl LspManager {
         let root = self.root.clone();
         for item in incoming {
             let language = item.language;
+            let Some(current_generation) = self.servers.get(&language).map(|s| s.generation) else {
+                continue;
+            };
+            if item.generation != current_generation {
+                continue;
+            }
             let message = item.message;
 
             if let Some(method) = message.get("method").and_then(|v| v.as_str()) {
@@ -4917,6 +4962,18 @@ while True:
             TextEdit { range: range(0, 1, 0, 2), new_text: "E".into() },
         ];
         assert_eq!(normalize_edits_for_text(&adjacent, "aéb").len(), 2);
+        // Equal-position zero-length inserts keep server order when applied right-to-left.
+        let same = vec![
+            TextEdit { range: range(0, 0, 0, 0), new_text: "A".into() },
+            TextEdit { range: range(0, 0, 0, 0), new_text: "B".into() },
+        ];
+        let norm = normalize_edits_for_text(&same, "x");
+        assert_eq!(norm.len(), 2);
+        let mut applied = "x".to_string();
+        for (r, t) in &norm {
+            applied.replace_range(r.clone(), t);
+        }
+        assert_eq!(applied, "ABx");
     }
 
     #[test]
@@ -4933,7 +4990,10 @@ while True:
         let good_script = root.join("good_lsp.py");
         fs::write(
             &good_script,
-            r#"import sys, json
+            r#"import sys, json, os
+def log(method):
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "received.log"), "a") as f:
+        f.write(method + "\n")
 def read_msg():
     headers = {}
     while True:
@@ -4959,6 +5019,8 @@ while True:
     if msg is None:
         break
     method = msg.get("method")
+    if method:
+        log(method)
     if method == "initialize":
         send({"jsonrpc": "2.0", "id": msg.get("id"), "result": {"capabilities": {}}})
     elif method == "shutdown":
@@ -5009,6 +5071,19 @@ while True:
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(manager.is_ready("rust"), "restarted server becomes ready");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut log = String::new();
+        while std::time::Instant::now() < deadline {
+            log = fs::read_to_string(root.join("received.log")).unwrap_or_default();
+            if log.contains("textDocument/didOpen") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            log.contains("textDocument/didOpen"),
+            "restarted server receives didOpen, got: {log:?}"
+        );
         manager.shutdown();
         let _ = fs::remove_dir_all(&root);
     }

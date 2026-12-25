@@ -24,6 +24,8 @@ pub struct TabLayout {
     pub scroll_line: Option<usize>,
     /// Start lines of collapsed fold ranges. Older files simply have none.
     pub collapsed_folds: Vec<usize>,
+    /// Preview-only scroll offset in points, clamped to the rendered maximum on restore.
+    pub preview_scroll: Option<f32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -255,6 +257,10 @@ impl Settings {
                                         .collect::<Vec<_>>()
                                 })
                                 .unwrap_or_default();
+                            let preview_scroll = parts
+                                .get(6)
+                                .and_then(|v| v.parse::<f32>().ok())
+                                .filter(|v| v.is_finite() && *v >= 0.0);
                             let incoming = TabLayout {
                                 rel: rel.clone(),
                                 view,
@@ -262,6 +268,7 @@ impl Settings {
                                 caret,
                                 scroll_line,
                                 collapsed_folds,
+                                preview_scroll,
                             };
                             if let Some(existing) = s.tab_layouts.iter_mut().find(|l| l.rel == rel) {
                                 *existing = incoming;
@@ -364,14 +371,20 @@ impl Settings {
                     .collect::<Vec<_>>()
                     .join(",")
             };
+            let preview = layout
+                .preview_scroll
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".to_string());
             out.push_str(&format!(
-                "tab_layout={}\t{}\t{}\t{}\t{}\t{}\n",
+                "tab_layout={}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 escape(&layout.rel),
                 escape(&layout.view),
                 layout.diagram_style,
                 caret,
                 scroll,
-                folds
+                folds,
+                preview
             ));
         }
         if let Some(v) = &self.active_file {
@@ -946,6 +959,7 @@ mod tests {
                     caret: Some(120),
                     scroll_line: Some(7),
                     collapsed_folds: vec![3, 9],
+                    preview_scroll: None,
                 },
                 TabLayout {
                     rel: "docs/a\tb.md".into(),
@@ -954,6 +968,7 @@ mod tests {
                     caret: None,
                     scroll_line: None,
                     collapsed_folds: Vec::new(),
+                    preview_scroll: Some(320.5),
                 },
             ],
             window_placement: Some("-500,-300,1200,800,2,0,0".into()),
@@ -1009,6 +1024,10 @@ mod tests {
         assert_eq!(new.tab_layouts[0].caret, Some(42));
         assert_eq!(new.tab_layouts[0].scroll_line, Some(9));
         assert_eq!(new.tab_layouts[0].collapsed_folds, vec![2, 5, 11]);
+        assert_eq!(new.tab_layouts[0].preview_scroll, None);
+        let with_preview = Settings::parse("tab_layout=a.md\tpreview\t1\t42\t9\t-\t320.5\n");
+        assert_eq!(with_preview.tab_layouts[0].preview_scroll, Some(320.5));
+        assert_eq!(Settings::parse(&with_preview.render()), with_preview);
         assert_eq!(Settings::parse(&new.render()), new);
     }
 

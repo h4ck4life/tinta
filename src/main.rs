@@ -6587,6 +6587,7 @@ while True:
                     caret: Some(0),
                     scroll_line: Some(70),
                     collapsed_folds: Vec::new(),
+                    preview_scroll: None,
                 },
                 settings::TabLayout {
                     rel: "b.txt".into(),
@@ -6595,6 +6596,7 @@ while True:
                     caret: Some(0),
                     scroll_line: Some(40),
                     collapsed_folds: Vec::new(),
+                    preview_scroll: None,
                 },
             ],
             ..settings::Settings::default()
