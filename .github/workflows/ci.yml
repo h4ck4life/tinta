@@ -26,3 +26,17 @@ jobs:
         run: cargo test --locked
       - name: Check release build
         run: cargo check --release --locked
+
+  native-smoke-windows:
+    name: Native window smoke (windows-latest)
+    runs-on: windows-latest
+    env:
+      RUST_BACKTRACE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build debug binary (window tooling enabled)
+        run: cargo build --locked
+      - name: Run native window-script smoke
+        run: python scripts/native-smoke.py --bin target/debug/tinta.exe

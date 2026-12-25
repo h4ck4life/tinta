@@ -63,12 +63,13 @@ command palette, completion popup, hover card, save-guard dialog, light theme, a
 
 ## Native interactive smoke (macOS)
 
-`scripts/native-smoke-macos.py` launches the real Tinta window with Rune's `--window-script`
-wall-clock input replay and verifies interactive behavior outside the offscreen headless runtime:
+`scripts/native-smoke.py` launches the real Tinta window with Rune's `--window-script`
+wall-clock input replay and verifies interactive behavior outside the offscreen headless runtime
+on macOS and Windows:
 
 ```sh
 cargo build
-python3 scripts/native-smoke-macos.py --bin target/debug/tinta
+python3 scripts/native-smoke.py --bin target/debug/tinta
 ```
 
 It runs two isolated sessions (`900×560` dark and `1100×700` light) with an isolated
@@ -98,7 +99,7 @@ native smoke 1100x700 light:
   dialog-note.md: '# Native smoke'
   theme persisted: True
   PASS
-native-smoke-macos: PASS (2 native window sessions)
+native-smoke: PASS (2 native window sessions)
 ```
 
 ## Remaining unverified / manual checks
@@ -108,7 +109,8 @@ native-smoke-macos: PASS (2 native window sessions)
   pointer/trackpad sessions and visual review on additional monitor/DPI/scaling configurations
   remain unverified.
 - Windows CI runs all headless layout, snapshot, interaction, and release-build checks
-  successfully, but a native real-window smoke session on a physical Windows desktop has not been
-  recorded in this environment.
+  successfully, and the CI workflow runs the same native window-script smoke on `windows-latest`
+  when the hosted runner provides a desktop/GPU session; a physical manual Windows desktop
+  session on local hardware has not been recorded in this environment.
 - Pixel-diff visual regression baselines are not checked into the repository; snapshots are
   validated for structure, bounds, dimensions, and representative manual review.

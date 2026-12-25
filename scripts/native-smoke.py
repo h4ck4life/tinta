@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Native interactive smoke test for Tinta on macOS.
+"""Native interactive smoke test for Tinta on macOS and Windows.
 
 Launches the real Tinta window with Rune's `--window-script` input replay and verifies:
 - the window opens and receives window-script input
@@ -11,7 +11,7 @@ Launches the real Tinta window with Rune's `--window-script` input replay and ve
 
 Usage:
     cargo build
-    python3 scripts/native-smoke-macos.py [--bin target/debug/tinta] [--keep]
+    python3 scripts/native-smoke.py [--bin target/debug/tinta[.exe]] [--keep]
 """
 
 import argparse
@@ -229,17 +229,18 @@ def run_session(binary, size, theme, timeout, keep):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--bin", default="target/debug/tinta")
+    default_bin = "target/debug/tinta.exe" if sys.platform == "win32" else "target/debug/tinta"
+    parser.add_argument("--bin", default=default_bin)
     parser.add_argument("--timeout", type=float, default=25.0)
     parser.add_argument("--keep", action="store_true")
     args = parser.parse_args()
 
-    if sys.platform != "darwin":
-        print("native-smoke-macos: skipped (requires macOS)")
+    if sys.platform not in ("darwin", "win32"):
+        print("native-smoke: skipped (requires macOS or Windows)")
         return 0
     binary = Path(args.bin)
     if not binary.is_file():
-        print(f"native-smoke-macos: binary not found: {binary} (run `cargo build`)", file=sys.stderr)
+        print(f"native-smoke: binary not found: {binary} (run `cargo build`)", file=sys.stderr)
         return 2
 
     sessions = [("900x560", "dark"), ("1100x700", "light")]
@@ -247,9 +248,9 @@ def main():
     for size, theme in sessions:
         ok = run_session(binary, size, theme, args.timeout, args.keep) and ok
     if ok:
-        print(f"native-smoke-macos: PASS ({len(sessions)} native window sessions)")
+        print(f"native-smoke: PASS ({len(sessions)} native window sessions)")
         return 0
-    print("native-smoke-macos: FAIL", file=sys.stderr)
+    print("native-smoke: FAIL", file=sys.stderr)
     return 1
 
 
