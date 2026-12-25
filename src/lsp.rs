@@ -4961,7 +4961,10 @@ while True:
         let root = std::env::temp_dir().join(format!("tinta-real-tsls-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
-        let _ = std::os::unix::fs::symlink(
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink(workspace.join("node_modules"), root.join("node_modules"));
+        #[cfg(windows)]
+        let _ = std::os::windows::fs::symlink_dir(
             workspace.join("node_modules"),
             root.join("node_modules"),
         );
