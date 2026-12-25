@@ -22915,7 +22915,10 @@ mod util {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while app.git_poll_in_flight && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(2));
-            poll(&mut app, 0.016, &mut tx);
+            // Keep the periodic poll timer out of this test: under slow/loaded CI hosts the
+            // fake 16 ms step would otherwise reach GIT_POLL_INTERVAL_SECS while the first
+            // worker is still running and start a follow-up poll behind the assertion.
+            poll(&mut app, 0.0, &mut tx);
         }
         assert!(!app.git_poll_in_flight, "worker poll completed");
         assert!(app.unstaged.is_empty());
@@ -22926,7 +22929,7 @@ mod util {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !app.unstaged.iter().any(|e| e.rel == "a.txt") && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(2));
-            poll(&mut app, 0.016, &mut tx);
+            poll(&mut app, 0.0, &mut tx);
         }
         assert!(app.unstaged.iter().any(|e| e.rel == "a.txt"), "external edit picked up off-thread");
         assert!(!app.git_poll_in_flight);
