@@ -11,8 +11,8 @@ cargo test --release --locked benchmark_core_workflows -- --ignored --nocapture
 
 - **Host:** Apple M1 Pro, 32 GB memory, macOS 27.2.1 (arm64)
 - **Build:** `--release --locked` (`opt-level = "s"`, thin LTO, stripped)
-- **Fixture:** synthetic workspace with 260 Rust files (80 lines each), one 1 MiB text file,
-  and one 120-section Markdown document (~65 KB)
+- **Fixture:** synthetic workspace with 260 Rust files (80 lines each, ~1.6 MB total), one
+  1 MiB text file, and one 120-section Markdown document (~17 KB)
 - **Date:** 2026-12-26
 
 ## Results
