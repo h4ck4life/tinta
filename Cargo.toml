@@ -67,6 +67,11 @@ rune-kit = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d6
 rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
 regex = "1"
 
+[features]
+# Benchmark-only build: Rune's window-script tooling plus `RUNE_FRAME_LOG` phase timings.
+# The default release build does not enable this and keeps no profiling instrumentation.
+native-perf = ["rune/frame-profile", "rune/tooling"]
+
 # Same profile shape Rune itself recommends: line tables only, deps built without debug info.
 [profile.dev]
 debug = "line-tables-only"
