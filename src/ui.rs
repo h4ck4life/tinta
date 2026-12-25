@@ -3114,12 +3114,15 @@ fn diagram_pane(s: &App, g: GroupId, tab: &Tab, k: &Kit, dark: bool) -> El {
         .child(chips)
         .child(
             col()
-                .key("diagram-scroll")
+                .key(g.md_scroll_key())
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
                 .items_center()
                 .scroll(ScrollSpec { stick_bottom: false })
+                .on_scroll_offset_state(move |s: &mut App, pos: ScrollPos, tx: &mut Tx| {
+                    s.on_preview_scroll(g, pos, tx)
+                })
                 .child(viewer)
                 .scroll_bar(k),
         );

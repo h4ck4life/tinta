@@ -1125,7 +1125,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "view-source", label: "View: Source", shortcut: "" },
     CommandSpec { id: "view-split", label: "View: Split", shortcut: "" },
     CommandSpec { id: "view-preview", label: "View: Preview / diagram", shortcut: "" },
-    CommandSpec { id: "toggle-scroll-sync", label: "View: Toggle Markdown scroll sync", shortcut: "" },
+    CommandSpec { id: "toggle-scroll-sync", label: "View: Toggle preview scroll sync", shortcut: "" },
     CommandSpec { id: "toggle-word-wrap", label: "View: Toggle word wrap", shortcut: "" },
     CommandSpec { id: "toggle-minimap", label: "View: Toggle minimap", shortcut: "" },
     CommandSpec { id: "add-next-occurrence", label: "Editor: Add next occurrence (multi-cursor)", shortcut: "⌘D" },
@@ -1381,7 +1381,7 @@ pub struct App {
     pub workspace_symbols: Vec<WorkspaceSymbolHit>,
     workspace_symbols_prefer_lsp: bool,
     lsp_workspace_symbols_token: u64,
-    lsp_workspace_symbols_pending: Option<(u64, u64)>,
+    lsp_workspace_symbols_pending: Option<(u64, u64, String)>,
     pub workspace_symbols_pending: bool,
     pub workspace_symbols_truncated: bool,
     pub workspace_symbols_error: Option<String>,
@@ -4085,9 +4085,9 @@ impl App {
     pub fn toggle_scroll_sync(&mut self) {
         self.scroll_sync = !self.scroll_sync;
         self.set_status(if self.scroll_sync {
-            "Markdown scroll sync on"
+            "Preview scroll sync on"
         } else {
-            "Markdown scroll sync off"
+            "Preview scroll sync off"
         });
         if self.scroll_sync {
             self.reset_scroll_sync_in(GroupId::Left);
@@ -4704,12 +4704,13 @@ impl App {
         next.saturating_sub(start).max(1)
     }
 
-    pub fn is_markdown_split(&self, g: GroupId) -> bool {
+    pub fn is_preview_split(&self, g: GroupId) -> bool {
         !self.show_changes
             && !self.show_history
-            && self
-                .active_tab_in(g)
-                .is_some_and(|t| t.kind == DocKind::Markdown && t.view == ViewMode::Split)
+            && self.active_tab_in(g).is_some_and(|t| {
+                matches!(t.kind, DocKind::Markdown | DocKind::Mermaid)
+                    && t.view == ViewMode::Split
+            })
     }
 
     fn sync_line_bounds(&self, g: GroupId) -> Option<(usize, usize)> {
@@ -4720,7 +4721,7 @@ impl App {
         Some(((lines - 1).max(1), lines))
     }
 
-    /// Scroll callback for a Markdown preview viewport. Preview scrolls drive that group's editor;
+    /// Scroll callback for a Markdown or Mermaid preview viewport. Preview scrolls drive that group's editor;
     /// editor changes are mirrored back from `poll_scroll_sync`, so programmatic callbacks are
     /// ignored to avoid feedback loops.
     pub fn on_preview_scroll(&mut self, g: GroupId, pos: ScrollPos, tx: &mut Tx) {
@@ -4741,7 +4742,7 @@ impl App {
                 self.sync[g.index()].last_sync_editor_line = None;
             }
             ScrollSource::Direct | ScrollSource::Momentum => {
-                if !self.scroll_sync || !self.is_markdown_split(g) || pos.max[1] <= 0.0 {
+                if !self.scroll_sync || !self.is_preview_split(g) || pos.max[1] <= 0.0 {
                     return;
                 }
                 let max_scroll = pos.max[1];
@@ -4779,7 +4780,7 @@ impl App {
 
     fn mirror_editor_to_preview(&mut self, g: GroupId, tx: &mut Tx) -> bool {
         let max_scroll = self.sync[g.index()].preview_scroll_max;
-        if !self.scroll_sync || !self.is_markdown_split(g) || max_scroll <= 0.0 {
+        if !self.scroll_sync || !self.is_preview_split(g) || max_scroll <= 0.0 {
             return false;
         }
         let Some(tab) = self.active_tab_in(g) else { return false };
@@ -4813,7 +4814,7 @@ impl App {
         true
     }
 
-    /// Mirrors editor scrolling into each split Markdown preview (called every frame from `poll`).
+    /// Mirrors editor scrolling into each split preview pane (called every frame from `poll`).
     fn poll_scroll_sync(&mut self, tx: &mut Tx) -> bool {
         let mut changed = false;
         let groups: Vec<GroupId> = match &self.right {
@@ -4845,7 +4846,7 @@ impl App {
             return changed;
         }
         for g in groups {
-            if !self.is_markdown_split(g) {
+            if !self.is_preview_split(g) {
                 // Preview-only tabs have no split sync, but still need the viewport measured
                 // once after a tab switch so their saved preview offset can be restored.
                 if self.active_tab_in(g).is_some_and(|t| {
@@ -5836,7 +5837,7 @@ impl App {
             normalized: Vec<(std::ops::Range<usize>, String)>,
         }
         let mut open_edits: Vec<PreparedOpen> = Vec::new();
-        let mut disk_edits: Vec<(String, String)> = Vec::new();
+        let mut disk_edits: Vec<(String, String, String)> = Vec::new();
         // Validate and prepare every target first, so a missing/unwritable target cannot leave
         // earlier open buffers half-renamed.
         for fe in edits {
@@ -5857,7 +5858,7 @@ impl App {
                 if normalized.is_empty() {
                     continue;
                 }
-                let mut new_text = text;
+                let mut new_text = text.clone();
                 for (range, new_text_part) in &normalized {
                     if range.end > new_text.len()
                         || range.start > range.end
@@ -5868,21 +5869,32 @@ impl App {
                     }
                     new_text.replace_range(range.clone(), new_text_part);
                 }
-                disk_edits.push((fe.rel.clone(), new_text));
+                disk_edits.push((fe.rel.clone(), text, new_text));
             }
         }
         let mut changed_files = 0usize;
         let mut changed_rels: Vec<String> = Vec::new();
         let mut disk_changed = false;
         let mut write_error = None;
-        for (rel, new_text) in disk_edits {
+        let mut written: Vec<(String, String)> = Vec::new();
+        for (rel, original, new_text) in disk_edits {
             let abs = self.root.join(&rel);
-            if let Err(e) = std::fs::write(&abs, new_text) {
-                write_error = Some(format!("Could not write {rel}: {e}"));
-                break;
+            match std::fs::write(&abs, new_text) {
+                Ok(()) => {
+                    disk_changed = true;
+                    changed_files += 1;
+                    written.push((rel, original));
+                }
+                Err(e) => {
+                    // Roll back earlier disk writes so a partial multi-file edit never remains on
+                    // disk while open buffers stay untouched.
+                    for (done_rel, done_original) in written.into_iter().rev() {
+                        let _ = std::fs::write(self.root.join(done_rel), done_original);
+                    }
+                    write_error = Some(format!("Could not write {rel}: {e}"));
+                    break;
+                }
             }
-            disk_changed = true;
-            changed_files += 1;
         }
         if write_error.is_none() {
             for prepared in open_edits {
@@ -6403,13 +6415,19 @@ impl App {
                     }
                 }
             }
-            lsp::Event::WorkspaceSymbols { token, result, .. } => {
-                let Some((pending_token, generation)) = self.lsp_workspace_symbols_pending else {
+            lsp::Event::WorkspaceSymbols { token, language: event_language, result } => {
+                let Some((pending_token, generation, pending_language)) =
+                    &self.lsp_workspace_symbols_pending
+                else {
                     return;
                 };
-                if token != pending_token || token != self.lsp_workspace_symbols_token {
+                if token != *pending_token
+                    || token != self.lsp_workspace_symbols_token
+                    || event_language != *pending_language
+                {
                     return;
                 }
+                let generation = *generation;
                 self.lsp_workspace_symbols_pending = None;
                 if generation != self.workspace_symbols_gen {
                     return;
@@ -6488,6 +6506,15 @@ impl App {
                 }
                 if self.lsp_symbols_pending.as_ref().is_some_and(|(_, rel, _)| same_lang(rel)) {
                     self.lsp_symbols_pending = None;
+                }
+                if self
+                    .lsp_workspace_symbols_pending
+                    .as_ref()
+                    .is_some_and(|(_, _, pending_language)| pending_language == &language)
+                {
+                    self.lsp_workspace_symbols_pending = None;
+                    self.lsp_workspace_symbols_token =
+                        self.lsp_workspace_symbols_token.wrapping_add(1);
                 }
                 let dead_diags: Vec<String> = self
                     .diagnostics
@@ -6597,8 +6624,8 @@ impl App {
         if self.lsp.is_enabled() {
             self.lsp_workspace_symbols_token = self.lsp_workspace_symbols_token.wrapping_add(1);
             let token = self.lsp_workspace_symbols_token;
-            if self.lsp.request_workspace_symbols("", token) {
-                self.lsp_workspace_symbols_pending = Some((token, generation));
+            if let Some(language) = self.lsp.request_workspace_symbols("", token) {
+                self.lsp_workspace_symbols_pending = Some((token, generation, language));
             }
         }
         let files: Vec<String> = self.files.iter().take(WS_MAX_FILES).cloned().collect();
@@ -22527,8 +22554,12 @@ mod util {
         // Copy path uses the absolute workspace path or the relative path.
         let mut tx = Tx::default();
         app.copy_path("notes.rs", true, &mut tx);
-        let abs = dir.join("notes.rs").display().to_string();
-        assert!(matches!(&app.status, Some((m, _)) if m.contains("Copied absolute path") && m.contains(&abs)));
+        let abs = crate::paths::canonicalize(&dir).join("notes.rs").display().to_string();
+        assert!(
+            matches!(&app.status, Some((m, _)) if m.contains("Copied absolute path") && m.contains(&abs)),
+            "expected path {abs:?}, status {:?}",
+            app.status
+        );
         app.copy_path("notes.rs", false, &mut tx);
         assert!(matches!(&app.status, Some((m, _)) if m.contains("Copied relative path") && m.contains("notes.rs")));
 
@@ -24475,6 +24506,9 @@ mod util {
         app.lsp_rename_token = 11;
         app.lsp_definition_pending = Some(NavPending { token: 12, rel: "b.py".into(), text_len: 1, text_hash: 1 });
         app.lsp_definition_token = 12;
+        app.lsp_workspace_symbols_token = 14;
+        app.lsp_workspace_symbols_pending =
+            Some((14, app.workspace_symbols_gen, "python".into()));
         let mut tx = Tx::default();
         app.handle_lsp_event(
             lsp::Event::ServerUnavailable {
@@ -24492,6 +24526,27 @@ mod util {
         assert_eq!(app.lsp_rename_token, 11);
         assert!(app.lsp_definition_pending.as_ref().is_some_and(|p| p.token == 12));
         assert_eq!(app.lsp_definition_token, 12);
+        assert!(
+            app.lsp_workspace_symbols_pending
+                .as_ref()
+                .is_some_and(|(t, _, lang)| *t == 14 && lang == "python"),
+            "workspace-symbol request owned by another language is kept"
+        );
+        assert_eq!(app.lsp_workspace_symbols_token, 14);
+        app.handle_lsp_event(
+            lsp::Event::ServerUnavailable {
+                language: "python".into(),
+                command: "pyright-langserver".into(),
+                message: "exited".into(),
+            },
+            &mut tx,
+        );
+        assert!(
+            app.lsp_workspace_symbols_pending.is_none(),
+            "pending workspace-symbol request is cleared when its server dies"
+        );
+        assert_eq!(app.lsp_workspace_symbols_token, 15, "stale response token invalidated");
+        assert!(!app.diagnostics.contains_key("b.py"), "dead python server diagnostics cleared");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -24531,6 +24586,53 @@ mod util {
         assert_eq!(restored.tabs[0].view, ViewMode::Preview);
         assert_eq!(restored.tabs[0].preview_scroll_y, Some(240.0));
         assert!(restored.tabs[0].pending_preview_restore);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mermaid_preview_scroll_persists_through_session_snapshot() {
+        let dir = temp_repo("mermaid-scroll-session");
+        std::fs::write(dir.join("flow.mmd"), "flowchart TD\n  A --> B\n  B --> C\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("flow.mmd".to_string()));
+        app.tabs[0].view = ViewMode::Preview;
+        app.tabs[0].preview_scroll_y = Some(120.0);
+        let snapshot = app.snapshot_session_settings();
+        let layout = snapshot.tab_layouts.iter().find(|l| l.rel == "flow.mmd").expect("layout saved");
+        assert_eq!(layout.preview_scroll, Some(120.0));
+        let round = Settings::parse(&snapshot.render());
+        let mut restored = App::load(dir.clone(), None);
+        restored.apply_settings(&round, true);
+        assert_eq!(restored.tabs[0].view, ViewMode::Preview);
+        assert_eq!(restored.tabs[0].preview_scroll_y, Some(120.0));
+        assert!(restored.tabs[0].pending_preview_restore);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_edits_roll_back_disk_writes_when_a_later_target_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_repo("workspace-edit-rollback");
+        std::fs::write(dir.join("a.rs"), "abc\n").unwrap();
+        std::fs::write(dir.join("b.rs"), "def\n").unwrap();
+        std::fs::set_permissions(dir.join("b.rs"), std::fs::Permissions::from_mode(0o444)).unwrap();
+        let mut app = App::load(dir.clone(), Some("a.rs".to_string()));
+        let edit = |rel: &str, ch: &str| lsp::FileEdits {
+            rel: rel.into(),
+            edits: vec![lsp::TextEdit {
+                range: lsp::Range {
+                    start: lsp::Position { line: 0, character: 0 },
+                    end: lsp::Position { line: 0, character: 1 },
+                },
+                new_text: ch.into(),
+            }],
+        };
+        let edits = vec![edit("a.rs", "X"), edit("b.rs", "Y")];
+        assert!(app.apply_workspace_edits(&edits).is_err());
+        assert_eq!(std::fs::read_to_string(dir.join("a.rs")).unwrap(), "abc\n", "earlier write rolled back");
+        assert_eq!(std::fs::read_to_string(dir.join("b.rs")).unwrap(), "def\n");
+        assert_eq!(app.tabs[0].edit.text, "abc\n", "open buffer untouched");
+        let _ = std::fs::set_permissions(dir.join("b.rs"), std::fs::Permissions::from_mode(0o644));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -2553,6 +2553,120 @@ mod tests {
     }
 
     #[test]
+    fn mermaid_editor_and_diagram_scroll_in_sync_both_ways() {
+        let dir = std::env::temp_dir().join(format!("tinta-mermaid-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut diagram = String::from("flowchart TD\n");
+        for i in 0..80 {
+            diagram.push_str(&format!("  N{i}[Node {i}] --> N{}\n", i + 1));
+        }
+        diagram.push_str("  N80[End]\n");
+        std::fs::write(dir.join("long.mmd"), diagram).unwrap();
+        let mut app = App::load(dir.clone(), Some("long.mmd".to_string()));
+        app.dark_override = Some(true);
+        assert_eq!(app.tabs[0].view, app::ViewMode::Split);
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        pump_runtime(&mut rt, 6);
+        assert!(rt.find("diagram-card").is_some(), "valid Mermaid diagram rendered in split view");
+        let (ex, ey) = rt.find("editor").expect("editor element");
+        rt.wheel(ex, ey, -240.0);
+        pump_runtime(&mut rt, 30);
+        let diagram_y = rt
+            .scroll_offset_f64("md-scroll")
+            .map(|(_, y)| y)
+            .unwrap_or(0.0);
+        assert!(diagram_y > 20.0, "editor scroll mirrors into diagram, got {diagram_y}");
+        let editor_line = rt.state.tabs[0].layout.read_anchor().map(|a| a.line).unwrap_or(0);
+        assert!(editor_line > 0, "editor scrolled before diagram check");
+        let (mx, my) = rt.find("md-scroll").expect("diagram scroll viewport");
+        rt.wheel(mx, my, -320.0);
+        pump_runtime(&mut rt, 30);
+        let new_line = rt.state.tabs[0].layout.read_anchor().map(|a| a.line).unwrap_or(0);
+        assert!(
+            new_line > editor_line,
+            "diagram scroll drives the editor: line {editor_line} -> {new_line}, diagram y={:?}",
+            rt.scroll_offset_f64("md-scroll")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mermaid_preview_only_scroll_restores_across_tabs() {
+        let dir = std::env::temp_dir().join(format!("tinta-mermaid-tabs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut diagram = String::from("flowchart TD\n");
+        for i in 0..60 {
+            diagram.push_str(&format!("  N{i}[Node {i}] --> N{}\n", i + 1));
+        }
+        diagram.push_str("  N60[End]\n");
+        std::fs::write(dir.join("a.mmd"), &diagram).unwrap();
+        std::fs::write(dir.join("b.mmd"), &diagram).unwrap();
+        let mut app = App::load(dir.clone(), Some("a.mmd".to_string()));
+        app.open_file("b.mmd");
+        for t in app.tabs.iter_mut() {
+            t.view = app::ViewMode::Preview;
+        }
+        app.activate_tab(0);
+        app.dark_override = Some(true);
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        pump_runtime(&mut rt, 6);
+        let (mx, my) = rt.find("md-scroll").expect("mermaid preview viewport");
+        rt.wheel(mx, my, -420.0);
+        pump_runtime(&mut rt, 8);
+        let y_a = rt.scroll_offset_f64("md-scroll").map(|(_, y)| y).unwrap_or(0.0);
+        assert!(y_a > 30.0, "mermaid preview a scrolled: {y_a}");
+        rt.update(|s, _| {
+            let i = s.tabs.iter().position(|t| t.rel == "b.mmd").unwrap();
+            s.activate_tab(i);
+        });
+        pump_runtime(&mut rt, 8);
+        let y_b = rt.scroll_offset_f64("md-scroll").map(|(_, y)| y).unwrap_or(-1.0);
+        assert!(y_b < 5.0, "mermaid preview b starts near top: {y_b}");
+        rt.update(|s, _| {
+            let i = s.tabs.iter().position(|t| t.rel == "a.mmd").unwrap();
+            s.activate_tab(i);
+        });
+        pump_runtime(&mut rt, 12);
+        let y_a2 = rt.scroll_offset_f64("md-scroll").map(|(_, y)| y).unwrap_or(0.0);
+        assert!((y_a2 - y_a).abs() < 12.0, "mermaid preview a offset restored: {y_a} -> {y_a2}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_mermaid_preview_and_export_are_safe() {
+        let dir = std::env::temp_dir().join(format!("tinta-bad-mermaid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("bad.mmd"), "not a diagram @@\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("bad.mmd".to_string()));
+        app.dark_override = Some(true);
+        app.tabs[0].view = app::ViewMode::Preview;
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        pump_runtime(&mut rt, 4);
+        assert!(rt.find("diagram-error").is_some(), "invalid diagram shows an inline error card");
+        assert!(rt.find("diagram-card").is_none(), "no diagram card for invalid source");
+        rt.update(|s, _| s.tabs[0].view = app::ViewMode::Split);
+        pump_runtime(&mut rt, 4);
+        assert!(rt.find("diagram-error").is_some(), "split preview also renders the error card");
+
+        let mut app = App::load(dir.clone(), Some("bad.mmd".to_string()));
+        let k = rune_kit::Kit::neutral(true);
+        assert!(!app.export_active_diagram_svg(&k), "invalid diagram export fails cleanly");
+        assert!(
+            app.status.as_ref().is_some_and(|(m, _)| m.contains("Diagram export failed")),
+            "export error reported: {:?}",
+            app.status
+        );
+        assert!(!dir.join("bad.svg").exists(), "no SVG written for invalid diagram");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn markdown_editor_and_preview_scroll_in_sync_both_ways() {
         let mut rt = runtime();
         rt.update(|s, _| {

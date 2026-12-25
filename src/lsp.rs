@@ -2925,30 +2925,26 @@ impl LspManager {
         true
     }
 
-    /// Requests workspace symbols from the first ready language server.
-    pub fn request_workspace_symbols(&mut self, query: &str, token: u64) -> bool {
+    /// Requests workspace symbols from the first ready language server, returning the language
+    /// that accepted the request so callers can discard it when that server later fails.
+    pub fn request_workspace_symbols(&mut self, query: &str, token: u64) -> Option<String> {
         let language = self
             .servers
             .iter()
             .find(|(_, server)| server.initialized && !server.init_failed)
-            .map(|(language, _)| language.clone());
-        let Some(language) = language else {
-            return false;
-        };
+            .map(|(language, _)| language.clone())?;
         let params = jobj(vec![("query", jstr(query))]);
-        let Some(server) = self.servers.get_mut(&language) else {
-            return false;
-        };
+        let server = self.servers.get_mut(&language)?;
         let id = server.alloc_id();
         let request = make_request(id, "workspace/symbol", params);
         if !send_json(&server.stdin, &request) {
-            return false;
+            return None;
         }
         server.pending.insert(
             id,
-            Pending::WorkspaceSymbols { token, language },
+            Pending::WorkspaceSymbols { token, language: language.clone() },
         );
-        true
+        Some(language)
     }
 
     pub fn poll(&mut self) -> Vec<Event> {

@@ -62,7 +62,11 @@ fn resolve_trash_target(path: &Path) -> Result<PathBuf, String> {
         return Err("cannot move an empty path to the Trash".to_string());
     }
     let name = match path.components().next_back() {
-        Some(std::path::Component::Normal(name)) if !name.is_empty() => name,
+        Some(std::path::Component::Normal(name))
+            if !name.is_empty() && name != "." && name != ".." =>
+        {
+            name
+        }
         _ => {
             return Err(format!(
                 "refusing to move {} to the Trash: it has no file name (filesystem root, '.' or '..')",
@@ -70,6 +74,16 @@ fn resolve_trash_target(path: &Path) -> Result<PathBuf, String> {
             ));
         }
     };
+    // On Windows a trailing `..` may survive in a component string after path normalization;
+    // also reject any final path segment written literally as `.` or `..`.
+    if let Some(last) = path.as_os_str().to_string_lossy().rsplit(['/', '\\']).next() {
+        if last == "." || last == ".." {
+            return Err(format!(
+                "refusing to move {} to the Trash: it has no file name (filesystem root, '.' or '..')",
+                path.display()
+            ));
+        }
+    }
     fs::symlink_metadata(path).map_err(|err| {
         format!("cannot move {} to the Trash: {err}", path.display())
     })?;
