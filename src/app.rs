@@ -852,6 +852,7 @@ struct GitSnapshot {
 
 struct GitJobDone {
     generation: u64,
+    job: GitJob,
     result: Result<String, String>,
     snapshot: GitSnapshot,
     refresh_workspace: bool,
@@ -859,6 +860,45 @@ struct GitJobDone {
     refresh_on_error: bool,
     commit_snapshot: Option<(String, bool)>,
     started_interactive_rebase: bool,
+}
+
+/// Known Git failure classes that get a short summary and contextual recovery actions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitRecovery {
+    DivergedPull,
+    Conflicts,
+    NonFastForwardPush,
+    Auth,
+}
+
+impl GitRecovery {
+    pub fn guidance(self) -> &'static str {
+        match self {
+            GitRecovery::DivergedPull => {
+                "Local and remote branches diverged. Fast-forward-only pull cannot continue. Choose rebase or merge, or change the pull strategy."
+            }
+            GitRecovery::Conflicts => {
+                "Resolve the conflicted files in Changes, then continue or abort the operation."
+            }
+            GitRecovery::NonFastForwardPush => {
+                "The remote has commits you do not have. Fetch and inspect its history before pushing again."
+            }
+            GitRecovery::Auth => {
+                "Authentication failed. Check your SSH key, credential helper, or remote URL, then retry."
+            }
+        }
+    }
+}
+
+/// Persistent Git failure state. Unlike the transient status line, this stays visible until the
+/// user dismisses it or another Git job replaces it.
+#[derive(Clone, Debug)]
+pub struct GitErrorState {
+    pub summary: String,
+    pub detail: String,
+    pub recovery: Option<GitRecovery>,
+    pub open: bool,
+    pub copied: bool,
 }
 
 /// Snapshot of the fields the background poll compares to decide whether Git state changed.
@@ -1601,6 +1641,8 @@ pub struct App {
     /// Last effective appearance reported by the renderer (used by palette theme toggle).
     pub system_dark: Cell<bool>,
     pub status: Option<(String, Instant)>,
+    /// Persistent Git failure with full details and optional recovery actions.
+    pub git_error: Option<GitErrorState>,
     pub demo: bool,
     pub git_sig: String,
     pub is_git: bool,
@@ -1863,6 +1905,7 @@ impl App {
             dark_override: None,
             system_dark: Cell::new(false),
             status: None,
+            git_error: None,
             demo: false,
             git_sig: String::new(),
             is_git: false,
@@ -11063,6 +11106,7 @@ impl App {
     fn finish_git_done(&mut self, done: GitJobDone) {
         self.git_busy = None;
         let GitJobDone {
+            job,
             result,
             snapshot,
             refresh_workspace,
@@ -11110,6 +11154,7 @@ impl App {
         };
         match result {
             Ok(mut msg) => {
+                self.git_error = None;
                 if reloaded > 0 {
                     msg.push_str(&format!(" · reloaded {reloaded} file(s)"));
                 }
@@ -11120,7 +11165,11 @@ impl App {
                 }
                 self.set_status(msg);
             }
-            Err(e) => self.set_status(e),
+            Err(e) => {
+                let error = classify_git_error(&job, &e);
+                self.set_status(error.summary.clone());
+                self.git_error = Some(error);
+            }
         }
     }
 
@@ -11247,6 +11296,7 @@ impl App {
             return Some(Err(msg));
         }
         let label = job.label();
+        self.git_error = None;
         let include_history = self.show_history && self.git_pane_tab == GitPaneTab::History;
         let started_interactive_rebase = matches!(job, GitJob::StartInteractiveRebase(_));
         if let Some(waker) = self.git_waker.clone() {
@@ -11267,6 +11317,7 @@ impl App {
                     let snapshot = capture_git_snapshot(&root, include_history);
                     let done = GitJobDone {
                         generation,
+                        job: worker_job.clone(),
                         result,
                         snapshot,
                         refresh_workspace: worker_job.refresh_workspace(),
@@ -11295,6 +11346,7 @@ impl App {
         let snapshot = capture_git_snapshot(&self.root, include_history);
         let done = GitJobDone {
             generation: self.git_gen,
+            job: job.clone(),
             result: result.clone(),
             snapshot,
             refresh_workspace: job.refresh_workspace(),
@@ -11603,11 +11655,97 @@ impl App {
         }
     }
 
-    pub fn pull_remote(&mut self) -> bool {
-        match self.enqueue_or_run_git(GitJob::Pull(self.pull_mode)) {
+    pub fn pull_with_mode(&mut self, mode: PullMode) -> bool {
+        match self.enqueue_or_run_git(GitJob::Pull(mode)) {
             None => true,
             Some(Ok(_)) => true,
             Some(Err(_)) => false,
+        }
+    }
+
+    pub fn pull_remote(&mut self) -> bool {
+        self.pull_with_mode(self.pull_mode)
+    }
+
+    /// Opens the full details card for the persistent Git error.
+    pub fn open_git_error(&mut self, tx: &mut Tx) {
+        if let Some(error) = &mut self.git_error {
+            error.open = true;
+            tx.focus_when_shown("git-error-card", false);
+        }
+    }
+
+    /// Clears the persistent Git error and returns keyboard focus to the main UI.
+    pub fn dismiss_git_error(&mut self, tx: &mut Tx) {
+        if let Some(error) = self.git_error.take() {
+            if self
+                .status
+                .as_ref()
+                .is_some_and(|(message, _)| message == &error.summary)
+            {
+                self.status = None;
+            }
+        }
+        if !self.show_changes && self.tabs.get(self.active).is_some() {
+            self.focus_editor(tx);
+        } else {
+            tx.blur();
+        }
+    }
+
+    pub fn copy_git_error(&mut self, tx: &mut Tx) {
+        if let Some(error) = &mut self.git_error {
+            tx.copy(error.detail.clone());
+            error.copied = true;
+            self.set_status("Copied Git error details");
+        }
+    }
+
+    pub fn git_error_pull(&mut self, mode: PullMode, tx: &mut Tx) -> bool {
+        self.dismiss_git_error(tx);
+        let queued = self.pull_with_mode(mode);
+        if queued && !self.show_changes && self.tabs.get(self.active).is_some() {
+            self.focus_editor(tx);
+        }
+        queued
+    }
+
+    pub fn git_error_pull_strategy(&mut self, tx: &mut Tx) {
+        self.dismiss_git_error(tx);
+        self.open_pull_mode_palette(tx);
+    }
+
+    pub fn git_error_open_conflicts(&mut self, tx: &mut Tx) {
+        self.dismiss_git_error(tx);
+        self.show_changes_view();
+        self.set_status("Resolve the conflicted files, then Continue or Abort");
+    }
+
+    pub fn git_error_fetch_inspect(&mut self, tx: &mut Tx) {
+        self.dismiss_git_error(tx);
+        self.show_history_view();
+        self.fetch_remote();
+    }
+
+    pub fn copy_git_remote_url(&mut self, tx: &mut Tx) {
+        let root = self.root.clone();
+        let url = git(&root, &["remote", "get-url", "origin"])
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let remotes = git(&root, &["remote"]).unwrap_or_default();
+                let remote = remotes.lines().map(str::trim).find(|l| !l.is_empty())?;
+                git(&root, &["remote", "get-url", remote])
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+        match url {
+            Some(url) => {
+                tx.copy(url.clone());
+                self.dismiss_git_error(tx);
+                self.set_status(format!("Copied remote URL: {url}"));
+            }
+            None => self.set_status("No remote URL configured"),
         }
     }
 
@@ -14099,24 +14237,111 @@ fn git_bytes(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
     Some(out.stdout)
 }
 
-fn first_stderr_line(stderr: &[u8]) -> String {
-    let err = String::from_utf8_lossy(stderr);
-    let line = err
-        .lines()
+/// Full trimmed stderr text. Callers wrap it with the failed action, and the UI splits a short
+/// first-line summary from this complete detail so hints and recovery commands are not lost.
+fn stderr_detail(stderr: &[u8]) -> String {
+    String::from_utf8_lossy(stderr).trim_end().to_string()
+}
+
+fn first_nonempty_line(text: &str) -> String {
+    text.lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
-        .unwrap_or("git command failed");
-    line.strip_prefix("fatal: ")
-        .or_else(|| line.strip_prefix("error: "))
-        .unwrap_or(line)
+        .unwrap_or("git command failed")
         .to_string()
 }
 
-/// Runs a git command and returns stdout, or a human-readable first line of stderr.
+fn strip_action_prefix<'a>(text: &'a str, prefixes: &[&str]) -> &'a str {
+    for prefix in prefixes {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            return rest;
+        }
+    }
+    text
+}
+
+const GIT_ACTION_PREFIXES: &[&str] = &[
+    "Pull failed: ",
+    "Push failed: ",
+    "Fetch failed: ",
+    "Commit failed: ",
+    "Checkout failed: ",
+    "Stage all failed: ",
+    "Unstage all failed: ",
+    "Rebase continue failed: ",
+    "Cherry-pick continue failed: ",
+    "Revert continue failed: ",
+    "Interactive rebase failed: ",
+];
+
+/// Turns a failed Git job error into the persistent UI error model.
+fn classify_git_error(job: &GitJob, raw: &str) -> GitErrorState {
+    let lower = raw.to_ascii_lowercase();
+    let detail = strip_action_prefix(raw, GIT_ACTION_PREFIXES).trim().to_string();
+    let summary_line = first_nonempty_line(raw);
+    let auth = lower.contains("authentication failed")
+        || lower.contains("permission denied (publickey)")
+        || lower.contains("permission denied (publickey,keyboard-interactive)")
+        || lower.contains("could not read username")
+        || lower.contains("could not read password")
+        || lower.contains("terminal prompts disabled")
+        || lower.contains("invalid username or password")
+        || lower.contains("authorization failed")
+        || lower.contains("returned error: 401")
+        || lower.contains("returned error: 403")
+        || lower.contains("access denied")
+        || lower.contains("host key verification failed");
+    let diverged = lower.contains("diverging branches")
+        || lower.contains("not possible to fast-forward")
+        || lower.contains("need to specify how to reconcile divergent branches");
+    let non_ff_push = lower.contains("non-fast-forward")
+        || lower.contains("fetch first")
+        || lower.contains("failed to push some refs")
+        || lower.contains("tip of your current branch is behind")
+        || (matches!(job, GitJob::Push(_)) && lower.contains("rejected"));
+    let conflicts = lower.contains("conflict")
+        || (!matches!(job, GitJob::Push(_)) && raw.contains("CONFLICT"));
+    let (summary, recovery) = if diverged {
+        let label = if matches!(job, GitJob::Pull(_)) {
+            "Pull failed: branches diverged"
+        } else {
+            "Git failed: branches diverged"
+        };
+        (label.to_string(), Some(GitRecovery::DivergedPull))
+    } else if auth {
+        (
+            "Git authentication failed".to_string(),
+            Some(GitRecovery::Auth),
+        )
+    } else if non_ff_push {
+        (
+            "Push rejected: remote has newer commits".to_string(),
+            Some(GitRecovery::NonFastForwardPush),
+        )
+    } else if conflicts {
+        let label = if matches!(job, GitJob::Pull(_)) {
+            "Pull stopped with conflicts".to_string()
+        } else {
+            summary_line.clone()
+        };
+        (label, Some(GitRecovery::Conflicts))
+    } else {
+        (summary_line, None)
+    };
+    GitErrorState {
+        summary,
+        detail: if detail.is_empty() { raw.trim().to_string() } else { detail },
+        recovery,
+        open: false,
+        copied: false,
+    }
+}
+
+/// Runs a git command and returns stdout, or the full trimmed stderr text on failure.
 fn git_run(root: &Path, args: &[&str]) -> Result<String, String> {
     match Command::new("git").arg("-C").arg(root).args(args).output() {
         Ok(out) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
-        Ok(out) => Err(first_stderr_line(&out.stderr)),
+        Ok(out) => Err(stderr_detail(&out.stderr)),
         Err(e) => Err(format!("could not run git: {e}")),
     }
 }
@@ -14143,7 +14368,7 @@ fn git_apply(root: &Path, flags: &[&str], patch: &str) -> Result<String, String>
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
-        Err(first_stderr_line(&out.stderr))
+        Err(stderr_detail(&out.stderr))
     }
 }
 
@@ -14621,7 +14846,7 @@ fn unmerged_stages(root: &Path, rel: &str) -> Result<(bool, bool), String> {
         .output()
         .map_err(|e| format!("could not run git: {e}"))?;
     if !out.status.success() {
-        return Err(first_stderr_line(&out.stderr));
+        return Err(stderr_detail(&out.stderr));
     }
     let text = String::from_utf8_lossy(&out.stdout);
     let mut any = false;
@@ -14741,7 +14966,7 @@ fn git_network(root: &Path, args: &[&str]) -> Result<String, String> {
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
-        Err(first_stderr_line(&out.stderr))
+        Err(stderr_detail(&out.stderr))
     }
 }
 
@@ -16587,7 +16812,7 @@ fn git_start_interactive_rebase(root: &Path, upstream: &str) -> Result<String, S
     if out.status.success() {
         Ok(format!("Interactive rebase started onto {upstream}"))
     } else {
-        let msg = first_stderr_line(&out.stderr);
+        let msg = stderr_detail(&out.stderr);
         Err(if msg.is_empty() {
             "Interactive rebase failed".to_string()
         } else {
@@ -16619,7 +16844,7 @@ fn git_run_no_editor(root: &Path, args: &[&str]) -> Result<String, String> {
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
-        Err(first_stderr_line(&out.stderr))
+        Err(stderr_detail(&out.stderr))
     }
 }
 
@@ -18555,6 +18780,13 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         return true;
+    }
+    if s.git_error.as_ref().is_some_and(|error| error.open) {
+        if matches!(ev.key, Key::Escape) {
+            s.dismiss_git_error(tx);
+            return true;
+        }
+        return false;
     }
     if let Some(prompt) = &s.prompt {
         // Confirmation dialogs with no text field handle Enter globally; Escape closes any prompt
@@ -21104,10 +21336,28 @@ mod tests {
         run_in(&b, &["commit", "-q", "-m", "remote diverge"]);
         run_in(&b, &["push", "-q"]);
         assert!(!app_a.push_remote(), "non-fast-forward push rejected");
+        let push_error = app_a.git_error.as_ref().expect("push failure is persistent");
+        assert_eq!(push_error.recovery, Some(GitRecovery::NonFastForwardPush));
+        assert!(push_error.summary.contains("Push rejected"));
+        assert!(push_error.detail.to_ascii_lowercase().contains("rejected") || push_error.detail.to_ascii_lowercase().contains("fetch first"));
         assert_eq!(run_in(&a, &["rev-parse", "HEAD"]).trim(), local_head);
         assert!(!app_a.pull_remote(), "diverged pull refused");
+        let pull_error = app_a.git_error.as_ref().expect("pull failure is persistent");
+        assert_eq!(pull_error.recovery, Some(GitRecovery::DivergedPull));
+        assert_eq!(pull_error.summary, "Pull failed: branches diverged");
+        assert!(pull_error.detail.contains("Diverging branches"));
+        assert!(pull_error.detail.lines().count() > 1, "detail keeps every hint line: {}", pull_error.detail);
         assert_eq!(run_in(&a, &["rev-parse", "HEAD"]).trim(), local_head, "failed pull leaves HEAD");
         assert!(!run_in(&a, &["rev-list", "--merges", "HEAD"]).contains(&local_head));
+        // The divergence recovery action retries with rebase and clears the persistent error.
+        let mut tx = Tx::default();
+        assert!(
+            app_a.git_error_pull(PullMode::Rebase, &mut tx),
+            "pull with rebase recovery: {:?}",
+            app_a.status
+        );
+        assert!(app_a.git_error.is_none());
+        assert!(a.join("b2.txt").exists(), "rebase pull brought remote commit into worktree");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -26413,6 +26663,46 @@ mod util {
         let img = restored.image_handle_for(tab).expect("refreshed image handle");
         assert_eq!(img.wait(), Ok([512, 512]), "new disk image decoded");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_error_classifier_keeps_full_detail_and_recovery_kind() {
+        let diverged = "Pull failed: hint: Diverging branches can't be fast-forwarded, you need to either:\n  git pull --rebase <remote> <branch>\n  git pull --no-rebase <remote> <branch>\nfatal: Not possible to fast-forward, aborting.";
+        let error = classify_git_error(&GitJob::Pull(PullMode::FfOnly), diverged);
+        assert_eq!(error.summary, "Pull failed: branches diverged");
+        assert_eq!(error.recovery, Some(GitRecovery::DivergedPull));
+        assert!(!error.detail.starts_with("Pull failed:"));
+        assert!(error.detail.contains("git pull --rebase"));
+        assert!(error.detail.contains("git pull --no-rebase"));
+        assert!(error.detail.contains("fatal: Not possible to fast-forward"));
+        assert!(!error.open && !error.copied);
+
+        let rejected = "Push failed: To /tmp/remote.git\n ! [rejected]        main -> main (fetch first)\nerror: failed to push some refs to '/tmp/remote.git'\nhint: Updates were rejected because the remote contains work that you do not have";
+        let error = classify_git_error(&GitJob::Push(Vec::new()), rejected);
+        assert_eq!(error.summary, "Push rejected: remote has newer commits");
+        assert_eq!(error.recovery, Some(GitRecovery::NonFastForwardPush));
+        assert!(error.detail.contains("failed to push some refs"));
+        assert!(error.detail.contains("hint: Updates were rejected"));
+
+        let auth = "Fetch failed: fatal: Authentication failed for 'https://example.com/repo.git'\nfatal: could not read Password for 'https://example.com': terminal prompts disabled";
+        let error = classify_git_error(&GitJob::Fetch, auth);
+        assert_eq!(error.summary, "Git authentication failed");
+        assert_eq!(error.recovery, Some(GitRecovery::Auth));
+        assert!(error.detail.contains("terminal prompts disabled"));
+
+        let conflict = "Continue stopped with 1 conflict — resolve and continue again";
+        let error = classify_git_error(&GitJob::ContinueOperation(GitOperation::Rebase), conflict);
+        assert_eq!(error.summary, conflict);
+        assert_eq!(error.recovery, Some(GitRecovery::Conflicts));
+        assert_eq!(error.detail, conflict);
+
+        let generic = "Fetch failed: multiple remotes; configure origin or an upstream";
+        let error = classify_git_error(&GitJob::Fetch, generic);
+        assert_eq!(error.summary, generic);
+        assert_eq!(error.detail, "multiple remotes; configure origin or an upstream");
+        assert_eq!(error.recovery, None);
+
+        assert_eq!(stderr_detail(b"fatal: one\nhint: two\n\n"), "fatal: one\nhint: two");
     }
 
 }

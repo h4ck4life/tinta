@@ -15,8 +15,8 @@ use rune_kit::{
 };
 
 use crate::app::{
-    App, ChangedEntry, ConflictChoice, DocKind, FindState, GitOperation, GitPaneTab, GroupId, MinimapMetrics, PaletteKind,
-    PaletteRow, PromptKind, SidebarTab, Tab, TreeDrag, ViewMode, commit_graph_rows, drag_copy_modifier,
+    App, ChangedEntry, ConflictChoice, DocKind, FindState, GitOperation, GitPaneTab, GitRecovery, GroupId, MinimapMetrics,
+    PaletteKind, PaletteRow, PromptKind, PullMode, SidebarTab, Tab, TreeDrag, ViewMode, commit_graph_rows, drag_copy_modifier,
     file_name, image_format_for, image_pane_key, kind_for,
     language_for, palette_key, palette_rows, parse_conflict_blocks, view_from_index, view_index,
 };
@@ -124,6 +124,9 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     if s.prompt.is_some() {
         layers.push(prompt_overlay(s, k, win_w, win_h));
+    }
+    if s.git_error.as_ref().is_some_and(|error| error.open) {
+        layers.push(git_error_overlay(s, k, win_w, win_h));
     }
     rune_kit::root(body, layers)
 }
@@ -4564,6 +4567,39 @@ fn status_bar(s: &App, k: &Kit) -> El {
                 .grow(1.0)
                 .min_w(0.0),
         );
+    } else if let Some(error) = &s.git_error {
+        left = left.child(
+            row()
+                .key("status-git-error")
+                .grow(1.0)
+                .min_w(0.0)
+                .h(20.0)
+                .px(6.0)
+                .gap(6.0)
+                .radius(4.0)
+                .items_center()
+                .hover_fill(k.c.layer_03)
+                .help(format!("{} · Click for details", error.summary))
+                .on_press(|s: &mut App, tx: &mut Tx| s.open_git_error(tx))
+                .child(icon(&rune_kit::glyphs::WARNING, 12.0).color(k.c.danger.fg))
+                .child(
+                    text(error.summary.clone())
+                        .key("status-git-error-summary")
+                        .font(k.ty.small)
+                        .color(k.c.danger.fg)
+                        .max_lines(1)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    text("Details")
+                        .key("status-git-error-details")
+                        .font(k.ty.small)
+                        .color(k.c.text_base)
+                        .max_lines(1),
+                ),
+        );
     } else if let Some((msg, _)) = &s.status {
         left = left.child(
             text(msg.clone())
@@ -6249,6 +6285,197 @@ fn prompt_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
         .child(
             col()
                 .key("prompt-viewport")
+                .max_h(max_card_h)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(card),
+        )
+}
+
+fn git_error_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
+    let Some(error) = s.git_error.as_ref().filter(|error| error.open) else { return el(); };
+    let top_pad = (win_h * 0.08).clamp(12.0, 80.0);
+    let max_card_h = (win_h - top_pad - 12.0).max(220.0);
+    let card_w = (win_w - 32.0).clamp(360.0, 720.0);
+    let detail_h = (max_card_h - 250.0).clamp(72.0, 260.0);
+    let copy_label = if error.copied { "Copied ✓" } else { "Copy" };
+    let copy = row().key("git-error-copy").child(
+        Button::new(copy_label)
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .help("Copy the full Git error details")
+            .on_press(|s: &mut App, tx: &mut Tx| s.copy_git_error(tx))
+            .build(k),
+    );
+    let close = row().key("git-error-close").child(
+        Button::new("Close")
+            .variant(ButtonVariant::Contrast)
+            .control_size(ControlSize::Small)
+            .press_on_return(true)
+            .on_press(|s: &mut App, tx: &mut Tx| s.dismiss_git_error(tx))
+            .build(k),
+    );
+    let mut actions = row().w_full().gap(8.0).items_center();
+    match error.recovery {
+        Some(GitRecovery::DivergedPull) => {
+            actions = actions
+                .child(
+                    row().key("git-error-pull-rebase").child(
+                        Button::new("Pull with rebase")
+                            .variant(ButtonVariant::Submit)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut App, tx: &mut Tx| {
+                                s.git_error_pull(PullMode::Rebase, tx);
+                            })
+                            .build(k),
+                    ),
+                )
+                .child(
+                    row().key("git-error-pull-merge").child(
+                        Button::new("Pull with merge")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut App, tx: &mut Tx| {
+                                s.git_error_pull(PullMode::Merge, tx);
+                            })
+                            .build(k),
+                    ),
+                )
+                .child(
+                    row().key("git-error-pull-strategy").child(
+                        Button::new("Pull strategy…")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut App, tx: &mut Tx| s.git_error_pull_strategy(tx))
+                            .build(k),
+                    ),
+                );
+        }
+        Some(GitRecovery::Conflicts) => {
+            actions = actions.child(
+                row().key("git-error-open-conflicts").child(
+                    Button::new("Open conflicts")
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut App, tx: &mut Tx| s.git_error_open_conflicts(tx))
+                        .build(k),
+                ),
+            );
+        }
+        Some(GitRecovery::NonFastForwardPush) => {
+            actions = actions.child(
+                row().key("git-error-fetch-inspect").child(
+                    Button::new("Fetch and inspect")
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut App, tx: &mut Tx| s.git_error_fetch_inspect(tx))
+                        .build(k),
+                ),
+            );
+        }
+        Some(GitRecovery::Auth) => {
+            actions = actions.child(
+                row().key("git-error-copy-remote").child(
+                    Button::new("Copy remote URL")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut App, tx: &mut Tx| s.copy_git_remote_url(tx))
+                        .build(k),
+                ),
+            );
+        }
+        None => {}
+    }
+    let mut card = col()
+        .key("git-error-card")
+        .role("dialog")
+        .label(error.summary.clone())
+        .modal_tx(true, |s: &mut App, tx: &mut Tx| s.dismiss_git_error(tx))
+        .focusable(true)
+        .w(card_w)
+        .padding(16.0)
+        .gap(10.0)
+        .radius(12.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_strong)
+        .preserve_focus_on_press(true)
+        .on_background_press(|_: &mut App| {})
+        .on_press(|_: &mut App| {})
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(icon(&rune_kit::glyphs::WARNING, 15.0).color(k.c.danger.fg))
+                .child(
+                    text("Git command failed")
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .grow(1.0),
+                ),
+        )
+        .child(
+            text(error.summary.clone())
+                .key("git-error-summary")
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base)
+                .wrap(),
+        );
+    if let Some(recovery) = error.recovery {
+        card = card.child(
+            text(recovery.guidance())
+                .key("git-error-guidance")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap(),
+        );
+    }
+    card = card.child(
+        col()
+            .key("git-error-scroll")
+            .w_full()
+            .max_h(detail_h)
+            .padding(10.0)
+            .radius(8.0)
+            .fill(k.c.layer_02)
+            .border(1.0, k.c.border_weak)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(
+                text(error.detail.clone())
+                    .key("git-error-detail")
+                    .font(k.ty.mono)
+                    .color(k.c.text_base)
+                    .wrap()
+                    .wrap_anywhere()
+                    .selectable(true),
+            )
+            .scroll_bar(k),
+    );
+    let has_actions = error.recovery.is_some();
+    if has_actions {
+        card = card.child(actions);
+    }
+    let card = card.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .child(text("esc close").font(k.ty.small).color(k.c.text_faint))
+            .child(row().grow(1.0))
+            .child(copy)
+            .child(close),
+    );
+    col()
+        .key("git-error-scrim")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .items_center()
+        .pt(top_pad)
+        .fill(k.c.scrim)
+        .on_press(|s: &mut App, tx: &mut Tx| s.dismiss_git_error(tx))
+        .child(
+            col()
+                .key("git-error-viewport")
                 .max_h(max_card_h)
                 .scroll(ScrollSpec { stick_bottom: false })
                 .child(card),

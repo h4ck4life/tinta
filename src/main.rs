@@ -129,6 +129,7 @@ const DEMO_SCENES: &[(&str, fn(&mut App))] = &[
     ("wrap", scene_wrap),
     ("multicursor", scene_multicursor),
     ("save-guard", scene_save_guard),
+    ("git-error", scene_git_error),
 ];
 
 fn editor_spec(init: fn() -> App) -> AppSpec<App> {
@@ -1297,6 +1298,20 @@ fn scene_multicursor(s: &mut App) {
     s.add_next_occurrence();
     s.add_next_occurrence();
     s.set_status("Multi-cursor · Esc clears extra carets");
+}
+
+fn scene_git_error(s: &mut App) {
+    scene_source(s);
+    s.show_changes = false;
+    s.show_history = false;
+    s.git_error = Some(app::GitErrorState {
+        summary: "Pull failed: branches diverged".to_string(),
+        detail: "hint: Diverging branches can't be fast-forwarded, you need to either:\n  git pull --rebase <remote> <branch>\n  git pull --no-rebase <remote> <branch>\nfatal: Not possible to fast-forward, aborting.".to_string(),
+        recovery: Some(app::GitRecovery::DivergedPull),
+        open: true,
+        copied: false,
+    });
+    s.set_status("Pull failed: branches diverged");
 }
 
 fn scene_save_guard(s: &mut App) {
@@ -7960,6 +7975,7 @@ while True:
             "signature-popup",
             "conflict-bar",
             "find-bar",
+            "git-error-card",
         ];
         let mut failures: Vec<String> = Vec::new();
         for (scene_name, scene) in DEMO_SCENES {
@@ -8539,6 +8555,108 @@ while True:
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.completion.as_ref().unwrap().selected, 7, "completion wheel moves selection");
         let _ = n;
+    }
+
+    #[test]
+    fn git_error_status_opens_details_card_and_actions_dismiss_cleanly() {
+        let mut rt = build_app(true).headless_runtime((900.0, 560.0), Env::new(true, 1.0));
+        let detail = "To /tmp/remote.git\n ! [rejected]        main -> main (fetch first)\nerror: failed to push some refs to '/tmp/remote.git'\nhint: Updates were rejected because the remote contains work that you do not have";
+        rt.update(|s, _| {
+            s.git_error = Some(app::GitErrorState {
+                summary: "Push rejected: remote has newer commits".to_string(),
+                detail: detail.to_string(),
+                recovery: Some(app::GitRecovery::NonFastForwardPush),
+                open: false,
+                copied: false,
+            });
+            s.set_status("Push rejected: remote has newer commits");
+        });
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("status-git-error").is_some(), "persistent Git error pill rendered");
+        assert!(rt.find("git-error-card").is_none(), "details card starts closed");
+        let texts = element_texts(&rt);
+        assert!(texts.iter().any(|t| t == "Push rejected: remote has newer commits"));
+        assert!(texts.iter().any(|t| t == "Details"));
+
+        // Clicking the status summary opens the detail card with the full stderr and recovery.
+        let (sx, sy) = rt.find("status-git-error").expect("Git error status pill");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.git_error.as_ref().unwrap().open);
+        assert!(rt.find("git-error-card").is_some());
+        let texts = element_texts(&rt);
+        assert!(texts.iter().any(|t| t.contains("Updates were rejected")), "full stderr shown");
+        assert!(texts.iter().any(|t| t.contains("Fetch and inspect")));
+        assert!(texts.iter().any(|t| t.contains("esc close")));
+        let window = [0.0, 0.0, 900.0, 560.0];
+        for key in [
+            "git-error-card",
+            "git-error-scroll",
+            "git-error-detail",
+            "git-error-fetch-inspect",
+            "git-error-copy",
+            "git-error-close",
+        ] {
+            let rect = rt
+                .elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing {key}"))
+                .rect;
+            assert!(
+                rect[0] >= window[0] - 0.75
+                    && rect[1] >= window[1] - 0.75
+                    && rect[0] + rect[2] <= window[2] + 0.75
+                    && rect[1] + rect[3] <= window[3] + 0.75,
+                "{key} fits in minimum window: {rect:?}"
+            );
+        }
+
+        // Copy marks the button as copied without closing the card.
+        let (cx, cy) = rt.find("git-error-copy").expect("Copy button");
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.git_error.as_ref().unwrap().copied);
+        assert!(element_texts(&rt).iter().any(|t| t == "Copied ✓"));
+
+        // Escape closes the card and dismisses the persistent error.
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.git_error.is_none());
+        assert!(rt.find("git-error-card").is_none());
+        assert!(rt.find("status-git-error").is_none());
+        assert!(!rt.state.status.as_ref().is_some_and(|(m, _)| m.contains("Push rejected")));
+
+        // Recovery buttons render for each known failure class.
+        for (recovery, key, label) in [
+            (app::GitRecovery::DivergedPull, "git-error-pull-rebase", "Pull with rebase"),
+            (app::GitRecovery::DivergedPull, "git-error-pull-merge", "Pull with merge"),
+            (app::GitRecovery::DivergedPull, "git-error-pull-strategy", "Pull strategy…"),
+            (app::GitRecovery::Conflicts, "git-error-open-conflicts", "Open conflicts"),
+            (app::GitRecovery::NonFastForwardPush, "git-error-fetch-inspect", "Fetch and inspect"),
+            (app::GitRecovery::Auth, "git-error-copy-remote", "Copy remote URL"),
+        ] {
+            rt.update(|s, _| {
+                s.git_error = Some(app::GitErrorState {
+                    summary: "Git command failed".to_string(),
+                    detail: "fatal: example failure\nhint: next step".to_string(),
+                    recovery: Some(recovery),
+                    open: true,
+                    copied: false,
+                });
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert!(rt.find(key).is_some(), "action {key} rendered");
+            let texts = element_texts(&rt);
+            assert!(texts.iter().any(|t| t.contains(label)), "label {label} shown");
+        }
     }
 
 }

@@ -9,7 +9,7 @@ cargo test --locked ui_audit_scenes_fit
 
 ## Automated matrix
 
-All 60 demo scenes in `DEMO_SCENES` are rendered at four configurations (240 runs):
+All 61 demo scenes in `DEMO_SCENES` are rendered at four configurations (244 runs):
 
 | Configuration | Window | Theme | Display scale | Token font |
 | --- | --- | --- | --- | --- |
@@ -88,6 +88,11 @@ Each run asserts:
     scenes exercise the read-only raster viewer, zoomed pan state, SVG preview, and SVG source
     editor at the minimum window size, light/dark themes, 1.5×/2× display scales and 18 pt text.
     The audit caught and now guards the status-bar image details and split-group pane sizing.
+15. **Git failures keep full details.** Git stderr is no longer reduced to one truncated status
+    line. Failures persist in a warning status pill with a `Details` affordance and open a
+    scrollable Git error card with full stderr, copy/dismiss controls, and recovery actions for
+    diverged pulls, conflicts, rejected pushes, and authentication failures. The `git-error`
+    scene audits the card and status pill at every matrix configuration.
 
 ## Native rendered snapshots
 
