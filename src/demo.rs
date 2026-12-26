@@ -177,6 +177,30 @@ const count = (xs: Change[]) => xs.reduce((n, c) => n + (c.staged ? 1 : 0), 0);
 console.log(`${count(await changed(["src/app.ts", "README.md"]))} staged`);
 "#;
 
+/// Tiny 16x16 checker PNG embedded for the demo raster-image tab.
+pub(crate) const DEMO_PNG: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 16, 0, 0, 0, 16, 8,
+    6, 0, 0, 0, 31, 243, 255, 97, 0, 0, 0, 50, 73, 68, 65, 84, 120, 218, 99, 144, 80, 48, 248,
+    79, 9, 102, 160, 154, 1, 22, 123, 127, 128, 177, 106, 242, 107, 20, 12, 19, 71, 151, 167,
+    190, 1, 132, 52, 160, 203, 15, 71, 3, 6, 62, 22, 70, 211, 193, 0, 230, 70, 0, 218, 50, 31,
+    159, 215, 16, 175, 19, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
+
+pub(crate) const BADGE_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="240" height="160" viewBox="0 0 240 160">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#38bdf8"/>
+      <stop offset="1" stop-color="#6366f1"/>
+    </linearGradient>
+  </defs>
+  <rect width="240" height="160" rx="20" fill="#0f172a"/>
+  <circle cx="78" cy="80" r="44" fill="url(#g)"/>
+  <rect x="132" y="44" width="76" height="14" rx="7" fill="#e2e8f0"/>
+  <rect x="132" y="72" width="54" height="12" rx="6" fill="#94a3b8"/>
+  <rect x="132" y="96" width="66" height="12" rx="6" fill="#64748b"/>
+</svg>
+"##;
+
 const NEW_NOTE: &str = "# Changelog\n\n- Added the diagram studio with five colour presets.\n- Working-tree diffs now refresh when files change on disk.\n";
 
 pub fn demo_app() -> App {
@@ -186,6 +210,8 @@ pub fn demo_app() -> App {
         "Cargo.toml",
         "docs/architecture.mmd",
         "docs/guide.md",
+        "assets/logo.png",
+        "assets/badge.svg",
         "src/main.rs",
         "src/app.rs",
         "src/ui.rs",
@@ -196,13 +222,14 @@ pub fn demo_app() -> App {
     .iter()
     .map(|s| s.to_string())
     .collect();
-    let folders: Vec<String> = ["docs/notes", "drafts"].iter().map(|s| s.to_string()).collect();
+    let folders: Vec<String> = ["docs/notes", "drafts", "assets"].iter().map(|s| s.to_string()).collect();
     let tree = build_tree_with_dirs(&files, &folders);
     let mut app = App::skeleton(root, files, tree);
     app.folders = folders;
     app.project_name = "workspace".to_string();
     app.branch = "main".to_string();
     app.demo = true;
+    app.demo_images.insert("assets/logo.png".to_string(), DEMO_PNG.to_vec());
 
     let mut readme = TextEdit::new(README);
     readme.focused = false;
@@ -220,6 +247,7 @@ pub fn demo_app() -> App {
         pending_scroll: None,
         preview_scroll_y: None,
         pending_preview_restore: false,
+        image_view: Default::default(),
     });
     app.tabs.push(Tab {
         rel: "docs/architecture.mmd".to_string(),
@@ -235,6 +263,7 @@ pub fn demo_app() -> App {
         pending_scroll: None,
         preview_scroll_y: None,
         pending_preview_restore: false,
+        image_view: Default::default(),
     });
     app.tabs.push(Tab {
         rel: "docs/guide.md".to_string(),
@@ -250,6 +279,7 @@ pub fn demo_app() -> App {
         pending_scroll: None,
         preview_scroll_y: None,
         pending_preview_restore: false,
+        image_view: Default::default(),
     });
     let mut main_edit = TextEdit::new(MAIN_RS);
     main_edit.set_caret(MAIN_RS.len());
@@ -267,6 +297,7 @@ pub fn demo_app() -> App {
         pending_scroll: None,
         preview_scroll_y: None,
         pending_preview_restore: false,
+        image_view: Default::default(),
     });
     app.tabs.push(Tab {
         rel: "scripts/demo.py".to_string(),
@@ -282,6 +313,7 @@ pub fn demo_app() -> App {
         pending_scroll: None,
         preview_scroll_y: None,
         pending_preview_restore: false,
+        image_view: Default::default(),
     });
     app.tabs.push(Tab {
         rel: "web/app.ts".to_string(),
@@ -297,6 +329,7 @@ pub fn demo_app() -> App {
         pending_scroll: None,
         preview_scroll_y: None,
         pending_preview_restore: false,
+        image_view: Default::default(),
     });
     app.active = 0;
 

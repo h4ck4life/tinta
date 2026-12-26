@@ -26,6 +26,8 @@ pub struct TabLayout {
     pub collapsed_folds: Vec<usize>,
     /// Preview-only scroll offset in points, clamped to the rendered maximum on restore.
     pub preview_scroll: Option<f32>,
+    /// Image-viewer natural zoom scale (`None` = fit to pane).
+    pub zoom: Option<f32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -261,6 +263,11 @@ impl Settings {
                                 .get(6)
                                 .and_then(|v| v.parse::<f32>().ok())
                                 .filter(|v| v.is_finite() && *v >= 0.0);
+                            let zoom = parts
+                                .get(7)
+                                .and_then(|v| v.parse::<f32>().ok())
+                                .filter(|v| v.is_finite() && *v > 0.0)
+                                .map(|v| v.clamp(0.1, 16.0));
                             let incoming = TabLayout {
                                 rel: rel.clone(),
                                 view,
@@ -269,6 +276,7 @@ impl Settings {
                                 scroll_line,
                                 collapsed_folds,
                                 preview_scroll,
+                                zoom,
                             };
                             if let Some(existing) = s.tab_layouts.iter_mut().find(|l| l.rel == rel) {
                                 *existing = incoming;
@@ -376,15 +384,21 @@ impl Settings {
                 .filter(|v| v.is_finite() && *v >= 0.0)
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| "-".to_string());
+            let zoom = layout
+                .zoom
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".to_string());
             out.push_str(&format!(
-                "tab_layout={}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                "tab_layout={}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 escape(&layout.rel),
                 escape(&layout.view),
                 layout.diagram_style,
                 caret,
                 scroll,
                 folds,
-                preview
+                preview,
+                zoom
             ));
         }
         if let Some(v) = &self.active_file {
@@ -960,6 +974,7 @@ mod tests {
                     scroll_line: Some(7),
                     collapsed_folds: vec![3, 9],
                     preview_scroll: None,
+                    zoom: None,
                 },
                 TabLayout {
                     rel: "docs/a\tb.md".into(),
@@ -969,6 +984,7 @@ mod tests {
                     scroll_line: None,
                     collapsed_folds: Vec::new(),
                     preview_scroll: Some(320.5),
+                    zoom: Some(1.5),
                 },
             ],
             window_placement: Some("-500,-300,1200,800,2,0,0".into()),
@@ -1027,6 +1043,11 @@ mod tests {
         assert_eq!(new.tab_layouts[0].preview_scroll, None);
         let with_preview = Settings::parse("tab_layout=a.md\tpreview\t1\t42\t9\t-\t320.5\n");
         assert_eq!(with_preview.tab_layouts[0].preview_scroll, Some(320.5));
+        assert_eq!(with_preview.tab_layouts[0].zoom, None);
+        let with_zoom = Settings::parse("tab_layout=pic.png\tpreview\t0\t-\t-\t-\t-\t2.5\n");
+        assert_eq!(with_zoom.tab_layouts[0].zoom, Some(2.5));
+        let bad_zoom = Settings::parse("tab_layout=pic.png\tpreview\t0\t-\t-\t-\t-\t-5\n");
+        assert_eq!(bad_zoom.tab_layouts[0].zoom, None);
         assert_eq!(Settings::parse(&with_preview.render()), with_preview);
         assert_eq!(Settings::parse(&new.render()), new);
     }

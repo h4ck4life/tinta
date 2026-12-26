@@ -17,7 +17,7 @@ use rune_kit::{
 use crate::app::{
     App, ChangedEntry, ConflictChoice, DocKind, FindState, GitOperation, GitPaneTab, GroupId, MinimapMetrics, PaletteKind,
     PaletteRow, PromptKind, SidebarTab, Tab, TreeDrag, ViewMode, commit_graph_rows, drag_copy_modifier,
-    file_name, kind_for,
+    file_name, image_format_for, image_pane_key, kind_for,
     language_for, palette_key, palette_rows, parse_conflict_blocks, view_from_index, view_index,
 };
 use crate::lsp::{self, Diagnostic, Severity};
@@ -2619,7 +2619,7 @@ fn tab_header(s: &App, g: GroupId, tab: &Tab, k: &Kit) -> El {
         .items_center()
         .fill(k.c.bg_base)
         .child(left);
-    if matches!(tab.kind, DocKind::Markdown | DocKind::Mermaid) {
+    if matches!(tab.kind, DocKind::Markdown | DocKind::Mermaid | DocKind::Svg) {
         let labels: &[&str] = if tab.kind == DocKind::Mermaid {
             &["Source", "Split", "Diagram"]
         } else {
@@ -2693,10 +2693,177 @@ fn tab_body(s: &App, g: GroupId, tab: &Tab, k: &Kit, dark: bool, editor_h: f32) 
             ),
             ViewMode::Preview => diagram_pane(s, g, tab, k, dark),
         },
+        DocKind::Svg => match tab.view {
+            ViewMode::Source => editor_pane(g, tab, k, editor_h, s.font_size, wrap, s.indent_width, s.use_tabs, &folds, highlights, diags, s.minimap_ui(g)),
+            ViewMode::Split => split_panes(
+                g,
+                editor_pane(g, tab, k, editor_h, s.font_size, wrap, s.indent_width, s.use_tabs, &folds, highlights, diags, s.minimap_ui(g)),
+                image_pane(s, g, tab, k, editor_h),
+                k,
+            ),
+            ViewMode::Preview => image_pane(s, g, tab, k, editor_h),
+        },
+        DocKind::Image => image_pane(s, g, tab, k, editor_h),
         DocKind::Code | DocKind::Text => {
             editor_pane(g, tab, k, editor_h, s.font_size, wrap, s.indent_width, s.use_tabs, &folds, highlights, diags, s.minimap_ui(g))
         }
     }
+}
+
+fn image_pane(s: &App, g: GroupId, tab: &Tab, k: &Kit, editor_h: f32) -> El {
+    let key = image_pane_key(g);
+    let group_w = if s.right.is_some() {
+        let total = (s.split_width.get() - 7.0).max(1.0);
+        let ratio = s.split_ratio.clamp(crate::app::SPLIT_MIN, crate::app::SPLIT_MAX);
+        total * if g == GroupId::Left { ratio } else { 1.0 - ratio }
+    } else {
+        s.split_width.get()
+    };
+    let pane_w = if tab.kind == DocKind::Svg && tab.view == ViewMode::Split {
+        ((group_w - 1.0).max(1.0)) * 0.5
+    } else {
+        group_w
+    };
+    let stored = s.image_viewport(g);
+    let viewport = if stored[0] > 0.5 && stored[1] > 0.5 {
+        stored
+    } else {
+        let fallback = [pane_w.max(1.0), editor_h.max(1.0)];
+        s.image_viewports[g.index()].set(fallback);
+        fallback
+    };
+    let mut pane = el()
+        .key(key)
+        .role("group")
+        .label(format!("Image viewer: {}", tab.rel))
+        .w_full()
+        .h_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .clip_soft(0.0)
+        .fill(k.c.layer_01)
+        .focusable(true)
+        .on_layout(move |s: &mut App, rect: [f32; 4]| {
+            s.image_set_viewport_in(g, [rect[2], rect[3]]);
+        })
+        .on_drag(move |s: &mut App, d: &mut Drag, tx: &mut Tx| {
+            let idx = s.group_active(g);
+            match d.phase {
+                Phase::Down => {
+                    tx.focus(key, false);
+                    if d.clicks >= 2 {
+                        s.image_toggle_zoom_in(g, idx);
+                    } else {
+                        s.image_begin_drag_in(g, idx);
+                    }
+                }
+                Phase::Move => {
+                    s.image_drag_in(g, idx, [d.dx, d.dy]);
+                }
+                Phase::Up => s.image_end_drag_in(g, idx),
+            }
+        })
+        .on_wheel(move |s: &mut App, ev, _tx: &mut Tx| {
+            let idx = s.group_active(g);
+            let pinch = (ev.mods.cmd || ev.mods.ctrl) && !ev.mods.alt;
+            if pinch {
+                let factor = (-ev.dy.clamp(-30.0, 30.0) / 100.0).exp();
+                s.image_zoom_at_in(g, idx, factor, Some([ev.x, ev.y]));
+            } else {
+                s.image_pan_in(g, idx, [ev.dx, ev.dy]);
+            }
+            true
+        })
+        .on_magnify(move |s: &mut App, ev, _tx: &mut Tx| {
+            let idx = s.group_active(g);
+            let factor = (1.0 + ev.delta).clamp(0.2, 5.0);
+            s.image_zoom_at_in(g, idx, factor, Some([ev.x, ev.y]));
+            true
+        });
+    let preflight_error = s.image_preflight_error(tab);
+    let image = if preflight_error.is_some() {
+        None
+    } else {
+        s.image_handle_for(tab)
+    };
+    if image.is_none() {
+        let message = preflight_error.unwrap_or_else(|| "Image preview unavailable".to_string());
+        return pane.child(
+            col()
+                .key("image-error")
+                .w_full()
+                .h_full()
+                .center()
+                .padding(24.0)
+                .gap(6.0)
+                .child(
+                    text("Could not display image")
+                        .font(k.ty.ui_medium)
+                        .color(k.c.danger.fg),
+                )
+                .child(
+                    text(message)
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .max_w(520.0),
+                ),
+        );
+    }
+    let image = image.expect("checked above");
+    if let Some(err) = image.error() {
+        return pane.child(
+            col()
+                .key("image-error")
+                .w_full()
+                .h_full()
+                .center()
+                .padding(24.0)
+                .gap(6.0)
+                .child(
+                    text("Could not display image")
+                        .font(k.ty.ui_medium)
+                        .color(k.c.danger.fg),
+                )
+                .child(
+                    text(err.0.clone())
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .max_w(520.0),
+                ),
+        );
+    }
+    let natural = image
+        .intrinsic_size()
+        .or_else(|| image.size().map(|s| [s[0] as f32, s[1] as f32]));
+    let Some(natural) = natural else {
+        return pane.child(
+            col()
+                .key("image-loading")
+                .w_full()
+                .h_full()
+                .center()
+                .child(text("Decoding image…").font(k.ty.ui).color(k.c.text_muted)),
+        );
+    };
+    let resolved = tab
+        .image_view
+        .resolve(natural, viewport, crate::image_view::FIT_PADDING);
+    pane = pane.cursor(if resolved.zoomed {
+        if tab.image_view.dragging { Cursor::Grabbing } else { Cursor::Grab }
+    } else {
+        Cursor::Default
+    });
+    let content = el()
+        .key(format!("image-content{}", g.suffix()))
+        .role("image")
+        .label(format!("{} image", file_name(&tab.rel)))
+        .absolute(resolved.origin[0], resolved.origin[1])
+        .size(resolved.size[0].max(1.0), resolved.size[1].max(1.0))
+        .pixels(image.pixels());
+    pane.child(content)
 }
 
 fn split_panes(g: GroupId, left: El, right: El, k: &Kit) -> El {
@@ -2732,7 +2899,8 @@ fn editor_pane(
 ) -> El {
     let lang = match tab.kind {
         DocKind::Markdown => Some("markdown".to_string()),
-        DocKind::Mermaid => None,
+        DocKind::Mermaid | DocKind::Image => None,
+        DocKind::Svg => Some("xml".to_string()),
         _ => language_for(&tab.rel).map(str::to_string),
     };
     let decorations = diagnostic_decorations(diags, &tab.edit.text, k);
@@ -4320,6 +4488,17 @@ fn status_pill(
         .child(text(label).font(k.ty.small).color(color).max_lines(1))
 }
 
+fn dimension_label(v: f32) -> String {
+    if !v.is_finite() {
+        return "?".to_string();
+    }
+    if (v - v.round()).abs() < 0.01 {
+        format!("{}", v.round() as i64)
+    } else {
+        format!("{v:.1}")
+    }
+}
+
 fn status_bar(s: &App, k: &Kit) -> El {
     let mut left = row().gap(6.0).items_center().min_w(0.0).grow(1.0);
     if s.is_git {
@@ -4400,6 +4579,51 @@ fn status_bar(s: &App, k: &Kit) -> El {
     let mut right = row().gap(8.0).items_center();
     if !s.show_changes {
         if let Some(tab) = s.tabs.get(s.active) {
+            let image_status = tab.kind == DocKind::Image
+                || (tab.kind == DocKind::Svg && tab.view != ViewMode::Source);
+            if image_status {
+                let natural = s.image_natural_for(tab);
+                if let Some([w, h]) = natural {
+                    right = right.child(
+                        text(format!(
+                            "{} × {}",
+                            dimension_label(w),
+                            dimension_label(h)
+                        ))
+                        .key("status-image-dimensions")
+                        .font(k.ty.small)
+                        .color(k.c.text_muted),
+                    );
+                }
+                if let Some(fmt) = image_format_for(&tab.rel) {
+                    right = right.child(
+                        text(fmt)
+                            .key("status-image-format")
+                            .font(k.ty.small)
+                            .color(k.c.text_muted),
+                    );
+                }
+                if let Some(natural) = natural {
+                    let viewport = s.image_viewport(s.active_group);
+                    let resolved = tab.image_view.resolve(
+                        natural,
+                        viewport,
+                        crate::image_view::FIT_PADDING,
+                    );
+                    let pct = (resolved.scale * 100.0).round().clamp(0.0, 1600.0) as u32;
+                    let label = if tab.image_view.is_fit() {
+                        format!("Fit ({pct}%)")
+                    } else {
+                        format!("{pct}%")
+                    };
+                    right = right.child(
+                        row()
+                            .key("status-image-zoom")
+                            .help("Image zoom: ⌘0 fit · ⌘1 100% · ⌘+ / ⌘− step")
+                            .child(text(label).font(k.ty.small).color(k.c.text_muted)),
+                    );
+                }
+            } else {
             let body_text = tab.edit.text.as_str();
             let (sel_start, sel_end) = tab.edit.range();
             let pos = sel_end.min(body_text.len());
@@ -4410,6 +4634,8 @@ fn status_bar(s: &App, k: &Kit) -> El {
             let lang = match tab.kind {
                 DocKind::Markdown => "Markdown",
                 DocKind::Mermaid => "Mermaid",
+                DocKind::Svg => "SVG",
+                DocKind::Image => "Image",
                 DocKind::Code => language_for(&tab.rel).unwrap_or("Code"),
                 DocKind::Text => "Plain text",
             };
@@ -4456,6 +4682,7 @@ fn status_bar(s: &App, k: &Kit) -> El {
                         right = right.child(text(label).font(k.ty.small).color(color).max_lines(1));
                     }
                 }
+            }
             }
         }
     }
@@ -4542,7 +4769,7 @@ fn shortcuts_overlay(_s: &App, k: &Kit, win_h: f32) -> El {
                 ("⌥⌘[ / ⌥⌘]", "Fold / unfold region at cursor"),
                 ("⌘⇧G", "Working-tree changes"),
                 ("⌘R", "Reload workspace"),
-                ("⌘+ / ⌘− / ⌘0", "Font size up / down / reset"),
+                ("⌘+ / ⌘− / ⌘0 / ⌘1", "Font size (text) · image zoom in/out/fit/100%"),
                 ("⌘⏎", "Commit staged changes"),
                 ("j / k", "Next / previous diff hunk"),
             ],

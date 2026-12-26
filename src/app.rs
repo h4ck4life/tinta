@@ -16,6 +16,7 @@ use rune_kit::code_editor::{toggle_fold as toggle_fold_range, FoldRange};
 use rune_kit::diff::{DiffMode, DiffState, FileDiff, LineKind, LineRef, Side};
 use rune_kit::{CodeLayoutHandle, FileNode, FileTree, SourceAnchor, TreeModel};
 
+use crate::image_view::{self, ImageViewState};
 use crate::lsp::{self, LspManager};
 use crate::settings::{Settings, TabLayout};
 
@@ -36,6 +37,10 @@ pub const SEARCH_MAX_FILES_LIMIT: usize = 50_000;
 pub const SEARCH_MAX_HITS_LIMIT: usize = 5_000;
 const SEARCH_MAX_FILE_BYTES: u64 = 512 * 1024;
 const MAX_OPEN_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_IMAGE_PIXELS: u64 = 40_000_000;
+const MAX_IMAGE_SIDE: u32 = 8192;
+const MAX_IMAGE_ALLOC: u64 = 256 * 1024 * 1024;
 
 enum TextReadError {
     TooLarge(f64),
@@ -173,13 +178,58 @@ struct WorkspaceSymbolOutcome {
     error: Option<String>,
 }
 
-/// Local Markdown image handles backed by Rune's async `ImageCache`.
-/// Images are restricted to files inside the workspace and decoded off the UI thread.
+/// Pending/ready state key for a full image viewer load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ViewerKey {
+    File(u64, Option<SystemTime>),
+    Svg(u64),
+    Bytes(u64),
+}
+
+struct ViewerEntry {
+    key: ViewerKey,
+    image: rune::Image,
+    /// Previous ready SVG render kept on screen while an edited source decodes.
+    fallback: Option<rune::Image>,
+}
+
+impl ViewerEntry {
+    fn display(&self) -> rune::Image {
+        if self.image.is_ready() || self.image.error().is_some() {
+            return self.image.clone();
+        }
+        self.fallback.clone().unwrap_or_else(|| self.image.clone())
+    }
+}
+
+fn viewer_image_limits() -> rune::ImageLimits {
+    rune::ImageLimits::new()
+        .with_max_side(MAX_IMAGE_SIDE)
+        .with_max_pixels(MAX_IMAGE_PIXELS)
+        .with_max_alloc(MAX_IMAGE_ALLOC)
+        .with_max_encoded_bytes(MAX_IMAGE_BYTES)
+        .with_first_frame_only(true)
+}
+
+fn bytes_fingerprint(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &byte in bytes {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash ^ (bytes.len() as u64)
+}
+
+/// Local Markdown and image-viewer handles backed by Rune's async `ImageCache`.
+/// Images are restricted to files inside the workspace (Markdown) or active image tabs and decode
+/// off the UI thread with bounded size/dimension budgets.
 pub struct ImageStore {
     cache: rune::ImageCache,
     images: RefCell<HashMap<PathBuf, rune::Image>>,
     states: RefCell<HashMap<PathBuf, bool>>,
     stamps: RefCell<HashMap<PathBuf, (u64, Option<SystemTime>)>>,
+    viewers: RefCell<HashMap<PathBuf, ViewerEntry>>,
+    viewer_states: RefCell<HashMap<PathBuf, bool>>,
 }
 
 impl ImageStore {
@@ -189,7 +239,90 @@ impl ImageStore {
             images: RefCell::new(HashMap::new()),
             states: RefCell::new(HashMap::new()),
             stamps: RefCell::new(HashMap::new()),
+            viewers: RefCell::new(HashMap::new()),
+            viewer_states: RefCell::new(HashMap::new()),
         }
+    }
+
+    /// Full-resolution (bounded) raster image for an image tab, cached by path stamp.
+    pub fn viewer_raster(&self, path: &Path) -> rune::Image {
+        let meta = std::fs::metadata(path).ok();
+        let key = ViewerKey::File(
+            meta.as_ref().map(|m| m.len()).unwrap_or(0),
+            meta.and_then(|m| m.modified().ok()),
+        );
+        if let Some(entry) = self.viewers.borrow().get(path) {
+            if entry.key == key {
+                return entry.display();
+            }
+        }
+        let image = self.cache.file_with_limits(path, 1.0, 1.0, viewer_image_limits());
+        let display = image.clone();
+        self.viewers.borrow_mut().insert(
+            path.to_path_buf(),
+            ViewerEntry { key, image, fallback: None },
+        );
+        self.viewer_states.borrow_mut().remove(path);
+        display
+    }
+
+    /// Rendered preview for an SVG tab, keyed by the in-memory source so unsaved edits update it.
+    pub fn viewer_svg(&self, path: &Path, source: &str) -> rune::Image {
+        let key = ViewerKey::Svg(bytes_fingerprint(source.as_bytes()));
+        if let Some(entry) = self.viewers.borrow().get(path) {
+            if entry.key == key {
+                return entry.display();
+            }
+        }
+        let fallback = self.viewers.borrow().get(path).and_then(|entry| {
+            if entry.image.is_ready() {
+                Some(entry.image.clone())
+            } else {
+                entry.fallback.clone()
+            }
+        });
+        // Rasterize at up to 2048 px while preserving the SVG's intrinsic logical dimensions.
+        let image = self.cache.load_scaled_with_limits(
+            source.as_bytes().to_vec(),
+            1024.0,
+            2.0,
+            viewer_image_limits(),
+        );
+        let display = if image.is_ready() || image.error().is_some() || fallback.is_none() {
+            image.clone()
+        } else {
+            fallback.clone().unwrap()
+        };
+        self.viewers.borrow_mut().insert(
+            path.to_path_buf(),
+            ViewerEntry { key, image, fallback },
+        );
+        self.viewer_states.borrow_mut().remove(path);
+        display
+    }
+
+    /// Drops any cached full-resolution viewer handle for a closed image tab.
+    pub fn forget(&self, path: &Path) {
+        self.viewers.borrow_mut().remove(path);
+        self.viewer_states.borrow_mut().remove(path);
+    }
+
+    /// In-memory raster image bytes for demo scenes and tests.
+    pub fn viewer_bytes(&self, path: &Path, bytes: &[u8]) -> rune::Image {
+        let key = ViewerKey::Bytes(bytes_fingerprint(bytes));
+        if let Some(entry) = self.viewers.borrow().get(path) {
+            if entry.key == key {
+                return entry.display();
+            }
+        }
+        let image = self.cache.load_with_limits(bytes.to_vec(), viewer_image_limits());
+        let display = image.clone();
+        self.viewers.borrow_mut().insert(
+            path.to_path_buf(),
+            ViewerEntry { key, image, fallback: None },
+        );
+        self.viewer_states.borrow_mut().remove(path);
+        display
     }
 
     pub(crate) fn resolve(&self, root: &Path, doc_rel: &str, src: &str) -> Option<rune::Image> {
@@ -228,11 +361,22 @@ impl ImageStore {
     /// True once when a decoded image becomes ready (or fails).
     pub fn changed(&self) -> bool {
         let mut changed = false;
-        let mut states = self.states.borrow_mut();
-        for (path, img) in self.images.borrow().iter() {
-            let state = img.is_ready() || img.error().is_some();
-            if states.insert(path.clone(), state) != Some(state) {
-                changed = true;
+        {
+            let mut states = self.states.borrow_mut();
+            for (path, img) in self.images.borrow().iter() {
+                let state = img.is_ready() || img.error().is_some();
+                if states.insert(path.clone(), state) != Some(state) {
+                    changed = true;
+                }
+            }
+        }
+        {
+            let mut states = self.viewer_states.borrow_mut();
+            for (path, entry) in self.viewers.borrow().iter() {
+                let state = entry.image.is_ready() || entry.image.error().is_some();
+                if states.insert(path.clone(), state) != Some(state) {
+                    changed = true;
+                }
             }
         }
         changed
@@ -240,7 +384,9 @@ impl ImageStore {
 
     #[allow(dead_code)] // used by headless integration tests
     pub fn ready_count(&self) -> usize {
-        self.images.borrow().values().filter(|img| img.is_ready()).count()
+        let markdown = self.images.borrow().values().filter(|img| img.is_ready()).count();
+        let viewers = self.viewers.borrow().values().filter(|e| e.image.is_ready()).count();
+        markdown + viewers
     }
 }
 
@@ -269,6 +415,20 @@ pub enum DocKind {
     Mermaid,
     Code,
     Text,
+    Image,
+    Svg,
+}
+
+impl DocKind {
+    /// Raster image tabs are rendered by the native viewer and never edit text.
+    pub fn is_raster_image(self) -> bool {
+        matches!(self, DocKind::Image)
+    }
+
+    /// Whether a decoded image preview (raster or SVG) owns this document.
+    pub fn has_image_preview(self) -> bool {
+        matches!(self, DocKind::Image | DocKind::Svg)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -327,6 +487,14 @@ impl GroupId {
     }
 }
 
+/// Focusable image-viewer pane key for a split group.
+pub fn image_pane_key(g: GroupId) -> &'static str {
+    match g {
+        GroupId::Left => "image-pane",
+        GroupId::Right => "image-pane-1",
+    }
+}
+
 #[derive(Default)]
 pub struct EditorGroup {
     pub tabs: Vec<Tab>,
@@ -369,6 +537,8 @@ pub struct Tab {
     pub preview_scroll_y: Option<f32>,
     /// Whether a preview-only tab still needs its saved preview offset restored.
     pub pending_preview_restore: bool,
+    /// Per-tab image zoom/pan state (used by raster image and SVG preview tabs).
+    pub image_view: ImageViewState,
 }
 
 impl Tab {
@@ -837,6 +1007,7 @@ pub struct ClosedTab {
     pub kind: DocKind,
     pub view: ViewMode,
     pub diagram_style: usize,
+    pub zoom: Option<f32>,
 }
 
 #[derive(Clone, Debug)]
@@ -1457,6 +1628,10 @@ pub struct App {
     pub math: rune_kit::math::Client,
     /// Local Markdown image cache (replaced with the setup waker in real runtimes).
     pub image_store: Rc<ImageStore>,
+    /// Embedded bytes for raster image tabs in demo scenes/tests (real tabs read from disk).
+    pub demo_images: HashMap<String, Vec<u8>>,
+    /// Last laid-out image-viewer pane size per split group.
+    pub image_viewports: [Cell<[f32; 2]>; 2],
     /// Observability counters for async media readiness (used by tests and poll).
     pub math_updates: usize,
     pub image_updates: usize,
@@ -1702,6 +1877,8 @@ impl App {
             sync: [ScrollSyncState::default(), ScrollSyncState::default()],
             math: rune_kit::math::Client::default(),
             image_store: Rc::new(ImageStore::new(noop_waker)),
+            demo_images: HashMap::new(),
+            image_viewports: [Cell::new([0.0; 2]), Cell::new([0.0; 2])],
             math_updates: 0,
             image_updates: 0,
             shortcuts_open: false,
@@ -1870,6 +2047,9 @@ impl App {
         }
         if self.active_group != g {
             self.swap_focus_storage(g);
+            if self.active_tab().is_some_and(|t| t.kind.is_raster_image()) {
+                self.find = None;
+            }
             self.cancel_hover();
             self.sync_find_after_edit();
             self.tab_menu = None;
@@ -1906,6 +2086,14 @@ impl App {
             tab.edit.focused = false;
         }
         let idx = self.group_active(g);
+        let image_view = self.tab_in(g, idx).is_some_and(|tab| {
+            tab.kind == DocKind::Image
+                || (tab.kind == DocKind::Svg && tab.view == ViewMode::Preview)
+        });
+        if image_view {
+            tx.focus_when_shown(image_pane_key(g), false);
+            return;
+        }
         if let Some(tab) = self.tab_mut_in(g, idx) {
             tab.edit.focused = true;
         }
@@ -2151,6 +2339,11 @@ impl App {
                         })
                         .unwrap_or_default(),
                     preview_scroll,
+                    zoom: tab
+                        .kind
+                        .has_image_preview()
+                        .then(|| tab.image_view.manual_zoom)
+                        .flatten(),
                 });
             }
         }
@@ -2262,14 +2455,14 @@ impl App {
         if restore_tabs && same_root && has_saved_session {
             let load_tab = |rel: &String| -> Option<Tab> {
                 let abs = self.root.join(rel);
-                let text = read_text_bounded(&abs).ok()?;
                 let kind = kind_for(rel);
                 let default_view = match kind {
                     DocKind::Markdown | DocKind::Mermaid => ViewMode::Split,
+                    DocKind::Svg | DocKind::Image => ViewMode::Preview,
                     _ => ViewMode::Source,
                 };
                 let layout = saved.tab_layouts.iter().find(|l| &l.rel == rel);
-                let (view, diagram_style) = match layout {
+                let (view, diagram_style, zoom) = match layout {
                     Some(layout) => {
                         let view = match layout.view.as_str() {
                             "source" => ViewMode::Source,
@@ -2280,11 +2473,37 @@ impl App {
                         let style = layout
                             .diagram_style
                             .min(crate::theme::DIAGRAM_PRESETS.len().saturating_sub(1));
-                        (view, style)
+                        let zoom = layout
+                            .zoom
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                            .map(|v| v.clamp(image_view::MIN_ZOOM, image_view::MAX_ZOOM));
+                        (view, style, zoom)
                     }
-                    None => (default_view, 0),
+                    None => (default_view, 0, None),
                 };
                 let mtime = std::fs::metadata(&abs).ok().and_then(|m| m.modified().ok());
+                let mut image_view = ImageViewState::default();
+                image_view.manual_zoom = zoom;
+                if kind == DocKind::Image {
+                    image_file_preflight(&abs).ok()?;
+                    return Some(Tab {
+                        rel: rel.to_string(),
+                        edit: TextEdit::new(""),
+                        saved: String::new(),
+                        kind,
+                        view,
+                        diagram_style,
+                        mtime,
+                        disk_conflict: false,
+                        layout: CodeLayoutHandle::new(),
+                        scroll_line: None,
+                        pending_scroll: None,
+                        preview_scroll_y: None,
+                        pending_preview_restore: false,
+                        image_view,
+                    });
+                }
+                let text = read_text_bounded(&abs).ok()?;
                 let preview_scroll = layout
                     .and_then(|l| l.preview_scroll)
                     .filter(|v| v.is_finite() && *v >= 0.0)
@@ -2311,6 +2530,7 @@ impl App {
                     pending_scroll: None,
                     preview_scroll_y: preview_scroll,
                     pending_preview_restore: view == ViewMode::Preview && preview_scroll.is_some(),
+                    image_view,
                 })
             };
             let restored: Vec<Tab> = saved.open_files.iter().filter_map(load_tab).collect();
@@ -2846,6 +3066,12 @@ impl App {
                     tab.mtime = None;
                     tab.disk_conflict = true;
                 }
+                Some(_) if tab.kind.is_raster_image() => {
+                    tab.mtime = meta;
+                    tab.disk_conflict = false;
+                    reloaded += 1;
+                    reloaded_rels.push(tab.rel.clone());
+                }
                 Some(_) => match read_text_bounded(&abs) {
                     Ok(text) => {
                         tab.mtime = meta;
@@ -2912,6 +3138,9 @@ impl App {
     pub fn activate_tab(&mut self, i: usize) {
         self.cancel_auto_completion();
         if i < self.tabs.len() {
+            if self.tabs[i].kind.is_raster_image() {
+                self.find = None;
+            }
             self.active = i;
             self.cancel_hover();
             self.dismiss_completion();
@@ -2972,6 +3201,9 @@ impl App {
                 self.active_group = g;
             }
             self.active = i;
+            if self.tabs.get(i).is_some_and(|t| t.kind.is_raster_image()) {
+                self.find = None;
+            }
             self.show_changes = false;
             self.show_history = false;
             self.tab_menu = None;
@@ -2988,16 +3220,25 @@ impl App {
             return;
         }
         let abs = self.root.join(rel);
-        let text = match read_text_bounded(&abs) {
-            Ok(t) => t,
-            Err(err) => {
-                self.set_status(text_read_message(rel, &err));
+        let kind = kind_for(rel);
+        let text = if kind == DocKind::Image {
+            if let Err(err) = image_file_preflight(&abs) {
+                self.set_status(format!("{rel}: {err}"));
                 return;
             }
+            String::new()
+        } else {
+            match read_text_bounded(&abs) {
+                Ok(t) => t,
+                Err(err) => {
+                    self.set_status(text_read_message(rel, &err));
+                    return;
+                }
+            }
         };
-        let kind = kind_for(rel);
         let view = match kind {
             DocKind::Markdown | DocKind::Mermaid => ViewMode::Split,
+            DocKind::Svg | DocKind::Image => ViewMode::Preview,
             _ => ViewMode::Source,
         };
         let mtime = std::fs::metadata(&abs).ok().and_then(|m| m.modified().ok());
@@ -3015,7 +3256,11 @@ impl App {
             pending_scroll: None,
             preview_scroll_y: None,
             pending_preview_restore: false,
+            image_view: ImageViewState::default(),
         });
+        if kind.is_raster_image() {
+            self.find = None;
+        }
         self.active = self.tabs.len() - 1;
         self.show_changes = false;
         self.show_history = false;
@@ -3030,7 +3275,7 @@ impl App {
         let abs = self.root.join(rel).to_string_lossy().into_owned();
         self.remember_recent_file(&abs);
         self.mark_settings_dirty();
-        if self.lsp.is_enabled() {
+        if self.lsp.is_enabled() && !kind.is_raster_image() {
             let text = self.tabs.last().map(|t| t.edit.text.clone()).unwrap_or_default();
             self.lsp.open_document(rel, &text);
         }
@@ -3125,6 +3370,7 @@ impl App {
             kind: removed.kind,
             view: removed.view,
             diagram_style: removed.diagram_style,
+            zoom: removed.image_view.manual_zoom,
         });
         while self.closed_tabs.len() > 30 {
             self.closed_tabs.remove(0);
@@ -3142,6 +3388,14 @@ impl App {
                 total = total.saturating_sub(old.text.len() + old.saved.len());
             }
             self.closed_tabs.remove(0);
+        }
+        let still_open = self
+            .tabs
+            .iter()
+            .chain(self.right.iter().flat_map(|r| r.tabs.iter()))
+            .any(|t| t.rel == closed_rel);
+        if !still_open {
+            self.image_store.forget(&self.root.join(&closed_rel));
         }
         let _ = (closing_active, only_tab);
         if self.tabs.is_empty() {
@@ -3283,15 +3537,26 @@ impl App {
         }
         let abs = self.root.join(&closed.rel);
         let mtime = std::fs::metadata(&abs).ok().and_then(|m| m.modified().ok());
-        let was_clean = closed.text == closed.saved;
-        let (text, saved, disk_conflict) = match read_text_bounded(&abs) {
-            Ok(disk) if was_clean => (disk.clone(), disk, false),
-            Ok(disk) => {
-                let conflict = disk != closed.saved;
-                (closed.text, closed.saved, conflict)
+        let (text, saved, disk_conflict) = if closed.kind == DocKind::Image {
+            if let Err(err) = image_file_preflight(&abs) {
+                self.closed_tabs.push(closed);
+                self.set_status(format!("{}: {err}", self.closed_tabs.last().map(|t| t.rel.as_str()).unwrap_or("")));
+                return;
             }
-            Err(_) => (closed.text, closed.saved, true),
+            (String::new(), String::new(), false)
+        } else {
+            let was_clean = closed.text == closed.saved;
+            match read_text_bounded(&abs) {
+                Ok(disk) if was_clean => (disk.clone(), disk, false),
+                Ok(disk) => {
+                    let conflict = disk != closed.saved;
+                    (closed.text, closed.saved, conflict)
+                }
+                Err(_) => (closed.text, closed.saved, true),
+            }
         };
+        let mut image_view = ImageViewState::default();
+        image_view.manual_zoom = closed.zoom;
         self.tabs.push(Tab {
             rel: closed.rel,
             edit: TextEdit::new(text),
@@ -3306,6 +3571,7 @@ impl App {
             pending_scroll: None,
             preview_scroll_y: None,
             pending_preview_restore: false,
+            image_view,
         });
         self.active = self.tabs.len() - 1;
         self.show_changes = false;
@@ -3316,7 +3582,7 @@ impl App {
         self.reset_scroll_sync();
         self.sync_active_folds();
         self.mark_settings_dirty();
-        if self.lsp.is_enabled() {
+        if self.lsp.is_enabled() && !self.tabs[self.active].kind.is_raster_image() {
             let text = self.tabs[self.active].edit.text.clone();
             self.lsp.open_document(&rel, &text);
         }
@@ -3345,6 +3611,10 @@ impl App {
 
     pub fn save_active(&mut self) -> bool {
         if self.show_changes {
+            return false;
+        }
+        if self.tabs.get(self.active).is_some_and(|t| t.kind.is_raster_image()) {
+            self.set_status("Image tabs are read-only");
             return false;
         }
         match self.write_tab(self.active) {
@@ -3539,6 +3809,10 @@ impl App {
         if self.show_changes {
             return;
         }
+        if self.tabs.get(self.active).is_some_and(|t| t.kind.is_raster_image()) {
+            self.set_status("Image tabs are read-only");
+            return;
+        }
         let Some(tab) = self.tabs.get(self.active) else { return };
         let rel = tab.rel.clone();
         let mut input = TextEdit::new(rel.clone());
@@ -3562,18 +3836,33 @@ impl App {
             let Some(tab) = self.tabs.get_mut(self.active) else { return };
             let abs = root.join(&tab.rel);
             let rel_name = tab.rel.clone();
-            match read_text_bounded(&abs) {
-                Ok(text) => {
-                    replace_text_preserving_carets(&mut tab.edit, text.clone());
-                    tab.saved = text;
-                    tab.mtime = std::fs::metadata(&abs).ok().and_then(|m| m.modified().ok());
-                    tab.disk_conflict = false;
-                    reloaded = true;
-                    format!("Reloaded {rel_name} from disk")
+            if tab.kind.is_raster_image() {
+                match image_file_preflight(&abs) {
+                    Ok(_) => {
+                        tab.mtime = std::fs::metadata(&abs).ok().and_then(|m| m.modified().ok());
+                        tab.disk_conflict = false;
+                        reloaded = true;
+                        format!("Reloaded {rel_name} from disk")
+                    }
+                    Err(err) => {
+                        tab.disk_conflict = true;
+                        format!("{rel_name}: {err}")
+                    }
                 }
-                Err(err) => {
-                    tab.disk_conflict = true;
-                    text_read_message(&rel_name, &err)
+            } else {
+                match read_text_bounded(&abs) {
+                    Ok(text) => {
+                        replace_text_preserving_carets(&mut tab.edit, text.clone());
+                        tab.saved = text;
+                        tab.mtime = std::fs::metadata(&abs).ok().and_then(|m| m.modified().ok());
+                        tab.disk_conflict = false;
+                        reloaded = true;
+                        format!("Reloaded {rel_name} from disk")
+                    }
+                    Err(err) => {
+                        tab.disk_conflict = true;
+                        text_read_message(&rel_name, &err)
+                    }
                 }
             }
         };
@@ -4179,6 +4468,10 @@ impl App {
 
     /// Toggles line comments on every line touched by each caret/selection.
     pub fn toggle_line_comment(&mut self, tx: &mut Tx) -> bool {
+        if self.active_tab().is_some_and(|t| t.kind.is_raster_image()) {
+            self.set_status("Image tabs are read-only");
+            return false;
+        }
         let Some(tab) = self.active_tab_mut() else { return false };
         let rel = tab.rel.clone();
         let kind = tab.kind;
@@ -4195,6 +4488,10 @@ impl App {
     }
 
     fn move_lines(&mut self, dir: i32, tx: &mut Tx) -> bool {
+        if self.active_tab().is_some_and(|t| t.kind.is_raster_image()) {
+            self.set_status("Image tabs are read-only");
+            return false;
+        }
         let Some(tab) = self.active_tab_mut() else { return false };
         let changed = move_lines_in_edit(&mut tab.edit, dir);
         if changed {
@@ -4213,6 +4510,10 @@ impl App {
     }
 
     fn copy_lines(&mut self, dir: i32, tx: &mut Tx) -> bool {
+        if self.active_tab().is_some_and(|t| t.kind.is_raster_image()) {
+            self.set_status("Image tabs are read-only");
+            return false;
+        }
         let Some(tab) = self.active_tab_mut() else { return false };
         let changed = duplicate_lines_in_edit(&mut tab.edit, dir);
         if changed {
@@ -4231,6 +4532,10 @@ impl App {
     }
 
     pub fn delete_line(&mut self, tx: &mut Tx) -> bool {
+        if self.active_tab().is_some_and(|t| t.kind.is_raster_image()) {
+            self.set_status("Image tabs are read-only");
+            return false;
+        }
         let Some(tab) = self.active_tab_mut() else { return false };
         let changed = delete_lines_in_edit(&mut tab.edit);
         if changed {
@@ -5023,6 +5328,10 @@ impl App {
         if self.show_changes {
             return;
         }
+        if self.tabs.get(self.active).is_some_and(|t| t.kind.is_raster_image()) {
+            self.set_status("Find is not available in image tabs");
+            return;
+        }
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
         if tab.view == ViewMode::Preview {
             tab.view = ViewMode::Split;
@@ -5271,6 +5580,10 @@ impl App {
     /// Opens the go-to-line prompt (`line` or `line:column`).
     pub fn open_goto_line_prompt(&mut self, tx: &mut Tx) {
         if self.show_changes || self.tabs.get(self.active).is_none() {
+            return;
+        }
+        if self.tabs.get(self.active).is_some_and(|t| t.kind.is_raster_image()) {
+            self.set_status("Go to line is not available in image tabs");
             return;
         }
         let mut input = TextEdit::new("");
@@ -5818,6 +6131,10 @@ impl App {
             self.set_status("Open a file to format");
             return false;
         };
+        if tab.kind.is_raster_image() {
+            self.set_status("Image tabs are read-only");
+            return false;
+        }
         let rel = tab.rel.clone();
         if let Some(result) = crate::format::format_builtin(
             &rel,
@@ -7843,6 +8160,12 @@ impl App {
         self.cancel_hover();
         let g = self.active_group;
         let Some(tab) = self.active_tab_in(g) else { return false };
+        if tab.kind.is_raster_image() {
+            if manual {
+                self.set_status("Completion is not available in image tabs");
+            }
+            return false;
+        }
         if is_in_masked_region(&tab.edit.text, &tab.rel, tab.edit.focus) {
             if manual {
                 self.set_status("No completions inside strings or comments");
@@ -8105,12 +8428,196 @@ impl App {
     /// byte offset of `[` in the source's task marker.
     pub fn set_view_for_group(&mut self, g: GroupId, view: ViewMode) {
         self.focus_group(g);
-        if let Some(tab) = self.tabs.get_mut(self.active) {
+        let idx = self.group_active(g);
+        if let Some(tab) = self.tab_mut_in(g, idx) {
             tab.view = view;
         }
         self.mark_settings_dirty();
         self.reset_scroll_sync_in(g);
         self.sync_preview_anchors_in(g);
+    }
+
+    /// Decoded image handle for a raster or SVG tab. Raster tabs read from disk (or embedded demo
+    /// bytes); SVG tabs render from the live in-memory source.
+    pub fn image_handle_for(&self, tab: &Tab) -> Option<rune::Image> {
+        let abs = self.root.join(&tab.rel);
+        match tab.kind {
+            DocKind::Image => {
+                if let Some(bytes) = self.demo_images.get(&tab.rel) {
+                    Some(self.image_store.viewer_bytes(&abs, bytes))
+                } else if self.image_preflight_error(tab).is_some() {
+                    None
+                } else {
+                    Some(self.image_store.viewer_raster(&abs))
+                }
+            }
+            DocKind::Svg => Some(self.image_store.viewer_svg(&abs, &tab.edit.text)),
+            _ => None,
+        }
+    }
+
+    /// Pre-decode file-size/existence error for a raster image tab, if any.
+    pub fn image_preflight_error(&self, tab: &Tab) -> Option<String> {
+        if tab.kind != DocKind::Image || self.demo_images.contains_key(&tab.rel) {
+            return None;
+        }
+        image_file_preflight(&self.root.join(&tab.rel)).err()
+    }
+
+    /// Natural pixel or logical dimensions once the image viewer handle is ready.
+    pub fn image_natural_for(&self, tab: &Tab) -> Option<[f32; 2]> {
+        let img = self.image_handle_for(tab)?;
+        img.intrinsic_size()
+            .or_else(|| img.size().map(|s| [s[0] as f32, s[1] as f32]))
+    }
+
+    /// Whether the active tab currently shows a zoomable image (raster or SVG preview/split).
+    pub fn active_image_view(&self) -> bool {
+        self.active_tab().is_some_and(|tab| {
+            tab.kind == DocKind::Image
+                || (tab.kind == DocKind::Svg && tab.view != ViewMode::Source)
+        })
+    }
+
+    pub fn image_viewport(&self, g: GroupId) -> [f32; 2] {
+        self.image_viewports[g.index()].get()
+    }
+
+    fn image_tab_state_in(&self, g: GroupId, idx: usize) -> Option<([f32; 2], Option<[f32; 2]>)> {
+        let tab = self.tab_in(g, idx)?;
+        let showable = tab.kind == DocKind::Image
+            || (tab.kind == DocKind::Svg && tab.view != ViewMode::Source);
+        if !showable {
+            return None;
+        }
+        Some((self.image_viewport(g), self.image_natural_for(tab)))
+    }
+
+    pub fn image_set_viewport_in(&mut self, g: GroupId, viewport: [f32; 2]) {
+        if viewport[0].is_finite() && viewport[1].is_finite() {
+            self.image_viewports[g.index()].set([
+                viewport[0].max(0.0),
+                viewport[1].max(0.0),
+            ]);
+        }
+    }
+
+    pub fn image_zoom_step_in(&mut self, g: GroupId, idx: usize, delta: i32) -> bool {
+        let Some((viewport, Some(natural))) = self.image_tab_state_in(g, idx) else {
+            return false;
+        };
+        let Some(tab) = self.tab_mut_in(g, idx) else { return false };
+        let changed = tab.image_view.zoom_step(delta, natural, viewport, image_view::FIT_PADDING);
+        if changed {
+            self.mark_settings_dirty();
+        }
+        changed
+    }
+
+    pub fn image_zoom_at_in(
+        &mut self,
+        g: GroupId,
+        idx: usize,
+        factor: f32,
+        anchor: Option<[f32; 2]>,
+    ) -> bool {
+        let Some((viewport, Some(natural))) = self.image_tab_state_in(g, idx) else {
+            return false;
+        };
+        let Some(tab) = self.tab_mut_in(g, idx) else { return false };
+        let changed = tab.image_view.zoom_by(
+            factor,
+            anchor,
+            natural,
+            viewport,
+            image_view::FIT_PADDING,
+        );
+        if changed {
+            self.mark_settings_dirty();
+        }
+        changed
+    }
+
+    pub fn image_fit_in(&mut self, g: GroupId, idx: usize) -> bool {
+        let Some(tab) = self.tab_mut_in(g, idx) else { return false };
+        if !tab.kind.has_image_preview() {
+            return false;
+        }
+        let changed = tab.image_view.fit();
+        if changed {
+            self.mark_settings_dirty();
+        }
+        changed
+    }
+
+    pub fn image_actual_size_in(&mut self, g: GroupId, idx: usize) -> bool {
+        let Some((viewport, natural)) = self.image_tab_state_in(g, idx) else {
+            return false;
+        };
+        let natural = natural.unwrap_or([1.0, 1.0]);
+        let Some(tab) = self.tab_mut_in(g, idx) else { return false };
+        let changed = tab.image_view.actual_size(natural, viewport, image_view::FIT_PADDING);
+        if changed {
+            self.mark_settings_dirty();
+        }
+        changed
+    }
+
+    pub fn image_pan_in(&mut self, g: GroupId, idx: usize, delta: [f32; 2]) -> bool {
+        let Some((viewport, Some(natural))) = self.image_tab_state_in(g, idx) else {
+            return false;
+        };
+        let Some(tab) = self.tab_mut_in(g, idx) else { return false };
+        let changed = tab.image_view.pan_by(delta, natural, viewport, image_view::FIT_PADDING);
+        if changed {
+            self.mark_settings_dirty();
+        }
+        changed
+    }
+
+    pub fn image_begin_drag_in(&mut self, g: GroupId, idx: usize) {
+        let Some((viewport, Some(natural))) = self.image_tab_state_in(g, idx) else {
+            return;
+        };
+        if let Some(tab) = self.tab_mut_in(g, idx) {
+            tab.image_view.begin_drag(natural, viewport, image_view::FIT_PADDING);
+        }
+    }
+
+    pub fn image_drag_in(&mut self, g: GroupId, idx: usize, travel: [f32; 2]) -> bool {
+        let Some((viewport, Some(natural))) = self.image_tab_state_in(g, idx) else {
+            return false;
+        };
+        let Some(tab) = self.tab_mut_in(g, idx) else { return false };
+        let changed = tab.image_view.drag_to(travel, natural, viewport, image_view::FIT_PADDING);
+        if changed {
+            self.mark_settings_dirty();
+        }
+        changed
+    }
+
+    pub fn image_end_drag_in(&mut self, g: GroupId, idx: usize) {
+        if let Some(tab) = self.tab_mut_in(g, idx) {
+            tab.image_view.end_drag();
+        }
+    }
+
+    /// Double-click toggles between fit and 100%, matching common image viewers.
+    pub fn image_toggle_zoom_in(&mut self, g: GroupId, idx: usize) -> bool {
+        let Some((viewport, natural)) = self.image_tab_state_in(g, idx) else {
+            return false;
+        };
+        let Some(tab) = self.tab_in(g, idx) else { return false };
+        let resolved = tab.image_view.resolve(
+            natural.unwrap_or([1.0, 1.0]),
+            viewport,
+            image_view::FIT_PADDING,
+        );
+        if resolved.zoomed {
+            self.image_fit_in(g, idx)
+        } else {
+            self.image_actual_size_in(g, idx)
+        }
     }
 
     pub fn set_diagram_style_for_group(&mut self, g: GroupId, style: usize) {
@@ -9493,15 +10000,44 @@ impl App {
             .chain(self.right.iter().flat_map(|r| r.tabs.iter()))
             .filter_map(|tab| map_rel(&tab.rel).map(|next| (tab.rel.clone(), next)))
             .collect();
+        let root_for_rename = self.root.clone();
+        let mut old_image_paths: Vec<PathBuf> = Vec::new();
         for tab in self
             .tabs
             .iter_mut()
             .chain(self.right.iter_mut().flat_map(|r| r.tabs.iter_mut()))
         {
             if let Some(next) = map_rel(&tab.rel) {
+                if tab.kind.has_image_preview() {
+                    old_image_paths.push(root_for_rename.join(&tab.rel));
+                }
+                let old_kind = tab.kind;
                 tab.rel = next;
-                tab.kind = kind_for(&tab.rel);
+                let new_kind = kind_for(&tab.rel);
+                tab.kind = new_kind;
+                if new_kind != old_kind {
+                    if new_kind.is_raster_image() {
+                        tab.edit = TextEdit::new("");
+                        tab.saved.clear();
+                        tab.view = ViewMode::Preview;
+                        tab.image_view = ImageViewState::default();
+                    } else if old_kind.is_raster_image() {
+                        if let Ok(text) = read_text_bounded(&root_for_rename.join(&tab.rel)) {
+                            tab.edit = TextEdit::new(text.clone());
+                            tab.saved = text;
+                            tab.view = match new_kind {
+                                DocKind::Markdown | DocKind::Mermaid => ViewMode::Split,
+                                DocKind::Svg => ViewMode::Preview,
+                                _ => ViewMode::Source,
+                            };
+                            tab.image_view = ImageViewState::default();
+                        }
+                    }
+                }
             }
+        }
+        for path in old_image_paths {
+            self.image_store.forget(&path);
         }
         for (old, new) in &renamed {
             self.lsp.close_document(old);
@@ -10085,6 +10621,10 @@ impl App {
                         return;
                     }
                 };
+                if kind_for(&new_rel).is_raster_image() {
+                    self.prompt_error("Cannot save text with an image extension");
+                    return;
+                }
                 let old_rel = tab.rel.clone();
                 if new_rel == old_rel {
                     self.prompt = None;
@@ -13231,6 +13771,9 @@ pub fn signature_help_at(text: &str, rel: &str, caret: usize) -> Option<Signatur
 }
 
 fn write_tab_to_disk(root: &Path, tab: &mut Tab) -> Result<String, String> {
+    if tab.kind.is_raster_image() {
+        return Err("Image tabs are read-only".to_string());
+    }
     // A workspace path can be replaced by a symlink after it was opened. Refuse to follow it on
     // save so an ordinary save never overwrites a file outside the workspace.
     ensure_no_symlink_path(root, &tab.rel)?;
@@ -13445,9 +13988,40 @@ pub fn kind_for(rel: &str) -> DocKind {
     match ext.as_str() {
         "md" | "markdown" | "mdx" => DocKind::Markdown,
         "mmd" | "mermaid" => DocKind::Mermaid,
+        "svg" => DocKind::Svg,
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" => DocKind::Image,
         _ if language_for(rel).is_some() => DocKind::Code,
         _ => DocKind::Text,
     }
+}
+
+/// Human-readable format label for image files handled by the native viewer.
+pub fn image_format_for(rel: &str) -> Option<&'static str> {
+    Some(match extension(rel).as_str() {
+        "png" => "PNG",
+        "jpg" | "jpeg" => "JPEG",
+        "gif" => "GIF",
+        "webp" => "WebP",
+        "bmp" => "BMP",
+        "ico" => "ICO",
+        "svg" => "SVG",
+        _ => return None,
+    })
+}
+
+fn image_file_preflight(path: &Path) -> Result<u64, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("Could not open image: {e}"))?;
+    if !meta.is_file() {
+        return Err("Could not open image: not a file".to_string());
+    }
+    if meta.len() > MAX_IMAGE_BYTES {
+        let mb = meta.len() as f64 / (1024.0 * 1024.0);
+        return Err(format!(
+            "Image is too large to open ({mb:.1} MB; limit {} MB)",
+            MAX_IMAGE_BYTES / (1024 * 1024)
+        ));
+    }
+    Ok(meta.len())
 }
 
 fn extension(rel: &str) -> String {
@@ -13482,6 +14056,7 @@ pub fn language_for(rel: &str) -> Option<&'static str> {
         "lua" => "lua",
         "zig" => "zig",
         "xml" => "xml",
+        "svg" => "xml",
         "diff" | "patch" => "diff",
         "csv" => "csv",
         "dockerfile" => "dockerfile",
@@ -15299,9 +15874,11 @@ enum CommentStyle {
 
 fn comment_style_for(rel: &str, kind: DocKind) -> Option<CommentStyle> {
     match kind {
-        DocKind::Markdown => Some(CommentStyle::Wrapped { open: "<!--", close: "-->" }),
+        DocKind::Markdown | DocKind::Svg => {
+            Some(CommentStyle::Wrapped { open: "<!--", close: "-->" })
+        }
         DocKind::Mermaid => Some(CommentStyle::Line { bare: "%%", insert: "%% " }),
-        DocKind::Text => None,
+        DocKind::Text | DocKind::Image => None,
         DocKind::Code => match language_for(rel)? {
             _ if rel.to_ascii_lowercase().ends_with(".jsonc") => {
                 Some(CommentStyle::Line { bare: "//", insert: "// " })
@@ -18255,6 +18832,30 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.open_goto_line_prompt(tx);
         return true;
     }
+    // Image zoom: ⌘+ / ⌘= in, ⌘− out, ⌘0 fit, ⌘1 actual size. Other tabs keep font shortcuts.
+    if ev.mods.cmd && !ev.mods.alt && s.active_image_view() {
+        let g = s.active_group;
+        let idx = s.group_active(g);
+        match &ev.key {
+            Key::Command('=') | Key::Command('+') => {
+                s.image_zoom_step_in(g, idx, 1);
+                return true;
+            }
+            Key::Command('-') | Key::Command('_') => {
+                s.image_zoom_step_in(g, idx, -1);
+                return true;
+            }
+            Key::Command('0') if !ev.mods.shift => {
+                s.image_fit_in(g, idx);
+                return true;
+            }
+            Key::Command('1') if !ev.mods.shift => {
+                s.image_actual_size_in(g, idx);
+                return true;
+            }
+            _ => {}
+        }
+    }
     // Font size: ⌘+ / ⌘= grows, ⌘− shrinks, ⌘0 resets.
     if ev.mods.cmd && !ev.mods.alt {
         match &ev.key {
@@ -18504,6 +19105,12 @@ pub fn poll(s: &mut App, dt: f64, tx: &mut Tx) -> bool {
                 tab.mtime = None;
                 tab.disk_conflict = true;
                 deleted += 1;
+            }
+            Some(_) if tab.kind.is_raster_image() => {
+                tab.mtime = m;
+                tab.disk_conflict = false;
+                reloaded += 1;
+                reloaded_rels.push(tab.rel.clone());
             }
             Some(_) => match read_text_bounded(&abs) {
                 Ok(text) => {
@@ -25502,6 +26109,280 @@ mod util {
         assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "outside\n");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    fn hex_bytes(hex: &str) -> Vec<u8> {
+        let hex = hex.trim();
+        (0..hex.len() / 2)
+            .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn image_formats_map_to_viewer_kinds_and_decode_first_frame_only() {
+        let dir = temp_repo("image-formats");
+        let fixtures: &[(&str, &str, &str)] = &[
+            ("a.png", "PNG", "89504e470d0a1a0a0000000d4948445200000004000000040806000000a9f19e7e0000001549444154789c63d4a8b8f39f010930217388130000a2580283cb6cc0ea0000000049454e44ae426082"),
+            ("b.jpg", "JPEG", "ffd8ffe000104a46494600010100000100010000ffdb00430006040506050406060506070706080a100a0a09090a140e0f0c1017141818171416161a1d251f1a1b231c1616202c20232627292a29191f2d302d283025282928ffdb0043010707070a080a130a0a13281a161a2828282828282828282828282828282828282828282828282828282828282828282828282828282828282828282828282828ffc00011080004000403012200021101031101ffc4001f0000010501010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffc4001f0100030101010101010101010000000000000102030405060708090a0bffc400b51100020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9faffda000c03010002110311003f00c3a28a2bf483e20fffd9"),
+            ("c.gif", "GIF", "474946383761040004008100002878dc0000000000000000002c00000000040004000008090001081c48b0208080003b"),
+            ("d.webp", "WebP", "524946461e000000574542505650384c110000002f03c000000750bca294bbff8188e87f0000"),
+            ("e.bmp", "BMP", "424d760000000000000036000000280000000400000004000000010020000000000040000000c40e0000c40e00000000000000000000dc7828ffdc7828ffdc7828ffdc7828ffdc7828ffdc7828ffdc7828ffdc7828ffdc7828ffdc7828ffdc7828ffdc7828ffdc7828ffdc7828ffdc7828ffdc7828ff"),
+            ("f.ico", "ICO", "00000100010004040000000020004e0000001600000089504e470d0a1a0a0000000d4948445200000004000000040806000000a9f19e7e0000001549444154789c63d4a8b8f39f010930217388130000a2580283cb6cc0ea0000000049454e44ae426082"),
+            ("g.svg", "SVG", ""),
+        ];
+        for (rel, _, hex) in fixtures {
+            if !hex.is_empty() {
+                std::fs::write(dir.join(rel), hex_bytes(hex)).unwrap();
+            } else {
+                std::fs::write(
+                    dir.join(rel),
+                    r##"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><rect width="4" height="4" fill="#0af"/></svg>"##,
+                )
+                .unwrap();
+            }
+        }
+        let mut app = App::load(dir.clone(), Some("a.png".to_string()));
+        for (rel, format, _) in fixtures {
+            assert_eq!(image_format_for(rel), Some(*format));
+            let kind = kind_for(rel);
+            if *rel == "g.svg" {
+                assert_eq!(kind, DocKind::Svg);
+            } else {
+                assert_eq!(kind, DocKind::Image);
+            }
+            app.open_file(rel);
+            let tab = app.active_tab().unwrap();
+            assert_eq!(&tab.rel, rel);
+            let img = app.image_handle_for(tab).expect("viewer image handle");
+            let size = img.wait().expect("fixture decodes");
+            assert_eq!(img.intrinsic_size(), Some([4.0, 4.0]), "{rel} intrinsic size");
+            if *rel == "g.svg" {
+                assert!(size[0] > 0 && size[0] == size[1], "SVG rasterizes square");
+            } else {
+                assert_eq!(size, [4, 4], "{rel} decoded size");
+                assert!(!img.is_animated(), "{rel} is a static first frame");
+                assert_eq!(img.frame_count(), 1, "{rel} decodes only frame 0");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn raster_image_tabs_are_read_only_capped_and_remember_zoom_in_sessions() {
+        let dir = temp_repo("image-tabs");
+        std::fs::write(dir.join("pic.png"), crate::demo::DEMO_PNG).unwrap();
+        std::fs::write(dir.join("notes.txt"), "hello\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("pic.png".to_string()));
+        assert_eq!(app.tabs[0].kind, DocKind::Image);
+        assert_eq!(app.tabs[0].view, ViewMode::Preview);
+        assert!(app.tabs[0].edit.text.is_empty());
+        assert!(!app.tabs[0].dirty());
+        let img = app.image_handle_for(&app.tabs[0]).unwrap();
+        assert_eq!(img.wait(), Ok([16, 16]));
+
+        app.open_file("notes.txt");
+        let mut tx = Tx::default();
+        app.open_find(&mut tx);
+        assert!(app.find.is_some(), "find opens on text tabs");
+        app.activate_tab(0);
+        assert!(app.find.is_none(), "switching to a raster image tab closes find");
+        assert!(!app.save_active());
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("read-only")));
+        assert!(!app.format_document(&mut tx));
+        app.open_find(&mut tx);
+        assert!(app.find.is_none(), "find refuses raster image tabs");
+        assert!(!app.open_completion(&mut tx));
+        app.open_save_as_prompt(&mut tx);
+        assert!(app.prompt.is_none(), "save as refuses raster image tabs");
+        app.open_goto_line_prompt(&mut tx);
+        assert!(app.prompt.is_none(), "go to line refuses raster image tabs");
+
+        app.image_set_viewport_in(GroupId::Left, [200.0, 150.0]);
+        assert!(app.image_zoom_step_in(GroupId::Left, 0, 1));
+        let zoomed = app.tabs[0].image_view.manual_zoom.unwrap();
+        assert!((zoomed - std::f32::consts::SQRT_2).abs() < 1e-4);
+        assert!(app.image_actual_size_in(GroupId::Left, 0));
+        assert_eq!(app.tabs[0].image_view.manual_zoom, Some(1.0));
+        assert!(app.image_zoom_at_in(GroupId::Left, 0, 2.0, None));
+        assert_eq!(app.tabs[0].image_view.manual_zoom, Some(2.0));
+
+        let session = app.snapshot_session_settings();
+        let layout = session.tab_layouts.iter().find(|l| l.rel == "pic.png").unwrap();
+        assert_eq!(layout.zoom, Some(2.0));
+        assert_eq!(layout.view, "preview");
+        let parsed = Settings::parse(&session.render());
+        let mut restored = App::load(dir.clone(), None);
+        restored.apply_settings(&parsed, true);
+        let tab = restored.tabs.iter().find(|t| t.rel == "pic.png").expect("image tab restored");
+        assert_eq!(tab.kind, DocKind::Image);
+        assert_eq!(tab.image_view.manual_zoom, Some(2.0));
+        assert!(restored.image_fit_in(GroupId::Left, 0));
+        assert_eq!(restored.tabs[0].image_view.manual_zoom, None);
+
+        // Oversized images are refused before opening or restoring.
+        let huge = std::fs::File::create(dir.join("huge.png")).unwrap();
+        huge.set_len(MAX_IMAGE_BYTES + 1).unwrap();
+        let before = app.tabs.len();
+        app.open_file("huge.png");
+        assert_eq!(app.tabs.len(), before, "oversized image not opened");
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("too large") && m.contains("64 MB")));
+        let saved = Settings {
+            root: Some(dir.to_string_lossy().into_owned()),
+            open_files: vec!["huge.png".into()],
+            session_saved: Some(true),
+            ..Settings::default()
+        };
+        let mut restored = App::load(dir.clone(), None);
+        restored.apply_settings(&saved, true);
+        assert!(restored.tabs.iter().all(|t| t.rel != "huge.png"));
+
+        // Corrupt image files still open an image tab and surface decoder errors.
+        std::fs::write(dir.join("bad.png"), b"not a png").unwrap();
+        app.open_file("bad.png");
+        let bad = app.active_tab().unwrap();
+        assert_eq!(bad.kind, DocKind::Image);
+        let bad_img = app.image_handle_for(bad).unwrap();
+        assert!(bad_img.wait().is_err());
+
+        // Very large dimensions are refused by decoder limits with a clear message.
+        let mut bmp = Vec::new();
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&100_000i32.to_le_bytes());
+        bmp.extend_from_slice(&100_000i32.to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&24u16.to_le_bytes());
+        for _ in 0..6 {
+            bmp.extend_from_slice(&0u32.to_le_bytes());
+        }
+        std::fs::write(dir.join("wide.bmp"), &bmp).unwrap();
+        app.open_file("wide.bmp");
+        let wide = app.active_tab().unwrap();
+        let wide_img = app.image_handle_for(wide).unwrap();
+        let err = wide_img.wait().unwrap_err();
+        let lower = err.0.to_lowercase();
+        assert!(
+            lower.contains("limit")
+                || lower.contains("dimension")
+                || lower.contains("too large")
+                || lower.contains("budget"),
+            "clear error: {}",
+            err.0
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn svg_tabs_open_rendered_edit_as_xml_and_render_live_source() {
+        let dir = temp_repo("svg-tabs");
+        let source = r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#00ff00"/></svg>"##;
+        std::fs::write(dir.join("badge.svg"), source).unwrap();
+        let mut app = App::load(dir.clone(), Some("badge.svg".to_string()));
+        let tab = &app.tabs[0];
+        assert_eq!(tab.kind, DocKind::Svg);
+        assert_eq!(tab.view, ViewMode::Preview, "SVG opens rendered preview by default");
+        assert_eq!(tab.edit.text, source, "SVG source is editable");
+        let img = app.image_handle_for(tab).unwrap();
+        img.wait().expect("SVG preview decodes");
+        assert_eq!(img.intrinsic_size(), Some([8.0, 8.0]));
+
+        // Source mode is a normal editor; Format Document applies the built-in XML formatter.
+        app.set_view_for_group(GroupId::Left, ViewMode::Source);
+        let mut tx = Tx::default();
+        assert!(app.format_document(&mut tx), "SVG formats as XML");
+        let formatted = app.tabs[0].edit.text.clone();
+        assert_ne!(formatted, source);
+        assert!(formatted.contains("\n") && formatted.contains("<rect"));
+        assert!(app.tabs[0].dirty());
+        app.tabs[0].edit.undo();
+        assert_eq!(app.tabs[0].edit.text, source);
+
+        // Unsaved source edits re-render the preview from the buffer. While the new render
+        // decodes, the viewer keeps the previous ready frame; wait for the updated dimensions.
+        let edited = r##"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="6"><rect width="12" height="6" fill="#f80"/></svg>"##;
+        app.tabs[0].edit.replace_text(edited.to_string());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        loop {
+            app.image_store.changed();
+            let img2 = app.image_handle_for(&app.tabs[0]).unwrap();
+            if img2.intrinsic_size() == Some([12.0, 6.0]) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "edited SVG preview re-rendered, got {:?}",
+                img2.intrinsic_size()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        // Malformed SVG surfaces a decoder error instead of panicking or running scripts.
+        app.tabs[0].edit.replace_text(r##"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script><rect"##.to_string());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        loop {
+            app.image_store.changed();
+            let bad = app.image_handle_for(&app.tabs[0]).unwrap();
+            if bad.error().is_some() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "malformed SVG fails to decode with an error"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn raster_image_tabs_split_restore_and_refresh_from_disk() {
+        let dir = temp_repo("image-split-restore");
+        std::fs::write(dir.join("pic.png"), crate::demo::DEMO_PNG).unwrap();
+        std::fs::write(dir.join("notes.txt"), "hello\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("notes.txt".to_string()));
+        app.open_file("pic.png");
+        app.toggle_split_editor();
+        assert_eq!(app.active_group, GroupId::Right, "image moved into focused right group");
+        app.image_set_viewport_in(GroupId::Right, [200.0, 150.0]);
+        assert!(app.image_actual_size_in(GroupId::Right, 0));
+        assert!(app.right.as_ref().is_some_and(|r| r.tabs.iter().any(|t| t.rel == "notes.txt")));
+        assert!(app.tabs.iter().any(|t| t.rel == "pic.png" && t.kind == DocKind::Image));
+
+        let session = app.snapshot_session_settings();
+        assert_eq!(session.right_open_files, vec!["pic.png".to_string()]);
+        assert_eq!(session.open_files, vec!["notes.txt".to_string()]);
+        assert_eq!(session.active_group.as_deref(), Some("right"));
+        let parsed = Settings::parse(&session.render());
+        let mut restored = App::load(dir.clone(), None);
+        restored.apply_settings(&parsed, true);
+        assert_eq!(restored.active_group, GroupId::Right);
+        let right_pic = restored
+            .tabs
+            .iter()
+            .find(|t| t.rel == "pic.png")
+            .expect("image tab restored in right split group");
+        assert_eq!(right_pic.kind, DocKind::Image);
+        assert_eq!(right_pic.image_view.manual_zoom, Some(1.0));
+
+        // Replacing the file on disk refreshes the image tab without touching text buffers.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::copy("assets/icon.png", dir.join("pic.png")).unwrap();
+        let mut tx = Tx::default();
+        let changed = poll(&mut restored, 2.0, &mut tx);
+        assert!(changed, "poll notices image tab change");
+        let tab = restored
+            .tabs
+            .iter()
+            .find(|t| t.rel == "pic.png")
+            .unwrap();
+        assert!(!tab.disk_conflict);
+        assert!(!tab.dirty());
+        let img = restored.image_handle_for(tab).expect("refreshed image handle");
+        assert_eq!(img.wait(), Ok([512, 512]), "new disk image decoded");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }

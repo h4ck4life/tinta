@@ -18,6 +18,7 @@
 mod app;
 mod demo;
 mod format;
+mod image_view;
 mod lsp;
 mod paths;
 mod settings;
@@ -72,6 +73,10 @@ const DEMO_SCENES: &[(&str, fn(&mut App))] = &[
     ("minimap", scene_minimap),
     ("preview", scene_preview),
     ("guide", scene_guide),
+    ("image", scene_image),
+    ("image-zoomed", scene_image_zoomed),
+    ("svg", scene_svg),
+    ("svg-source", scene_svg_source),
     ("diagram", scene_diagram),
     ("diagram-paper", scene_diagram_paper),
     ("diff", scene_diff),
@@ -407,6 +412,75 @@ fn scene_guide(s: &mut App) {
     }
 }
 
+fn scene_image(s: &mut App) {
+    s.show_changes = false;
+    s.show_history = false;
+    s.sidebar_open = true;
+    if let Some(i) = s.tabs.iter().position(|t| t.rel == "assets/logo.png") {
+        s.active = i;
+    } else {
+        s.tabs.push(app::Tab {
+            rel: "assets/logo.png".to_string(),
+            edit: TextEdit::new(""),
+            saved: String::new(),
+            kind: app::DocKind::Image,
+            view: app::ViewMode::Preview,
+            diagram_style: 0,
+            mtime: None,
+            disk_conflict: false,
+            layout: rune_kit::CodeLayoutHandle::new(),
+            scroll_line: None,
+            pending_scroll: None,
+            preview_scroll_y: None,
+            pending_preview_restore: false,
+            image_view: Default::default(),
+        });
+        s.active = s.tabs.len() - 1;
+    }
+}
+
+fn scene_image_zoomed(s: &mut App) {
+    scene_image(s);
+    if let Some(tab) = s.tabs.get_mut(s.active) {
+        tab.image_view.manual_zoom = Some(3.0);
+    }
+}
+
+fn scene_svg(s: &mut App) {
+    s.show_changes = false;
+    s.show_history = false;
+    s.sidebar_open = true;
+    if let Some(i) = s.tabs.iter().position(|t| t.rel == "assets/badge.svg") {
+        s.active = i;
+        s.tabs[i].view = app::ViewMode::Preview;
+    } else {
+        s.tabs.push(app::Tab {
+            rel: "assets/badge.svg".to_string(),
+            edit: TextEdit::new(demo::BADGE_SVG),
+            saved: demo::BADGE_SVG.to_string(),
+            kind: app::DocKind::Svg,
+            view: app::ViewMode::Preview,
+            diagram_style: 0,
+            mtime: None,
+            disk_conflict: false,
+            layout: rune_kit::CodeLayoutHandle::new(),
+            scroll_line: None,
+            pending_scroll: None,
+            preview_scroll_y: None,
+            pending_preview_restore: false,
+            image_view: Default::default(),
+        });
+        s.active = s.tabs.len() - 1;
+    }
+}
+
+fn scene_svg_source(s: &mut App) {
+    scene_svg(s);
+    if let Some(tab) = s.tabs.get_mut(s.active) {
+        tab.view = app::ViewMode::Source;
+    }
+}
+
 fn scene_diagram(s: &mut App) {
     s.show_changes = false;
     s.sidebar_open = true;
@@ -586,6 +660,7 @@ fn scene_snippets(s: &mut App) {
         pending_scroll: None,
         preview_scroll_y: None,
         pending_preview_restore: false,
+        image_view: Default::default(),
     });
     s.active = s.tabs.len() - 1;
     s.show_changes = false;
@@ -620,6 +695,7 @@ fn scene_signature(s: &mut App) {
         pending_scroll: None,
         preview_scroll_y: None,
         pending_preview_restore: false,
+        image_view: Default::default(),
     });
     s.active = s.tabs.len() - 1;
     s.show_changes = false;
@@ -820,6 +896,7 @@ fn scene_conflict(s: &mut App) {
         pending_scroll: None,
         preview_scroll_y: None,
         pending_preview_restore: false,
+        image_view: Default::default(),
         });
         s.active = s.tabs.len() - 1;
         s.show_changes = false;
@@ -867,6 +944,7 @@ fn scene_rebase_conflict(s: &mut App) {
         pending_scroll: None,
         preview_scroll_y: None,
         pending_preview_restore: false,
+        image_view: Default::default(),
         });
         s.active = s.tabs.len() - 1;
         s.show_changes = false;
@@ -894,6 +972,7 @@ fn scene_rebase_todo(s: &mut App) {
         pending_scroll: None,
         preview_scroll_y: None,
         pending_preview_restore: false,
+        image_view: Default::default(),
     });
     s.active = s.tabs.len() - 1;
     s.show_changes = false;
@@ -7259,6 +7338,7 @@ while True:
                     scroll_line: Some(70),
                     collapsed_folds: Vec::new(),
                     preview_scroll: None,
+                    zoom: None,
                 },
                 settings::TabLayout {
                     rel: "b.txt".into(),
@@ -7268,6 +7348,7 @@ while True:
                     scroll_line: Some(40),
                     collapsed_folds: Vec::new(),
                     preview_scroll: None,
+                    zoom: None,
                 },
             ],
             ..settings::Settings::default()
@@ -8104,5 +8185,261 @@ while True:
         );
     }
 
+
+    fn wait_for_viewer_image(rt: &mut rune::Runtime<App>, rel: &str) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while std::time::Instant::now() < deadline {
+            rt.update(|s, tx| {
+                crate::app::poll(s, 0.016, tx);
+            });
+            rt.frame(1.0 / 60.0);
+            let ready = rt.state.image_store.ready_count() > 0
+                && rt
+                    .state
+                    .tabs
+                    .iter()
+                    .find(|t| t.rel == rel)
+                    .and_then(|t| rt.state.image_natural_for(t))
+                    .is_some();
+            if ready {
+                rt.update(|s, tx| {
+                    crate::app::poll(s, 0.016, tx);
+                });
+                for _ in 0..3 {
+                    rt.frame(1.0 / 60.0);
+                }
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        false
+    }
+
+    fn element_texts(rt: &rune::Runtime<App>) -> Vec<String> {
+        rt.elements()
+            .into_iter()
+            .filter(|e| !e.exiting)
+            .filter_map(|e| e.text)
+            .collect()
+    }
+
+    #[test]
+    fn image_viewer_ui_renders_zooms_wheel_pinch_pans_and_shows_status() {
+        let dir = std::env::temp_dir().join(format!("tinta-image-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("pic.png"), demo::DEMO_PNG).unwrap();
+        std::fs::write(dir.join("notes.txt"), "hello\n").unwrap();
+        std::fs::copy("assets/icon-1024.png", dir.join("big.png")).unwrap();
+        let mut app = App::load(dir.clone(), Some("pic.png".to_string()));
+        app.open_file("notes.txt");
+        app.activate_tab(0);
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.update(|s, _| s.set_media_waker(std::sync::Arc::new(|| {})));
+        rt.frame(0.0);
+        assert!(wait_for_viewer_image(&mut rt, "pic.png"), "PNG decoded");
+        let elements = rt.elements();
+        let roles: Vec<_> = elements.iter().map(|e| e.role).collect();
+        assert!(roles.contains(&"image"));
+        assert!(rt.find("image-pane").is_some(), "image pane rendered");
+        assert!(rt.find("image-content").is_some(), "image content rendered");
+        assert!(rt.find("editor").is_none(), "raster image tab has no text editor");
+        let texts = element_texts(&rt);
+        assert!(texts.iter().any(|t| t == "16 × 16"), "dimensions in status bar: {texts:?}");
+        assert!(texts.iter().any(|t| t == "PNG"), "format in status bar");
+        assert!(texts.iter().any(|t| t == "Fit (100%)"), "fit percentage in status bar");
+        // The viewer pane owns focus when the tab opens.
+        rt.update(|s, tx| s.focus_editor(tx));
+        rt.frame(1.0 / 60.0);
+        let pane_focused = rt
+            .elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("image-pane") && e.focused);
+        assert!(pane_focused, "image pane receives focus");
+
+        // Cmd+/-/0/1 zoom the image instead of changing the font or switching tabs.
+        let press = |rt: &mut rune::Runtime<App>, key: Key| {
+            rt.update(|s, tx| {
+                assert!(
+                    app::on_key(s, &rune::KeyEvent { key, mods: Mods::CMD }, tx),
+                    "shortcut consumed"
+                );
+            });
+            rt.frame(1.0 / 60.0);
+        };
+        press(&mut rt, Key::Command('-'));
+        let zoom = rt.state.tabs[0].image_view.manual_zoom.unwrap();
+        assert!((zoom - 1.0 / std::f32::consts::SQRT_2).abs() < 1e-3);
+        assert!(element_texts(&rt).iter().any(|t| t == "71%"), "zoom status updates");
+        press(&mut rt, Key::Command('1'));
+        assert_eq!(rt.state.tabs[0].image_view.manual_zoom, Some(1.0));
+        assert_eq!(rt.state.active, 0, "Cmd+1 zooms image instead of switching to tab 1");
+        assert!(element_texts(&rt).iter().any(|t| t == "100%"));
+        press(&mut rt, Key::Command('0'));
+        assert!(rt.state.tabs[0].image_view.manual_zoom.is_none());
+        for _ in 0..20 {
+            press(&mut rt, Key::Command('='));
+        }
+        assert_eq!(rt.state.tabs[0].image_view.manual_zoom, Some(16.0));
+        assert!(element_texts(&rt).iter().any(|t| t == "1600%"));
+        for _ in 0..40 {
+            press(&mut rt, Key::Command('-'));
+        }
+        assert_eq!(rt.state.tabs[0].image_view.manual_zoom, Some(0.1));
+        assert!(element_texts(&rt).iter().any(|t| t == "10%"));
+        press(&mut rt, Key::Command('0'));
+
+        let (px, py) = rt.find("image-pane").expect("image pane");
+        // Cmd/Ctrl + wheel zooms about the pointer.
+        rt.wheel_event(
+            rune::WheelEvent::new(0.0, -20.0)
+                .at(px, py)
+                .mods(Mods { cmd: true, ..Mods::NONE }),
+        );
+        rt.frame(1.0 / 60.0);
+        let wheel_zoom = rt.state.tabs[0].image_view.manual_zoom.expect("wheel zoom sets manual zoom");
+        assert!(wheel_zoom > 1.0, "Cmd+wheel up zooms in: {wheel_zoom}");
+        // Trackpad pinch zooms too.
+        press(&mut rt, Key::Command('0'));
+        rt.magnify_event(rune::MagnifyEvent::new(0.25).at(px, py));
+        rt.frame(1.0 / 60.0);
+        let pinch_zoom = rt.state.tabs[0].image_view.manual_zoom.expect("pinch sets manual zoom");
+        assert!((pinch_zoom - 1.25).abs() < 1e-3, "pinch zooms in: {pinch_zoom}");
+
+        // Open a large image so 100% overflows the pane: plain wheel and drag pan it.
+        rt.update(|s, _| s.open_file("big.png"));
+        rt.frame(1.0 / 60.0);
+        assert!(wait_for_viewer_image(&mut rt, "big.png"), "large PNG decoded");
+        let big_index = rt.state.tabs.iter().position(|t| t.rel == "big.png").unwrap();
+        press(&mut rt, Key::Command('1'));
+        assert_eq!(rt.state.tabs[big_index].image_view.manual_zoom, Some(1.0));
+        let pane_rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("image-pane"))
+            .expect("large image pane")
+            .rect;
+        let (cx, cy) = (pane_rect[0] + pane_rect[2] * 0.5, pane_rect[1] + pane_rect[3] * 0.5);
+        rt.wheel_event(rune::WheelEvent::new(20.0, 30.0).at(cx, cy));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.tabs[big_index].image_view.pan, [20.0, 30.0]);
+        rt.pointer_move(cx, cy);
+        rt.pointer_down(cx, cy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(cx + 60.0, cy + 30.0);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(cx + 60.0, cy + 30.0);
+        rt.frame(1.0 / 60.0);
+        let pan = rt.state.tabs[big_index].image_view.pan;
+        assert!(pan[0] > 20.0 && pan[1] > 30.0, "drag pans the zoomed image: {pan:?}");
+        // Fit resets pan and zoom.
+        press(&mut rt, Key::Command('0'));
+        assert!(rt.state.tabs[big_index].image_view.manual_zoom.is_none());
+        assert_eq!(rt.state.tabs[big_index].image_view.pan, [0.0, 0.0]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn svg_tab_ui_toggles_source_preview_formats_and_updates_live() {
+        let dir = std::env::temp_dir().join(format!("tinta-svg-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#00ff00"/></svg>"##;
+        std::fs::write(dir.join("badge.svg"), source).unwrap();
+        let app = App::load(dir.clone(), Some("badge.svg".to_string()));
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.update(|s, _| s.set_media_waker(std::sync::Arc::new(|| {})));
+        rt.frame(0.0);
+        assert!(wait_for_viewer_image(&mut rt, "badge.svg"), "SVG preview rendered");
+        assert!(rt.find("image-pane").is_some(), "SVG opens in rendered preview");
+        assert!(rt.find("editor").is_none());
+        let texts = element_texts(&rt);
+        assert!(texts.iter().any(|t| t == "8 × 8"));
+        assert!(texts.iter().any(|t| t == "SVG"));
+        assert!(texts.iter().any(|t| t == "Fit (100%)"));
+
+        // Header segmented control switches to source editing, and the XML formatter works there.
+        rt.update(|s, _| s.set_view_for_group(app::GroupId::Left, app::ViewMode::Source));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("editor").is_some(), "SVG source editor rendered");
+        assert!(rt.find("image-pane").is_none());
+        rt.update(|s, tx| {
+            assert!(app::on_key(
+                s,
+                &rune::KeyEvent {
+                    key: Key::Text("f".into()),
+                    mods: Mods { cmd: true, alt: true, shift: true, ..Mods::NONE },
+                },
+                tx
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+        let formatted = rt.state.tabs[0].edit.text.clone();
+        assert_ne!(formatted, source);
+        assert!(formatted.contains("\n"));
+        assert!(rt.state.status.as_ref().is_some_and(|(m, _)| m.contains("Formatted badge.svg")));
+
+        // Back to preview, edit the live buffer: the preview re-renders with new dimensions.
+        rt.update(|s, _| s.set_view_for_group(app::GroupId::Left, app::ViewMode::Preview));
+        rt.frame(1.0 / 60.0);
+        let edited = r##"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="6"><rect width="12" height="6" fill="#f80"/></svg>"##;
+        rt.update(|s, _| s.tabs[0].edit.replace_text(edited.to_string()));
+        assert!(wait_for_viewer_image(&mut rt, "badge.svg"), "edited SVG rendered");
+        let texts = element_texts(&rt);
+        assert!(texts.iter().any(|t| t == "12 × 6"), "live dimensions update: {texts:?}");
+
+        // Broken source surfaces an explicit decoder error in the pane.
+        rt.update(|s, _| s.tabs[0].edit.replace_text("<svg><rect".to_string()));
+        rt.frame(1.0 / 60.0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            rt.update(|s, tx| {
+                crate::app::poll(s, 0.016, tx);
+            });
+            rt.frame(1.0 / 60.0);
+            if element_texts(&rt).iter().any(|t| t.contains("Could not display image")) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            element_texts(&rt).iter().any(|t| t.contains("Could not display image")),
+            "decode failure message shown"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn image_tab_renders_in_right_split_group_and_status_tracks_active_group() {
+        let dir = std::env::temp_dir().join(format!("tinta-image-split-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("pic.png"), demo::DEMO_PNG).unwrap();
+        std::fs::write(dir.join("notes.txt"), "hello\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("notes.txt".to_string()));
+        app.open_file("pic.png");
+        app.toggle_split_editor();
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.update(|s, _| s.set_media_waker(std::sync::Arc::new(|| {})));
+        rt.frame(0.0);
+        assert!(wait_for_viewer_image(&mut rt, "pic.png"), "split image decoded");
+        assert!(rt.find("image-pane-1").is_some(), "right-group image pane rendered");
+        assert!(rt.find("image-content-1").is_some(), "right-group image content rendered");
+        let texts = element_texts(&rt);
+        assert!(texts.iter().any(|t| t == "16 × 16"));
+        assert!(texts.iter().any(|t| t == "PNG"));
+        rt.update(|s, tx| {
+            assert!(app::on_key(
+                s,
+                &rune::KeyEvent { key: Key::Command('1'), mods: Mods::CMD },
+                tx
+            ));
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.active_group, app::GroupId::Right);
+        assert_eq!(rt.state.active_tab().unwrap().image_view.manual_zoom, Some(1.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
 }

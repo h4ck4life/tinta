@@ -9,7 +9,7 @@ cargo test --locked ui_audit_scenes_fit
 
 ## Automated matrix
 
-All 56 demo scenes in `DEMO_SCENES` are rendered at four configurations (224 runs):
+All 60 demo scenes in `DEMO_SCENES` are rendered at four configurations (240 runs):
 
 | Configuration | Window | Theme | Display scale | Token font |
 | --- | --- | --- | --- | --- |
@@ -84,11 +84,17 @@ Each run asserts:
     accessible clear button only while non-empty. Clearing keeps focus in the field and runs the
     same update path as typing an empty value: the tree refilters, find matches reset, or a
     workspace search is cancelled and cleared.
+14. **Image and SVG viewer layout.** The new `image`, `image-zoomed`, `svg` and `svg-source`
+    scenes exercise the read-only raster viewer, zoomed pan state, SVG preview, and SVG source
+    editor at the minimum window size, light/dark themes, 1.5×/2× display scales and 18 pt text.
+    The audit caught and now guards the status-bar image details and split-group pane sizing.
 
 ## Native rendered snapshots
 
-Debug builds expose Rune's native GPU headless snapshot tooling. A full matrix of **56 scenes ×
-4 configurations = 224 PNG snapshots** was rendered with:
+Debug builds expose Rune's native GPU headless snapshot tooling. Before the image/SVG scenes were
+added, a full matrix of **56 scenes × 4 configurations = 224 PNG snapshots** was rendered with
+(the new `image`, `image-zoomed`, `svg` and `svg-source` scenes are covered by the headless audit
+above):
 
 ```sh
 TINTA_DEMO=1 target/debug/tinta --snap <out.png> --scene <scene> \

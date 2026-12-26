@@ -13,8 +13,8 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-/// Formats JSON, YAML or XML when `rel` has a supported extension. Other files return `None`
-/// so callers can fall back to LSP formatting.
+/// Formats JSON, YAML, XML or SVG-as-XML when `rel` has a supported extension. Other files return
+/// `None` so callers can fall back to LSP formatting.
 pub fn format_builtin(
     rel: &str,
     text: &str,
@@ -28,7 +28,7 @@ pub fn format_builtin(
     match ext.as_str() {
         "json" => Some(format_json(text, &indent, eol, width)),
         "yaml" | "yml" => Some(format_yaml(text, &indent, eol, width, use_tabs)),
-        "xml" => Some(format_xml(text, &indent, eol)),
+        "xml" | "svg" => Some(format_xml(text, &indent, eol)),
         _ => None,
     }
 }
@@ -856,6 +856,10 @@ mod tests {
         let crlf = "<a>\n  <b/>\n</a>\r\n";
         let out_crlf = format_builtin("doc.xml", crlf, 4, false).unwrap().unwrap();
         assert_eq!(out_crlf, "<a>\r\n    <b/>\r\n</a>\r\n");
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#00ff00"/></svg>"##;
+        let formatted_svg = format_builtin("icon.svg", svg, 2, false).unwrap().unwrap();
+        assert!(formatted_svg.contains("\n  <rect width=\"8\" height=\"8\" fill=\"#00ff00\"/>\n"));
+        assert_eq!(format_builtin("icon.svg", &formatted_svg, 2, false).unwrap().unwrap(), formatted_svg);
     }
 
     #[test]
