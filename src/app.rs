@@ -5750,7 +5750,8 @@ impl App {
         }
     }
 
-    /// Requests whole-document formatting from the active file's ready language server.
+    /// Formats the active document with a built-in JSON/YAML/XML formatter when applicable, or
+    /// requests whole-document formatting from the active file's ready language server.
     pub fn format_document(&mut self, tx: &mut Tx) -> bool {
         if self.show_changes
             || self.show_history
@@ -5765,6 +5766,14 @@ impl App {
             return false;
         };
         let rel = tab.rel.clone();
+        if let Some(result) = crate::format::format_builtin(
+            &rel,
+            &tab.edit.text,
+            self.indent_width as usize,
+            self.use_tabs,
+        ) {
+            return self.apply_builtin_formatting(&rel, result, tx);
+        }
         let Some(lang) = lsp::LspManager::language_for_rel(&rel) else {
             self.set_status("No language server for this file");
             return false;
@@ -5795,6 +5804,68 @@ impl App {
             self.set_status(format!("Could not request formatting for {rel}"));
             false
         }
+    }
+
+    fn apply_builtin_formatting(
+        &mut self,
+        rel: &str,
+        result: Result<String, String>,
+        tx: &mut Tx,
+    ) -> bool {
+        let formatted = match result {
+            Ok(text) => text,
+            Err(e) => {
+                self.set_status(format!("Formatting failed for {rel}: {e}"));
+                return false;
+            }
+        };
+        let g = self.active_group;
+        let idx = self.active;
+        let Some(tab) = self.tab_in(g, idx) else { return false };
+        if formatted == tab.edit.text {
+            self.set_status(format!("No formatting changes for {rel}"));
+            return true;
+        }
+        let end = lsp::byte_to_position(&tab.edit.text, tab.edit.text.len());
+        let edit = lsp::TextEdit {
+            range: lsp::Range {
+                start: lsp::Position { line: 0, character: 0 },
+                end,
+            },
+            new_text: formatted,
+        };
+        if !self.apply_formatting_edits(g, idx, &[edit]) {
+            self.set_status(format!("No formatting changes for {rel}"));
+            return true;
+        }
+        if self.lsp_completion_pending.is_some() {
+            self.lsp_completion_token = self.lsp_completion_token.wrapping_add(1);
+            self.lsp_completion_pending = None;
+        }
+        if self.lsp_quickfix_pending.is_some() {
+            self.lsp_quickfix_token = self.lsp_quickfix_token.wrapping_add(1);
+            self.lsp_quickfix_pending = None;
+        }
+        if self.lsp_rename_prepare_pending.is_some() || self.lsp_rename_pending.is_some() {
+            self.lsp_rename_token = self.lsp_rename_token.wrapping_add(1);
+            self.lsp_rename_prepare_pending = None;
+            self.lsp_rename_pending = None;
+        }
+        self.cancel_hover();
+        self.lsp_sync_rel(rel);
+        self.signature_cache = None;
+        self.sync_find_after_edit();
+        self.recompute_all_folds();
+        if self.active_group == g && self.group_active(g) == idx {
+            self.sync_active_folds();
+        }
+        self.invalidate_workspace_symbols();
+        self.note_edit(tx);
+        self.set_status(format!("Formatted {rel}"));
+        if !self.show_changes && self.active_tab().is_some() {
+            self.focus_editor(tx);
+        }
+        true
     }
 
     #[allow(dead_code)] // used by tests and external host integrations
@@ -24560,6 +24631,71 @@ mod util {
         );
         assert!(app.completion.is_none());
         assert!(app.status.is_none(), "empty auto LSP completion does not flash a status message");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builtin_formatters_format_json_yaml_xml_as_single_undo() {
+        let dir = temp_repo("builtin-formatters");
+        std::fs::write(dir.join("data.json"), "{\"b\":1,\"a\":[true,null]}\n").unwrap();
+        std::fs::write(dir.join("config.yaml"), "root:\n  list:\n    - one\n    - two\n").unwrap();
+        std::fs::write(dir.join("doc.xml"), "<root><item>x</item><empty/></root>\n").unwrap();
+        std::fs::write(dir.join("bad.json"), "{\"a\":}\n").unwrap();
+        let mut tx = Tx::default();
+
+        let mut app = App::load(dir.clone(), Some("data.json".to_string()));
+        let caret = app.tabs[0].edit.text.find("\"a\"").unwrap();
+        app.tabs[0].edit.set_caret(caret);
+        assert!(app.format_document(&mut tx));
+        assert_eq!(
+            app.tabs[0].edit.text,
+            "{\n    \"b\": 1,\n    \"a\": [\n        true,\n        null\n    ]\n}\n"
+        );
+        assert!(app.tabs[0].dirty(), "formatted buffer is dirty until saved");
+        assert_eq!(std::fs::read_to_string(dir.join("data.json")).unwrap(), "{\"b\":1,\"a\":[true,null]}\n", "formatting does not write disk");
+        assert_eq!(app.tabs[0].edit.line_of_byte(app.tabs[0].edit.focus), 0, "caret line preserved");
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("Formatted data.json")));
+        app.tabs[0].edit.undo();
+        assert_eq!(app.tabs[0].edit.text, "{\"b\":1,\"a\":[true,null]}\n", "one undo restores pre-format text");
+        assert!(!app.tabs[0].dirty(), "undo returns to saved state");
+        app.format_document(&mut tx);
+        assert!(app.format_document(&mut tx));
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("No formatting changes")));
+
+        // Invalid JSON reports a line/column error and leaves the buffer alone.
+        app.open_file("bad.json");
+        assert!(!app.format_document(&mut tx));
+        assert_eq!(app.tabs[app.active].edit.text, "{\"a\":}\n");
+        assert!(
+            app.status.as_ref().is_some_and(|(m, _)| m.contains("Formatting failed for bad.json") && m.contains("line 1")),
+            "error status: {:?}",
+            app.status
+        );
+
+        // YAML uses the editor's configured indentation and supports tabs.
+        app.set_indent_width(2);
+        app.open_file("config.yaml");
+        assert!(app.format_document(&mut tx));
+        assert_eq!(
+            app.tabs[app.active].edit.text,
+            "root:\n  list:\n    - one\n    - two\n"
+        );
+        app.set_indent_width(4);
+        app.tabs[app.active].edit.undo();
+        app.tabs[app.active].edit.replace_text("root:\n  list:\n    - one\n".to_string());
+        assert!(app.format_document(&mut tx));
+        assert_eq!(app.tabs[app.active].edit.text, "root:\n    list:\n        - one\n");
+        app.tabs[app.active].edit.undo();
+        app.tabs[app.active].edit.replace_text("root:\n  list:\n    - one\n".to_string());
+        // The undo/redo stack must be reset between synthetic replace_text edits.
+        app.tabs[app.active].saved = "root:\n  list:\n    - one\n".to_string();
+
+        app.open_file("doc.xml");
+        assert!(app.format_document(&mut tx));
+        assert_eq!(
+            app.tabs[app.active].edit.text,
+            "<root>\n    <item>x</item>\n    <empty/>\n</root>\n"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

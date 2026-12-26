@@ -29,7 +29,7 @@ Pre-built downloads are on the [releases page](https://github.com/h4ck4life/tint
 
 - **Editor**: tabs, split groups, multi-cursor, undo/redo, folds, word wrap, minimap, auto-save, indentation and LF/CRLF conversion, session restore.
 - **Markdown**: GFM tables and task lists, Mermaid, local images, LaTeX math, split preview with two-way scroll sync.
-- **Code intelligence**: LSP diagnostics, completion, quick fixes, formatting, definitions, references, hover, rename, organize imports, code actions, and symbols. Heuristic fallback works without a server.
+- **Code intelligence**: LSP diagnostics, completion, quick fixes, formatting, definitions, references, hover, rename, organize imports, code actions, and symbols. Built-in JSON, YAML and XML formatting works without a server; heuristic fallback covers diagnostics, completion, symbols and rename.
 - **Search**: quick open, command palette, find/replace, workspace search with glob filters, live progress, cancel, and undoable Replace All.
 - **Git**: staging, diffs, history, blame, branches, fetch/pull/push, conflict resolution, and merge/rebase/cherry-pick/revert.
 - **Workspace**: gitignore-aware tree, rename, drag move/copy, Trash delete, recents, system pickers, light/dark themes, and multi-window layouts.
@@ -78,7 +78,7 @@ TINTA_DEMO=1 cargo run -- --snap /tmp/tinta.png --scene markdown-split --size 11
 - **Language servers**
   - Looked up on `PATH`: `rust-analyzer`, `clangd`, `pyright-langserver`, `typescript-language-server`, `gopls`, `jdtls`, `kotlin-language-server`.
   - Override with `TINTA_LSP_RUST`, `TINTA_LSP_CLANGD`, `TINTA_LSP_PYTHON`, `TINTA_LSP_TYPESCRIPT`, `TINTA_LSP_GO`, `TINTA_LSP_JAVA`, or `TINTA_LSP_KOTLIN`.
-  - Without a server, diagnostics hovers, completion, symbols, and rename use heuristics. Hover, formatting, and definitions require a server.
+  - Without a server, diagnostics hovers, completion, symbols, and rename use heuristics. Built-in formatters cover `.json`, `.yaml`/`.yml` and `.xml`. Formatting other code languages, hover, and definitions require a server. JSONC is not reformatted to avoid losing comments.
 - **Size limits**
   - Files must be UTF-8 under 8 MB.
   - Workspace search skips files over 512 KB and caps at 3,000 files / 200 hits, configurable up to 50,000 files / 5,000 hits.

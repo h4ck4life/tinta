@@ -17,6 +17,7 @@
 
 mod app;
 mod demo;
+mod format;
 mod lsp;
 mod paths;
 mod settings;
