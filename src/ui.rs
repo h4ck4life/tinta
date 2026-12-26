@@ -3358,6 +3358,12 @@ fn history_status_paint(status: FileStatus, k: &Kit) -> (&'static str, Color) {
     }
 }
 
+/// Commit list width in the History pane: narrower on small windows so the selected-commit
+/// header and diff retain usable space.
+fn history_list_width(s: &App) -> f32 {
+    if s.split_width.get() < 760.0 { 300.0 } else { 390.0 }
+}
+
 fn history_body(s: &App, k: &Kit) -> El {
     if !s.is_git {
         return col()
@@ -3463,9 +3469,16 @@ fn history_body(s: &App, k: &Kit) -> El {
                         text(commit.subject.clone())
                             .font(k.ty.ui)
                             .color(k.c.text_base)
-                            .max_lines(1),
+                            .max_lines(1)
+                            .truncate(),
                     )
-                    .child(text(meta).font(k.ty.small).color(k.c.text_faint).max_lines(1)),
+                    .child(
+                        text(meta)
+                            .font(k.ty.small)
+                            .color(k.c.text_faint)
+                            .max_lines(1)
+                            .truncate(),
+                    ),
             );
         if commit.parents.len() > 1 {
             row_el = row_el.child(text("merge").font(k.ty.small).color(k.c.text_faint).max_lines(1));
@@ -3490,7 +3503,7 @@ fn history_body(s: &App, k: &Kit) -> El {
     }
     let list_col = col()
         .key("history-list")
-        .w(390.0)
+        .w(history_list_width(s))
         .min_w(220.0)
         .h_full()
         .min_h(0.0)
@@ -3732,14 +3745,18 @@ fn history_detail(s: &App, k: &Kit) -> El {
             .child(text("Select a commit").font(k.ty.ui_medium).color(k.c.text_base));
     };
     let split = s.diff_mode == DiffMode::Split;
-    let head = row()
-        .key("history-selected")
+    let detail_w = (s.split_width.get() - history_list_width(s) - 1.0).max(120.0);
+    let mode_control = SegmentedControl::new(&["Unified", "Split"], Some(split as usize))
+        .width(Some(140.0))
+        .on_pick(|s: &mut App, i, _tx: &mut Tx| {
+            s.set_diff_mode(if i == 1 { DiffMode::Split } else { DiffMode::Unified });
+        })
+        .build(k);
+    let commit_line = row()
         .w_full()
-        .h(40.0)
-        .px(12.0)
-        .gap(10.0)
+        .min_w(0.0)
+        .gap(8.0)
         .items_center()
-        .fill(k.c.bg_base)
         .child(
             text(commit.short.clone())
                 .font(k.ty.mono)
@@ -3751,16 +3768,39 @@ fn history_detail(s: &App, k: &Kit) -> El {
                 .font(k.ty.ui_medium)
                 .color(k.c.text_base)
                 .max_lines(1)
-                .grow(1.0),
-        )
-        .child(
-            SegmentedControl::new(&["Unified", "Split"], Some(split as usize))
-                .width(Some(140.0))
-                .on_pick(|s: &mut App, i, _tx: &mut Tx| {
-                    s.set_diff_mode(if i == 1 { DiffMode::Split } else { DiffMode::Unified });
-                })
-                .build(k),
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
         );
+    let head = if detail_w < 360.0 {
+        col()
+            .key("history-selected")
+            .w_full()
+            .px(12.0)
+            .py(8.0)
+            .gap(6.0)
+            .fill(k.c.bg_base)
+            .child(commit_line)
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .items_center()
+                    .child(row().grow(1.0))
+                    .child(mode_control),
+            )
+    } else {
+        row()
+            .key("history-selected")
+            .w_full()
+            .h(40.0)
+            .px(12.0)
+            .gap(10.0)
+            .items_center()
+            .fill(k.c.bg_base)
+            .child(commit_line)
+            .child(mode_control)
+    };
     let detail = detail.child(head).child(el().w_full().h(1.0).fill(k.c.border_weak));
     if s.history_patch_loading {
         return detail.child(
@@ -3840,7 +3880,8 @@ fn history_detail(s: &App, k: &Kit) -> El {
                         .font(k.ty.mono)
                         .color(if selected { k.c.text_base } else { k.c.text_muted })
                         .max_w(220.0)
-                        .max_lines(1),
+                        .max_lines(1)
+                        .truncate(),
                 )
                 .child(
                     text(meta)

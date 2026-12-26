@@ -67,10 +67,15 @@ Each run asserts:
    its own row and make presets horizontally scrollable; wide panes keep the single-row toolbar.
 9. **Top bar and tab bounds.** Long workspace names and tab filenames are width-bounded and
    ellipsized instead of pushing tabs or theme controls out of the top bar.
-10. **Audit coverage.** The matrix now fails if any visible button leaves the window or any
-    sidebar/status-bar descendant overflows its container, and a dedicated regression test
-    exercises long project names, branch names, file paths, problem messages, search errors,
-    status messages, selections and the explorer footer.
+10. **History view narrow-window header.** In a 900×560 window with the sidebar open, the
+    fixed 390 pt commit list left only ~239 pt for the selected-commit detail: the subject
+    collapsed to a few characters and the Unified/Split control was clipped. The commit list
+    narrows to 300 pt on small windows, and the selected-commit header stacks the mode control on
+    a second row when the detail pane is under 360 pt, keeping both diff-mode buttons visible.
+11. **Audit coverage.** The matrix now fails if any visible button leaves the window or any
+    sidebar/status-bar/history-header descendant overflows its container, and a dedicated
+    regression test exercises long project names, branch names, file paths, problem messages,
+    search errors, status messages, selections and the explorer footer.
 
 ## Native rendered snapshots
 

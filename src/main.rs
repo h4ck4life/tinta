@@ -7794,7 +7794,7 @@ while True:
                         ));
                     }
                 }
-                for key in ["sidebar", "status-bar"] {
+                for key in ["sidebar", "status-bar", "history-selected"] {
                     if let Some(container) = live(key) {
                         let bounds = container.rect;
                         let prefix = format!("{}/", container.path.trim_end_matches('/'));
