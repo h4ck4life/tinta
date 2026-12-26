@@ -95,6 +95,7 @@ const DEMO_SCENES: &[(&str, fn(&mut App))] = &[
     ("signature", scene_signature),
     ("shortcuts", scene_shortcuts),
     ("history", scene_history),
+    ("history-search", scene_history_search),
     ("git-graph", scene_git_graph),
     ("blame", scene_blame),
     ("search", scene_search),
@@ -720,6 +721,13 @@ fn scene_history(s: &mut App) {
     s.sidebar_tab = app::SidebarTab::Changes;
     s.show_history = true;
     s.git_pane_tab = app::GitPaneTab::History;
+    s.select_history_commit(0);
+}
+
+fn scene_history_search(s: &mut App) {
+    scene_history(s);
+    s.history_query = TextEdit::new("tinta review");
+    s.load_history();
     s.select_history_commit(0);
 }
 
@@ -3319,7 +3327,7 @@ mod tests {
     }
 
     #[test]
-    fn git_blame_and_commit_graph_ui_navigate_and_render() {
+    fn git_blame_and_history_ui_navigate_and_render() {
         let dir = std::env::temp_dir().join(format!("tinta-blame-ui-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -3346,7 +3354,7 @@ mod tests {
         rt.frame(1.0 / 60.0);
         rt.frame(1.0 / 60.0);
 
-        // Open history: graph rail renders for each commit row.
+        // Open history: commit rows render without a graph glyph rail.
         let (hx, hy) = rt.find("scm-history").expect("history toolbar button");
         rt.pointer_down(hx, hy);
         rt.pointer_up(hx, hy);
@@ -3354,8 +3362,9 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(rt.state.show_history);
         assert_eq!(rt.state.git_pane_tab, app::GitPaneTab::History);
-        assert!(rt.find("history-graph-0").is_some(), "first graph row rendered");
-        assert!(rt.find("history-graph-1").is_some(), "second graph row rendered");
+        assert!(rt.find("history-row-0").is_some(), "first commit row rendered");
+        assert!(rt.find("history-row-1").is_some(), "second commit row rendered");
+        assert!(rt.find("history-graph-0").is_none(), "graph glyph rail removed from history rows");
         let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
         assert!(texts.iter().any(|t| t == "History"), "history tab button present");
         assert!(texts.iter().any(|t| t == "Blame"), "blame tab button present");
@@ -3389,21 +3398,16 @@ mod tests {
     }
 
     #[test]
-    fn blame_and_git_graph_scenes_render_headlessly() {
+    fn blame_and_history_scenes_render_headlessly() {
         let mut rt = runtime();
         rt.update(|s, _| scene_git_graph(s));
         rt.frame(1.0 / 60.0);
         rt.frame(1.0 / 60.0);
         assert!(rt.find("history-header").is_some());
-        assert!(rt.find("history-graph-0").is_some(), "merge graph row rendered");
+        assert!(rt.find("history-row-0").is_some(), "first history row rendered");
+        assert!(rt.find("history-search-input").is_some(), "history search field rendered");
+        assert!(rt.find("history-graph-0").is_none(), "graph glyph rail removed from history rows");
         assert!(rt.find("git-pane-blame").is_some(), "blame tab button rendered");
-        let graph = rt
-            .elements()
-            .iter()
-            .find(|e| e.key.as_deref() == Some("history-graph-0"))
-            .and_then(|e| e.text.clone())
-            .unwrap_or_default();
-        assert!(graph.contains('●'), "graph node glyph rendered: {graph:?}");
         let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
         assert!(texts.iter().any(|t| t.contains("Merge pull request")), "merge commit subject rendered");
         assert!(texts.iter().any(|t| t.contains("feat/review-notes")), "branch ref rendered");
@@ -8660,6 +8664,23 @@ while True:
     }
 
     #[test]
+    fn history_match_ranges_highlight_all_terms_without_overlaps() {
+        assert_eq!(ui::history_match_ranges("Keep Needle in Subject", "needle"), vec![(5, 11)]);
+        assert_eq!(
+            ui::history_match_ranges("Maya Dev fixed zebra-marker", "MAYA zebra"),
+            vec![(0, 4), (15, 20)]
+        );
+        assert_eq!(
+            ui::history_match_ranges("foobar", "foo bar"),
+            vec![(0, 6)],
+            "overlapping terms merge into one range"
+        );
+        assert_eq!(ui::history_match_ranges("a1b2c3d subject", "b2c3"), vec![(2, 6)]);
+        assert!(ui::history_match_ranges("abc", "zzz").is_empty());
+        assert!(ui::history_match_ranges("abc", "   ").is_empty());
+    }
+
+    #[test]
     fn history_search_ui_debounces_filters_clears_and_shows_empty_state() {
         let dir = std::env::temp_dir().join(format!("tinta-history-search-ui-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -8715,12 +8736,19 @@ while True:
             panic!("timed out waiting for history search result");
         };
 
-        // Debounced live search matches the full history and shows one row.
-        rt.update(|s, tx| {
-            s.history_query = TextEdit::new("needle");
-            s.history_query_changed(tx);
-        });
+        // Cmd+F focuses history search; typing waits for the debounce before updating results.
+        rt.key(KeyEvent { key: Key::Command('f'), mods: Mods::CMD });
         rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let focused = |rt: &rune::Runtime<App>| {
+            rt.elements()
+                .iter()
+                .any(|e| e.focused && !e.exiting && e.path.contains("history-search-input"))
+        };
+        assert!(focused(&rt), "Cmd+F focuses the history search field");
+        rt.key(KeyEvent { key: Key::Text("needle".into()), mods: Mods::NONE });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.history_query.text, "needle");
         assert_eq!(rt.state.history.len(), 3, "results wait for the debounce");
         wait_for(&mut rt, &|s| s.history.len() == 1 && s.history[0].subject == "Keep needle in subject");
         let texts = element_texts(&rt);
@@ -8750,6 +8778,23 @@ while True:
         });
         wait_for(&mut rt, &|s| s.history.len() == 1 && s.history[0].subject == "Other change");
 
+        // Multiple words are ANDed and can match across author and message fields.
+        rt.update(|s, tx| {
+            s.history_query = TextEdit::new("maya other");
+            s.history_query_changed(tx);
+        });
+        wait_for(&mut rt, &|s| s.history.len() == 1 && s.history[0].subject == "Other change");
+        rt.update(|s, tx| {
+            s.history_query = TextEdit::new("keep subject");
+            s.history_query_changed(tx);
+        });
+        wait_for(&mut rt, &|s| s.history.len() == 1 && s.history[0].subject == "Keep needle in subject");
+        rt.update(|s, tx| {
+            s.history_query = TextEdit::new("maya needle");
+            s.history_query_changed(tx);
+        });
+        wait_for(&mut rt, &|s| s.history.is_empty() && !s.history_loading && s.history_query.text == "maya needle");
+
         // No-match state renders a clear action.
         rt.update(|s, tx| {
             s.history_query = TextEdit::new("no-such-commit");
@@ -8759,6 +8804,19 @@ while True:
         let texts = element_texts(&rt);
         assert!(texts.iter().any(|t| t.contains("No commits match")), "no-match message shown: {texts:?}");
         assert!(texts.iter().any(|t| t == "Clear search"), "empty state offers Clear search");
+
+        // Escape clears a non-empty query while keeping History open; a second Escape closes it.
+        rt.key(KeyEvent { key: Key::Command('f'), mods: Mods::CMD });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::NONE });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.history_query.text.is_empty(), "first Escape clears search");
+        assert!(rt.state.show_history, "first Escape keeps History open");
+        wait_for(&mut rt, &|s| s.history.len() == 3);
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::NONE });
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.show_history, "second Escape closes History");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

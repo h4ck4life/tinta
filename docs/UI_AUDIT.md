@@ -9,7 +9,7 @@ cargo test --locked ui_audit_scenes_fit
 
 ## Automated matrix
 
-All 61 demo scenes in `DEMO_SCENES` are rendered at four configurations (244 runs):
+All 62 demo scenes in `DEMO_SCENES` are rendered at four configurations (248 runs):
 
 | Configuration | Window | Theme | Display scale | Token font |
 | --- | --- | --- | --- | --- |
@@ -93,6 +93,11 @@ Each run asserts:
     scrollable Git error card with full stderr, copy/dismiss controls, and recovery actions for
     diverged pulls, conflicts, rejected pushes, and authentication failures. The `git-error`
     scene audits the card and status pill at every matrix configuration.
+16. **History search clarity.** Removed the misleading monospace graph glyph rail from commit
+    rows, highlighted every literal search term inline, and changed multiple words to an AND
+    match across message, author and hash. The `history-search` scene audits the filtered,
+    highlighted list at every matrix configuration, and merged results now use a deterministic
+    tie-breaker so paginated searches do not duplicate or skip commits.
 
 ## Native rendered snapshots
 

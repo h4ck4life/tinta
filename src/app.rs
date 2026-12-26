@@ -1468,6 +1468,8 @@ pub struct App {
     blame_tx: std::sync::mpsc::Sender<BlameOutcome>,
     blame_rx: std::sync::mpsc::Receiver<BlameOutcome>,
     pub history: Vec<CommitInfo>,
+    /// Full injected history kept by demo mode so live search can restore cleared queries.
+    pub(crate) demo_history: Vec<CommitInfo>,
     /// Selected commit index, its parsed diff view, and optional load error.
     pub history_selected: Option<usize>,
     pub history_diff: DiffState,
@@ -1771,6 +1773,7 @@ impl App {
             blame_tx,
             blame_rx,
             history: Vec::new(),
+            demo_history: Vec::new(),
             history_selected: None,
             history_diff,
             history_file_selected: None,
@@ -4260,6 +4263,26 @@ impl App {
             let selected_hash = self
                 .history_selected
                 .and_then(|i| self.history.get(i).map(|c| c.hash.clone()));
+            let terms: Vec<String> = self
+                .history_query
+                .text
+                .split_whitespace()
+                .map(|term| term.to_ascii_lowercase())
+                .collect();
+            self.history = self
+                .demo_history
+                .iter()
+                .filter(|commit| {
+                    if terms.is_empty() {
+                        return true;
+                    }
+                    let haystack = format!("{} {} {}", commit.subject, commit.author, commit.hash).to_ascii_lowercase();
+                    terms.iter().all(|term| haystack.contains(term))
+                })
+                .cloned()
+                .collect();
+            self.history_has_more = false;
+            self.history_error = None;
             self.revalidate_history_selection(selected_hash);
             return;
         }
@@ -15162,6 +15185,18 @@ fn parse_history_records(out: &str) -> Vec<HistoryRecord> {
         .collect()
 }
 
+/// Orders merged search results newest first with a stable hash tie-breaker for pagination,
+/// then removes duplicate commits matched by more than one filter.
+fn sort_history_records(records: &mut Vec<HistoryRecord>) {
+    records.sort_by(|a, b| {
+        b.timestamp
+            .cmp(&a.timestamp)
+            .then_with(|| a.commit.hash.cmp(&b.commit.hash))
+    });
+    let mut seen = HashSet::new();
+    records.retain(|record| seen.insert(record.commit.hash.clone()));
+}
+
 fn git_log_records(
     root: &Path,
     filter: Option<(&str, &str)>,
@@ -15213,7 +15248,7 @@ fn git_log_page(root: &Path, skip: usize, limit: usize) -> Result<HistoryPage, S
     })
 }
 
-fn git_hash_record(root: &Path, needle: &str) -> Option<HistoryRecord> {
+fn git_hash_full(root: &Path, needle: &str) -> Option<String> {
     if !(4..=40).contains(&needle.len()) || !needle.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
@@ -15224,6 +15259,11 @@ fn git_hash_record(root: &Path, needle: &str) -> Option<HistoryRecord> {
     if full.is_empty() || git(root, &["merge-base", "--is-ancestor", &full, "HEAD"]).is_none() {
         return None;
     }
+    Some(full)
+}
+
+fn git_hash_record(root: &Path, needle: &str) -> Option<HistoryRecord> {
+    let full = git_hash_full(root, needle)?;
     let format_arg = format!("--pretty=format:{GIT_LOG_FORMAT}");
     let out = git_run(
         root,
@@ -15244,8 +15284,81 @@ fn git_hash_record(root: &Path, needle: &str) -> Option<HistoryRecord> {
     parse_history_records(&out).into_iter().next()
 }
 
-/// Searches commit history across the full message, author, and commit hash. Empty queries use
-/// the normal unfiltered paginated log.
+fn git_log_hashes(root: &Path, kind: &str, needle: &str) -> Result<Vec<String>, String> {
+    if git(root, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_none() {
+        return Ok(Vec::new());
+    }
+    let filter = format!("--{kind}={needle}");
+    let out = git_run(
+        root,
+        &[
+            "log",
+            "--no-color",
+            "--no-show-signature",
+            "--regexp-ignore-case",
+            "--fixed-strings",
+            &filter,
+            "--format=%H",
+            "HEAD",
+            "--",
+        ],
+    )?;
+    Ok(out
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+/// Loads metadata for an explicit set of commits, newest timestamp first.
+fn git_log_records_for_hashes(root: &Path, hashes: &[String]) -> Result<Vec<HistoryRecord>, String> {
+    if hashes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let format_arg = format!("--pretty=format:{GIT_LOG_FORMAT}");
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "log",
+            "--no-walk=unsorted",
+            "--stdin",
+            "-z",
+            "--no-color",
+            "--no-show-signature",
+            "--decorate=short",
+            "--date=short",
+            &format_arg,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("could not run git: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let mut input = String::new();
+        for hash in hashes {
+            input.push_str(hash);
+            input.push('\n');
+        }
+        stdin
+            .write_all(input.as_bytes())
+            .map_err(|e| format!("could not write commit list: {e}"))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("git log failed: {e}"))?;
+    if !out.status.success() {
+        return Err(stderr_detail(&out.stderr));
+    }
+    let mut records = parse_history_records(&String::from_utf8_lossy(&out.stdout));
+    sort_history_records(&mut records);
+    Ok(records)
+}
+
+/// Searches commit history across the full message, author, and commit hash. Whitespace-separated
+/// terms all have to match. Empty queries use the normal unfiltered paginated log.
 fn git_log_page_search(
     root: &Path,
     skip: usize,
@@ -15256,17 +15369,45 @@ fn git_log_page_search(
     if needle.is_empty() {
         return git_log_page(root, skip, limit);
     }
-    let fetch = skip.saturating_add(limit).saturating_add(1);
-    let mut records: Vec<HistoryRecord> = Vec::new();
-    let (mut by_message, _) = git_log_records(root, Some(("grep", needle)), 0, fetch)?;
-    records.append(&mut by_message);
-    let (mut by_author, _) = git_log_records(root, Some(("author", needle)), 0, fetch)?;
-    records.append(&mut by_author);
-    if let Some(record) = git_hash_record(root, needle) {
-        records.push(record);
-    }
-    records.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
-    records.dedup_by(|a, b| a.commit.hash == b.commit.hash);
+    let terms: Vec<&str> = needle.split_whitespace().collect();
+    let records: Vec<HistoryRecord> = if terms.len() <= 1 {
+        let fetch = skip.saturating_add(limit).saturating_add(1);
+        let mut records: Vec<HistoryRecord> = Vec::new();
+        let (mut by_message, _) = git_log_records(root, Some(("grep", needle)), 0, fetch)?;
+        records.append(&mut by_message);
+        let (mut by_author, _) = git_log_records(root, Some(("author", needle)), 0, fetch)?;
+        records.append(&mut by_author);
+        if let Some(record) = git_hash_record(root, needle) {
+            records.push(record);
+        }
+        sort_history_records(&mut records);
+        records
+    } else {
+        // Every whitespace-separated term must match the commit message, author or hash. Each
+        // term produces a hash set from message and author matches, then the sets intersect.
+        let mut intersection: Option<HashSet<String>> = None;
+        for term in terms {
+            let mut matched: HashSet<String> = HashSet::new();
+            matched.extend(git_log_hashes(root, "grep", term)?);
+            matched.extend(git_log_hashes(root, "author", term)?);
+            if let Some(hash) = git_hash_full(root, term) {
+                matched.insert(hash);
+            }
+            if matched.is_empty() {
+                intersection = Some(HashSet::new());
+                break;
+            }
+            intersection = Some(match intersection {
+                None => matched,
+                Some(previous) => previous.intersection(&matched).cloned().collect(),
+            });
+            if intersection.as_ref().is_some_and(HashSet::is_empty) {
+                break;
+            }
+        }
+        let hashes: Vec<String> = intersection.unwrap_or_default().into_iter().collect();
+        git_log_records_for_hashes(root, &hashes)?
+    };
     let total = records.len();
     let start = skip.min(total);
     let has_more = total > start.saturating_add(limit);
@@ -15277,81 +15418,6 @@ fn git_log_page_search(
         .map(|record| record.commit)
         .collect();
     Ok(HistoryPage { commits, has_more })
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GitGraphRow {
-    pub graph: String,
-    pub lanes: usize,
-}
-
-/// Computes a compact commit-graph rail for newest-first history records. Each row carries a
-/// monospace glyph string (`●` commit node, `│` lane, `─` connection, corners for forks/merges).
-pub fn commit_graph_rows(commits: &[CommitInfo]) -> Vec<GitGraphRow> {
-    let mut lanes: Vec<Option<String>> = Vec::new();
-    let mut rows = Vec::with_capacity(commits.len());
-    for commit in commits {
-        let node_lane = if let Some(i) = lanes.iter().position(|l| l.as_deref() == Some(commit.hash.as_str())) {
-            i
-        } else if let Some(i) = lanes.iter().position(|l| l.is_none()) {
-            lanes[i] = Some(commit.hash.clone());
-            i
-        } else {
-            lanes.push(Some(commit.hash.clone()));
-            lanes.len() - 1
-        };
-        let before = lanes.clone();
-        lanes[node_lane] = None;
-        let mut target_lanes: Vec<usize> = Vec::new();
-        for parent in &commit.parents {
-            let target = if let Some(i) = lanes.iter().position(|l| l.as_deref() == Some(parent.as_str())) {
-                i
-            } else if target_lanes.is_empty() && lanes[node_lane].is_none() {
-                lanes[node_lane] = Some(parent.clone());
-                node_lane
-            } else if let Some(i) = lanes.iter().position(|l| l.is_none()) {
-                lanes[i] = Some(parent.clone());
-                i
-            } else {
-                lanes.push(Some(parent.clone()));
-                lanes.len() - 1
-            };
-            if !target_lanes.contains(&target) {
-                target_lanes.push(target);
-            }
-        }
-        let after = lanes.clone();
-        let lane_count = before.len().max(after.len()).max(1);
-        let mut cells = vec![' '; lane_count * 2 - 1];
-        for j in 0..lane_count {
-            let active_before = before.get(j).is_some_and(|l| l.is_some());
-            let active_after = after.get(j).is_some_and(|l| l.is_some());
-            if j != node_lane && (active_before || active_after) {
-                cells[j * 2] = '│';
-            }
-        }
-        cells[node_lane * 2] = '●';
-        for &t in &target_lanes {
-            if t == node_lane {
-                continue;
-            }
-            let (lo, hi) = if t > node_lane { (node_lane, t) } else { (t, node_lane) };
-            for cell in cells.iter_mut().take(hi * 2).skip(lo * 2 + 1) {
-                if *cell == ' ' {
-                    *cell = '─';
-                } else if *cell == '│' {
-                    *cell = '┼';
-                }
-            }
-            cells[t * 2] = if t > node_lane { '┐' } else { '┌' };
-        }
-        let graph: String = cells.into_iter().collect::<String>().trim_end().to_string();
-        rows.push(GitGraphRow { graph, lanes: lane_count });
-        while lanes.last().is_some_and(|l| l.is_none()) {
-            lanes.pop();
-        }
-    }
-    rows
 }
 
 /// Parses `git blame --line-porcelain` into ordered line attribution records.
@@ -22062,39 +22128,6 @@ mod tests {
     }
 
     #[test]
-    fn commit_graph_rows_render_merge_branch_and_convergence() {
-        let commit = |hash: &str, parents: &[&str]| CommitInfo {
-            hash: hash.to_string(),
-            short: hash.to_string(),
-            author: "T".into(),
-            date: "2026-01-01".into(),
-            refs: String::new(),
-            subject: hash.to_string(),
-            parents: parents.iter().map(|p| p.to_string()).collect(),
-        };
-        let rows = commit_graph_rows(&[
-            commit("merge", &["main", "topic"]),
-            commit("main", &["base"]),
-            commit("topic", &["base"]),
-            commit("base", &[]),
-        ]);
-        assert_eq!(rows.len(), 4);
-        assert_eq!(rows[0].graph, "●─┐");
-        assert_eq!(rows[0].lanes, 2);
-        assert_eq!(rows[1].graph, "● │");
-        assert_eq!(rows[2].graph, "┌─●");
-        assert_eq!(rows[3].graph, "●");
-        assert_eq!(rows[3].lanes, 1);
-
-        let linear = commit_graph_rows(&[
-            commit("c", &["b"]),
-            commit("b", &["a"]),
-            commit("a", &[]),
-        ]);
-        assert!(linear.iter().all(|r| r.graph == "●" && r.lanes == 1));
-    }
-
-    #[test]
     fn blame_porcelain_parser_handles_sha256_crlf_and_working_lines() {
         let sha256 = "a".repeat(64);
         let zero = "0".repeat(64);
@@ -26862,7 +26895,7 @@ mod util {
                 "commit",
                 "-q",
                 "--allow-empty",
-                "--author=Maya Dev <maya@example.com>",
+                "--author=Maya [Dev] <maya@example.com>",
                 "-m",
                 "Searchable subject [bug]",
                 "-m",
@@ -26870,6 +26903,7 @@ mod util {
             ],
         );
         let short = run_in(&dir, &["rev-parse", "--short", "HEAD"]).trim().to_string();
+        let target_hash = run_in(&dir, &["rev-parse", "HEAD"]).trim().to_string();
         for i in 0..55 {
             run_in(&dir, &["commit", "-q", "--allow-empty", "-m", &format!("later commit {i}")]);
         }
@@ -26883,12 +26917,30 @@ mod util {
         assert_eq!(author.commits.len(), 1, "author header search is case-insensitive");
         assert_eq!(author.commits[0].short, short);
 
+        let author_literal = git_log_page_search(&dir, 0, 50, "[dev]").unwrap();
+        assert_eq!(author_literal.commits.len(), 1, "regex metacharacters are literal in author search");
+
         let hash = git_log_page_search(&dir, 0, 50, &short).unwrap();
         assert_eq!(hash.commits.len(), 1, "commit hash search resolves the commit");
-        assert_eq!(hash.commits[0].hash, run_in(&dir, &["rev-parse", "HEAD~55"]).trim());
+        assert_eq!(hash.commits[0].hash, target_hash);
 
         let literal = git_log_page_search(&dir, 0, 50, "[bug]").unwrap();
         assert_eq!(literal.commits.len(), 1, "regex metacharacters are matched literally");
+
+        let multi = git_log_page_search(&dir, 0, 50, "MAYA zebra-marker").unwrap();
+        assert_eq!(multi.commits.len(), 1, "multiple words match across author and message");
+        assert_eq!(multi.commits[0].hash, target_hash);
+        let same_field = git_log_page_search(&dir, 0, 50, "searchable [bug]").unwrap();
+        assert_eq!(same_field.commits.len(), 1, "multiple words match in different message fields");
+        let with_hash = git_log_page_search(&dir, 0, 50, &format!("{short} searchable")).unwrap();
+        assert_eq!(with_hash.commits.len(), 1, "a hash prefix combines with message terms");
+        assert!(
+            git_log_page_search(&dir, 0, 50, "maya later")
+                .unwrap()
+                .commits
+                .is_empty(),
+            "all terms must match"
+        );
 
         let page1 = git_log_page_search(&dir, 0, 50, "later commit").unwrap();
         assert_eq!(page1.commits.len(), 50);
@@ -26896,6 +26948,21 @@ mod util {
         let page2 = git_log_page_search(&dir, 50, 50, "later commit").unwrap();
         assert_eq!(page2.commits.len(), 5);
         assert!(!page2.has_more);
+        let multi_page1 = git_log_page_search(&dir, 0, 20, "later commit").unwrap();
+        let multi_page2 = git_log_page_search(&dir, 20, 20, "later commit").unwrap();
+        let multi_page3 = git_log_page_search(&dir, 40, 20, "later commit").unwrap();
+        assert_eq!(multi_page1.commits.len(), 20);
+        assert_eq!(multi_page2.commits.len(), 20);
+        assert_eq!(multi_page3.commits.len(), 15);
+        assert!(multi_page1.has_more && multi_page2.has_more && !multi_page3.has_more);
+        let paged_hashes: HashSet<&str> = multi_page1
+            .commits
+            .iter()
+            .chain(&multi_page2.commits)
+            .chain(&multi_page3.commits)
+            .map(|commit| commit.hash.as_str())
+            .collect();
+        assert_eq!(paged_hashes.len(), 55, "multi-word pagination is stable with no duplicates or gaps");
 
         assert!(git_log_page_search(&dir, 0, 50, "definitely-no-match").unwrap().commits.is_empty());
 

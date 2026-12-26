@@ -16,7 +16,7 @@ use rune_kit::{
 
 use crate::app::{
     App, ChangedEntry, ConflictChoice, DocKind, FindState, GitOperation, GitPaneTab, GitRecovery, GroupId, MinimapMetrics,
-    PaletteKind, PaletteRow, PromptKind, PullMode, SidebarTab, Tab, TreeDrag, ViewMode, commit_graph_rows, drag_copy_modifier,
+    PaletteKind, PaletteRow, PromptKind, PullMode, SidebarTab, Tab, TreeDrag, ViewMode, drag_copy_modifier,
     file_name, image_format_for, image_pane_key, kind_for,
     language_for, palette_key, palette_rows, parse_conflict_blocks, view_from_index, view_index,
 };
@@ -3623,6 +3623,76 @@ fn history_list_width(s: &App) -> f32 {
     }
 }
 
+/// Finds every literal, case-insensitive term match in `value`, merging overlaps. Returns UTF-8
+/// byte ranges so the styled spans can be sliced directly.
+pub(crate) fn history_match_ranges(value: &str, query: &str) -> Vec<(usize, usize)> {
+    let terms: Vec<String> = query
+        .split_whitespace()
+        .map(|term| term.to_ascii_lowercase())
+        .filter(|term| !term.is_empty())
+        .collect();
+    if terms.is_empty() || value.is_empty() {
+        return Vec::new();
+    }
+    let lower = value.to_ascii_lowercase();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for term in terms {
+        let mut from = 0usize;
+        while let Some(index) = lower[from..].find(&term) {
+            let start = from + index;
+            let end = start + term.len();
+            if end > start {
+                ranges.push((start, end));
+            }
+            from = end.max(start + 1);
+            if from >= lower.len() {
+                break;
+            }
+        }
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
+}
+
+/// Highlights every literal term from the current history search inside `value`.
+fn history_match_spans(value: &str, query: &str, k: &Kit) -> Vec<Span> {
+    let background = k.c.warning.fg.alpha(if k.dark { 0.28 } else { 0.24 });
+    history_match_ranges(value, query)
+        .into_iter()
+        .map(|(start, end)| {
+            Span::new(start, end)
+                .color(k.c.text_base)
+                .weight(650.0)
+                .bg(background, 1.5)
+        })
+        .collect()
+}
+
+fn history_styled_text(
+    value: &str,
+    color: Color,
+    font: TextStyle,
+    query: &str,
+    k: &Kit,
+) -> El {
+    let mut element = text(value.to_string()).font(font).color(color);
+    let spans = history_match_spans(value, query, k);
+    if !spans.is_empty() {
+        element = element.spans(spans);
+    }
+    element
+}
+
 fn history_body(s: &App, k: &Kit) -> El {
     if !s.is_git {
         return col()
@@ -3677,9 +3747,6 @@ fn history_body(s: &App, k: &Kit) -> El {
         .items_center()
         .child(el().key("history-search-input").w_full().child(search_input));
 
-    let graph_rows = commit_graph_rows(&s.history);
-    let graph_width = graph_rows.iter().map(|r| r.graph.chars().count()).max().unwrap_or(1).max(1);
-    let graph_col_w = (graph_width as f32 * 8.5).clamp(24.0, 110.0);
     let mut list = col().key("history-list-content").w_full().gap(2.0);
     if s.history.is_empty() {
         if s.history_loading {
@@ -3774,15 +3841,13 @@ fn history_body(s: &App, k: &Kit) -> El {
                 meta.push_str(&format!(" · {}", commit.refs));
             }
             let selected = s.history_selected == Some(i);
-            let graph = graph_rows.get(i).map(|r| r.graph.as_str()).unwrap_or("");
-            let padded = format!("{graph:<graph_width$}");
             let mut row_el = row()
                 .key(format!("history-row-{i}"))
                 .w_full()
                 .min_h(44.0)
                 .px(12.0)
                 .py(5.0)
-                .gap(8.0)
+                .gap(10.0)
                 .items_center()
                 .radius(5.0)
                 .fill(if selected { k.c.layer_03 } else { Color::TRANSPARENT })
@@ -3790,18 +3855,8 @@ fn history_body(s: &App, k: &Kit) -> El {
                 .help(commit.hash.clone())
                 .on_press(move |s: &mut App, _tx: &mut Tx| s.select_history_commit(i))
                 .child(
-                    text(padded)
-                        .key(format!("history-graph-{i}"))
-                        .font(k.ty.mono)
-                        .color(k.c.text_muted)
-                        .w(graph_col_w)
-                        .max_lines(1),
-                )
-                .child(
-                    text(commit.short.clone())
-                        .font(k.ty.mono)
-                        .color(k.c.text_accent)
-                        .w(58.0)
+                    history_styled_text(&commit.short, k.c.text_accent, k.ty.mono, &query, k)
+                        .w(64.0)
                         .max_lines(1),
                 )
                 .child(
@@ -3810,16 +3865,12 @@ fn history_body(s: &App, k: &Kit) -> El {
                         .min_w(0.0)
                         .gap(2.0)
                         .child(
-                            text(commit.subject.clone())
-                                .font(k.ty.ui)
-                                .color(k.c.text_base)
+                            history_styled_text(&commit.subject, k.c.text_base, k.ty.ui, &query, k)
                                 .max_lines(1)
                                 .truncate(),
                         )
                         .child(
-                            text(meta)
-                                .font(k.ty.small)
-                                .color(k.c.text_faint)
+                            history_styled_text(&meta, k.c.text_faint, k.ty.small, &query, k)
                                 .max_lines(1)
                                 .truncate(),
                         ),
@@ -4104,21 +4155,15 @@ fn history_detail(s: &App, k: &Kit) -> El {
             s.set_diff_mode(if i == 1 { DiffMode::Split } else { DiffMode::Unified });
         })
         .build(k);
+    let query = s.history_query.text.trim();
     let commit_line = row()
         .w_full()
         .min_w(0.0)
         .gap(8.0)
         .items_center()
+        .child(history_styled_text(&commit.short, k.c.text_accent, k.ty.mono, query, k).max_lines(1))
         .child(
-            text(commit.short.clone())
-                .font(k.ty.mono)
-                .color(k.c.text_accent)
-                .max_lines(1),
-        )
-        .child(
-            text(commit.subject.clone())
-                .font(k.ty.ui_medium)
-                .color(k.c.text_base)
+            history_styled_text(&commit.subject, k.c.text_base, k.ty.ui_medium, query, k)
                 .max_lines(1)
                 .truncate()
                 .grow(1.0)

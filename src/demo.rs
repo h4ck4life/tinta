@@ -409,6 +409,7 @@ pub fn demo_app() -> App {
             subject: "Initial commit".into(),
         },
     ];
+    app.demo_history = app.history.clone();
     app.is_git = true;
     app.diff = DiffState::new(vec![main_diff.clone(), note_diff.clone()]);
     app.diff_all = vec![main_diff.clone(), note_diff.clone()];
