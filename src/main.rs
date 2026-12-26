@@ -530,6 +530,7 @@ fn scene_completion(s: &mut App) {
                 t.edit.set_caret(pos + 2);
             }
         }
+        s.editor_rects[0] = [270.0, 84.0, 910.0, 652.0];
         let mut tx = Tx::default();
         s.open_completion(&mut tx);
     }
@@ -4178,6 +4179,168 @@ mod tests {
             "clicked completion inserted: {}",
             rt.state.tabs[0].edit.text
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn completion_popup_layout_columns_docs_hover_and_deprecation() {
+        let dir = std::env::temp_dir().join(format!("tinta-completion-layout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = "def calculate_total(items):\n    return sum(items)\n\ndef calculate_tax(items):\n    return 0\n\ncalc\n";
+        std::fs::write(dir.join("complete.py"), src).unwrap();
+        let mut app = App::load(dir.clone(), Some("complete.py".to_string()));
+        app.dark_override = Some(true);
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let caret = rt.state.tabs[0].edit.text.rfind("calc\n").unwrap() + 4;
+        rt.update(|s, _| {
+            s.tabs[0].edit.set_caret(caret);
+            let (start, end, prefix) = app::completion_context(&s.tabs[0].edit.text, caret, caret);
+            let item = |label: &'static str, detail: &'static str, docs: &'static str, deprecated: bool| app::CompletionItem {
+                label: label.into(),
+                detail: detail.into(),
+                kind: app::CompletionKind::Lsp("fn"),
+                template: None,
+                insert_text: Some(format!("{label}()")),
+                filter_text: None,
+                sort_text: None,
+                edit_range: None,
+                documentation: Some(docs.into()),
+                deprecated,
+            };
+            let items = vec![
+                item("calculate_total", "fn(items) -> int", "Returns the total for all items.", false),
+                item("calculate_tax", "fn(items) -> int", "Legacy tax helper.", true),
+            ];
+            s.completion = Some(app::CompletionState {
+                all: items.clone(),
+                items,
+                selected: 0,
+                start,
+                end,
+                prefix,
+                group: app::GroupId::Left,
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let elements = rt.elements();
+        let rect_of = |key: &str| {
+            elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("missing element {key}"))
+        };
+        let popup = rect_of("completion-popup");
+        let editor = rt.state.editor_rects[0];
+        assert!(
+            popup[0] >= editor[0] - 1.0
+                && popup[1] >= editor[1] - 1.0
+                && popup[0] + popup[2] <= editor[0] + editor[2] + 1.0
+                && popup[1] + popup[3] <= editor[1] + editor[3] + 1.0,
+            "completion popup {popup:?} stays inside editor {editor:?}"
+        );
+        let kind0 = rect_of("completion-kind-0");
+        let kind1 = rect_of("completion-kind-1");
+        assert!((kind0[0] - kind1[0]).abs() < 0.75 && (kind0[2] - kind1[2]).abs() < 0.75, "kind badges align: {kind0:?} vs {kind1:?}");
+        let detail0 = rect_of("completion-detail-0");
+        let detail1 = rect_of("completion-detail-1");
+        assert!(
+            ((detail0[0] + detail0[2]) - (detail1[0] + detail1[2])).abs() < 1.0,
+            "detail column right edges align: {detail0:?} vs {detail1:?}"
+        );
+        let doc = rect_of("completion-doc");
+        assert!(doc[3] > 20.0, "selected documentation panel has height: {doc:?}");
+        let all_text = elements.iter().filter_map(|e| e.text.as_deref()).collect::<Vec<_>>().join(" ");
+        assert!(all_text.contains("Returns the total"), "selected docs render: {all_text}");
+        assert!(
+            elements.iter().any(|e| e.key.as_deref() == Some("completion-detail-1") && e.text.as_deref().is_some_and(|t| t.contains("deprecated"))),
+            "deprecated item is labelled"
+        );
+        let (cx, cy) = rt.find("completion-row-1").expect("second completion row");
+        rt.pointer_move(cx, cy);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.completion.as_ref().map(|c| c.selected),
+            Some(1),
+            "pointer hover selects the completion row without accepting it"
+        );
+        let texts_after = rt
+            .elements()
+            .into_iter()
+            .filter_map(|e| e.text)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(texts_after.contains("Legacy tax helper"), "docs follow hover selection: {texts_after}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn completion_popup_overflow_header_keeps_selection_visible_and_in_bounds() {
+        let dir = std::env::temp_dir().join(format!("tinta-completion-overflow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = "def calculate_total():\n    pass\n\ncalc\n";
+        std::fs::write(dir.join("complete.py"), src).unwrap();
+        let mut app = App::load(dir.clone(), Some("complete.py".to_string()));
+        app.dark_override = Some(true);
+        let mut rt = rune::Runtime::new(app, ui::view, (900.0, 560.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let caret = rt.state.tabs[0].edit.text.rfind("calc\n").unwrap() + 4;
+        rt.update(|s, _| {
+            s.tabs[0].edit.set_caret(caret);
+            let (start, end, prefix) = app::completion_context(&s.tabs[0].edit.text, caret, caret);
+            let items: Vec<app::CompletionItem> = (0..30)
+                .map(|i| app::CompletionItem {
+                    label: format!("calculate_{i:02}"),
+                    detail: "fn()".into(),
+                    kind: app::CompletionKind::Symbol,
+                    template: None,
+                    insert_text: None,
+                    filter_text: None,
+                    sort_text: None,
+                    edit_range: None,
+                    documentation: None,
+                    deprecated: false,
+                })
+                .collect();
+            s.completion = Some(app::CompletionState {
+                all: items.clone(),
+                items,
+                selected: 25,
+                start,
+                end,
+                prefix,
+                group: app::GroupId::Left,
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let elements = rt.elements();
+        let find = |key: &str| elements.iter().find(|e| e.key.as_deref() == Some(key));
+        let popup = find("completion-popup").map(|e| e.rect).expect("popup");
+        let editor = rt.state.editor_rects[0];
+        assert!(
+            popup[0] >= editor[0] - 1.0
+                && popup[1] >= editor[1] - 1.0
+                && popup[0] + popup[2] <= editor[0] + editor[2] + 1.0
+                && popup[1] + popup[3] <= editor[1] + editor[3] + 1.0,
+            "overflow popup {popup:?} stays inside editor {editor:?}"
+        );
+        assert!(find("completion-header").is_some(), "overflow header row rendered");
+        let header = find("completion-header-label").expect("overflow header label");
+        assert!(header.text.as_deref().is_some_and(|t| t.starts_with("21–30 of 30")), "range header: {:?}", header.text);
+        assert!(find("completion-row-20").is_some(), "window scrolls to keep selected row visible");
+        assert!(find("completion-row-25").is_some(), "selected row rendered");
+        assert!(find("completion-row-29").is_some(), "last visible row rendered");
+        assert!(find("completion-row-0").is_none(), "off-window rows are not rendered");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

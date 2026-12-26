@@ -946,6 +946,9 @@ pub struct CompletionItem {
     pub sort_text: Option<String>,
     /// LSP textEdit replacement range, when the server sent one.
     pub edit_range: Option<lsp::Range>,
+    /// LSP documentation shown for the selected completion.
+    pub documentation: Option<String>,
+    pub deprecated: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -6013,6 +6016,7 @@ impl App {
                     return;
                 }
                 self.lsp_completion_pending = None;
+                let auto = self.lsp_completion_auto;
                 self.lsp_completion_auto = false;
                 if g != self.active_group {
                     return;
@@ -6022,30 +6026,36 @@ impl App {
                     return;
                 }
                 let (start, end, prefix) = completion_context(&tab.edit.text, tab.edit.anchor, tab.edit.focus);
-                let mut all: Vec<CompletionItem> = entries
-                    .into_iter()
-                    .map(|e| {
-                        let snippet = e.is_snippet;
-                        let template = if snippet { Some(e.insert_text.clone()) } else { None };
-                        let insert_text = if !snippet && e.insert_text != e.label {
-                            Some(e.insert_text)
-                        } else {
-                            None
-                        };
-                        CompletionItem {
-                            label: e.label,
-                            detail: e.detail,
-                            kind: CompletionKind::Lsp(e.kind_label),
-                            template,
-                            insert_text,
-                            filter_text: e.filter_text,
-                            sort_text: e.sort_text,
-                            edit_range: e.edit_range,
-                        }
-                    })
-                    .collect();
+                let mut preselected_label: Option<String> = None;
+                let mut all: Vec<CompletionItem> = Vec::new();
+                for e in entries {
+                    let snippet = e.is_snippet;
+                    let template = if snippet { Some(e.insert_text.clone()) } else { None };
+                    let insert_text = if !snippet && e.insert_text != e.label {
+                        Some(e.insert_text)
+                    } else {
+                        None
+                    };
+                    if e.preselect && preselected_label.is_none() {
+                        preselected_label = Some(e.label.clone());
+                    }
+                    all.push(CompletionItem {
+                        label: e.label,
+                        detail: e.detail,
+                        kind: CompletionKind::Lsp(e.kind_label),
+                        template,
+                        insert_text,
+                        filter_text: e.filter_text,
+                        sort_text: e.sort_text,
+                        edit_range: e.edit_range,
+                        documentation: e.documentation,
+                        deprecated: e.deprecated,
+                    });
+                }
                 if all.len() < 220 {
-                    let local = completion_candidates(&tab.edit.text, &tab.rel);
+                    let member_context = tab.edit.text[..start].ends_with('.')
+                        || tab.edit.text[..tab.edit.focus.min(tab.edit.text.len())].ends_with('.');
+                    let local = local_completion_candidates_in(&tab.edit.text, &tab.rel, member_context);
                     let mut seen: HashSet<String> = all.iter().map(|i| i.label.clone()).collect();
                     for item in local {
                         if all.len() >= 220 {
@@ -6058,12 +6068,18 @@ impl App {
                 }
                 let items = visible_completion_items(&all, &prefix);
                 if items.is_empty() {
-                    self.set_status("No completions");
+                    if !auto {
+                        self.set_status("No completions");
+                    }
                 } else {
+                    let selected = preselected_label
+                        .as_deref()
+                        .and_then(|label| items.iter().position(|item| item.label == label))
+                        .unwrap_or(0);
                     self.completion = Some(CompletionState {
                         all,
                         items,
-                        selected: 0,
+                        selected,
                         start,
                         end,
                         prefix,
@@ -7457,7 +7473,9 @@ impl App {
     fn open_local_completion_in(&mut self, g: GroupId) -> bool {
         let Some(tab) = self.active_tab_in(g) else { return false };
         let (start, end, prefix) = completion_context(&tab.edit.text, tab.edit.anchor, tab.edit.focus);
-        let all = completion_candidates(&tab.edit.text, &tab.rel);
+        let member_context = tab.edit.text[..start].ends_with('.')
+            || tab.edit.text[..tab.edit.focus.min(tab.edit.text.len())].ends_with('.');
+        let all = local_completion_candidates_in(&tab.edit.text, &tab.rel, member_context);
         let items = visible_completion_items(&all, &prefix);
         if items.is_empty() {
             return false;
@@ -7617,6 +7635,13 @@ impl App {
             self.completion = None;
             return;
         }
+        // Typing `.` after an identifier changes from identifier completion to member completion;
+        // drop the old list immediately and wait for the fresh `.`-triggered request instead of
+        // showing unrelated identifier items as member suggestions.
+        if after_dot && !state.prefix.is_empty() {
+            self.completion = None;
+            return;
+        }
         let items = visible_completion_items(&state.all, &prefix);
         if items.is_empty() {
             self.completion = None;
@@ -7644,6 +7669,16 @@ impl App {
         }
         let cur = state.selected as isize;
         state.selected = (cur + delta).rem_euclid(len as isize) as usize;
+        true
+    }
+
+    /// Selects the completion row under the pointer without accepting it.
+    pub fn set_completion_selected(&mut self, index: usize) -> bool {
+        let Some(state) = &mut self.completion else { return false };
+        if index >= state.items.len() || state.selected == index {
+            return false;
+        }
+        state.selected = index;
         true
     }
 
@@ -12253,6 +12288,22 @@ fn language_keywords(lang: &str) -> &'static [&'static str] {
     }
 }
 
+/// Compact one-line preview of a snippet template for the completion detail column.
+fn snippet_preview(template: &str) -> String {
+    let (rendered, _, _) = render_snippet(template, "", " ");
+    rendered.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Local candidates for the current completion context. After a member-access dot, keywords and
+/// snippets are not member names, so only document symbols and words are offered.
+fn local_completion_candidates_in(text: &str, rel: &str, member_context: bool) -> Vec<CompletionItem> {
+    let mut all = completion_candidates(text, rel);
+    if member_context {
+        all.retain(|item| matches!(item.kind, CompletionKind::Symbol | CompletionKind::Word));
+    }
+    all
+}
+
 /// Built-in completion candidates: document symbols, language keywords and frequent code words.
 pub fn completion_candidates(text: &str, rel: &str) -> Vec<CompletionItem> {
     let lang = language_for(rel).unwrap_or("");
@@ -12270,6 +12321,8 @@ pub fn completion_candidates(text: &str, rel: &str) -> Vec<CompletionItem> {
                 filter_text: None,
                 sort_text: None,
                 edit_range: None,
+                documentation: None,
+                deprecated: false,
             });
         }
     }
@@ -12277,13 +12330,15 @@ pub fn completion_candidates(text: &str, rel: &str) -> Vec<CompletionItem> {
         if seen.insert(label.to_string()) {
             items.push(CompletionItem {
                 label: label.to_string(),
-                detail: String::new(),
+                detail: snippet_preview(template),
                 kind: CompletionKind::Snippet,
                 template: Some(template.to_string()),
                 insert_text: None,
                 filter_text: None,
                 sort_text: None,
                 edit_range: None,
+                documentation: None,
+                deprecated: false,
             });
         }
     }
@@ -12298,6 +12353,8 @@ pub fn completion_candidates(text: &str, rel: &str) -> Vec<CompletionItem> {
                 filter_text: None,
                 sort_text: None,
                 edit_range: None,
+                documentation: None,
+                deprecated: false,
             });
         }
     }
@@ -12324,13 +12381,15 @@ pub fn completion_candidates(text: &str, rel: &str) -> Vec<CompletionItem> {
             if seen.insert(w.clone()) {
                 items.push(CompletionItem {
                     label: w,
-                    detail: format!("word ×{count}"),
+                    detail: format!("×{count}"),
                     kind: CompletionKind::Word,
                     template: None,
                     insert_text: None,
                     filter_text: None,
                     sort_text: None,
                     edit_range: None,
+                    documentation: None,
+                    deprecated: false,
                 });
             }
         }
@@ -12344,26 +12403,39 @@ fn completion_match_score(query: &str, label: &str) -> Option<i32> {
     if q.is_empty() {
         return Some(0);
     }
-    let l: Vec<char> = label.chars().flat_map(|c| c.to_lowercase()).collect();
+    // Keep each lowercased query-matching character paired with its original character so
+    // CamelCase and separator boundaries can score from the source casing.
+    let mut l: Vec<(char, char)> = Vec::new();
+    for ch in label.chars() {
+        for lower in ch.to_lowercase() {
+            l.push((lower, ch));
+        }
+    }
     let mut qi = 0usize;
     let mut score = 0i32;
     let mut last: Option<usize> = None;
-    for (i, ch) in l.iter().enumerate() {
-        if qi < q.len() && *ch == q[qi] {
-            score += 1;
-            if last.is_some_and(|p| i == p + 1) {
-                score += 4;
-            }
-            if i == 0 {
-                score += 6;
-            } else if matches!(l[i - 1], '_' | '-' | ' ') {
-                score += 6;
-            } else if l[i - 1].is_lowercase() && ch.is_uppercase() {
-                score += 3;
-            }
-            last = Some(i);
-            qi += 1;
+    for (i, &(lower, original)) in l.iter().enumerate() {
+        if qi >= q.len() {
+            break;
         }
+        if lower != q[qi] {
+            continue;
+        }
+        let adjacent = last.is_some_and(|p| i == p + 1);
+        let boundary = i > 0
+            && (matches!(l[i - 1].1, '_' | '-' | '.' | '/' | ' ' | ':')
+                || (original.is_uppercase() && l[i - 1].1.is_lowercase()));
+        if i == 0 {
+            score += 8;
+        } else if boundary {
+            score += 6;
+        } else if adjacent {
+            score += 5;
+        } else {
+            score += 1;
+        }
+        last = Some(i);
+        qi += 1;
     }
     (qi == q.len()).then_some(score)
 }
@@ -12378,19 +12450,30 @@ fn completion_haystack(item: &CompletionItem) -> &str {
 
 fn filter_completion_items(all: &[CompletionItem], prefix: &str) -> Vec<CompletionItem> {
     let p = prefix.to_lowercase();
-    let mut scored: Vec<(i32, usize, &CompletionItem)> = all
+    let mut scored: Vec<(i32, usize, &CompletionItem, String, bool)> = all
         .iter()
         .enumerate()
         .filter_map(|(order, item)| {
-            let score = completion_match_score(&p, completion_haystack(item))?;
-            Some((score, order, item))
+            let hay = completion_haystack(item);
+            let lower = hay.to_lowercase();
+            let starts = p.is_empty() || lower.starts_with(&p);
+            // Local snippets are trigger templates: matching them from the middle of a word
+            // suggests surprising expansions (typing `ta` should not offer `dataclass`).
+            if !p.is_empty() && item.kind == CompletionKind::Snippet && !starts {
+                return None;
+            }
+            let score = completion_match_score(&p, hay)?;
+            // Drop very weak scattered matches: they add noise without being an abbreviation
+            // (for example `Iterable` matching `ta` through two unrelated letters).
+            if !p.is_empty() && !starts && score < 4 {
+                return None;
+            }
+            Some((score, order, item, lower, starts))
         })
         .collect();
     scored.sort_by(|a, b| {
-        let ha = completion_haystack(a.2).to_lowercase();
-        let hb = completion_haystack(b.2).to_lowercase();
-        let sa = if p.is_empty() || ha.starts_with(&p) { 0 } else { 1 };
-        let sb = if p.is_empty() || hb.starts_with(&p) { 0 } else { 1 };
+        let sa = if a.4 { 0 } else { 1 };
+        let sb = if b.4 { 0 } else { 1 };
         let both_lsp = matches!(a.2.kind, CompletionKind::Lsp(_)) && matches!(b.2.kind, CompletionKind::Lsp(_));
         if both_lsp {
             return sa.cmp(&sb)
@@ -12420,16 +12503,22 @@ fn filter_completion_items(all: &[CompletionItem], prefix: &str) -> Vec<Completi
         sa.cmp(&sb)
             .then(ka.cmp(&kb))
             .then(b.0.cmp(&a.0))
+            .then(a.1.cmp(&b.1))
             .then(a.2.label.chars().count().cmp(&b.2.label.chars().count()))
-            .then(ha.cmp(&hb))
+            .then(a.3.cmp(&b.3))
     });
-    scored.into_iter().take(50).map(|(_, _, item)| item.clone()).collect()
+    scored.into_iter().take(50).map(|(_, _, item, _, _)| item.clone()).collect()
 }
 
 fn visible_completion_items(all: &[CompletionItem], prefix: &str) -> Vec<CompletionItem> {
     let mut items = filter_completion_items(all, prefix);
     if !prefix.is_empty() {
-        items.retain(|item| item.label != prefix || item.kind == CompletionKind::Snippet);
+        items.retain(|item| {
+            item.label != prefix
+                || item.kind == CompletionKind::Snippet
+                || item.template.is_some()
+                || item.insert_text.as_deref().is_some_and(|text| text != prefix)
+        });
     }
     items
 }
@@ -21124,8 +21213,8 @@ mod tests {
     #[test]
     fn completion_supports_fuzzy_abbreviations_midword_replacement_and_blocks_literals() {
         let pool = vec![
-            CompletionItem { label: "parse_file_bytes".into(), detail: String::new(), kind: CompletionKind::Symbol, template: None, insert_text: None, filter_text: None, sort_text: None, edit_range: None },
-            CompletionItem { label: "format".into(), detail: String::new(), kind: CompletionKind::Keyword, template: None, insert_text: None, filter_text: None, sort_text: None, edit_range: None },
+            CompletionItem { label: "parse_file_bytes".into(), detail: String::new(), kind: CompletionKind::Symbol, template: None, insert_text: None, filter_text: None, sort_text: None, edit_range: None, documentation: None, deprecated: false },
+            CompletionItem { label: "format".into(), detail: String::new(), kind: CompletionKind::Keyword, template: None, insert_text: None, filter_text: None, sort_text: None, edit_range: None, documentation: None, deprecated: false },
         ];
         let filtered = filter_completion_items(&pool, "pfb");
         assert_eq!(filtered.first().map(|i| i.label.as_str()), Some("parse_file_bytes"));
@@ -24215,6 +24304,8 @@ mod util {
             filter_text: Some(".abs".into()),
             sort_text: Some("11".into()),
             edit_range: Some(range),
+            documentation: None,
+            deprecated: false,
         };
         assert_eq!(
             filter_completion_items(&[item.clone()], "ab").len(),
@@ -24272,6 +24363,175 @@ mod util {
     }
 
     #[test]
+    fn completion_filtering_ranks_prefix_camel_case_and_frequency() {
+        let item = |label: &str, kind: CompletionKind, insert: Option<&str>, template: Option<&str>| {
+            CompletionItem {
+                label: label.into(),
+                detail: String::new(),
+                kind,
+                template: template.map(str::to_string),
+                insert_text: insert.map(str::to_string),
+                filter_text: None,
+                sort_text: None,
+                edit_range: None,
+                documentation: None,
+                deprecated: false,
+            }
+        };
+        let words = vec![
+            item("frequent", CompletionKind::Word, None, None),
+            item("rare", CompletionKind::Word, None, None),
+        ];
+        assert_eq!(
+            filter_completion_items(&words, "")
+                .iter()
+                .map(|i| i.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["frequent", "rare"],
+            "higher-frequency words keep their source order"
+        );
+
+        let pool = vec![
+            item("parseFileTree", CompletionKind::Symbol, None, None),
+            item("perfect", CompletionKind::Word, None, None),
+            item("Iterable", CompletionKind::Word, None, None),
+        ];
+        assert_eq!(
+            filter_completion_items(&pool, "ft")
+                .iter()
+                .map(|i| i.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["parseFileTree"],
+            "CamelCase boundaries score above scattered weak matches"
+        );
+        assert!(!filter_completion_items(&pool, "ta").iter().any(|i| i.label == "Iterable"));
+
+        let py = completion_candidates("", "a.py");
+        assert!(
+            !filter_completion_items(&py, "ta").iter().any(|i| i.label == "dataclass" && i.kind == CompletionKind::Snippet),
+            "snippet triggers only match from the start of the trigger"
+        );
+        assert!(
+            filter_completion_items(&py, "da").iter().any(|i| i.label == "dataclass" && i.kind == CompletionKind::Snippet),
+            "prefix snippet trigger still matches"
+        );
+
+        let candidates = completion_candidates("value = 1\nvalue = 2\n", "a.rs");
+        let value = candidates.iter().find(|i| i.label == "value").expect("word candidate");
+        assert_eq!(value.detail, "×2", "word badge and use count are not duplicated");
+
+        let exact_value = [item("print", CompletionKind::Keyword, Some("print($0)"), None)];
+        assert_eq!(visible_completion_items(&exact_value, "print").len(), 1, "exact match stays when insertion differs");
+        let exact_plain = [item("print", CompletionKind::Keyword, None, None)];
+        assert!(visible_completion_items(&exact_plain, "print").is_empty(), "plain exact duplicate is hidden");
+        let exact_snippet = [item("print", CompletionKind::Snippet, None, Some("print($0)"))];
+        assert_eq!(visible_completion_items(&exact_snippet, "print").len(), 1, "snippet trigger stays");
+    }
+
+    #[test]
+    fn completion_dismisses_old_identifier_list_when_typing_dot() {
+        let dir = temp_repo("completion-dot-refresh");
+        std::fs::write(dir.join("a.py"), "def primary():\n    pass\npri").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.py".to_string()));
+        let end = app.tabs[0].edit.text.len();
+        app.tabs[0].edit.set_caret(end);
+        let mut tx = Tx::default();
+        assert!(app.open_completion(&mut tx));
+        assert_eq!(app.completion.as_ref().unwrap().prefix, "pri");
+        let caret = app.tabs[0].edit.focus;
+        app.tabs[0].edit.undo_group(|edit| {
+            edit.set_selection(caret, caret);
+            edit.insert(".");
+        });
+        app.refresh_completion();
+        assert!(app.completion.is_none(), "stale identifier list is dropped on `.`");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lsp_completion_preselect_and_metadata_reach_state() {
+        let dir = temp_repo("completion-preselect");
+        std::fs::write(dir.join("a.rs"), "pri").unwrap();
+        let mut app = App::load(dir.clone(), Some("a.rs".to_string()));
+        app.tabs[0].edit.set_caret(3);
+        let entry = |label: &str, preselect: bool| lsp::CompletionEntry {
+            label: label.into(),
+            detail: "fn()".into(),
+            kind_label: "fn",
+            insert_text: format!("{label}()"),
+            is_snippet: false,
+            filter_text: None,
+            sort_text: None,
+            edit_range: None,
+            documentation: Some(format!("{label} docs")),
+            deprecated: label == "print",
+            preselect,
+        };
+        app.lsp_completion_token = 7;
+        app.lsp_completion_pending = Some((7, GroupId::Left));
+        let mut tx = Tx::default();
+        app.handle_lsp_event(
+            lsp::Event::Completion {
+                token: 7,
+                language: "rust".into(),
+                rel: "a.rs".into(),
+                entries: vec![entry("print", false), entry("println", true)],
+            },
+            &mut tx,
+        );
+        let state = app.completion.as_ref().expect("completion open");
+        assert_eq!(state.items[state.selected].label, "println", "preselected LSP item is selected");
+        assert!(state.items.iter().any(|i| i.label == "print" && i.deprecated && i.insert_text.as_deref() == Some("print()")));
+        assert!(state.items.iter().any(|i| i.documentation.as_deref() == Some("println docs")));
+        assert!(app.set_completion_selected(0));
+        assert!(!app.set_completion_selected(99));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_lsp_completion_empty_and_member_fallback_stay_quiet_and_relevant() {
+        let dir = temp_repo("completion-quiet-member");
+        let src = "class Thing:\n    def member(self):\n        pass\n\nThing.\n";
+        std::fs::write(dir.join("a.py"), src).unwrap();
+        let mut app = App::load(dir.clone(), Some("a.py".to_string()));
+        let mut tx = Tx::default();
+        app.tabs[0].edit.set_caret(src.len() - 1);
+        assert!(app.open_completion(&mut tx), "manual local completion after `.` opens");
+        let items = &app.completion.as_ref().expect("completion").items;
+        assert!(!items.is_empty());
+        assert!(
+            items.iter().all(|item| matches!(item.kind, CompletionKind::Symbol | CompletionKind::Word)),
+            "member completion omits keywords and snippets: {:?}",
+            items.iter().map(|i| (i.kind, i.label.clone())).collect::<Vec<_>>()
+        );
+        let snippet = completion_candidates("", "a.rs")
+            .into_iter()
+            .find(|i| i.label == "fn" && i.kind == CompletionKind::Snippet)
+            .expect("fn snippet");
+        assert!(snippet.detail.starts_with("fn name()"), "snippet preview in detail: {:?}", snippet.detail);
+
+        app.completion = None;
+        app.status = None;
+        app.tabs[0].edit.replace_text("zz".to_string());
+        app.tabs[0].edit.set_caret(2);
+        app.lsp_completion_token = 9;
+        app.lsp_completion_pending = Some((9, GroupId::Left));
+        app.lsp_completion_auto = true;
+        app.handle_lsp_event(
+            lsp::Event::Completion {
+                token: 9,
+                language: "python".into(),
+                rel: "a.py".into(),
+                entries: Vec::new(),
+            },
+            &mut tx,
+        );
+        assert!(app.completion.is_none());
+        assert!(app.status.is_none(), "empty auto LSP completion does not flash a status message");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn completion_respects_lsp_filter_and_sort_text() {
         let item = |label: &str, filter: Option<&str>, sort: Option<&str>| CompletionItem {
             label: label.to_string(),
@@ -24282,6 +24542,8 @@ mod util {
             filter_text: filter.map(str::to_string),
             sort_text: sort.map(str::to_string),
             edit_range: None,
+            documentation: None,
+            deprecated: false,
         };
         let all = vec![
             item("zebra", None, Some("b")),

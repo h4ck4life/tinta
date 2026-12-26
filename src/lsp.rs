@@ -72,9 +72,13 @@ pub struct CompletionEntry {
     pub is_snippet: bool,
     pub filter_text: Option<String>,
     pub sort_text: Option<String>,
-    /// LSP `textEdit.range`: the exact source range the insertion replaces (some servers include
-    /// a leading member-access dot in both the range and the new text).
+    /// LSP `textEdit.range` / `itemDefaults.editRange`: the exact source range the insertion
+    /// replaces (some servers include a leading member-access dot in both the range and text).
     pub edit_range: Option<Range>,
+    /// LSP `documentation` (string or MarkupContent.value), rendered in the completion popup.
+    pub documentation: Option<String>,
+    pub deprecated: bool,
+    pub preselect: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1219,21 +1223,72 @@ fn completion_kind_label(kind: Option<i64>) -> &'static str {
     }
 }
 
-fn parse_completion_item(value: &Json) -> Option<CompletionEntry> {
+/// Parse an LSP range that may be either a plain `Range` or an `InsertReplaceEdit`-style
+/// `{insert, replace}` object. Tinta accepts using the insert range.
+fn parse_edit_range(value: &Json) -> Option<Range> {
+    if let Some(range) = parse_range(value) {
+        return Some(range);
+    }
+    if let Some(range) = value.get("range").and_then(parse_range) {
+        return Some(range);
+    }
+    value
+        .get("insert")
+        .and_then(parse_range)
+        .or_else(|| value.get("replace").and_then(parse_range))
+}
+
+fn parse_completion_documentation(value: Option<&Json>) -> Option<String> {
+    let text = match value? {
+        Json::String(s) => s.clone(),
+        Json::Object(_) => value?.get("value").and_then(|v| v.as_str())?.to_string(),
+        _ => return None,
+    };
+    (!text.trim().is_empty()).then_some(text)
+}
+
+#[derive(Clone, Copy, Default)]
+struct CompletionDefaults {
+    edit_range: Option<Range>,
+    insert_text_format: Option<i64>,
+}
+
+impl CompletionDefaults {
+    fn from_list(result: &Json) -> Self {
+        let Some(defaults) = result.get("itemDefaults").filter(|v| v.is_object()) else {
+            return Self::default();
+        };
+        Self {
+            edit_range: defaults.get("editRange").and_then(parse_edit_range),
+            insert_text_format: defaults.get("insertTextFormat").and_then(|v| v.as_i64()),
+        }
+    }
+}
+
+fn parse_completion_item(value: &Json, defaults: CompletionDefaults) -> Option<CompletionEntry> {
     if !value.is_object() {
         return None;
     }
     let label = value.get("label")?.as_str()?.to_string();
-    let detail = value
-        .get("detail")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
+    let mut detail_parts: Vec<&str> = Vec::new();
+    if let Some(text) = value.get("detail").and_then(|v| v.as_str()) {
+        detail_parts.push(text);
+    }
+    if let Some(details) = value.get("labelDetails").filter(|v| v.is_object()) {
+        for key in ["detail", "description"] {
+            if let Some(text) = details.get(key).and_then(|v| v.as_str()) {
+                if !text.trim().is_empty() && !detail_parts.contains(&text) {
+                    detail_parts.push(text);
+                }
+            }
+        }
+    }
+    let detail = detail_parts.join(" · ");
     let kind_label = completion_kind_label(value.get("kind").and_then(|v| v.as_i64()));
-    let text_edit = value.get("textEdit");
+    let text_edit = value.get("textEdit").filter(|v| v.is_object());
     let edit_range = text_edit
-        .and_then(|te| te.get("range"))
-        .and_then(parse_range);
+        .and_then(parse_edit_range)
+        .or(defaults.edit_range);
     let text_edit_new = text_edit.and_then(|te| te.get("newText")).and_then(|v| v.as_str());
     let insert_text = if let Some(text) = text_edit_new {
         text.to_string()
@@ -1242,7 +1297,11 @@ fn parse_completion_item(value: &Json) -> Option<CompletionEntry> {
     } else {
         label.clone()
     };
-    let is_snippet = value.get("insertTextFormat").and_then(|v| v.as_i64()) == Some(2);
+    let format = value
+        .get("insertTextFormat")
+        .and_then(|v| v.as_i64())
+        .or(defaults.insert_text_format);
+    let is_snippet = format == Some(2);
     let filter_text = value
         .get("filterText")
         .and_then(|v| v.as_str())
@@ -1251,6 +1310,13 @@ fn parse_completion_item(value: &Json) -> Option<CompletionEntry> {
         .get("sortText")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
+    let documentation = parse_completion_documentation(value.get("documentation"));
+    let deprecated = value.get("deprecated").and_then(|v| v.as_bool()) == Some(true)
+        || value
+            .get("tags")
+            .and_then(|v| v.as_array())
+            .is_some_and(|tags| tags.iter().any(|tag| tag.as_i64() == Some(1)));
+    let preselect = value.get("preselect").and_then(|v| v.as_bool()) == Some(true);
     Some(CompletionEntry {
         label,
         detail,
@@ -1260,6 +1326,9 @@ fn parse_completion_item(value: &Json) -> Option<CompletionEntry> {
         filter_text,
         sort_text,
         edit_range,
+        documentation,
+        deprecated,
+        preselect,
     })
 }
 
@@ -1272,12 +1341,13 @@ fn parse_completion_result(result: &Json) -> Vec<CompletionEntry> {
         },
         _ => &[],
     };
+    let defaults = CompletionDefaults::from_list(result);
     let mut entries = Vec::new();
     for item in items {
         if entries.len() >= 400 {
             break;
         }
-        if let Some(entry) = parse_completion_item(item) {
+        if let Some(entry) = parse_completion_item(item, defaults) {
             entries.push(entry);
         }
     }
@@ -5164,6 +5234,46 @@ while True:
         assert!(labels.iter().any(|l| l == "age"), "member completion includes age: {labels:?}");
         manager.shutdown();
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn completion_entry_parses_docs_deprecation_defaults_and_insert_replace_edits() {
+        let result = parse_json(
+            r#"{
+              "itemDefaults": {
+                "editRange": {"start": {"line": 0, "character": 2}, "end": {"line": 0, "character": 5}},
+                "insertTextFormat": 2
+              },
+              "items": [
+                {"label": "alpha", "documentation": "Plain **docs**", "deprecated": true},
+                {"label": "beta", "documentation": {"kind": "markdown", "value": "Markdown docs"}, "tags": [1], "preselect": true},
+                {"label": "gamma", "labelDetails": {"detail": "()", "description": "module"}, "textEdit": {"insert": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 4}}, "newText": "gamma(${1:x})"}},
+                {"label": "delta", "documentation": {"kind": "plaintext", "value": "   "}}
+              ]
+            }"#,
+        )
+        .unwrap();
+        let entries = parse_completion_result(&result);
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0].documentation.as_deref(), Some("Plain **docs**"));
+        assert!(entries[0].deprecated);
+        assert!(entries[0].is_snippet);
+        assert_eq!(
+            entries[0].edit_range,
+            Some(Range { start: Position { line: 0, character: 2 }, end: Position { line: 0, character: 5 } })
+        );
+        assert_eq!(entries[1].documentation.as_deref(), Some("Markdown docs"));
+        assert!(entries[1].deprecated);
+        assert!(entries[1].preselect);
+        assert_eq!(entries[2].detail, "() · module");
+        assert_eq!(
+            entries[2].edit_range,
+            Some(Range { start: Position { line: 1, character: 0 }, end: Position { line: 1, character: 4 } })
+        );
+        assert_eq!(entries[2].insert_text, "gamma(${1:x})");
+        assert!(entries[2].is_snippet);
+        assert_eq!(entries[3].documentation, None);
+        assert!(!entries[3].deprecated);
     }
 
     #[test]

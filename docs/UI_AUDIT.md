@@ -39,6 +39,21 @@ Each run asserts:
 3. **Status-bar element key collision.** The app status bar now uses the unique key
    `status-bar` instead of `status`, avoiding collisions with Rune's built-in diff status key in
    tests and inspectors.
+4. **Completion popup layout, readability, and keyboard/pointer experience.**
+   The completion overlay now uses fixed aligned kind-badge and detail columns (with per-kind
+   semantic colours, concise word-use counts, snippet previews, and deprecated labels), adaptive
+   width, height-aware row windowing with a range header, and pointer-hover row selection.
+   LSP `documentation` is parsed and rendered in a selectable/scrolling panel for the selected
+   item. The completion scene now records the editor rect so snapshots anchor the popup to the
+   caret instead of the window edge.
+5. **Completion filtering and async LSP correctness.**
+   Fuzzy matching now scores CamelCase/separator boundaries from source casing, drops weak
+   scattered noise, matches local snippet triggers only by prefix, preserves local frequency
+   ordering (previously reversed), hides exact matches only when insertion is identical, and
+   dismisses the old identifier list immediately when typing `.` before awaiting fresh member
+   results. Local member fallback excludes keywords/snippets, auto-triggered empty LSP responses
+   no longer flash "No completions", and LSP `itemDefaults`, `InsertReplaceEdit` ranges,
+   `labelDetails`, `preselect`, deprecation tags, and Markdown documentation are honoured.
 
 ## Native rendered snapshots
 

@@ -4713,6 +4713,26 @@ fn hover_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
         .child(text("esc close").font(k.ty.small).color(k.c.text_faint))
 }
 
+/// Accent colour for a completion kind badge. Uses palette roles that stay legible in both
+/// themes instead of raw palette colours.
+fn completion_kind_color(k: &Kit, kind: crate::app::CompletionKind) -> Color {
+    use crate::app::CompletionKind as Kind;
+    match kind {
+        Kind::Snippet => k.c.success.fg,
+        Kind::Keyword => k.c.warning.fg,
+        Kind::Symbol => k.c.text_accent,
+        Kind::Word => k.c.text_muted,
+        Kind::Lsp(label) => match label {
+            "fn" | "method" | "function" => k.c.text_accent,
+            "keyword" | "operator" => k.c.warning.fg,
+            "snippet" => k.c.success.fg,
+            "type" | "class" | "interface" | "struct" | "enum" | "module" | "file" | "folder"
+            | "const" => k.c.info.fg,
+            _ => k.c.text_muted,
+        },
+    }
+}
+
 /// Floating completion list anchored just below the caret in the focused editor. It is rendered
 /// as a root layer so the CodeEditor keeps focus and its key handler can navigate/accept.
 fn completion_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
@@ -4741,23 +4761,68 @@ fn completion_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
             (x, y)
         }
     };
-    const ROW_H: f32 = 27.0;
-    const MAX_ROWS: usize = 9;
+    const ROW_H: f32 = 28.0;
+    const MAX_ROWS: usize = 10;
+    const FOOTER_H: f32 = 24.0;
+    const PADDING: f32 = 4.0;
     let (left, top, right, bottom) = overlay_bounds(rect, win_w, win_h);
-    let popup_w = 336.0_f32.min((right - left).max(160.0));
-    let max_rows_by_height = (((bottom - top - 46.0) / (ROW_H + 1.0)).floor() as usize).max(1);
+    let popup_w = 430.0_f32.min((right - left).max(1.0));
+    let kind_w = if popup_w < 300.0 { 50.0 } else { 62.0 };
+    let detail_w = ((popup_w - 30.0) * 0.30).clamp(36.0, 132.0);
     let total = state.items.len();
-    let show = total.min(MAX_ROWS.min(max_rows_by_height));
     let sel = state.selected.min(total - 1);
+    let selected_item = &state.items[sel];
+    let doc = selected_item
+        .documentation
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty());
+    let avail_h = (bottom - top - 8.0).max(ROW_H + FOOTER_H + PADDING * 2.0);
+    let doc_candidate = match doc {
+        Some(doc) => {
+            let content_w = (popup_w - 24.0).max(60.0);
+            let char_w = (k.ty.small.size * 0.55).max(4.0);
+            let line_h = (k.ty.small.size * 1.5).max(15.0);
+            let lines: usize = doc
+                .lines()
+                .take(8)
+                .map(|line| {
+                    let w = line.chars().count() as f32 * char_w;
+                    (w / content_w).ceil().max(1.0) as usize
+                })
+                .sum::<usize>()
+                .clamp(1, 5);
+            (lines as f32 * line_h + 8.0).clamp(32.0, 92.0)
+        }
+        None => 0.0,
+    };
+    // Reserve a potential overflow header while deciding how many rows fit; a list that ends
+    // up fitting all rows simply omits the header and gains that space back.
+    let provisional_header = if total > 1 { 18.0 } else { 0.0 };
+    let rows_budget =
+        avail_h - PADDING * 2.0 - FOOTER_H - provisional_header - doc_candidate - 16.0;
+    let max_rows_by_height =
+        ((rows_budget / (ROW_H + 1.0)).floor() as usize).clamp(1, MAX_ROWS);
+    let show = total.min(max_rows_by_height);
+    let header_h = if total > show && avail_h >= PADDING * 2.0 + FOOTER_H + ROW_H + 18.0 {
+        18.0
+    } else {
+        0.0
+    };
+    let list_h = show as f32 * ROW_H + show.saturating_sub(1) as f32;
+    let max_doc_h = (avail_h - PADDING * 2.0 - FOOTER_H - header_h - list_h - 16.0).max(0.0);
+    let doc_h = if doc_candidate > 0.0 && max_doc_h >= 28.0 {
+        doc_candidate.min(max_doc_h)
+    } else {
+        0.0
+    };
+    let doc_section_h = if doc_h > 0.0 { doc_h + 15.0 } else { 0.0 };
+    let height = PADDING * 2.0 + header_h + list_h + doc_section_h + FOOTER_H;
     let start = if total > show {
         sel.saturating_sub(show / 2).min(total - show)
     } else {
         0
     };
-    let height = show as f32 * ROW_H
-        + show.saturating_sub(1) as f32
-        + 30.0
-        + if total > show { 17.0 } else { 0.0 };
     let x = anchor_x.clamp(left, (right - popup_w).max(left));
     let below = anchor_y + line_height + 4.0;
     let above = anchor_y - height - 4.0;
@@ -4766,88 +4831,175 @@ fn completion_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
     } else {
         above.clamp(top, (bottom - height).max(top))
     };
-    let mut list = col().key("completion-list").w_full().gap(1.0);
-    if total > show {
-        list = list.child(
-            text(format!("{}–{} of {}", start + 1, (start + show).min(total), total))
-                .font(k.ty.small)
-                .color(k.c.text_faint)
-                .px(9.0)
-                .h(16.0),
+    let mut popup = col()
+        .key("completion-popup")
+        .absolute(x, y)
+        .w(popup_w)
+        .h(height)
+        .padding(PADDING)
+        .radius(8.0)
+        .fill(k.c.layer_02)
+        .border(1.0, k.c.border_strong)
+        .preserve_focus_on_press(true)
+        .on_press(|_: &mut App| {});
+    if header_h > 0.0 {
+        popup = popup.child(
+            row()
+                .key("completion-header")
+                .w_full()
+                .h(header_h)
+                .px(8.0)
+                .items_center()
+                .child(
+                    text(format!(
+                        "{}–{} of {}",
+                        start + 1,
+                        (start + show).min(total),
+                        total
+                    ))
+                    .key("completion-header-label")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .max_lines(1)
+                    .truncate(),
+                ),
         );
     }
+    let mut list = col().key("completion-list").w_full().gap(1.0);
     for (i, item) in state.items.iter().enumerate().skip(start).take(show) {
         let active = i == sel;
+        let kind_color = completion_kind_color(k, item.kind);
+        let raw_detail = item.detail.trim();
+        let detail_text = if item.deprecated {
+            if raw_detail.is_empty() {
+                "deprecated".to_string()
+            } else {
+                format!("deprecated · {raw_detail}")
+            }
+        } else {
+            raw_detail.to_string()
+        };
+        let row_bg = if active {
+            k.alpha(k.c.text_accent, if k.dark { 0.24 } else { 0.15 })
+        } else {
+            Color::TRANSPARENT
+        };
+        let label_color = if item.deprecated {
+            k.c.text_faint
+        } else if active {
+            k.c.text_base
+        } else {
+            k.c.text_muted
+        };
         list = list.child(
             row()
                 .key(format!("completion-row-{i}"))
                 .w_full()
                 .h(ROW_H)
-                .px(9.0)
-                .gap(8.0)
+                .pl(4.0)
+                .pr(8.0)
+                .gap(7.0)
                 .items_center()
                 .radius(5.0)
-                .fill(if active {
-                    k.alpha(k.c.text_accent, if k.dark { 0.24 } else { 0.16 })
-                } else {
-                    Color::TRANSPARENT
-                })
+                .fill(row_bg)
                 .on_press(move |s: &mut App, tx: &mut Tx| {
                     if s.accept_completion_at(i) {
                         s.note_edit(tx);
                         s.focus_editor(tx);
                     }
                 })
+                .on_hover_change(move |s: &mut App, inside, _tx: &mut Tx| {
+                    if inside {
+                        s.set_completion_selected(i);
+                    }
+                })
+                .child(
+                    el()
+                        .w(2.0)
+                        .h(ROW_H - 10.0)
+                        .radius(1.0)
+                        .fill(if active { k.c.text_accent } else { Color::TRANSPARENT }),
+                )
+                .child(
+                    row()
+                        .key(format!("completion-kind-{i}"))
+                        .w(kind_w)
+                        .h(18.0)
+                        .radius(4.0)
+                        .center()
+                        .fill(k.alpha(kind_color, if active { 0.26 } else { 0.13 }))
+                        .child(
+                            text(item.kind.label())
+                                .font(k.ty.small)
+                                .color(kind_color)
+                                .max_lines(1)
+                                .truncate(),
+                        ),
+                )
                 .child(
                     text(item.label.clone())
                         .font(k.ty.ui)
-                        .color(if active { k.c.text_base } else { k.c.text_muted })
+                        .color(label_color)
                         .max_lines(1)
                         .truncate()
                         .grow(1.0)
                         .min_w(0.0),
                 )
                 .child(
-                    text(item.kind.label())
+                    text(detail_text)
+                        .key(format!("completion-detail-{i}"))
                         .font(k.ty.small)
-                        .color(if active { k.c.text_accent } else { k.c.text_faint })
-                        .max_lines(1),
-                )
-                .child(
-                    text(item.detail.clone())
-                        .font(k.ty.small)
-                        .color(k.c.text_faint)
+                        .color(if item.deprecated { k.c.warning.fg } else { k.c.text_faint })
                         .max_lines(1)
                         .truncate()
-                        .max_w((popup_w * 0.42).clamp(48.0, 150.0)),
+                        .max_w(detail_w),
                 ),
         );
     }
-    let footer = row()
-        .w_full()
-        .px(9.0)
-        .h(22.0)
-        .items_center()
-        .min_w(0.0)
-        .child(
-            text("↑↓ navigate · ↵/tab accept · esc dismiss")
-                .font(k.ty.small)
-                .color(k.c.text_faint)
-                .max_lines(1)
-                .truncate(),
+    popup = popup.child(list);
+    if let Some(doc) = doc.filter(|_| doc_h > 0.0) {
+        let style = MarkdownStyle::from_kit(k).diagram_max_width((popup_w - 24.0).max(40.0));
+        popup = popup.child(
+            col()
+                .key("completion-doc-section")
+                .w_full()
+                .px(8.0)
+                .pt(5.0)
+                .pb(4.0)
+                .gap(5.0)
+                .child(el().w_full().h(1.0).fill(k.c.border_weak))
+                .child(
+                    col()
+                        .key("completion-doc")
+                        .w_full()
+                        .h(doc_h)
+                        .scroll(ScrollSpec { stick_bottom: false })
+                        .child(
+                            Markdown::new(doc.to_string())
+                                .key("completion-doc-content")
+                                .style(style)
+                                .build(k),
+                        )
+                        .scroll_bar(k),
+                ),
         );
-    col()
-        .key("completion-popup")
-        .absolute(x, y)
-        .w(popup_w)
-        .padding(4.0)
-        .radius(8.0)
-        .fill(k.c.layer_02)
-        .border(1.0, k.c.border_strong)
-        .preserve_focus_on_press(true)
-        .on_press(|_: &mut App| {})
-        .child(list)
-        .child(footer)
+    }
+    popup.child(
+        row()
+            .key("completion-footer")
+            .w_full()
+            .h(FOOTER_H)
+            .px(8.0)
+            .items_center()
+            .min_w(0.0)
+            .child(
+                text("↑↓ move · ↵/tab accept · esc close")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .max_lines(1)
+                    .truncate(),
+            ),
+    )
 }
 
 /// Parameter hints anchored under the caret; non-focusing so typing stays in the editor.
