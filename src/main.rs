@@ -1239,7 +1239,8 @@ fn setup(s: &mut App, waker: rune::Waker) {
     s.set_search_waker(waker.clone());
     s.set_media_waker(waker.clone());
     s.set_lsp_waker(waker.clone());
-    s.set_git_waker(waker);
+    s.set_git_waker(waker.clone());
+    s.set_format_waker(waker);
     if !s.demo {
         s.enable_lsp();
     }
@@ -6083,6 +6084,110 @@ while True:
         app.tabs[0].rel = "README.md".to_string();
         assert!(!app.format_document(&mut tx));
         assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("No language server")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_formatter_adapters_format_async_and_report_failures() {
+        let Some(python) = test_python() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("tinta-ext-format-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("hello.py"), "x=1\r\n").unwrap();
+        let script = dir.join("fake_formatter.py");
+        std::fs::write(
+            &script,
+            r#"import sys, time
+if sys.argv[1:] != ["--stdin-filename", "hello.py"]:
+    sys.stderr.write("bad args: " + repr(sys.argv[1:]) + "\n")
+    sys.exit(2)
+text = sys.stdin.read()
+if "FAIL_FMT" in text:
+    sys.stderr.write("syntax error line 2\n")
+    sys.exit(1)
+if "EMPTY_OUT" in text:
+    sys.exit(0)
+if "SLEEP_FMT" in text:
+    time.sleep(0.15)
+sys.stdout.write(text.replace("x=1", "x = 1"))
+"#,
+        )
+        .unwrap();
+        let script_arg = script.to_string_lossy().into_owned();
+        let mut app = App::load(dir.clone(), Some("hello.py".to_string()));
+        app.set_formatter_override(
+            "py",
+            &python,
+            &[script_arg.as_str(), "--stdin-filename", "{file}"],
+        );
+        let mut tx = Tx::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let wait_format = |app: &mut App, tx: &mut Tx| {
+            while std::time::Instant::now() < deadline && app.formatting_in_flight() {
+                app::poll(app, 0.016, tx);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(!app.formatting_in_flight(), "external formatter finished");
+        };
+
+        // Synchronous path (no runtime waker): CRLF preserved, `{file}` substituted, disk untouched.
+        assert!(app.format_document(&mut tx));
+        assert_eq!(app.tabs[0].edit.text, "x = 1\r\n");
+        assert!(app.tabs[0].dirty());
+        assert_eq!(std::fs::read_to_string(dir.join("hello.py")).unwrap(), "x=1\r\n");
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("Formatted hello.py")));
+        app.tabs[0].edit.undo();
+        assert_eq!(app.tabs[0].edit.text, "x=1\r\n", "formatting is one undo step");
+
+        // Async path through a worker thread and poll drain.
+        app.set_format_waker(std::sync::Arc::new(|| {}));
+        assert!(app.format_document(&mut tx));
+        assert!(app.formatting_in_flight());
+        wait_format(&mut app, &mut tx);
+        assert_eq!(app.tabs[0].edit.text, "x = 1\r\n");
+        app.tabs[0].edit.undo();
+        app.lsp_document_changed(app::GroupId::Left);
+
+        // Stale async result is discarded when the buffer changed without notification.
+        app.tabs[0].edit.replace_text("SLEEP_FMT\r\n".to_string());
+        assert!(app.format_document(&mut tx));
+        app.tabs[0].edit.replace_text("edited while formatting\n".to_string());
+        wait_format(&mut app, &mut tx);
+        assert_eq!(app.tabs[0].edit.text, "edited while formatting\n");
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("discarded")), "status: {:?}", app.status);
+
+        // Formatter failure reports stderr and leaves the buffer untouched.
+        app.tabs[0].edit.replace_text("FAIL_FMT\r\n".to_string());
+        app.lsp_document_changed(app::GroupId::Left);
+        assert!(app.format_document(&mut tx));
+        wait_format(&mut app, &mut tx);
+        assert_eq!(app.tabs[0].edit.text, "FAIL_FMT\r\n");
+        assert!(
+            app.status.as_ref().is_some_and(|(m, _)| m.contains("syntax error line 2")),
+            "error status: {:?}",
+            app.status
+        );
+
+        // Empty stdout from a non-empty input is an error.
+        app.tabs[0].edit.replace_text("EMPTY_OUT\r\n".to_string());
+        app.lsp_document_changed(app::GroupId::Left);
+        assert!(app.format_document(&mut tx));
+        wait_format(&mut app, &mut tx);
+        assert_eq!(app.tabs[0].edit.text, "EMPTY_OUT\r\n");
+        assert!(
+            app.status.as_ref().is_some_and(|(m, _)| m.contains("produced no output")),
+            "error status: {:?}",
+            app.status
+        );
+
+        // Built-in JSON formatting still wins over an external override for .json.
+        std::fs::write(dir.join("data.json"), "{\"a\":1}\n").unwrap();
+        app.set_formatter_override("json", &python, &[script_arg.as_str()]);
+        app.open_file("data.json");
+        assert!(app.format_document(&mut tx));
+        assert_eq!(app.tabs[app.active].edit.text, "{\n    \"a\": 1\n}\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

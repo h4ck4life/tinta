@@ -6,7 +6,12 @@
 //! - YAML normalizes indentation while preserving comments, block scalars and line content.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::ffi::OsString;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 /// Formats JSON, YAML or XML when `rel` has a supported extension. Other files return `None`
 /// so callers can fall back to LSP formatting.
@@ -885,6 +890,32 @@ mod tests {
         assert_eq!(tabs, "a:\n\tb:\n\t\t- x\n");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn external_plan_prefers_project_local_tools_and_builds_stdin_args() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("tinta-format-plan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("node_modules/.bin")).unwrap();
+        std::fs::create_dir_all(dir.join(".venv/bin")).unwrap();
+        let prettier = dir.join("node_modules/.bin/prettier");
+        let ruff = dir.join(".venv/bin/ruff");
+        for path in [&prettier, &ruff] {
+            std::fs::write(path, "#!/bin/sh\ncat\n").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let js = external_format_plan(&dir, "src/app.ts").expect("prettier plan");
+        assert_eq!(js.name, "prettier");
+        assert_eq!(js.program, prettier);
+        assert_eq!(js.args, vec!["--stdin-filepath".to_string(), "{file}".to_string()]);
+        let py = external_format_plan(&dir, "tool.py").expect("ruff plan");
+        assert_eq!(py.name, "ruff");
+        assert_eq!(py.program, ruff);
+        assert_eq!(py.args, vec!["format".to_string(), "--stdin-filename".to_string(), "{file}".to_string(), "-".to_string()]);
+        assert!(external_format_plan(&dir, "notes.txt").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn yaml_rejects_tab_indentation_and_handles_empty_input() {
         let err = format_builtin("bad.yaml", "a:\n\tb: 1\n", 2, false).unwrap().unwrap_err();
@@ -892,4 +923,334 @@ mod tests {
         assert_eq!(format_builtin("empty.yaml", "", 2, false).unwrap().unwrap(), "");
         assert_eq!(format_builtin("comment.yaml", "# hi\n", 2, false).unwrap().unwrap(), "# hi\n");
     }
+}
+
+// ---------------------------------------------------------------------------
+// External formatter adapters
+// ---------------------------------------------------------------------------
+
+/// A command-line formatter invocation. `{file}` in `args` is replaced with the
+/// workspace-relative file path so tools that infer a parser or config from the filename work.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FormatterPlan {
+    pub name: String,
+    pub program: PathBuf,
+    pub args: Vec<String>,
+}
+
+impl FormatterPlan {
+    pub fn new(name: &str, program: impl Into<PathBuf>, args: &[&str]) -> Self {
+        Self {
+            name: name.to_string(),
+            program: program.into(),
+            args: args.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+}
+
+fn ext_of(rel: &str) -> Option<String> {
+    Path::new(rel).extension()?.to_str().map(|s| s.to_ascii_lowercase())
+}
+
+fn formatter_env_key(ext: &str) -> Option<&'static str> {
+    Some(match ext {
+        "rs" => "RUST",
+        "py" => "PYTHON",
+        "js" | "mjs" | "cjs" | "jsx" => "JAVASCRIPT",
+        "ts" | "tsx" => "TYPESCRIPT",
+        "go" => "GO",
+        "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" => "CPP",
+        "java" => "JAVA",
+        "lua" => "LUA",
+        "sh" | "bash" | "zsh" => "SHELL",
+        "css" | "scss" => "CSS",
+        "html" | "htm" => "HTML",
+        "md" | "markdown" | "mdx" => "MARKDOWN",
+        "jsonc" => "JSONC",
+        _ => return None,
+    })
+}
+
+fn env_formatter_plan(ext: &str) -> Option<FormatterPlan> {
+    let key = format!("TINTA_FORMAT_{}", formatter_env_key(ext)?);
+    let raw = std::env::var(key).ok()?;
+    let mut parts = raw.split_whitespace();
+    let program = parts.next()?.to_string();
+    let args: Vec<String> = parts.map(str::to_string).collect();
+    let name = Path::new(&program)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("formatter")
+        .to_string();
+    Some(FormatterPlan { name, program: PathBuf::from(program), args })
+}
+
+fn executable_name(name: &str) -> Vec<String> {
+    if cfg!(windows) {
+        vec![
+            format!("{name}.exe"),
+            format!("{name}.cmd"),
+            format!("{name}.bat"),
+            name.to_string(),
+        ]
+    } else {
+        vec![name.to_string()]
+    }
+}
+
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        for candidate in executable_name(name) {
+            let p = dir.join(&candidate);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn local_tool_paths(root: &Path, tool: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for base in [".venv", "venv"] {
+        for sub in ["bin", "Scripts"] {
+            for name in executable_name(tool) {
+                out.push(root.join(base).join(sub).join(&name));
+            }
+        }
+    }
+    out.into_iter().filter(|p| p.is_file()).collect()
+}
+
+fn find_local_prettier(root: &Path) -> Option<PathBuf> {
+    for name in executable_name("prettier") {
+        let p = root.join("node_modules").join(".bin").join(name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn rustfmt_edition(root: &Path) -> String {
+    let Ok(cargo) = std::fs::read_to_string(root.join("Cargo.toml")) else {
+        return "2021".to_string();
+    };
+    let mut in_package = false;
+    for line in cargo.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            in_package = t == "[package]";
+        }
+        if in_package && t.starts_with("edition") {
+            if let Some(start) = t.find('"') {
+                if let Some(end) = t[start + 1..].find('"') {
+                    let ed = &t[start + 1..start + 1 + end];
+                    if matches!(ed, "2015" | "2018" | "2021" | "2024") {
+                        return ed.to_string();
+                    }
+                }
+            }
+        }
+    }
+    "2021".to_string()
+}
+
+/// Auto-detects an external formatter for `rel` using project-local binaries first
+/// (`node_modules/.bin`, `.venv`, `venv`) and then `PATH`. Runs with the workspace root as the
+/// working directory so tools pick up project configuration automatically.
+pub fn external_format_plan(root: &Path, rel: &str) -> Option<FormatterPlan> {
+    let ext = ext_of(rel)?;
+    if let Some(env_plan) = env_formatter_plan(&ext) {
+        return Some(env_plan);
+    }
+    match ext.as_str() {
+        "rs" => {
+            let program = find_on_path("rustfmt")?;
+            let edition = rustfmt_edition(root);
+            Some(FormatterPlan::new("rustfmt", program, &["--edition", &edition]))
+        }
+        "py" => {
+            let mut candidates: Vec<FormatterPlan> = Vec::new();
+            // Project-local tools win over tools elsewhere on PATH.
+            for (tool, run) in [("ruff", "ruff"), ("black", "black")] {
+                if let Some(program) = local_tool_paths(root, tool).into_iter().next() {
+                    let args = if run == "ruff" {
+                        vec!["format", "--stdin-filename", "{file}", "-"]
+                    } else {
+                        vec!["-q", "--stdin-filename", "{file}", "-"]
+                    };
+                    candidates.push(FormatterPlan::new(tool, program, &args));
+                }
+            }
+            if candidates.is_empty() {
+                for (tool, run) in [("ruff", "ruff"), ("black", "black")] {
+                    if let Some(program) = find_on_path(tool) {
+                        let args = if run == "ruff" {
+                            vec!["format", "--stdin-filename", "{file}", "-"]
+                        } else {
+                            vec!["-q", "--stdin-filename", "{file}", "-"]
+                        };
+                        candidates.push(FormatterPlan::new(tool, program, &args));
+                    }
+                }
+            }
+            candidates.into_iter().next()
+        }
+        "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "css" | "scss" | "html" | "htm"
+        | "md" | "markdown" | "mdx" | "vue" | "jsonc" => {
+            if let Some(program) = find_local_prettier(root).or_else(|| find_on_path("prettier")) {
+                return Some(FormatterPlan::new("prettier", program, &["--stdin-filepath", "{file}"]));
+            }
+            if matches!(ext.as_str(), "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx") {
+                if let Some(program) = find_on_path("clang-format") {
+                    return Some(FormatterPlan::new("clang-format", program, &["--assume-filename", "{file}"]));
+                }
+            }
+            None
+        }
+        "go" => Some(FormatterPlan::new("gofmt", find_on_path("gofmt")?, &[])),
+        "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "java" => Some(FormatterPlan::new(
+            "clang-format",
+            find_on_path("clang-format")?,
+            &["--assume-filename", "{file}"],
+        )),
+        "lua" => Some(FormatterPlan::new("stylua", find_on_path("stylua")?, &["-"])),
+        "sh" | "bash" | "zsh" => Some(FormatterPlan::new("shfmt", find_on_path("shfmt")?, &[])),
+        _ => None,
+    }
+}
+
+fn first_nonempty_line(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(240).collect()
+}
+
+fn format_stdin_with_plan(
+    root: &Path,
+    rel: &str,
+    text: &str,
+    plan: &FormatterPlan,
+    timeout: Duration,
+) -> Result<String, String> {
+    let mut args: Vec<OsString> = plan
+        .args
+        .iter()
+        .map(|arg| OsString::from(arg.replace("{file}", rel)))
+        .collect();
+    let is_batch = cfg!(windows)
+        && plan
+            .program
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+    let mut cmd = if is_batch {
+        let mut c = Command::new("cmd");
+        c.arg("/C").arg(&plan.program);
+        c
+    } else {
+        Command::new(&plan.program)
+    };
+    if is_batch {
+        let mut all: Vec<OsString> = Vec::new();
+        all.extend(args.drain(..));
+        cmd.args(all);
+    } else {
+        cmd.args(args);
+    }
+    if root.is_dir() {
+        cmd.current_dir(root);
+    }
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("could not start {}: {e}", plan.name))?;
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        return Err(format!("{} has no stdin pipe", plan.name));
+    };
+    let input = text.as_bytes().to_vec();
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(&input);
+        let _ = stdin.flush();
+    });
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let (tx_out, rx_out) = mpsc::channel();
+    let (tx_err, rx_err) = mpsc::channel();
+    if let Some(pipe) = stdout_pipe.take() {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut reader = pipe;
+            let _ = reader.read_to_end(&mut buf);
+            let _ = tx_out.send(buf);
+        });
+    }
+    if let Some(pipe) = stderr_pipe.take() {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut reader = pipe;
+            let _ = reader.read_to_end(&mut buf);
+            let _ = tx_err.send(buf);
+        });
+    }
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{} could not be waited on: {e}", plan.name));
+            }
+        }
+    };
+    let _ = writer.join();
+    let stdout = rx_out.recv_timeout(Duration::from_secs(1)).unwrap_or_default();
+    let stderr = rx_err.recv_timeout(Duration::from_secs(1)).unwrap_or_default();
+    let Some(status) = status else {
+        return Err(format!("{} timed out after {} seconds", plan.name, timeout.as_secs()));
+    };
+    if !status.success() {
+        let detail = first_nonempty_line(&stderr);
+        return Err(if detail.is_empty() {
+            format!("{} exited with {status}", plan.name)
+        } else {
+            format!("{detail}")
+        });
+    }
+    if stdout.is_empty() && !text.is_empty() {
+        let detail = first_nonempty_line(&stderr);
+        return Err(if detail.is_empty() {
+            format!("{} produced no output", plan.name)
+        } else {
+            detail
+        });
+    }
+    let mut out = String::from_utf8(stdout).map_err(|_| format!("{} output is not UTF-8", plan.name))?;
+    let had_bom = text.starts_with('\u{feff}');
+    if had_bom && !out.starts_with('\u{feff}') {
+        out.insert(0, '\u{feff}');
+    }
+    if text.contains("\r\n") {
+        out = out.replace("\r\n", "\n").replace('\n', "\r\n");
+    }
+    Ok(out)
+}
+
+/// Runs a formatter command with `text` on stdin and returns its formatted stdout.
+pub fn run_external_formatter(
+    root: &Path,
+    rel: &str,
+    text: &str,
+    plan: &FormatterPlan,
+) -> Result<String, String> {
+    format_stdin_with_plan(root, rel, text, plan, Duration::from_secs(10))
 }

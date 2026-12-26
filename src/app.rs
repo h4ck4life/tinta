@@ -998,6 +998,20 @@ struct FormatPending {
 }
 
 #[derive(Clone, Debug)]
+struct FormatExternalPending {
+    token: u64,
+    rel: String,
+    text_len: usize,
+    text_hash: u64,
+}
+
+struct FormatExternalResult {
+    token: u64,
+    rel: String,
+    result: Result<String, String>,
+}
+
+#[derive(Clone, Debug)]
 struct NavPending {
     token: u64,
     rel: String,
@@ -1328,6 +1342,12 @@ pub struct App {
     lsp_rename_pending: Option<(u64, String, String, String)>,
     lsp_format_token: u64,
     lsp_format_pending: Option<FormatPending>,
+    format_overrides: HashMap<String, crate::format::FormatterPlan>,
+    format_tx: std::sync::mpsc::Sender<FormatExternalResult>,
+    format_rx: std::sync::mpsc::Receiver<FormatExternalResult>,
+    format_waker: Option<Waker>,
+    format_token: u64,
+    format_pending: Option<FormatExternalPending>,
     lsp_definition_token: u64,
     lsp_definition_pending: Option<NavPending>,
     lsp_references_token: u64,
@@ -1483,6 +1503,7 @@ impl App {
         let (workspace_replace_tx, workspace_replace_rx) = std::sync::mpsc::channel();
         let (ws_tx, ws_rx) = std::sync::mpsc::channel();
         let (blame_tx, blame_rx) = std::sync::mpsc::channel();
+        let (format_tx, format_rx) = std::sync::mpsc::channel();
         let noop_waker: Waker = std::sync::Arc::new(|| {});
         let mut lsp = LspManager::new(root.clone());
         lsp.set_enabled(false);
@@ -1590,6 +1611,12 @@ impl App {
             lsp_rename_pending: None,
             lsp_format_token: 0,
             lsp_format_pending: None,
+            format_overrides: HashMap::new(),
+            format_tx,
+            format_rx,
+            format_waker: None,
+            format_token: 0,
+            format_pending: None,
             lsp_definition_token: 0,
             lsp_definition_pending: None,
             lsp_references_token: 0,
@@ -3087,6 +3114,9 @@ impl App {
         let closed_rel = removed.rel.clone();
         if self.lsp_format_pending.as_ref().is_some_and(|p| p.rel == closed_rel) {
             self.cancel_formatting();
+        }
+        if self.format_pending.as_ref().is_some_and(|p| p.rel == closed_rel) {
+            self.cancel_external_formatting();
         }
         self.closed_tabs.push(ClosedTab {
             rel: removed.rel,
@@ -5418,6 +5448,9 @@ impl App {
         if self.lsp_format_pending.as_ref().is_some_and(|p| p.rel == rel) {
             self.cancel_formatting();
         }
+        if self.format_pending.as_ref().is_some_and(|p| p.rel == rel) {
+            self.cancel_external_formatting();
+        }
         if self.lsp_definition_pending.as_ref().is_some_and(|p| p.rel == rel) {
             self.lsp_definition_token = self.lsp_definition_token.wrapping_add(1);
             self.lsp_definition_pending = None;
@@ -5435,6 +5468,25 @@ impl App {
             program.to_string(),
             args.iter().map(|s| s.to_string()).collect(),
         );
+    }
+
+    /// Overrides the external formatter for a file extension (for example `"py"` or `"ts"`).
+    #[allow(dead_code)] // used by tests and explicit formatter configuration
+    pub fn set_formatter_override(&mut self, ext: &str, program: &str, args: &[&str]) {
+        let key = ext.trim_start_matches('.').to_ascii_lowercase();
+        let name = Path::new(program)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("formatter")
+            .to_string();
+        self.format_overrides.insert(
+            key,
+            crate::format::FormatterPlan::new(&name, program, args),
+        );
+    }
+
+    pub fn set_format_waker(&mut self, waker: Waker) {
+        self.format_waker = Some(waker);
     }
 
     /// Sends the focused group's buffer to its language server if enabled.
@@ -5458,6 +5510,7 @@ impl App {
             self.lsp_rename_pending = None;
         }
         self.cancel_formatting();
+        self.cancel_external_formatting();
         if self.show_changes || self.show_history || self.demo || !self.lsp.is_enabled() {
             return;
         }
@@ -5774,36 +5827,132 @@ impl App {
         ) {
             return self.apply_builtin_formatting(&rel, result, tx);
         }
-        let Some(lang) = lsp::LspManager::language_for_rel(&rel) else {
-            self.set_status("No language server for this file");
-            return false;
-        };
-        if !self.lsp.is_ready(lang) {
-            self.set_status(format!("Language server for {lang} is not ready"));
-            return false;
+        let lsp_lang = lsp::LspManager::language_for_rel(&rel);
+        if let Some(lang) = lsp_lang {
+            if self.lsp.is_ready(lang) {
+                let text_len = tab.edit.text.len();
+                let text_hash = text_fingerprint(&tab.edit.text);
+                self.lsp_format_token = self.lsp_format_token.wrapping_add(1);
+                let token = self.lsp_format_token;
+                let options = lsp::FormattingOptions {
+                    tab_size: self.indent_width,
+                    insert_spaces: !self.use_tabs,
+                };
+                if self.lsp.request_formatting(&rel, options, token) {
+                    self.lsp_format_pending = Some(FormatPending {
+                        token,
+                        rel: rel.clone(),
+                        text_len,
+                        text_hash,
+                    });
+                    self.set_status(format!("Formatting {rel}…"));
+                    let _ = tx;
+                    return true;
+                } else {
+                    self.set_status(format!("Could not request formatting for {rel}"));
+                    return false;
+                }
+            }
         }
-        let text_len = tab.edit.text.len();
-        let text_hash = text_fingerprint(&tab.edit.text);
-        self.lsp_format_token = self.lsp_format_token.wrapping_add(1);
-        let token = self.lsp_format_token;
-        let options = lsp::FormattingOptions {
-            tab_size: self.indent_width,
-            insert_spaces: !self.use_tabs,
-        };
-        if self.lsp.request_formatting(&rel, options, token) {
-            self.lsp_format_pending = Some(FormatPending {
+        let ext = extension(&rel);
+        let plan = self
+            .format_overrides
+            .get(&ext)
+            .cloned()
+            .or_else(|| crate::format::external_format_plan(&self.root, &rel));
+        if let Some(plan) = plan {
+            return self.request_external_format(&rel, plan, tx);
+        }
+        match lsp_lang {
+            Some(lang) => self.set_status(format!("Language server for {lang} is not ready")),
+            None => self.set_status("No language server or external formatter for this file"),
+        }
+        false
+    }
+
+    fn cancel_external_formatting(&mut self) {
+        if self.format_pending.take().is_some() {
+            self.format_token = self.format_token.wrapping_add(1);
+        }
+    }
+
+    fn request_external_format(
+        &mut self,
+        rel: &str,
+        plan: crate::format::FormatterPlan,
+        tx: &mut Tx,
+    ) -> bool {
+        let Some(tab) = self.active_tab() else { return false };
+        let text = tab.edit.text.clone();
+        let text_len = text.len();
+        let text_hash = text_fingerprint(&text);
+        let g = self.active_group;
+        let idx = self.active;
+        self.format_token = self.format_token.wrapping_add(1);
+        let token = self.format_token;
+        if let Some(waker) = self.format_waker.clone() {
+            let sender = self.format_tx.clone();
+            let root = self.root.clone();
+            let rel_owned = rel.to_string();
+            let worker_rel = rel_owned.clone();
+            let spawned = std::thread::Builder::new()
+                .name("tinta-format".into())
+                .spawn(move || {
+                    let result = crate::format::run_external_formatter(&root, &worker_rel, &text, &plan);
+                    let _ = sender.send(FormatExternalResult { token, rel: worker_rel, result });
+                    waker();
+                });
+            if spawned.is_err() {
+                self.set_status("Could not start external formatter");
+                return false;
+            }
+            self.format_pending = Some(FormatExternalPending {
                 token,
-                rel: rel.clone(),
+                rel: rel_owned.clone(),
                 text_len,
                 text_hash,
             });
-            self.set_status(format!("Formatting {rel}…"));
+            self.set_status(format!("Formatting {rel_owned}…"));
             let _ = tx;
             true
         } else {
-            self.set_status(format!("Could not request formatting for {rel}"));
-            false
+            let result = crate::format::run_external_formatter(&self.root, rel, &text, &plan);
+            match result {
+                Ok(formatted) => self.finish_formatted_text(g, idx, rel, formatted, tx),
+                Err(e) => {
+                    self.set_status(format!("Formatting failed for {rel}: {e}"));
+                    false
+                }
+            }
         }
+    }
+
+    fn drain_format_results(&mut self, tx: &mut Tx) -> bool {
+        let mut changed = false;
+        while let Ok(job) = self.format_rx.try_recv() {
+            let Some(pending) = self.format_pending.clone() else { continue };
+            if job.token != pending.token || job.token != self.format_token || job.rel != pending.rel {
+                continue;
+            }
+            self.format_pending = None;
+            changed = true;
+            let Some((g, idx)) = self.find_tab(&job.rel) else { continue };
+            let still_same = self.tab_in(g, idx).is_some_and(|tab| {
+                tab.edit.text.len() == pending.text_len
+                    && text_fingerprint(&tab.edit.text) == pending.text_hash
+            });
+            if !still_same {
+                self.set_status("Formatting result discarded because the file changed");
+                continue;
+            }
+            match job.result {
+                Ok(formatted) => {
+                    self.finish_formatted_text(g, idx, &job.rel, formatted, tx);
+                }
+                Err(e) => self.set_status(format!("Formatting failed for {}: {e}", job.rel)),
+            }
+        }
+        changed
     }
 
     fn apply_builtin_formatting(
@@ -5821,6 +5970,17 @@ impl App {
         };
         let g = self.active_group;
         let idx = self.active;
+        self.finish_formatted_text(g, idx, rel, formatted, tx)
+    }
+
+    fn finish_formatted_text(
+        &mut self,
+        g: GroupId,
+        idx: usize,
+        rel: &str,
+        formatted: String,
+        tx: &mut Tx,
+    ) -> bool {
         let Some(tab) = self.tab_in(g, idx) else { return false };
         if formatted == tab.edit.text {
             self.set_status(format!("No formatting changes for {rel}"));
@@ -5870,7 +6030,7 @@ impl App {
 
     #[allow(dead_code)] // used by tests and external host integrations
     pub fn formatting_in_flight(&self) -> bool {
-        self.lsp_format_pending.is_some()
+        self.lsp_format_pending.is_some() || self.format_pending.is_some()
     }
 
     fn cancel_formatting(&mut self) {
@@ -18175,6 +18335,10 @@ pub fn poll(s: &mut App, dt: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     if s.drain_lsp_events(tx) {
+        tx.instant();
+        changed = true;
+    }
+    if s.drain_format_results(tx) {
         tx.instant();
         changed = true;
     }
