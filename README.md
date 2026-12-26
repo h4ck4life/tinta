@@ -1,6 +1,6 @@
 # Tinta
 
-A lean, keyboard-first text editor built in Rust on [Rune](https://github.com/anomalyco/rune) — native file tree, Git, code intelligence, and Markdown/Mermaid preview with two-way scroll sync.
+A lean, keyboard-first text editor built in Rust on [Rune](https://github.com/anomalyco/rune): native file tree, Git, code intelligence, and Markdown/Mermaid preview with two-way scroll sync.
 
 ![Tinta — Markdown split view](assets/screenshots/markdown.png)
 
@@ -28,12 +28,12 @@ Pre-built downloads are on the [releases page](https://github.com/h4ck4life/tint
 ## Features
 
 - **Editor** — tabs, split groups, multi-cursor, undo/redo, folds, word wrap, minimap, auto-save, indentation and LF/CRLF conversion, session restore.
-- **Markdown** — GFM tables and task lists, Mermaid diagrams, local images, LaTeX math, split preview with two-way scroll sync.
-- **Code intelligence** — external LSP diagnostics with inline underlines and problem-message hovers, auto-completion (debounced while typing, plus `Ctrl+Space`), quick fixes, formatting, definitions, references, hover, rename, organize imports, source actions, signatures, and symbols. Heuristic fallback works without a server.
-- **Search** — quick open, command palette, in-file find/replace, background workspace search with glob filters, live progress, cancel, and undoable Replace All.
-- **Git** — staging, diffs, history, blame, branches, fetch/pull/push, conflict resolution, and merge/rebase/cherry-pick/revert flows.
-- **Workspace** — gitignore-aware tree, inline rename, drag move/copy, Trash delete, recent files/folders in the palette and welcome view, system pickers, light/dark themes, and persisted multi-window layouts.
-- **Lean by design** — no AI features, no usage telemetry, no integrated terminal. Only the editor, workspace, Git, and Markdown essentials.
+- **Markdown** — GFM tables and task lists, Mermaid, local images, LaTeX math, split preview with two-way scroll sync.
+- **Code intelligence** — LSP diagnostics, completion, quick fixes, formatting, definitions, references, hover, rename, organize imports, code actions, and symbols. Heuristic fallback works without a server.
+- **Search** — quick open, command palette, find/replace, workspace search with glob filters, live progress, cancel, and undoable Replace All.
+- **Git** — staging, diffs, history, blame, branches, fetch/pull/push, conflict resolution, and merge/rebase/cherry-pick/revert.
+- **Workspace** — gitignore-aware tree, rename, drag move/copy, Trash delete, recents, system pickers, light/dark themes, and multi-window layouts.
+- **Lean by design** — no AI features, telemetry, or integrated terminal.
 
 ## Shortcuts
 
@@ -75,11 +75,10 @@ TINTA_DEMO=1 cargo run -- --snap /tmp/tinta.png --scene markdown-split --size 11
 
 ## Limits
 
-- Language features need an external server on `PATH` (`rust-analyzer`, `clangd`, `pyright-langserver`, `typescript-language-server`, `gopls`, `jdtls`, or `kotlin-language-server`). Override any server with `TINTA_LSP_RUST`, `TINTA_LSP_CLANGD`, `TINTA_LSP_PYTHON`, `TINTA_LSP_TYPESCRIPT`, `TINTA_LSP_GO`, `TINTA_LSP_JAVA`, or `TINTA_LSP_KOTLIN`. Without one, diagnostic problem-message hovers and completion/symbol/rename heuristics still work; symbol hover, formatting, and definitions require a server.
-- Files must be UTF-8 text under 8 MB. Workspace search skips files over 512 KB and defaults to 3,000 files / 200 hits (configurable up to 50,000 / 5,000). Workspace symbols index up to 2,000 files under 128 KB each; the Explorer lists up to 20,000 files / 10,000 folders.
-- System pickers use `osascript` on macOS, PowerShell on Windows, and `zenity` or `kdialog` on Linux. Git push options require server support; interactive rebase requires Git's merge backend.
-- Up to 8 secondary windows restore on normal launch. Window placement is native-only, and on Wayland it is compositor-owned. macOS arm64 is the primary target; CI also builds Windows x64/ARM64 and Intel macOS.
-- Performance numbers are measured with Rune's headless runtime and a native Metal window on macOS arm64 (see `docs/PERFORMANCE.md`); Windows performance and native Windows frame timing are not yet benchmarked. Automated headless UI layout/snapshot audits cover all demo scenes across minimum/large windows, light/dark themes, font scaling, and 1×/1.5×/2× scales, and a native window-script smoke suite covers macOS interactive typing/saving/dialogs/theme/scale (see `docs/UI_AUDIT.md`); physical manual sessions across every Windows/macOS display configuration, including real-window interaction on Windows, remain unverified.
+- **Language servers** — found on `PATH`: `rust-analyzer`, `clangd`, `pyright-langserver`, `typescript-language-server`, `gopls`, `jdtls`, `kotlin-language-server`. Override with `TINTA_LSP_RUST`, `TINTA_LSP_CLANGD`, `TINTA_LSP_PYTHON`, `TINTA_LSP_TYPESCRIPT`, `TINTA_LSP_GO`, `TINTA_LSP_JAVA`, or `TINTA_LSP_KOTLIN`. Without one, diagnostics hovers, completion, symbols, and rename fall back to heuristics; hover, formatting, and definitions require a server.
+- **Size limits** — files must be UTF-8 under 8 MB. Workspace search skips files over 512 KB and caps at 3,000 files / 200 hits (configurable to 50,000 / 5,000). Workspace symbols index up to 2,000 files under 128 KB; Explorer lists up to 20,000 files / 10,000 folders.
+- **Platforms** — macOS arm64 is primary; CI also builds Windows x64/ARM64 and Intel macOS. System pickers use `osascript`, PowerShell, or `zenity`/`kdialog`. Window placement is native-only (compositor-owned on Wayland); up to 8 secondary windows restore. Git push options need server support; interactive rebase needs Git's merge backend.
+- **Testing gaps** — performance numbers cover macOS arm64 only ([docs/PERFORMANCE.md](docs/PERFORMANCE.md)); native Windows timing is unbenchmarked. Automated layout/theme/scale audits cover all demo scenes ([docs/UI_AUDIT.md](docs/UI_AUDIT.md)); manual testing across every display configuration and real-window interaction on Windows remain unverified.
 
 ## License
 
