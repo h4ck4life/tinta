@@ -1572,6 +1572,10 @@ pub struct App {
     pub tab_menu: Option<(usize, PointerPress)>,
     pub tab_menu_group: GroupId,
     pub palette: Option<Palette>,
+    /// First visible row of the palette list, kept stable across hover/keyboard moves.
+    pub palette_start: Cell<usize>,
+    /// First visible row of the completion list, kept stable across hover/keyboard moves.
+    pub completion_start: Cell<usize>,
     pub symbols: Vec<DocumentSymbol>,
     lsp_symbols_token: u64,
     lsp_symbols_pending: Option<(u64, String, u64)>,
@@ -1835,6 +1839,8 @@ impl App {
             tab_menu: None,
             tab_menu_group: GroupId::Left,
             palette: None,
+            palette_start: Cell::new(0),
+            completion_start: Cell::new(0),
             symbols: Vec::new(),
             lsp_symbols_token: 0,
             lsp_symbols_pending: None,
@@ -6632,6 +6638,7 @@ impl App {
                         .as_deref()
                         .and_then(|label| items.iter().position(|item| item.label == label))
                         .unwrap_or(0);
+                    self.completion_start.set(0);
                     self.completion = Some(CompletionState {
                         all,
                         items,
@@ -8059,6 +8066,7 @@ impl App {
         if items.is_empty() {
             return false;
         }
+        self.completion_start.set(0);
         self.completion = Some(CompletionState {
             all,
             items,
@@ -8272,6 +8280,7 @@ impl App {
         self.completion_due = None;
         self.lsp_completion_auto = false;
         let Some(state) = self.completion.take() else { return false };
+        self.completion_start.set(0);
         if state.group != self.active_group {
             return false;
         }
@@ -8355,6 +8364,7 @@ impl App {
 
     pub fn dismiss_completion(&mut self) {
         self.completion = None;
+        self.completion_start.set(0);
         self.cancel_pending_completion();
     }
 
@@ -12232,6 +12242,7 @@ impl App {
         self.tree_menu = None;
         self.tab_menu = None;
         self.shortcuts_open = false;
+        self.palette_start.set(0);
         self.palette = Some(Palette { kind, query, sel: 0 });
         tx.focus_when_shown("palette-input", true);
     }
@@ -18083,6 +18094,34 @@ pub fn palette_rows(s: &App) -> Vec<PaletteRow> {
     }
 }
 
+impl App {
+    /// Moves the open palette selection by `delta`, wrapping around at either end.
+    pub fn move_palette_selection(&mut self, delta: isize) -> bool {
+        let n = palette_rows(self).len();
+        if n == 0 {
+            return false;
+        }
+        let Some(p) = &mut self.palette else { return false };
+        let cur = p.sel.min(n - 1) as isize;
+        p.sel = (cur + delta).rem_euclid(n as isize) as usize;
+        true
+    }
+
+    /// Selects a rendered palette row under the pointer without running it.
+    pub fn set_palette_selected(&mut self, index: usize) -> bool {
+        let n = palette_rows(self).len();
+        if index >= n {
+            return false;
+        }
+        let Some(p) = &mut self.palette else { return false };
+        if p.sel == index {
+            return false;
+        }
+        p.sel = index;
+        true
+    }
+}
+
 pub fn palette_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match &ev.key {
         Key::Escape => {
@@ -18090,18 +18129,11 @@ pub fn palette_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             true
         }
         Key::Up => {
-            if let Some(p) = &mut s.palette {
-                p.sel = p.sel.saturating_sub(1);
-            }
+            s.move_palette_selection(-1);
             true
         }
         Key::Down => {
-            let n = palette_rows(s).len();
-            if let Some(p) = &mut s.palette {
-                if n > 0 {
-                    p.sel = (p.sel + 1).min(n - 1);
-                }
-            }
+            s.move_palette_selection(1);
             true
         }
         Key::PageDown => {
@@ -18551,10 +18583,6 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     if s.palette.is_some() {
-        if matches!(ev.key, Key::Escape) {
-            s.close_palette(tx);
-            return true;
-        }
         if ev.is_command('p') {
             let want = if ev.mods.shift { PaletteKind::Commands } else { PaletteKind::Files };
             if s.palette.as_ref().map(|p| p.kind) == Some(want) {
@@ -18564,7 +18592,9 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             return true;
         }
-        return false;
+        // Navigation is global while the modal palette is open, even if a click moved focus
+        // off the input field.
+        return palette_key(s, ev, tx);
     }
     if s.completion.is_some() {
         match &ev.key {

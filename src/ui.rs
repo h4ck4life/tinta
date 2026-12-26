@@ -4861,6 +4861,24 @@ fn shortcuts_overlay(_s: &App, k: &Kit, win_h: f32) -> El {
         .child(card)
 }
 
+/// Minimal virtual-window scroll: keeps `selected` visible using the previous window start so
+/// hover doesn't shift rows out from under the pointer.
+fn list_window_start(current: usize, selected: usize, total: usize, visible: usize) -> usize {
+    if total <= visible || visible == 0 {
+        return 0;
+    }
+    let max_start = total - visible;
+    let cur = current.min(max_start);
+    let sel = selected.min(total - 1);
+    if sel < cur {
+        sel
+    } else if sel >= cur + visible {
+        sel + 1 - visible
+    } else {
+        cur
+    }
+}
+
 fn palette_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
     let Some(p) = &s.palette else { return el(); };
     let rows = palette_rows(s);
@@ -4952,11 +4970,8 @@ fn palette_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
     }
     const MAX_ROWS: usize = 12;
     let max_rows = (((win_h - 88.0 - 130.0) / 36.0).floor() as usize).clamp(3, MAX_ROWS);
-    let start = if rows.len() > max_rows {
-        sel.saturating_sub(max_rows / 2).min(rows.len() - max_rows)
-    } else {
-        0
-    };
+    let start = list_window_start(s.palette_start.get(), sel, rows.len(), max_rows);
+    s.palette_start.set(start);
     if rows.len() > max_rows {
         list = list.child(
             text(format!("{}–{} of {}", start + 1, (start + max_rows).min(rows.len()), rows.len()))
@@ -5040,9 +5055,15 @@ fn palette_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
                 .gap(8.0)
                 .items_center()
                 .radius(6.0)
+                .cursor(Cursor::Pointer)
                 .fill(if active { k.c.layer_03 } else { Color::TRANSPARENT })
                 .on_press(move |s: &mut App, tx: &mut Tx| {
                     crate::app::run_palette_row(s, click_item.clone(), tx);
+                })
+                .on_hover_change(move |s: &mut App, inside, _tx: &mut Tx| {
+                    if inside {
+                        s.set_palette_selected(i);
+                    }
                 });
         if let Some(glyph) = leading_icon {
             row_el = row_el.child(icon(glyph, 13.0).color(if active { k.c.text_muted } else { k.c.text_faint }));
@@ -5092,6 +5113,14 @@ fn palette_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
         .border(1.0, k.c.border_strong)
         .preserve_focus_on_press(true)
         .on_background_press(|_: &mut App| {})
+        .on_wheel(|s: &mut App, ev, _tx: &mut Tx| {
+            if ev.dy > 0.0 {
+                s.move_palette_selection(1);
+            } else if ev.dy < 0.0 {
+                s.move_palette_selection(-1);
+            }
+            true
+        })
         .child(el().key("palette-input").w_full().child(input))
         .child(list)
         .child(footer);
@@ -5332,11 +5361,8 @@ fn completion_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
     };
     let doc_section_h = if doc_h > 0.0 { doc_h + 15.0 } else { 0.0 };
     let height = PADDING * 2.0 + header_h + list_h + doc_section_h + FOOTER_H;
-    let start = if total > show {
-        sel.saturating_sub(show / 2).min(total - show)
-    } else {
-        0
-    };
+    let start = list_window_start(s.completion_start.get(), sel, total, show);
+    s.completion_start.set(start);
     let x = anchor_x.clamp(left, (right - popup_w).max(left));
     let below = anchor_y + line_height + 4.0;
     let above = anchor_y - height - 4.0;
@@ -5379,7 +5405,18 @@ fn completion_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
                 ),
         );
     }
-    let mut list = col().key("completion-list").w_full().gap(1.0);
+    let mut list = col()
+        .key("completion-list")
+        .w_full()
+        .gap(1.0)
+        .on_wheel(|s: &mut App, ev, _tx: &mut Tx| {
+            if ev.dy > 0.0 {
+                s.move_completion(1);
+            } else if ev.dy < 0.0 {
+                s.move_completion(-1);
+            }
+            true
+        });
     for (i, item) in state.items.iter().enumerate().skip(start).take(show) {
         let active = i == sel;
         let kind_color = completion_kind_color(k, item.kind);
@@ -5415,6 +5452,7 @@ fn completion_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
                 .gap(7.0)
                 .items_center()
                 .radius(5.0)
+                .cursor(Cursor::Pointer)
                 .fill(row_bg)
                 .on_press(move |s: &mut App, tx: &mut Tx| {
                     if s.accept_completion_at(i) {

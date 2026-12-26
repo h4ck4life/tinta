@@ -4656,10 +4656,10 @@ mod tests {
         );
         assert!(find("completion-header").is_some(), "overflow header row rendered");
         let header = find("completion-header-label").expect("overflow header label");
-        assert!(header.text.as_deref().is_some_and(|t| t.starts_with("21–30 of 30")), "range header: {:?}", header.text);
-        assert!(find("completion-row-20").is_some(), "window scrolls to keep selected row visible");
+        assert!(header.text.as_deref().is_some_and(|t| t.starts_with("17–26 of 30")), "range header: {:?}", header.text);
+        assert!(find("completion-row-16").is_some(), "window scrolls minimally to keep selected row visible");
         assert!(find("completion-row-25").is_some(), "selected row rendered");
-        assert!(find("completion-row-29").is_some(), "last visible row rendered");
+        assert!(find("completion-row-29").is_none(), "rows past the selection stay outside the window");
         assert!(find("completion-row-0").is_none(), "off-window rows are not rendered");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -8440,6 +8440,105 @@ while True:
         assert_eq!(rt.state.active_group, app::GroupId::Right);
         assert_eq!(rt.state.active_tab().unwrap().image_view.manual_zoom, Some(1.0));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn palette_and_completion_selection_wrap_and_accept_pointer_navigation() {
+        let mut rt = runtime();
+        rt.key(KeyEvent { key: Key::Function(1), mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let rows = app::palette_rows(&rt.state);
+        assert!(rows.len() > 12, "command palette has enough rows to window");
+        let n = rows.len();
+
+        // Arrows wrap around at both ends.
+        assert_eq!(rt.state.palette.as_ref().unwrap().sel, 0);
+        rt.key(KeyEvent { key: Key::Up, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.palette.as_ref().unwrap().sel, n - 1, "Up from first wraps to last");
+        rt.key(KeyEvent { key: Key::Down, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.palette.as_ref().unwrap().sel, 0, "Down from last wraps to first");
+
+        // Arrow navigation still works when focus is not in the palette input.
+        rt.update(|_, tx| tx.blur());
+        rt.key(KeyEvent { key: Key::Down, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent { key: Key::Down, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.palette.as_ref().unwrap().sel, 2, "global arrows move selection without input focus");
+
+        // Hovering a row selects it and keeps the window anchored under the pointer.
+        let (hx, hy) = rt.find("palette-row-5").expect("hover row");
+        rt.pointer_move(hx, hy);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.palette.as_ref().unwrap().sel, 5, "hover selects the row");
+        assert!(rt.find("palette-row-5").is_some(), "window stays stable while hovering");
+        assert_eq!(rt.state.palette.as_ref().unwrap().sel, 5, "no hover runaway on redraw");
+
+        // Mouse wheel moves the selection over the palette.
+        rt.wheel_event(rune::WheelEvent::new(0.0, 24.0).at(hx, hy));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.palette.as_ref().unwrap().sel, 6, "wheel down selects next row");
+        rt.wheel_event(rune::WheelEvent::new(0.0, -24.0).at(hx, hy));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.palette.as_ref().unwrap().sel, 5, "wheel up selects previous row");
+
+        // Completion popup wraps arrows, selects by hover without runaway, and supports wheel.
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.focus_group(app::GroupId::Left);
+            let idx = s.group_active(app::GroupId::Left);
+            let tab = s.tab_mut_in(app::GroupId::Left, idx).unwrap();
+            tab.edit.replace_text("x".to_string());
+            tab.edit.set_caret(1);
+            let items: Vec<_> = (0..15)
+                .map(|i| app::CompletionItem {
+                    label: format!("item_{i:02}"),
+                    detail: String::new(),
+                    kind: app::CompletionKind::Word,
+                    template: None,
+                    insert_text: None,
+                    filter_text: None,
+                    sort_text: None,
+                    edit_range: None,
+                    documentation: None,
+                    deprecated: false,
+                })
+                .collect();
+            s.completion_start.set(0);
+            s.completion = Some(app::CompletionState {
+                all: items.clone(),
+                items,
+                selected: 0,
+                start: 0,
+                end: 1,
+                prefix: "x".to_string(),
+                group: app::GroupId::Left,
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent { key: Key::Up, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.completion.as_ref().unwrap().selected, 14, "completion Up wraps to last");
+        rt.key(KeyEvent { key: Key::Down, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.completion.as_ref().unwrap().selected, 0, "completion Down wraps to first");
+        let (cx, cy) = rt.find("completion-row-6").expect("visible completion row");
+        rt.pointer_move(cx, cy);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.completion.as_ref().unwrap().selected, 6, "completion hover selects row");
+        assert!(rt.find("completion-row-6").is_some(), "completion window stays under pointer");
+        rt.wheel_event(rune::WheelEvent::new(0.0, 24.0).at(cx, cy));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.completion.as_ref().unwrap().selected, 7, "completion wheel moves selection");
+        let _ = n;
     }
 
 }
