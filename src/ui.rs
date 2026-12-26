@@ -3361,7 +3361,14 @@ fn history_status_paint(status: FileStatus, k: &Kit) -> (&'static str, Color) {
 /// Commit list width in the History pane: narrower on small windows so the selected-commit
 /// header and diff retain usable space.
 fn history_list_width(s: &App) -> f32 {
-    if s.split_width.get() < 760.0 { 300.0 } else { 390.0 }
+    let main = s.split_width.get();
+    if main < 560.0 {
+        (main * 0.5).clamp(180.0, 260.0)
+    } else if main < 760.0 {
+        300.0
+    } else {
+        390.0
+    }
 }
 
 fn history_body(s: &App, k: &Kit) -> El {
