@@ -76,6 +76,9 @@ Each run asserts:
     sidebar/status-bar/history-header descendant overflows its container, and a dedicated
     regression test exercises long project names, branch names, file paths, problem messages,
     search errors, status messages, selections and the explorer footer.
+12. **Hover popup cadence.** Pointer hover now waits 450 ms before showing and keeps a 300 ms
+    hide grace, up from 220 ms / 250 ms. Pointer jitter within 4 px of the same hovered target
+    no longer restarts the dwell timer. Keyboard `Cmd+I` hover stays immediate and sticky.
 
 ## Native rendered snapshots
 

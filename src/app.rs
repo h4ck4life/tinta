@@ -122,8 +122,10 @@ fn text_read_message(rel: &str, err: &TextReadError) -> String {
 const SEARCH_WAKE: WakeKey = WakeKey::new(1);
 const AUTO_SAVE_DELAY: f64 = 1.0;
 const AUTO_SAVE_WAKE: WakeKey = WakeKey::new(2);
-const HOVER_DEBOUNCE: f64 = 0.22;
-const HOVER_HIDE_DELAY: f64 = 0.25;
+const HOVER_DEBOUNCE: f64 = 0.45;
+const HOVER_HIDE_DELAY: f64 = 0.30;
+/// Pointer jitter within this radius of the same hover target does not restart the dwell timer.
+const HOVER_JITTER_PX: f32 = 4.0;
 const HOVER_WAKE: WakeKey = WakeKey::new(3);
 const COMPLETION_WAKE: WakeKey = WakeKey::new(4);
 const COMPLETION_DELAY: f64 = 0.14;
@@ -1312,6 +1314,7 @@ pub struct App {
     hover_token: u64,
     hover_pending: Option<(u64, GroupId, String, usize, bool)>,
     hover_due: Option<(f64, GroupId, String, usize)>,
+    hover_due_pos: Option<(f32, f32)>,
     hover_hide_due: Option<f64>,
     /// Actual pointer regions tracked from editor/popup hover callbacks, so leaving the text
     /// range starts a grace timer while moving onto the card keeps it open.
@@ -1576,6 +1579,7 @@ impl App {
             hover_token: 0,
             hover_pending: None,
             hover_due: None,
+            hover_due_pos: None,
             hover_hide_due: None,
             hover_pointer_in_editor: false,
             hover_pointer_on_popup: false,
@@ -6795,6 +6799,7 @@ impl App {
     fn cancel_hover(&mut self) {
         self.hover = None;
         self.hover_due = None;
+        self.hover_due_pos = None;
         self.hover_pending = None;
         self.hover_hide_due = None;
         self.hover_pointer_on_popup = false;
@@ -6882,6 +6887,7 @@ impl App {
 
     fn clear_pending_pointer_hover(&mut self) {
         self.hover_due = None;
+        self.hover_due_pos = None;
         if self.hover_pending.as_ref().is_some_and(|p| !p.4) {
             self.hover_pending = None;
             self.hover_token = self.hover_token.wrapping_add(1);
@@ -7096,12 +7102,33 @@ impl App {
             tx.live_only();
             return;
         }
+        // Small trackpad jitter while resting on the same target must not restart the dwell
+        // timer. A real move past the radius or onto another target starts a fresh delay.
+        if self.hover_due.as_ref().is_some_and(|(_, due_g, due_rel, due_anchor)| {
+            *due_g == g && due_rel == &rel && *due_anchor == anchor
+        }) {
+            if let (Some((due_x, due_y)), Some((pos_g, px, py))) =
+                (self.hover_due_pos, self.hover_pointer_pos)
+            {
+                if pos_g == g {
+                    let dx = px - due_x;
+                    let dy = py - due_y;
+                    if dx * dx + dy * dy <= HOVER_JITTER_PX * HOVER_JITTER_PX {
+                        tx.live_only();
+                        return;
+                    }
+                }
+            }
+        }
         self.clear_pending_pointer_hover();
         if self.hover.as_ref().is_some_and(|h| !h.sticky) {
             self.schedule_hover_hide(tx);
         }
         let due = tx.clock() + HOVER_DEBOUNCE;
         self.hover_due = Some((due, g, rel, anchor));
+        self.hover_due_pos = self
+            .hover_pointer_pos
+            .and_then(|(pg, px, py)| (pg == g).then_some((px, py)));
         tx.wake_at_key(HOVER_WAKE, due);
         tx.live_only();
     }
@@ -18146,6 +18173,7 @@ pub fn poll(s: &mut App, dt: f64, tx: &mut Tx) -> bool {
     if let Some((due, g, rel, anchor)) = s.hover_due.clone() {
         if now + 1e-9 >= due {
             s.hover_due = None;
+            s.hover_due_pos = None;
             // If layout/scroll moved under a resting pointer, do not open a card at a stale byte.
             if s.hover_pointer_pos
                 .is_some_and(|(pg, px, py)| pg == g && s.hover_byte_at_window_point(g, px, py) == Some(anchor))

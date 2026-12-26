@@ -7305,9 +7305,13 @@ while True:
         let py = iy + p_local[1] + line_h * 0.5;
         assert!(px > 0.0 && py > 0.0 && px < 1180.0 && py < 760.0, "pointer in window: {px},{py}");
 
-        // Hovering after a vertical scroll shows once after the debounce, anchored to the held row.
+        // Hovering after a vertical scroll waits for the 450 ms dwell; tiny jitter within 4 px on
+        // the same byte does not restart the timer or cause an early popup.
         rt.pointer_move(px, py);
-        advance(&mut rt, 20);
+        advance(&mut rt, 24);
+        assert!(rt.state.hover.is_none(), "hover does not appear before the 450 ms dwell");
+        rt.pointer_move(px + 1.0, py);
+        advance(&mut rt, 6);
         let hover = rt.state.hover.as_ref().expect("scrolled diagnostic hover appears");
         assert_eq!(hover.anchor_byte, byte, "hover maps the pointer to the scrolled byte");
         let popup = rt
@@ -7363,7 +7367,7 @@ while True:
 
         // Returning to the token shows again; clicking the editor dismisses immediately.
         rt.pointer_move(px, py);
-        advance(&mut rt, 20);
+        advance(&mut rt, 32);
         assert!(rt.state.hover.is_some(), "hover returns when pointer re-enters the token");
         rt.pointer_down(px, py);
         rt.pointer_up(px, py);
@@ -7372,7 +7376,7 @@ while True:
 
         // Leaving the editor also clears the card after the hide grace.
         rt.pointer_move(px, py);
-        advance(&mut rt, 20);
+        advance(&mut rt, 32);
         assert!(rt.state.hover.is_some(), "hover shows again after the click");
         rt.pointer_move(100.0, 300.0);
         advance(&mut rt, 30);
@@ -7380,7 +7384,7 @@ while True:
 
         // Dragging/selecting with the button held must not open a pointer card.
         rt.pointer_move(px, py);
-        advance(&mut rt, 20);
+        advance(&mut rt, 32);
         assert!(rt.state.hover.is_some(), "hover shows before press");
         rt.pointer_down(px, py);
         rt.pointer_move(px + 1.0, py);
@@ -7390,7 +7394,7 @@ while True:
 
         // Scrolling under a resting pointer removes the card instead of leaving it at a stale spot.
         rt.pointer_move(px + 2.0, py);
-        advance(&mut rt, 20);
+        advance(&mut rt, 32);
         assert!(rt.state.hover.is_some(), "hover shows after releasing the pointer");
         rt.update(|s, tx| {
             let _ = s.tabs[0].layout.scroll_to_anchor(
