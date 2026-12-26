@@ -16,9 +16,9 @@ use rune_kit::{
 };
 
 use crate::app::{
-    App, ChangedEntry, CommitMenuTarget, ConflictChoice, DocKind, FindState, GitOperation, GitPaneTab, GitRecovery, GroupId,
-    HistoryCompare, MinimapMetrics, PaletteKind, PaletteRow, PromptKind, PullMode, SidebarTab, Tab, TreeDrag, ViewMode,
-    drag_copy_modifier, file_name, image_format_for, image_pane_key, kind_for,
+    App, ChangedEntry, CommitMenuTarget, ConflictChoice, DocKind, FileCompareState, FindState, GitOperation, GitPaneTab,
+    GitRecovery, GroupId, HistoryCompare, MinimapMetrics, PaletteKind, PaletteRow, PromptKind, PullMode, SidebarTab, Tab,
+    TreeDrag, ViewMode, drag_copy_modifier, file_name, image_format_for, image_pane_key, kind_for,
     language_for, palette_key, palette_rows, parse_conflict_blocks, view_from_index, view_index,
 };
 use crate::coverage::{CoverageSummary, LineState};
@@ -94,11 +94,10 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let main_w = (win_w - if s.sidebar_open { side_w + 6.0 } else { 0.0 }).max(1.0);
     s.split_width.set(main_w);
     if s.sidebar_open {
-        let mut side = sidebar(s, k, side_w);
         if s.sidebar_tab == SidebarTab::Files {
-            side = tree_context_menu(s, side, k, &mut layers);
+            push_tree_context_menu(s, k, &mut layers);
         }
-        body_row = body_row.child(side).child(sidebar_grip(k));
+        body_row = body_row.child(sidebar(s, k, side_w)).child(sidebar_grip(k));
     }
     body_row = body_row.child(main_pane(s, k, dark, win_h));
     let body = col()
@@ -277,10 +276,12 @@ fn sidebar_grip(k: &Kit) -> El {
         .child(el().w(1.0).h_full().fill(k.c.border_weak))
 }
 
-/// Right-click menu for the file tree: new file/folder (inside a folder when right-clicked on one),
-/// rename and delete.
-fn tree_context_menu(s: &App, sidebar: El, k: &Kit, layers: &mut Vec<El>) -> El {
-    let target = s.tree_menu.as_ref().map(|(id, _)| id.clone()).unwrap_or_default();
+/// Right-click menu for the file tree: new file/folder, compare a file with its previous or a
+/// specific commit, rename, duplicate, delete, reveal, and copy paths.
+fn push_tree_context_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
+    let Some((target, point)) = s.tree_menu.as_ref() else { return };
+    let target = target.clone();
+    let point = *point;
     let is_dir = target.is_empty() || s.tree.get(&target).map(|n| n.dir).unwrap_or(false);
     let dir_hint = if is_dir { target.clone() } else { dir_of(&target).to_string() };
     let new_file_dir = Some(dir_hint.clone());
@@ -292,7 +293,7 @@ fn tree_context_menu(s: &App, sidebar: El, k: &Kit, layers: &mut Vec<El>) -> El 
     let reveal_target = target.clone();
     let copy_path_target = target.clone();
     let copy_rel_target = target.clone();
-    context_menu("tree-menu", sidebar, s.tree_menu.as_ref().map(|(_, p)| *p))
+    let mut menu = context_menu("tree-menu", el(), Some(point))
         .item(
             MenuItem::new("New File…")
                 .on_select_tx(move |s: &mut App, tx: &mut Tx| {
@@ -315,7 +316,29 @@ fn tree_context_menu(s: &App, sidebar: El, k: &Kit, layers: &mut Vec<El>) -> El 
                     s.tree_menu = None;
                     s.open_new_folder_prompt(new_folder_dir.as_deref(), tx);
                 }),
-        )
+        );
+    if !is_dir && s.is_git && !s.demo {
+        let previous_rel = target.clone();
+        let specific_rel = target.clone();
+        menu = menu
+            .item(
+                MenuItem::new("Compare with Previous")
+                    .key("tree-compare-previous")
+                    .on_select_tx(move |s: &mut App, _tx: &mut Tx| {
+                        s.tree_menu = None;
+                        s.compare_file_with_previous(&previous_rel);
+                    }),
+            )
+            .item(
+                MenuItem::new("Compare with Specific…")
+                    .key("tree-compare-specific")
+                    .on_select_tx(move |s: &mut App, tx: &mut Tx| {
+                        s.tree_menu = None;
+                        s.open_file_compare_palette(&specific_rel, tx);
+                    }),
+            );
+    }
+    let _ = menu
         .item(
             MenuItem::new("Rename…")
                 .on_select_tx(move |s: &mut App, _tx: &mut Tx| {
@@ -361,7 +384,7 @@ fn tree_context_menu(s: &App, sidebar: El, k: &Kit, layers: &mut Vec<El>) -> El 
                 }),
         )
         .on_close(|s: &mut App| s.tree_menu = None)
-        .build(k, layers)
+        .build(k, layers);
 }
 
 fn brand(s: &App, k: &Kit) -> El {
@@ -497,6 +520,7 @@ fn tab_strip(s: &App, g: GroupId, k: &Kit, layers: &mut Vec<El>) -> El {
 fn tab_chip(s: &App, g: GroupId, i: usize, tab: &Tab, k: &Kit) -> El {
     let active = !s.show_changes
         && !s.show_history
+        && s.file_compare.is_none()
         && s.active_group == g
         && i == s.group_active(g);
     let dirty = tab.dirty();
@@ -2248,6 +2272,11 @@ fn node_label(n: &FileNode<()>) -> &str {
 
 fn main_pane(s: &App, k: &Kit, dark: bool, win_h: f32) -> El {
     let pane = col().key("main").grow(1.0).min_w(0.0).min_h(0.0).h_full().fill(k.c.bg_base);
+    if let Some(compare) = &s.file_compare {
+        return pane
+            .child(file_compare_header(compare, k))
+            .child(file_compare_body(s, k));
+    }
     if s.show_history {
         let body = match s.git_pane_tab {
             GitPaneTab::History => history_body(s, k),
@@ -4680,6 +4709,114 @@ fn history_detail(s: &App, k: &Kit) -> El {
     )
 }
 
+fn file_compare_header(compare: &FileCompareState, k: &Kit) -> El {
+    let split = compare.diff.mode() == DiffMode::Split;
+    let mode_control = SegmentedControl::new(&["Unified", "Split"], Some(split as usize))
+        .width(Some(140.0))
+        .on_pick(|s: &mut App, i, _tx: &mut Tx| {
+            s.set_diff_mode(if i == 1 { DiffMode::Split } else { DiffMode::Unified });
+        })
+        .build(k);
+    row()
+        .key("file-compare-header")
+        .w_full()
+        .h(42.0)
+        .px(14.0)
+        .gap(10.0)
+        .items_center()
+        .fill(k.c.bg_base)
+        .child(text("Compare").font(k.ty.small).color(k.c.text_faint).max_lines(1))
+        .child(
+            text(file_name(&compare.rel))
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base)
+                .max_w(180.0)
+                .max_lines(1)
+                .truncate()
+                .help(compare.rel.clone()),
+        )
+        .child(
+            text(compare.target.summary())
+                .key("file-compare-target")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .max_lines(1)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0)
+                .help(compare.target.help()),
+        )
+        .child(mode_control)
+        .child(
+            row().key("file-compare-close").child(
+                Button::new("Close")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut App, tx: &mut Tx| s.close_file_compare(tx))
+                    .build(k),
+            ),
+        )
+}
+
+fn file_compare_body(s: &App, k: &Kit) -> El {
+    let Some(compare) = &s.file_compare else { return el(); };
+    if compare.loading {
+        return col()
+            .key("file-compare-loading")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .center()
+            .gap(6.0)
+            .child(text("Loading file comparison…").font(k.ty.ui_medium).color(k.c.text_base));
+    }
+    if let Some(error) = &compare.error {
+        return col()
+            .key("file-compare-error")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .center()
+            .padding(24.0)
+            .gap(6.0)
+            .child(
+                text(format!("Could not compare {}", compare.rel))
+                    .font(k.ty.ui_medium)
+                    .color(k.c.text_base),
+            )
+            .child(text(error.clone()).font(k.ty.small).color(k.c.danger.fg).wrap());
+    }
+    if compare.diff.files().is_empty() {
+        return col()
+            .key("file-compare-empty")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .center()
+            .padding(24.0)
+            .gap(6.0)
+            .child(text("No differences").font(k.ty.ui_medium).color(k.c.text_base))
+            .child(
+                text(compare.target.empty_message(&compare.rel))
+                    .font(k.ty.ui)
+                    .color(k.c.text_muted),
+            );
+    }
+    let diff = DiffView::new(
+        |s: &App| &s.file_compare.as_ref().expect("file compare open").diff,
+        |s: &mut App| &mut s.file_compare.as_mut().expect("file compare open").diff,
+    )
+    .key("file-compare-diff")
+    .build(s, k);
+    col()
+        .key("file-compare-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .min_w(0.0)
+        .child(diff)
+}
+
 fn changes_header(s: &App, k: &Kit) -> El {
     let adds: usize = s.diff.files().iter().map(|f| f.additions()).sum();
     let dels: usize = s.diff.files().iter().map(|f| f.deletions()).sum();
@@ -5708,31 +5845,35 @@ fn palette_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
     let Some(p) = &s.palette else { return el(); };
     let rows = palette_rows(s);
     let placeholder = match p.kind {
-        PaletteKind::Files => "Jump to file…",
-        PaletteKind::Commands => "Run a command…",
-        PaletteKind::Branches => "Checkout branch…",
-        PaletteKind::RebaseInteractive => "Rebase current branch onto…",
-        PaletteKind::RenameBranch => "Rename branch…",
-        PaletteKind::DeleteBranch => "Delete branch…",
-        PaletteKind::PullMode => "Select pull strategy…",
-        PaletteKind::Symbols => "Go to symbol in file…",
-        PaletteKind::WorkspaceSymbols => "Go to symbol in workspace…",
-        PaletteKind::Locations => "Go to location…",
-        PaletteKind::OpenTabs => "Switch to open tab…",
-        PaletteKind::Recent => "Open recent file or folder…",
+        PaletteKind::Files => "Jump to file…".to_string(),
+        PaletteKind::Commands => "Run a command…".to_string(),
+        PaletteKind::Branches => "Checkout branch…".to_string(),
+        PaletteKind::RebaseInteractive => "Rebase current branch onto…".to_string(),
+        PaletteKind::RenameBranch => "Rename branch…".to_string(),
+        PaletteKind::DeleteBranch => "Delete branch…".to_string(),
+        PaletteKind::PullMode => "Select pull strategy…".to_string(),
+        PaletteKind::Symbols => "Go to symbol in file…".to_string(),
+        PaletteKind::WorkspaceSymbols => "Go to symbol in workspace…".to_string(),
+        PaletteKind::Locations => "Go to location…".to_string(),
+        PaletteKind::OpenTabs => "Switch to open tab…".to_string(),
+        PaletteKind::Recent => "Open recent file or folder…".to_string(),
+        PaletteKind::FileCompare => s.compare_file_rel.as_deref().map_or_else(
+            || "Compare file with commit…".to_string(),
+            |rel| format!("Search commits for {rel}…"),
+        ),
         PaletteKind::QuickFixes => {
             if s.organize_imports_active() {
-                "Select organize imports action…"
+                "Select organize imports action…".to_string()
             } else if s.source_actions_active() {
-                "Select source action…"
+                "Select source action…".to_string()
             } else {
-                "Select a quick fix…"
+                "Select a quick fix…".to_string()
             }
         }
     };
     let input = TextInput::new(&p.query)
-        .placeholder(placeholder)
-        .label(placeholder)
+        .placeholder(placeholder.clone())
+        .label(placeholder.clone())
         .width(None)
         .on_edit(|s: &mut App| -> &mut rune::TextEdit {
             &mut s.palette.as_mut().expect("palette open").query
@@ -5774,6 +5915,12 @@ fn palette_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
             "No open tabs".to_string()
         } else if p.kind == PaletteKind::Recent {
             "No recent files or folders".to_string()
+        } else if p.kind == PaletteKind::FileCompare {
+            if p.query.text.trim().is_empty() {
+                "No commits found for this file".to_string()
+            } else {
+                "No matching commits".to_string()
+            }
         } else if p.kind == PaletteKind::QuickFixes {
             if s.organize_imports_active() {
                 "No organize imports actions".to_string()
@@ -5870,6 +6017,10 @@ fn palette_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
                     "quick fix".to_string()
                 },
             ),
+            PaletteRow::Commit { short, subject, author, date, .. } => (
+                format!("{short}  {subject}"),
+                format!("{author} · {date}"),
+            ),
         };
         let click_item = item.clone();
         let mut row_el = row()
@@ -5915,13 +6066,14 @@ fn palette_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
         );
     }
 
+    let open_label = if p.kind == PaletteKind::FileCompare { "↵ compare" } else { "↵ open" };
     let footer = row()
         .w_full()
         .px(6.0)
         .gap(12.0)
         .items_center()
         .child(text("↑↓ navigate").font(k.ty.small).color(k.c.text_faint))
-        .child(text("↵ open").font(k.ty.small).color(k.c.text_faint))
+        .child(text(open_label).font(k.ty.small).color(k.c.text_faint))
         .child(text("esc close").font(k.ty.small).color(k.c.text_faint));
 
     let card_w = 620.0_f32.min((win_w - 32.0).max(320.0));
@@ -7297,6 +7449,7 @@ pub fn row_title(r: &PaletteRow) -> String {
                 .unwrap_or(path)
                 .to_string()
         }
+        PaletteRow::Commit { short, subject, .. } => format!("{short} {subject}"),
     }
 }
 

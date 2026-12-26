@@ -742,6 +742,47 @@ pub enum CommitMenuTarget {
     File { index: usize, rel: String },
 }
 
+/// The version a working-tree file is compared against from the Files tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileCompareTarget {
+    Previous,
+    Commit { hash: String, short: String, subject: String, author: String, date: String },
+}
+
+impl FileCompareTarget {
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Previous => "vs HEAD · previous".to_string(),
+            Self::Commit { short, subject, .. } => format!("vs {short} · {subject}"),
+        }
+    }
+
+    pub fn help(&self) -> String {
+        match self {
+            Self::Previous => "Working tree compared with the previous committed version (HEAD)".to_string(),
+            Self::Commit { hash, short, subject, author, date } => {
+                format!("Working tree compared with {short} · {subject}\n{author} · {date}\n{hash}")
+            }
+        }
+    }
+
+    pub fn empty_message(&self, rel: &str) -> String {
+        match self {
+            Self::Previous => format!("Working tree matches HEAD for {rel}."),
+            Self::Commit { short, .. } => format!("Working tree matches {short} for {rel}."),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct FileCompareState {
+    pub rel: String,
+    pub target: FileCompareTarget,
+    pub diff: DiffState,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlameLine {
     /// 1-based line number in the file.
@@ -967,9 +1008,14 @@ enum GitInfoDone {
         hash: String,
         result: Result<String, String>,
     },
+    FileCompare {
+        generation: u64,
+        result: Result<String, String>,
+    },
 }
 
 const HISTORY_PAGE_SIZE: usize = 50;
+const FILE_COMPARE_HISTORY_LIMIT: usize = 500;
 const GIT_POLL_INTERVAL_SECS: f64 = 2.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1124,6 +1170,7 @@ pub enum PaletteKind {
     OpenTabs,
     QuickFixes,
     Recent,
+    FileCompare,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1334,6 +1381,7 @@ pub enum PaletteRow {
     QuickFix { index: usize, title: String, preferred: bool },
     RecentFile { path: String },
     RecentFolder { path: String },
+    Commit { hash: String, short: String, subject: String, author: String, date: String },
 }
 
 pub struct CommandSpec {
@@ -1531,6 +1579,12 @@ pub struct App {
     pub history_file_selected: Option<usize>,
     pub history_error: Option<String>,
     pub commit_menu: Option<(CommitMenuTarget, PointerPress)>,
+    /// Working-tree file comparison opened from the Files tree context menu.
+    pub file_compare: Option<FileCompareState>,
+    file_compare_gen: u64,
+    /// File and candidate commits backing the Compare with Specific… palette.
+    pub compare_file_rel: Option<String>,
+    pub compare_file_history: Vec<CommitInfo>,
     /// True while the first history page is loading in the background.
     pub history_loading: bool,
     /// True while an older page is loading in the background.
@@ -1852,6 +1906,10 @@ impl App {
             history_file_selected: None,
             history_error: None,
             commit_menu: None,
+            file_compare: None,
+            file_compare_gen: 0,
+            compare_file_rel: None,
+            compare_file_history: Vec::new(),
             history_loading: false,
             history_more_loading: false,
             history_has_more: false,
@@ -3294,6 +3352,7 @@ impl App {
 
     pub fn activate_tab(&mut self, i: usize) {
         self.cancel_auto_completion();
+        self.cancel_file_compare();
         if i < self.tabs.len() {
             if self.tabs[i].kind.is_raster_image() {
                 self.find = None;
@@ -3351,6 +3410,7 @@ impl App {
 
     pub fn open_file(&mut self, rel: &str) {
         self.cancel_auto_completion();
+        self.cancel_file_compare();
         self.cancel_hover();
         if let Some((g, i)) = self.find_tab(rel) {
             if g != self.active_group {
@@ -4066,6 +4126,7 @@ impl App {
 
     /// Shows the working-tree diff for every changed file.
     pub fn show_changes_view(&mut self) {
+        self.cancel_file_compare();
         self.show_changes = true;
         self.mark_settings_dirty();
         self.show_history = false;
@@ -4086,6 +4147,7 @@ impl App {
     /// Opens the diff for one Source Control row: staged rows show index vs HEAD, unstaged rows
     /// show worktree vs index.
     pub fn open_change(&mut self, rel: &str, staged: bool) {
+        self.cancel_file_compare();
         self.show_changes = true;
         self.mark_settings_dirty();
         self.show_history = false;
@@ -4186,6 +4248,7 @@ impl App {
             self.set_status(format!("Git busy: {busy}"));
             return;
         }
+        self.cancel_file_compare();
         self.show_history = true;
         self.git_pane_tab = GitPaneTab::History;
         self.show_changes = false;
@@ -4209,6 +4272,7 @@ impl App {
             self.set_status("This folder is not a git repository");
             return;
         }
+        self.cancel_file_compare();
         self.show_history = true;
         self.git_pane_tab = GitPaneTab::Blame;
         self.show_changes = false;
@@ -4906,6 +4970,123 @@ impl App {
             }
             None if self.demo || !self.is_git => self.set_status("Not a Git repository"),
             None => self.set_status("No HEAD commit to copy"),
+        }
+    }
+
+    /// Compares a working-tree file against HEAD from the Files tree context menu.
+    pub fn compare_file_with_previous(&mut self, rel: &str) {
+        self.begin_file_compare(rel.to_string(), FileCompareTarget::Previous);
+    }
+
+    /// Opens the commit search popup for the selected file. Candidates are commits that touched the
+    /// file, and the palette filters them by subject, author, and hash as the user types.
+    pub fn open_file_compare_palette(&mut self, rel: &str, tx: &mut Tx) {
+        if self.demo || !self.is_git {
+            self.set_status("File comparison requires a Git repository");
+            return;
+        }
+        match git_log_file_records(&self.root, rel, FILE_COMPARE_HISTORY_LIMIT) {
+            Ok(commits) if commits.is_empty() => {
+                self.set_status(format!("No commits found for {rel}"));
+            }
+            Ok(commits) => {
+                self.compare_file_rel = Some(rel.to_string());
+                self.compare_file_history = commits;
+                self.open_palette(PaletteKind::FileCompare, tx);
+            }
+            Err(error) => self.set_status(format!("Could not load commits for {rel}: {error}")),
+        }
+    }
+
+    fn begin_file_compare(&mut self, rel: String, target: FileCompareTarget) {
+        if self.demo || !self.is_git {
+            self.set_status("File comparison requires a Git repository");
+            return;
+        }
+        self.show_changes = false;
+        self.show_history = false;
+        self.palette = None;
+        self.find = None;
+        self.shortcuts_open = false;
+        self.tab_menu = None;
+        self.tree_menu = None;
+        self.commit_menu = None;
+        self.file_compare_gen = self.file_compare_gen.wrapping_add(1);
+        let generation = self.file_compare_gen;
+        let mut diff = DiffState::new(Vec::new());
+        diff.set_mode(self.diff_mode);
+        self.file_compare = Some(FileCompareState {
+            rel: rel.clone(),
+            target: target.clone(),
+            diff,
+            loading: false,
+            error: None,
+        });
+        if let Some(waker) = self.git_waker.clone() {
+            if let Some(state) = &mut self.file_compare {
+                state.loading = true;
+            }
+            let root = self.root.clone();
+            let sender = self.git_info_tx.clone();
+            let worker_rel = rel.clone();
+            let worker_target = target.clone();
+            let spawned = std::thread::Builder::new()
+                .name("tinta-file-compare".into())
+                .spawn(move || {
+                    let result = file_compare_patch(&root, &worker_rel, &worker_target);
+                    if sender
+                        .send(GitInfoDone::FileCompare { generation, result })
+                        .is_ok()
+                    {
+                        waker();
+                    }
+                });
+            if spawned.is_ok() {
+                return;
+            }
+        }
+        let result = file_compare_patch(&self.root, &rel, &target);
+        self.apply_file_compare_result(generation, result);
+    }
+
+    fn apply_file_compare_result(&mut self, generation: u64, result: Result<String, String>) -> bool {
+        if generation != self.file_compare_gen {
+            return false;
+        }
+        let Some((rel, mode)) = self.file_compare.as_ref().map(|state| (state.rel.clone(), self.diff_mode)) else {
+            return false;
+        };
+        let Some(state) = self.file_compare.as_mut() else { return false };
+        state.loading = false;
+        let error = match result {
+            Ok(patch) => {
+                state.diff = DiffState::new(rune_kit::diff::parse(&patch));
+                state.diff.set_mode(mode);
+                state.error = None;
+                None
+            }
+            Err(error) => {
+                state.diff = DiffState::new(Vec::new());
+                state.error = Some(error.clone());
+                Some(error)
+            }
+        };
+        if let Some(error) = error {
+            self.set_status(format!("Could not compare {rel}: {error}"));
+        }
+        true
+    }
+
+    fn cancel_file_compare(&mut self) {
+        if self.file_compare.take().is_some() {
+            self.file_compare_gen = self.file_compare_gen.wrapping_add(1);
+        }
+    }
+
+    pub fn close_file_compare(&mut self, tx: &mut Tx) {
+        self.cancel_file_compare();
+        if self.tabs.get(self.active).is_some() {
+            self.focus_editor(tx);
         }
     }
 
@@ -11799,6 +11980,9 @@ impl App {
                     }
                     changed = true;
                 }
+                GitInfoDone::FileCompare { generation, result } => {
+                    changed |= self.apply_file_compare_result(generation, result);
+                }
             }
         }
         changed
@@ -12880,6 +13064,9 @@ impl App {
         self.diff_mode = mode;
         self.diff.set_mode(mode);
         self.history_diff.set_mode(mode);
+        if let Some(file_compare) = &mut self.file_compare {
+            file_compare.diff.set_mode(mode);
+        }
     }
 
     // ---- command palette ----
@@ -12897,6 +13084,10 @@ impl App {
         self.tree_menu = None;
         self.tab_menu = None;
         self.shortcuts_open = false;
+        if kind != PaletteKind::FileCompare {
+            self.compare_file_rel = None;
+            self.compare_file_history.clear();
+        }
         self.palette_start.set(0);
         self.palette = Some(Palette { kind, query, sel: 0 });
         tx.focus_when_shown("palette-input", true);
@@ -12906,6 +13097,8 @@ impl App {
         if self.palette.as_ref().is_some_and(|p| p.kind == PaletteKind::WorkspaceSymbols) {
             self.invalidate_workspace_symbols();
         }
+        self.compare_file_rel = None;
+        self.compare_file_history.clear();
         self.palette = None;
         if !self.show_changes && self.tabs.get(self.active).is_some() {
             self.focus_editor(tx);
@@ -15616,6 +15809,63 @@ fn commit_patch(root: &Path, hash: &str) -> Result<String, String> {
             &["show", "--format=", "--no-color", "--no-ext-diff", "--root", "--patch", "--find-renames", hash, "--"],
         ),
     }
+}
+
+fn file_compare_patch(root: &Path, rel: &str, target: &FileCompareTarget) -> Result<String, String> {
+    if git(root, &["ls-files", "--error-unmatch", "--", rel]).is_none() {
+        return Err(format!("{rel} is not tracked by Git yet"));
+    }
+    let base = ["diff", "--no-color", "--no-ext-diff", "--find-renames"];
+    match target {
+        FileCompareTarget::Previous => {
+            if git(root, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_none() {
+                return Err("No previous commit (HEAD is empty)".to_string());
+            }
+            if git(root, &["cat-file", "-e", &format!("HEAD:{rel}")]).is_none() {
+                return Err(format!("{rel} has no version in HEAD"));
+            }
+            let mut args = base.to_vec();
+            args.push("HEAD");
+            args.push("--");
+            args.push(rel);
+            git_run(root, &args)
+        }
+        FileCompareTarget::Commit { hash, .. } => {
+            let mut args = base.to_vec();
+            args.push(hash);
+            args.push("--");
+            args.push(rel);
+            git_run(root, &args)
+        }
+    }
+}
+
+fn git_log_file_records(root: &Path, rel: &str, limit: usize) -> Result<Vec<CommitInfo>, String> {
+    if git(root, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_none() {
+        return Ok(Vec::new());
+    }
+    let format_arg = format!("--pretty=format:{GIT_LOG_FORMAT}");
+    let limit_arg = format!("-n{}", limit.max(1));
+    let out = git_run(
+        root,
+        &[
+            "log",
+            "-z",
+            "--no-color",
+            "--no-show-signature",
+            "--decorate=short",
+            "--date=short",
+            &limit_arg,
+            &format_arg,
+            "--follow",
+            "--",
+            rel,
+        ],
+    )?;
+    Ok(parse_history_records(&out)
+        .into_iter()
+        .map(|record| record.commit)
+        .collect())
 }
 
 fn history_diff_patch(root: &Path, hash: &str, compare: Option<&HistoryCompare>) -> Result<String, String> {
@@ -18961,6 +19211,34 @@ pub fn palette_rows(s: &App) -> Vec<PaletteRow> {
                 })
                 .collect()
         }
+        PaletteKind::FileCompare => {
+            let terms: Vec<String> = q
+                .split_whitespace()
+                .map(|term| term.to_lowercase())
+                .filter(|term| !term.is_empty())
+                .collect();
+            s.compare_file_history
+                .iter()
+                .filter(|commit| {
+                    if terms.is_empty() {
+                        return true;
+                    }
+                    let haystack = format!(
+                        "{} {} {} {} {}",
+                        commit.hash, commit.short, commit.subject, commit.author, commit.date
+                    )
+                    .to_lowercase();
+                    terms.iter().all(|term| haystack.contains(term))
+                })
+                .map(|commit| PaletteRow::Commit {
+                    hash: commit.hash.clone(),
+                    short: commit.short.clone(),
+                    subject: commit.subject.clone(),
+                    author: commit.author.clone(),
+                    date: commit.date.clone(),
+                })
+                .collect()
+        }
         PaletteKind::Recent => {
             let qt = q.trim().to_lowercase();
             let matches = |path: &str| {
@@ -19144,6 +19422,22 @@ pub fn run_palette_row(s: &mut App, row: PaletteRow, tx: &mut Tx) {
         }
         PaletteRow::RecentFolder { path } => {
             s.open_recent_folder(&path);
+        }
+        PaletteRow::Commit { hash, short, subject, author, date } => {
+            let rel = s.compare_file_rel.take();
+            s.compare_file_history.clear();
+            if let Some(rel) = rel {
+                s.begin_file_compare(
+                    rel,
+                    FileCompareTarget::Commit {
+                        hash,
+                        short,
+                        subject,
+                        author,
+                        date,
+                    },
+                );
+            }
         }
         PaletteRow::Branch { name, remote, .. } => match palette_kind {
             Some(PaletteKind::RenameBranch) => s.open_rename_branch_prompt(name, tx),
@@ -19873,6 +20167,16 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         && s.sidebar_tab == SidebarTab::Search
     {
         s.cancel_search(tx);
+        return true;
+    }
+    if s.file_compare.is_some() {
+        let handled = s.file_compare.as_mut().is_some_and(|state| state.diff.key(ev, tx));
+        if handled {
+            return true;
+        }
+    }
+    if matches!(ev.key, Key::Escape) && s.file_compare.is_some() {
+        s.close_file_compare(tx);
         return true;
     }
     if s.show_history && s.git_pane_tab == GitPaneTab::History && s.history_diff.key(ev, tx) {
@@ -27739,6 +28043,70 @@ mod util {
         for id in ["git-copy-head-id", "git-copy-head-short-id"] {
             assert!(COMMANDS.iter().any(|command| command.id == id), "missing command {id}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_compare_worker_palette_search_and_untracked_error() {
+        let dir = git_repo("filecompareworker", &[("a.txt", "one\n")]);
+        std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        run_in(&dir, &["add", "."]);
+        run_in(&dir, &["commit", "-q", "--author=Maya Dev <maya@example.com>", "-m", "Add second line"]);
+        let second_hash = run_in(&dir, &["rev-parse", "HEAD"]).trim().to_string();
+        std::fs::write(dir.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        std::fs::write(dir.join("untracked.txt"), "new\n").unwrap();
+
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.set_git_waker(std::sync::Arc::new(|| {}));
+        app.compare_file_with_previous("a.txt");
+        assert!(app.file_compare.as_ref().is_some_and(|state| state.loading), "compare runs in a worker");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut tx = Tx::default();
+        while app.file_compare.as_ref().is_some_and(|state| state.loading) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(4));
+            poll(&mut app, 0.016, &mut tx);
+        }
+        let state = app.file_compare.as_ref().expect("file compare open");
+        assert!(!state.loading);
+        assert_eq!(state.target, FileCompareTarget::Previous);
+        assert!(state.diff.files()[0].hunks.iter().any(|h| h.lines.iter().any(|l| l.text == "three")));
+
+        // The compare popup searches commits that touched this file by author, subject and hash.
+        app.open_file_compare_palette("a.txt", &mut tx);
+        assert_eq!(app.palette.as_ref().map(|p| p.kind), Some(PaletteKind::FileCompare));
+        assert_eq!(app.compare_file_history.len(), 2);
+        let filter = |app: &mut App, query: &str| {
+            app.palette.as_mut().unwrap().query.replace_text(query);
+            palette_rows(app)
+        };
+        let by_author = filter(&mut app, "maya");
+        assert_eq!(by_author.len(), 1);
+        assert!(matches!(&by_author[0], PaletteRow::Commit { hash, .. } if hash == &second_hash));
+        assert_eq!(filter(&mut app, "second line").len(), 1);
+        assert_eq!(filter(&mut app, &second_hash[..7]).len(), 1);
+        assert!(filter(&mut app, "missing-term").is_empty());
+        app.close_palette(&mut tx);
+        assert!(app.compare_file_rel.is_none() && app.compare_file_history.is_empty());
+
+        // Escape from the file compare view returns to the editor.
+        let esc = KeyEvent { key: Key::Escape, mods: Default::default() };
+        assert!(on_key(&mut app, &esc, &mut tx));
+        assert!(app.file_compare.is_none(), "Esc closes the file compare view");
+
+        // Untracked files explain why there is nothing to compare against.
+        app.compare_file_with_previous("untracked.txt");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.file_compare.as_ref().is_some_and(|state| state.loading) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(4));
+            poll(&mut app, 0.016, &mut tx);
+        }
+        assert!(
+            app.file_compare
+                .as_ref()
+                .and_then(|state| state.error.as_deref())
+                .is_some_and(|error| error.contains("not tracked by Git")),
+            "untracked compare reports a clear error"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

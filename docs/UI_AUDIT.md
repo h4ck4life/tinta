@@ -9,7 +9,7 @@ cargo test --locked ui_audit_scenes_fit
 
 ## Automated matrix
 
-All 65 demo scenes in `DEMO_SCENES` are rendered at four configurations (260 runs):
+All 66 demo scenes in `DEMO_SCENES` are rendered at four configurations (264 runs):
 
 | Configuration | Window | Theme | Display scale | Token font |
 | --- | --- | --- | --- | --- |
@@ -110,6 +110,10 @@ Each run asserts:
     comparison status bar and return action at every matrix configuration. Tab context menus now
     mount as overlays instead of wrapping the horizontally scrolling tab strip, so every other
     open tab stays visible while the menu is open.
+20. **File compare view and file context menu.** The `file-compare` scene audits the single-file
+    comparison header, target summary, diff mode control and close action at every matrix
+    configuration. Files tree context menus now mount as overlays and add Previous and Specific
+    commit comparison for selected files, with the Specific popup reusing the audited palette.
 
 ## Native rendered snapshots
 

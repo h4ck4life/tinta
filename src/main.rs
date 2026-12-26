@@ -135,6 +135,7 @@ const DEMO_SCENES: &[(&str, fn(&mut App))] = &[
     ("git-error", scene_git_error),
     ("coverage", scene_coverage),
     ("coverage-popover", scene_coverage_popover),
+    ("file-compare", scene_file_compare),
 ];
 
 fn editor_spec(init: fn() -> App) -> AppSpec<App> {
@@ -1366,6 +1367,27 @@ fn scene_coverage_popover(s: &mut App) {
     scene_coverage(s);
     s.set_demo_coverage("coverage/lcov.info", demo_coverage_report(), &["scripts/demo.py"]);
     s.coverage_popover_open = true;
+}
+
+fn scene_file_compare(s: &mut App) {
+    scene_source(s);
+    s.show_changes = false;
+    s.show_history = false;
+    let mut diff = rune_kit::diff::DiffState::new(s.diff_staged.clone());
+    diff.set_mode(s.diff_mode);
+    s.file_compare = Some(app::FileCompareState {
+        rel: "src/main.rs".to_string(),
+        target: app::FileCompareTarget::Commit {
+            hash: "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678".to_string(),
+            short: "a1b2c3d".to_string(),
+            subject: "Compact crop controls: icon-only buttons, named captures".to_string(),
+            author: "Alif".to_string(),
+            date: "2026-05-23".to_string(),
+        },
+        diff,
+        loading: false,
+        error: None,
+    });
 }
 
 fn scene_save_guard(s: &mut App) {
@@ -3546,6 +3568,211 @@ mod tests {
         rt.update(|s, tx| s.copy_head_commit_id(true, tx));
         rt.frame(1.0 / 60.0);
         assert_eq!(clip.text().as_deref().map(String::as_str), Some(head_short.as_str()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_compare_tree_menu_previous_and_commit_search_palette() {
+        let dir = std::env::temp_dir().join(format!("tinta-file-compare-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let run = |args: &[&str]| {
+            let out = test_git().arg("-C").arg(&dir).args(args).output().expect("git runs");
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "core.autocrlf", "false"]);
+        run(&["config", "user.email", "t@example.com"]);
+        run(&["config", "user.name", "T"]);
+        std::fs::write(dir.join("src/canvasPool.ts"), "one\n").unwrap();
+        std::fs::write(dir.join("other.txt"), "other\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "Initial canvas pool"]);
+        let first_hash = run(&["rev-parse", "HEAD"]).trim().to_string();
+        std::fs::write(dir.join("src/canvasPool.ts"), "one\ntwo\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "--author=Maya Dev <maya@example.com>", "-m", "Add pool sizing"]);
+        let second_hash = run(&["rev-parse", "HEAD"]).trim().to_string();
+        std::fs::write(dir.join("src/canvasPool.ts"), "one\ntwo\nthree\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "Tune allocation"]);
+        let third_hash = run(&["rev-parse", "HEAD"]).trim().to_string();
+        let third_short = run(&["rev-parse", "--short", "HEAD"]).trim().to_string();
+        std::fs::write(dir.join("other.txt"), "other changed\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "Unrelated change"]);
+        std::fs::write(dir.join("src/canvasPool.ts"), "one\ntwo\nthree\nfour\n").unwrap();
+
+        let mut app = App::load(dir.clone(), Some("src/canvasPool.ts".to_string()));
+        app.dark_override = Some(true);
+        app.sidebar_open = true;
+        app.sidebar_tab = app::SidebarTab::Files;
+        app.tree.expand_to("src/canvasPool.ts");
+        app.tree.select("src/canvasPool.ts");
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        let right_click_file = |rt: &mut rune::Runtime<App>| {
+            let (x, y) = tree_row_center(rt, "src/canvasPool.ts");
+            rt.button_down(x, y, PointerButton::Secondary);
+            rt.frame(1.0 / 60.0);
+            rt.button_up(x, y, PointerButton::Secondary);
+            for _ in 0..4 {
+                rt.frame(1.0 / 60.0);
+            }
+        };
+        let click_text = |rt: &mut rune::Runtime<App>, label: &str| {
+            let rect = rt
+                .elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.text.as_deref() == Some(label) && e.rect[2] > 0.0 && e.rect[3] > 0.0)
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("missing menu item {label}"));
+            let (x, y) = (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            for _ in 0..4 {
+                rt.frame(1.0 / 60.0);
+            }
+        };
+        let click_button = |rt: &mut rune::Runtime<App>, path: &str, label: &str| {
+            let rect = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.role == "button" && e.label.as_deref() == Some(label) && e.path.contains(path))
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("missing button {label} in {path}"));
+            let (x, y) = (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            for _ in 0..4 {
+                rt.frame(1.0 / 60.0);
+            }
+        };
+
+        // File context menu exposes both compare actions.
+        right_click_file(&mut rt);
+        assert_eq!(rt.state.tree_menu.as_ref().map(|(id, _)| id.as_str()), Some("src/canvasPool.ts"));
+        let texts = element_texts(&rt);
+        assert!(texts.iter().any(|t| t == "Compare with Previous"), "previous item: {texts:?}");
+        assert!(texts.iter().any(|t| t == "Compare with Specific…"), "specific item: {texts:?}");
+
+        // Compare with Previous compares the working tree file against HEAD.
+        click_text(&mut rt, "Compare with Previous");
+        let compare = rt.state.file_compare.as_ref().expect("previous comparison open");
+        assert_eq!(compare.rel, "src/canvasPool.ts");
+        assert_eq!(compare.target, app::FileCompareTarget::Previous);
+        assert_eq!(compare.diff.files().len(), 1);
+        assert_eq!(compare.diff.files()[0].path(), "src/canvasPool.ts");
+        assert!(compare.diff.files()[0].hunks.iter().any(|h| h.lines.iter().any(|l| l.text == "four")));
+        assert!(rt.find("file-compare-header").is_some());
+        assert!(rt.find("file-compare-diff").is_some());
+        let texts = element_texts(&rt);
+        assert!(texts.iter().any(|t| t == "vs HEAD · previous"), "previous target shown: {texts:?}");
+        click_button(&mut rt, "file-compare-close", "Close");
+        assert!(rt.state.file_compare.is_none(), "Close returns to the editor");
+
+        // Compare with Specific opens a commit search popup scoped to this file.
+        right_click_file(&mut rt);
+        click_text(&mut rt, "Compare with Specific…");
+        assert_eq!(rt.state.palette.as_ref().map(|p| p.kind), Some(app::PaletteKind::FileCompare));
+        assert_eq!(rt.state.compare_file_rel.as_deref(), Some("src/canvasPool.ts"));
+        assert_eq!(rt.state.compare_file_history.len(), 3, "only commits touching the file are listed");
+        assert!(
+            rt.state.compare_file_history.iter().all(|c| c.subject != "Unrelated change"),
+            "unrelated commits stay out of file compare search"
+        );
+        assert!(rt.elements().iter().any(|e| e.focused && e.path.contains("palette-input")));
+        assert!(rt.find("palette-row-0").is_some() && rt.find("palette-row-2").is_some());
+        assert!(rt.find("palette-row-3").is_none());
+
+        // Keyboard arrows wrap and move selection while the search input keeps focus.
+        rt.key(KeyEvent { key: Key::Down, mods: Mods::NONE });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.palette.as_ref().unwrap().sel, 1);
+        rt.key(KeyEvent { key: Key::Down, mods: Mods::NONE });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.palette.as_ref().unwrap().sel, 2);
+        rt.key(KeyEvent { key: Key::Up, mods: Mods::NONE });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.palette.as_ref().unwrap().sel, 1);
+        rt.key(KeyEvent { key: Key::Up, mods: Mods::NONE });
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent { key: Key::Up, mods: Mods::NONE });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.palette.as_ref().unwrap().sel, 2, "Up wraps from first to last");
+
+        // Search filters by commit message and Enter selects.
+        rt.key(KeyEvent { key: Key::Text("tune".into()), mods: Mods::NONE });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.palette.as_ref().unwrap().query.text, "tune");
+        assert_eq!(rt.state.palette.as_ref().unwrap().sel, 0);
+        assert_eq!(app::palette_rows(&rt.state).len(), 1);
+        let texts = element_texts(&rt);
+        assert!(texts.iter().any(|t| t.contains("Tune allocation")), "filtered commit row: {texts:?}");
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods::NONE });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.palette.is_none(), "Enter selects the commit and closes the popup");
+        let compare = rt.state.file_compare.as_ref().expect("specific comparison open");
+        assert!(matches!(
+            &compare.target,
+            app::FileCompareTarget::Commit { hash, .. } if hash == &third_hash
+        ));
+        assert_eq!(compare.diff.files().len(), 1);
+        assert!(compare.diff.files()[0].hunks.iter().any(|h| h.lines.iter().any(|l| l.text == "four")));
+        let texts = element_texts(&rt);
+        assert!(
+            texts.iter().any(|t| t == &format!("vs {third_short} · Tune allocation")),
+            "specific target summary shown: {texts:?}"
+        );
+        click_button(&mut rt, "file-compare-close", "Close");
+
+        // Mouse hover selects and click opens the hovered result after a search.
+        right_click_file(&mut rt);
+        click_text(&mut rt, "Compare with Specific…");
+        rt.key(KeyEvent { key: Key::Text("pool".into()), mods: Mods::NONE });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let filtered = app::palette_rows(&rt.state);
+        assert_eq!(filtered.len(), 2, "subject search matches both pool commits");
+        assert!(filtered.iter().any(|row| matches!(row, app::PaletteRow::Commit { hash, .. } if hash == &second_hash)));
+        let (rx, ry) = rt.find("palette-row-1").expect("second filtered commit row");
+        rt.pointer_move(rx, ry);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.palette.as_ref().unwrap().sel, 1, "mouse hover selects the row");
+        rt.pointer_down(rx, ry);
+        rt.pointer_up(rx, ry);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.palette.is_none(), "click selects the commit");
+        let compare = rt.state.file_compare.as_ref().expect("mouse-selected comparison open");
+        assert!(matches!(
+            &compare.target,
+            app::FileCompareTarget::Commit { hash, .. } if hash == &first_hash
+        ));
+        assert_eq!(compare.diff.files().len(), 1);
+        assert!(compare.diff.files()[0].hunks.iter().any(|h| h.lines.iter().any(|l| l.text == "four")));
+        click_button(&mut rt, "file-compare-close", "Close");
+
+        // No-match state and Escape close the popup cleanly.
+        right_click_file(&mut rt);
+        click_text(&mut rt, "Compare with Specific…");
+        rt.key(KeyEvent { key: Key::Text("zzzz".into()), mods: Mods::NONE });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(app::palette_rows(&rt.state).is_empty());
+        let texts = element_texts(&rt);
+        assert!(texts.iter().any(|t| t == "No matching commits"), "no-match message: {texts:?}");
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::NONE });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.palette.is_none());
+        assert!(rt.state.file_compare.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
