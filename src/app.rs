@@ -134,6 +134,8 @@ const HOVER_JITTER_PX: f32 = 4.0;
 const HOVER_WAKE: WakeKey = WakeKey::new(3);
 const COMPLETION_WAKE: WakeKey = WakeKey::new(4);
 const COMPLETION_DELAY: f64 = 0.14;
+const HISTORY_SEARCH_WAKE: WakeKey = WakeKey::new(5);
+const HISTORY_SEARCH_DEBOUNCE: f64 = 0.18;
 
 #[derive(Clone, Debug)]
 struct SearchOutcome {
@@ -1477,6 +1479,9 @@ pub struct App {
     pub history_more_loading: bool,
     /// Whether the repository has older commits beyond the loaded history.
     pub history_has_more: bool,
+    /// Live search over full commit messages, author and hash.
+    pub history_query: TextEdit,
+    history_search_due: Option<f64>,
     history_gen: u64,
     history_patch_gen: u64,
     /// True while the selected commit's diff is loading in the background.
@@ -1773,6 +1778,8 @@ impl App {
             history_loading: false,
             history_more_loading: false,
             history_has_more: false,
+            history_query: TextEdit::new(""),
+            history_search_due: None,
             history_gen: 0,
             history_patch_gen: 0,
             history_patch_loading: false,
@@ -4127,8 +4134,29 @@ impl App {
 
     pub fn close_history_view(&mut self) {
         self.show_history = false;
+        self.history_query = TextEdit::new("");
+        self.history_search_due = None;
+        self.history_gen = self.history_gen.wrapping_add(1);
+        self.history_loading = false;
+        self.history_more_loading = false;
         if self.tabs.get(self.active).is_some() && !self.show_changes {
             self.set_status("Closed history");
+        }
+    }
+
+    /// Debounces live commit-history search while the user types.
+    pub fn history_query_changed(&mut self, tx: &mut Tx) {
+        // Invalidate an in-flight result for the previous query; the debounced load below runs
+        // with a newer generation once typing pauses.
+        self.history_gen = self.history_gen.wrapping_add(1);
+        let due = tx.clock() + HISTORY_SEARCH_DEBOUNCE;
+        self.history_search_due = Some(due);
+        tx.wake_at_key(HISTORY_SEARCH_WAKE, due);
+    }
+
+    pub fn focus_history_search(&mut self, tx: &mut Tx) {
+        if self.show_history && self.git_pane_tab == GitPaneTab::History {
+            tx.focus_when_shown("history-search-input", true);
         }
     }
 
@@ -4221,6 +4249,7 @@ impl App {
     }
 
     pub fn load_history(&mut self) {
+        self.history_search_due = None;
         self.history_gen = self.history_gen.wrapping_add(1);
         let generation = self.history_gen;
         self.history_loading = false;
@@ -4243,15 +4272,17 @@ impl App {
         let selected_hash = self
             .history_selected
             .and_then(|i| self.history.get(i).map(|c| c.hash.clone()));
+        let query = self.history_query.text.trim().to_string();
         if let Some(waker) = self.git_waker.clone() {
             self.history_loading = true;
             self.history_error = None;
             let root = self.root.clone();
             let sender = self.git_info_tx.clone();
+            let worker_query = query.clone();
             let spawned = std::thread::Builder::new()
                 .name("tinta-history".into())
                 .spawn(move || {
-                    let result = git_log_page(&root, 0, HISTORY_PAGE_SIZE);
+                    let result = git_log_page_search(&root, 0, HISTORY_PAGE_SIZE, &worker_query);
                     if sender
                         .send(GitInfoDone::History {
                             generation,
@@ -4269,7 +4300,7 @@ impl App {
             }
             self.history_loading = false;
         }
-        match git_log_page(&self.root, 0, HISTORY_PAGE_SIZE) {
+        match git_log_page_search(&self.root, 0, HISTORY_PAGE_SIZE, &query) {
             Ok(page) => {
                 self.history = page.commits;
                 self.history_has_more = page.has_more;
@@ -4301,14 +4332,16 @@ impl App {
         self.history_gen = self.history_gen.wrapping_add(1);
         let generation = self.history_gen;
         let skip = self.history.len();
+        let query = self.history_query.text.trim().to_string();
         if let Some(waker) = self.git_waker.clone() {
             self.history_more_loading = true;
             let root = self.root.clone();
             let sender = self.git_info_tx.clone();
+            let worker_query = query.clone();
             let spawned = std::thread::Builder::new()
                 .name("tinta-history-more".into())
                 .spawn(move || {
-                    let result = git_log_page(&root, skip, HISTORY_PAGE_SIZE);
+                    let result = git_log_page_search(&root, skip, HISTORY_PAGE_SIZE, &worker_query);
                     if sender
                         .send(GitInfoDone::History {
                             generation,
@@ -4326,7 +4359,7 @@ impl App {
             }
             self.history_more_loading = false;
         }
-        match git_log_page(&self.root, skip, HISTORY_PAGE_SIZE) {
+        match git_log_page_search(&self.root, skip, HISTORY_PAGE_SIZE, &query) {
             Ok(page) => {
                 self.history.extend(page.commits);
                 self.history_has_more = page.has_more;
@@ -11063,13 +11096,16 @@ impl App {
         self.diff_all = snapshot.diff_all;
         self.diff_staged = snapshot.diff_staged;
         self.diff_unstaged = snapshot.diff_unstaged;
-        let history_updated = snapshot.history.is_some();
+        let search_active = !self.history_query.text.trim().is_empty();
+        let history_updated = snapshot.history.is_some() && !search_active;
         let selected_hash = self
             .history_selected
             .and_then(|i| self.history.get(i).map(|c| c.hash.clone()));
         if let Some(history) = snapshot.history {
-            self.history = history;
-            self.history_has_more = snapshot.history_has_more;
+            if !search_active {
+                self.history = history;
+                self.history_has_more = snapshot.history_has_more;
+            }
         }
         self.apply_change_filter();
         if history_updated && self.show_history && self.git_pane_tab == GitPaneTab::History {
@@ -11158,7 +11194,11 @@ impl App {
                 if reloaded > 0 {
                     msg.push_str(&format!(" · reloaded {reloaded} file(s)"));
                 }
-                if self.show_history && self.git_pane_tab == GitPaneTab::History && !had_history {
+                let history_search_active = !self.history_query.text.trim().is_empty();
+                if self.show_history
+                    && self.git_pane_tab == GitPaneTab::History
+                    && (!had_history || history_search_active)
+                {
                     self.load_history();
                 } else if ok && self.show_history && self.git_pane_tab == GitPaneTab::Blame {
                     self.load_blame();
@@ -15085,65 +15125,157 @@ fn commit_patch(root: &Path, hash: &str) -> Result<String, String> {
     }
 }
 
-/// Loads one page of commits (newest first). Requests `limit + 1` rows to report whether older
-/// commits remain without a separate count query.
-fn git_log_page(root: &Path, skip: usize, limit: usize) -> Result<HistoryPage, String> {
-    const FORMAT: &str = "%H%x00%h%x00%P%x00%an%x00%ad%x00%D%x00%s";
+const GIT_LOG_FORMAT: &str = "%H%x00%h%x00%P%x00%an%x00%ad%x00%D%x00%s%x00%ct";
+
+#[derive(Clone)]
+struct HistoryRecord {
+    timestamp: i64,
+    commit: CommitInfo,
+}
+
+fn parse_history_records(out: &str) -> Vec<HistoryRecord> {
+    let mut fields: Vec<&str> = out.split('\0').collect();
+    if fields.last().is_some_and(|f| f.is_empty()) {
+        fields.pop();
+    }
+    fields
+        .chunks_exact(8)
+        .filter_map(|chunk| {
+            let hash = chunk[0].trim().to_string();
+            if hash.is_empty() {
+                return None;
+            }
+            let timestamp = chunk[7].trim().parse::<i64>().unwrap_or(0);
+            Some(HistoryRecord {
+                timestamp,
+                commit: CommitInfo {
+                    hash,
+                    short: chunk[1].trim().to_string(),
+                    author: chunk[3].trim().to_string(),
+                    date: chunk[4].trim().to_string(),
+                    refs: chunk[5].trim().to_string(),
+                    subject: chunk[6].trim().to_string(),
+                    parents: chunk[2].split_whitespace().map(str::to_string).collect(),
+                },
+            })
+        })
+        .collect()
+}
+
+fn git_log_records(
+    root: &Path,
+    filter: Option<(&str, &str)>,
+    skip: usize,
+    limit: usize,
+) -> Result<(Vec<HistoryRecord>, bool), String> {
     if git(root, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_none() {
         // Unborn/uninitialized HEAD is an empty repository, not a failure.
-        return Ok(HistoryPage {
-            commits: Vec::new(),
-            has_more: false,
-        });
+        return Ok((Vec::new(), false));
     }
     let fetch = limit.saturating_add(1).to_string();
     let skip_arg = format!("--skip={skip}");
-    let format_arg = format!("--pretty=format:{FORMAT}");
+    let format_arg = format!("--pretty=format:{GIT_LOG_FORMAT}");
+    let mut args: Vec<String> = vec![
+        "log".into(),
+        "-z".into(),
+        "--no-color".into(),
+        "--no-show-signature".into(),
+        "--decorate=short".into(),
+        "--date-order".into(),
+        "-n".into(),
+        fetch,
+        skip_arg,
+        "--date=short".into(),
+        format_arg,
+    ];
+    if let Some((kind, needle)) = filter {
+        args.push("--regexp-ignore-case".into());
+        args.push("--fixed-strings".into());
+        args.push(format!("--{kind}={needle}"));
+    }
+    args.push("HEAD".into());
+    args.push("--".into());
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = git_run(root, &refs)?;
+    let mut records = parse_history_records(&out);
+    let has_more = records.len() > limit;
+    records.truncate(limit);
+    Ok((records, has_more))
+}
+
+/// Loads one page of commits (newest first). Requests `limit + 1` rows to report whether older
+/// commits remain without a separate count query.
+fn git_log_page(root: &Path, skip: usize, limit: usize) -> Result<HistoryPage, String> {
+    let (records, has_more) = git_log_records(root, None, skip, limit)?;
+    Ok(HistoryPage {
+        commits: records.into_iter().map(|record| record.commit).collect(),
+        has_more,
+    })
+}
+
+fn git_hash_record(root: &Path, needle: &str) -> Option<HistoryRecord> {
+    if !(4..=40).contains(&needle.len()) || !needle.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let lower = needle.to_ascii_lowercase();
+    let full = git(root, &["rev-parse", "--verify", "--quiet", &format!("{lower}^{{commit}}")])?
+        .trim()
+        .to_string();
+    if full.is_empty() || git(root, &["merge-base", "--is-ancestor", &full, "HEAD"]).is_none() {
+        return None;
+    }
+    let format_arg = format!("--pretty=format:{GIT_LOG_FORMAT}");
     let out = git_run(
         root,
         &[
             "log",
+            "-1",
             "-z",
             "--no-color",
             "--no-show-signature",
             "--decorate=short",
-            "--date-order",
-            "-n",
-            &fetch,
-            &skip_arg,
             "--date=short",
             &format_arg,
-            "HEAD",
+            &full,
             "--",
         ],
-    )?;
-    let mut fields: Vec<String> = out
-        .split('\0')
-        .map(str::to_string)
-        .collect();
-    if fields.last().is_some_and(|f| f.is_empty()) {
-        fields.pop();
+    )
+    .ok()?;
+    parse_history_records(&out).into_iter().next()
+}
+
+/// Searches commit history across the full message, author, and commit hash. Empty queries use
+/// the normal unfiltered paginated log.
+fn git_log_page_search(
+    root: &Path,
+    skip: usize,
+    limit: usize,
+    query: &str,
+) -> Result<HistoryPage, String> {
+    let needle = query.trim();
+    if needle.is_empty() {
+        return git_log_page(root, skip, limit);
     }
-    let mut commits: Vec<CommitInfo> = fields
-        .chunks_exact(7)
-        .filter_map(|c| {
-            let hash = c[0].trim().to_string();
-            if hash.is_empty() {
-                return None;
-            }
-            Some(CommitInfo {
-                hash,
-                short: c[1].trim().to_string(),
-                author: c[3].trim().to_string(),
-                date: c[4].trim().to_string(),
-                refs: c[5].trim().to_string(),
-                subject: c[6].trim().to_string(),
-                parents: c[2].split_whitespace().map(str::to_string).collect(),
-            })
-        })
+    let fetch = skip.saturating_add(limit).saturating_add(1);
+    let mut records: Vec<HistoryRecord> = Vec::new();
+    let (mut by_message, _) = git_log_records(root, Some(("grep", needle)), 0, fetch)?;
+    records.append(&mut by_message);
+    let (mut by_author, _) = git_log_records(root, Some(("author", needle)), 0, fetch)?;
+    records.append(&mut by_author);
+    if let Some(record) = git_hash_record(root, needle) {
+        records.push(record);
+    }
+    records.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+    records.dedup_by(|a, b| a.commit.hash == b.commit.hash);
+    let total = records.len();
+    let start = skip.min(total);
+    let has_more = total > start.saturating_add(limit);
+    let commits = records
+        .into_iter()
+        .skip(start)
+        .take(limit)
+        .map(|record| record.commit)
         .collect();
-    let has_more = commits.len() > limit;
-    commits.truncate(limit);
     Ok(HistoryPage { commits, has_more })
 }
 
@@ -18931,6 +19063,14 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     // Find/replace family. Test replace before find because it carries the Alt modifier.
     if ev.is_command('f') {
+        if !ev.mods.shift
+            && !ev.mods.alt
+            && s.show_history
+            && s.git_pane_tab == GitPaneTab::History
+        {
+            s.focus_history_search(tx);
+            return true;
+        }
         if ev.mods.shift {
             s.focus_search(tx);
         } else if ev.mods.alt {
@@ -19249,6 +19389,14 @@ pub fn poll(s: &mut App, dt: f64, tx: &mut Tx) -> bool {
     if s.search_due.is_some_and(|due| now + 1e-9 >= due) {
         s.search_due = None;
         s.spawn_search_job();
+        changed = true;
+    }
+    if s.show_history
+        && s.git_pane_tab == GitPaneTab::History
+        && s.history_search_due.is_some_and(|due| now + 1e-9 >= due)
+    {
+        s.history_search_due = None;
+        s.load_history();
         changed = true;
     }
     if let Some((g, old_scroll)) = s
@@ -26703,6 +26851,70 @@ mod util {
         assert_eq!(error.recovery, None);
 
         assert_eq!(stderr_detail(b"fatal: one\nhint: two\n\n"), "fatal: one\nhint: two");
+    }
+
+    #[test]
+    fn history_search_covers_full_message_author_hash_and_paginates() {
+        let dir = git_repo("history-search", &[("a.txt", "one\n")]);
+        run_in(
+            &dir,
+            &[
+                "commit",
+                "-q",
+                "--allow-empty",
+                "--author=Maya Dev <maya@example.com>",
+                "-m",
+                "Searchable subject [bug]",
+                "-m",
+                "Body contains zebra-marker",
+            ],
+        );
+        let short = run_in(&dir, &["rev-parse", "--short", "HEAD"]).trim().to_string();
+        for i in 0..55 {
+            run_in(&dir, &["commit", "-q", "--allow-empty", "-m", &format!("later commit {i}")]);
+        }
+
+        let body = git_log_page_search(&dir, 0, 50, "zebra-marker").unwrap();
+        assert_eq!(body.commits.len(), 1, "full commit body is searched beyond the first page");
+        assert_eq!(body.commits[0].subject, "Searchable subject [bug]");
+        assert!(!body.has_more);
+
+        let author = git_log_page_search(&dir, 0, 50, "maya").unwrap();
+        assert_eq!(author.commits.len(), 1, "author header search is case-insensitive");
+        assert_eq!(author.commits[0].short, short);
+
+        let hash = git_log_page_search(&dir, 0, 50, &short).unwrap();
+        assert_eq!(hash.commits.len(), 1, "commit hash search resolves the commit");
+        assert_eq!(hash.commits[0].hash, run_in(&dir, &["rev-parse", "HEAD~55"]).trim());
+
+        let literal = git_log_page_search(&dir, 0, 50, "[bug]").unwrap();
+        assert_eq!(literal.commits.len(), 1, "regex metacharacters are matched literally");
+
+        let page1 = git_log_page_search(&dir, 0, 50, "later commit").unwrap();
+        assert_eq!(page1.commits.len(), 50);
+        assert!(page1.has_more, "search results paginate across full history");
+        let page2 = git_log_page_search(&dir, 50, 50, "later commit").unwrap();
+        assert_eq!(page2.commits.len(), 5);
+        assert!(!page2.has_more);
+
+        assert!(git_log_page_search(&dir, 0, 50, "definitely-no-match").unwrap().commits.is_empty());
+
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.show_history_view();
+        assert!(!app.history.iter().any(|c| c.subject == "Searchable subject [bug]"));
+        app.history_query = TextEdit::new("  zebra-marker  ");
+        app.load_history();
+        assert_eq!(app.history.len(), 1);
+        assert_eq!(app.history[0].subject, "Searchable subject [bug]");
+        assert_eq!(app.history_selected, Some(0));
+        app.history_query = TextEdit::new("no-such-commit");
+        app.load_history();
+        assert!(app.history.is_empty());
+        assert_eq!(app.history_selected, None);
+        app.history_query = TextEdit::new("Maya");
+        app.load_history();
+        assert_eq!(app.history.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }

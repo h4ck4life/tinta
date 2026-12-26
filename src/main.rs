@@ -8659,4 +8659,107 @@ while True:
         }
     }
 
+    #[test]
+    fn history_search_ui_debounces_filters_clears_and_shows_empty_state() {
+        let dir = std::env::temp_dir().join(format!("tinta-history-search-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            let out = test_git().arg("-C").arg(&dir).args(args).output().expect("git runs");
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "core.autocrlf", "false"]);
+        run(&["config", "user.email", "t@example.com"]);
+        run(&["config", "user.name", "T"]);
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "init"]);
+        run(&["commit", "-q", "--allow-empty", "-m", "Keep needle in subject"]);
+        run(&[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "--author=Maya Dev <maya@example.com>",
+            "-m",
+            "Other change",
+        ]);
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.dark_override = Some(true);
+        app.show_history_view();
+        let mut rt = configure_app(rune::App::new(editor_spec(init)).with_state(app))
+            .headless_runtime((1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("history-search-input").is_some(), "history search input rendered");
+        assert_eq!(rt.state.history.len(), 3);
+        let has_clear = |rt: &rune::Runtime<App>| {
+            rt.elements()
+                .iter()
+                .any(|e| e.role == "button" && e.label.as_deref() == Some("Clear history search"))
+        };
+        assert!(!has_clear(&rt), "clear button hidden while query is empty");
+        let wait_for = |rt: &mut rune::Runtime<App>, pred: &dyn Fn(&App) -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            while std::time::Instant::now() < deadline {
+                rt.frame(1.0 / 60.0);
+                if pred(&rt.state) {
+                    for _ in 0..2 {
+                        rt.frame(1.0 / 60.0);
+                    }
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(4));
+            }
+            panic!("timed out waiting for history search result");
+        };
+
+        // Debounced live search matches the full history and shows one row.
+        rt.update(|s, tx| {
+            s.history_query = TextEdit::new("needle");
+            s.history_query_changed(tx);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.history.len(), 3, "results wait for the debounce");
+        wait_for(&mut rt, &|s| s.history.len() == 1 && s.history[0].subject == "Keep needle in subject");
+        let texts = element_texts(&rt);
+        assert!(texts.iter().any(|t| t.contains("1 match")), "match count shown: {texts:?}");
+        assert!(rt.find("history-row-0").is_some());
+        assert!(has_clear(&rt), "clear button appears for a non-empty query");
+        assert_eq!(rt.state.history_selected, Some(0));
+
+        // Clearing restores full history and removes the clear button.
+        let (cx, cy) = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.role == "button" && e.label.as_deref() == Some("Clear history search"))
+            .map(|e| (e.rect[0] + e.rect[2] * 0.5, e.rect[1] + e.rect[3] * 0.5))
+            .unwrap();
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.history_query.text.is_empty(), "clear button empties query");
+        wait_for(&mut rt, &|s| s.history.len() == 3);
+        assert!(!has_clear(&rt), "clear button hides again after clearing");
+
+        // Author search works too.
+        rt.update(|s, tx| {
+            s.history_query = TextEdit::new("maya");
+            s.history_query_changed(tx);
+        });
+        wait_for(&mut rt, &|s| s.history.len() == 1 && s.history[0].subject == "Other change");
+
+        // No-match state renders a clear action.
+        rt.update(|s, tx| {
+            s.history_query = TextEdit::new("no-such-commit");
+            s.history_query_changed(tx);
+        });
+        wait_for(&mut rt, &|s| s.history_query.text == "no-such-commit" && s.history.is_empty() && !s.history_loading);
+        let texts = element_texts(&rt);
+        assert!(texts.iter().any(|t| t.contains("No commits match")), "no-match message shown: {texts:?}");
+        assert!(texts.iter().any(|t| t == "Clear search"), "empty state offers Clear search");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

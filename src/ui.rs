@@ -3542,8 +3542,17 @@ fn history_header(s: &App, k: &Kit) -> El {
     let tab = s.git_pane_tab;
     let (title, summary) = match tab {
         GitPaneTab::History => {
+            let searching = !s.history_query.text.trim().is_empty();
             let summary = if s.history_loading {
-                "loading…".to_string()
+                if searching { "searching…".to_string() } else { "loading…".to_string() }
+            } else if searching {
+                if s.history.is_empty() {
+                    "no matches".to_string()
+                } else if s.history_has_more {
+                    format!("{} matches loaded", s.history.len())
+                } else {
+                    format!("{} match{}", s.history.len(), if s.history.len() == 1 { "" } else { "es" })
+                }
             } else if s.history.is_empty() {
                 "no commits yet".to_string()
             } else if s.history_has_more {
@@ -3629,137 +3638,230 @@ fn history_body(s: &App, k: &Kit) -> El {
                     .color(k.c.text_muted),
             );
     }
-    if s.history.is_empty() {
-        if s.history_loading {
-            return col()
-                .key("history-loading")
-                .w_full()
-                .grow(1.0)
-                .center()
-                .gap(8.0)
-                .child(text("Loading commit history…").font(k.ty.ui_medium).color(k.c.text_base));
-        }
-        if let Some(err) = &s.history_error {
-            return col()
-                .key("history-error")
-                .w_full()
-                .grow(1.0)
-                .center()
-                .gap(8.0)
-                .padding(24.0)
-                .child(text("Could not load commit history").font(k.ty.ui_medium).color(k.c.text_base))
-                .child(text(err.clone()).font(k.ty.small).color(k.c.danger.fg).wrap())
-                .child(
-                    Button::new("Retry")
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press(|s: &mut App, _tx: &mut Tx| s.load_history())
-                        .build(k),
-                );
-        }
-        return col()
-            .key("history-empty")
-            .w_full()
-            .grow(1.0)
-            .center()
-            .gap(8.0)
-            .child(text("No commits yet").font(k.ty.ui_medium).color(k.c.text_base))
-            .child(
-                text("Stage files and commit to start the history.")
-                    .font(k.ty.ui)
-                    .color(k.c.text_muted),
-            );
+    let query = s.history_query.text.trim().to_string();
+    let searching = !query.is_empty();
+    let mut search_builder = TextInput::new(&s.history_query)
+        .placeholder("Search commits…")
+        .label("Search commit history")
+        .width(None)
+        .on_edit(|s: &mut App| -> &mut rune::TextEdit { &mut s.history_query })
+        .on_change(|s: &mut App, tx: &mut Tx| s.history_query_changed(tx))
+        .on_key_preview(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| match &ev.key {
+            Key::Escape if !s.history_query.text.is_empty() => {
+                s.history_query.clear();
+                s.history_query_changed(tx);
+                true
+            }
+            Key::Escape => {
+                s.close_history_view();
+                true
+            }
+            _ => false,
+        });
+    if !s.history_query.text.is_empty() {
+        search_builder = search_builder
+            .clear_button()
+            .clear_button_label("Clear history search")
+            .on_action(|s: &mut App, tx: &mut Tx| {
+                s.history_query.clear();
+                s.history_query_changed(tx);
+                tx.focus_when_shown("history-search-input", true);
+            });
     }
+    let search_input = search_builder.build(k);
+    let search_row = row()
+        .key("history-search-row")
+        .w_full()
+        .px(10.0)
+        .py(6.0)
+        .items_center()
+        .child(el().key("history-search-input").w_full().child(search_input));
+
     let graph_rows = commit_graph_rows(&s.history);
     let graph_width = graph_rows.iter().map(|r| r.graph.chars().count()).max().unwrap_or(1).max(1);
     let graph_col_w = (graph_width as f32 * 8.5).clamp(24.0, 110.0);
     let mut list = col().key("history-list-content").w_full().gap(2.0);
-    for (i, commit) in s.history.iter().enumerate() {
-        let mut meta = format!("{} · {}", commit.author, commit.date);
-        if !commit.refs.is_empty() {
-            meta.push_str(&format!(" · {}", commit.refs));
-        }
-        let selected = s.history_selected == Some(i);
-        let graph = graph_rows.get(i).map(|r| r.graph.as_str()).unwrap_or("");
-        let padded = format!("{graph:<graph_width$}");
-        let mut row_el = row()
-            .key(format!("history-row-{i}"))
-            .w_full()
-            .min_h(44.0)
-            .px(12.0)
-            .py(5.0)
-            .gap(8.0)
-            .items_center()
-            .radius(5.0)
-            .fill(if selected { k.c.layer_03 } else { Color::TRANSPARENT })
-            .hover_fill(k.c.hover)
-            .help(commit.hash.clone())
-            .on_press(move |s: &mut App, _tx: &mut Tx| s.select_history_commit(i))
-            .child(
-                text(padded)
-                    .key(format!("history-graph-{i}"))
-                    .font(k.ty.mono)
-                    .color(k.c.text_muted)
-                    .w(graph_col_w)
-                    .max_lines(1),
-            )
-            .child(
-                text(commit.short.clone())
-                    .font(k.ty.mono)
-                    .color(k.c.text_accent)
-                    .w(58.0)
-                    .max_lines(1),
-            )
-            .child(
+    if s.history.is_empty() {
+        if s.history_loading {
+            list = list.child(
                 col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(2.0)
+                    .key("history-loading")
+                    .w_full()
+                    .py(32.0)
+                    .gap(6.0)
+                    .center()
                     .child(
-                        text(commit.subject.clone())
-                            .font(k.ty.ui)
-                            .color(k.c.text_base)
-                            .max_lines(1)
-                            .truncate(),
-                    )
-                    .child(
-                        text(meta)
-                            .font(k.ty.small)
-                            .color(k.c.text_faint)
-                            .max_lines(1)
-                            .truncate(),
+                        text(if searching {
+                            "Searching commit history…"
+                        } else {
+                            "Loading commit history…"
+                        })
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base),
                     ),
             );
-        if commit.parents.len() > 1 {
-            row_el = row_el.child(text("merge").font(k.ty.small).color(k.c.text_faint).max_lines(1));
-        }
-        list = list.child(row_el);
-    }
-    if s.history_has_more || s.history_more_loading {
-        list = list.child(
-            row()
-                .key("history-load-more")
+        } else if let Some(err) = &s.history_error {
+            list = list.child(
+                col()
+                    .key("history-error")
+                    .w_full()
+                    .py(24.0)
+                    .px(16.0)
+                    .gap(8.0)
+                    .center()
+                    .child(text("Could not load commit history").font(k.ty.ui_medium).color(k.c.text_base))
+                    .child(text(err.clone()).font(k.ty.small).color(k.c.danger.fg).wrap())
+                    .child(
+                        Button::new("Retry")
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut App, _tx: &mut Tx| s.load_history())
+                            .build(k),
+                    ),
+            );
+        } else if searching {
+            let mut empty = col()
+                .key("history-empty")
                 .w_full()
-                .py(8.0)
+                .py(32.0)
+                .px(16.0)
+                .gap(6.0)
                 .center()
                 .child(
-                    Button::new(if s.history_more_loading { "Loading…" } else { "Load more commits" })
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press(|s: &mut App, _tx: &mut Tx| s.load_more_history())
-                        .build(k),
-                ),
-        );
+                    text(format!("No commits match “{query}”"))
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base)
+                        .wrap(),
+                )
+                .child(
+                    text("Search covers full commit messages, author names and commit hashes.")
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap(),
+                );
+            empty = empty.child(
+                Button::new("Clear search")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut App, tx: &mut Tx| {
+                        s.history_query.clear();
+                        s.history_query_changed(tx);
+                        tx.focus_when_shown("history-search-input", true);
+                    })
+                    .build(k),
+            );
+            list = list.child(empty);
+        } else {
+            list = list.child(
+                col()
+                    .key("history-empty")
+                    .w_full()
+                    .py(32.0)
+                    .gap(8.0)
+                    .center()
+                    .child(text("No commits yet").font(k.ty.ui_medium).color(k.c.text_base))
+                    .child(
+                        text("Stage files and commit to start the history.")
+                            .font(k.ty.ui)
+                            .color(k.c.text_muted),
+                    ),
+            );
+        }
+    } else {
+        for (i, commit) in s.history.iter().enumerate() {
+            let mut meta = format!("{} · {}", commit.author, commit.date);
+            if !commit.refs.is_empty() {
+                meta.push_str(&format!(" · {}", commit.refs));
+            }
+            let selected = s.history_selected == Some(i);
+            let graph = graph_rows.get(i).map(|r| r.graph.as_str()).unwrap_or("");
+            let padded = format!("{graph:<graph_width$}");
+            let mut row_el = row()
+                .key(format!("history-row-{i}"))
+                .w_full()
+                .min_h(44.0)
+                .px(12.0)
+                .py(5.0)
+                .gap(8.0)
+                .items_center()
+                .radius(5.0)
+                .fill(if selected { k.c.layer_03 } else { Color::TRANSPARENT })
+                .hover_fill(k.c.hover)
+                .help(commit.hash.clone())
+                .on_press(move |s: &mut App, _tx: &mut Tx| s.select_history_commit(i))
+                .child(
+                    text(padded)
+                        .key(format!("history-graph-{i}"))
+                        .font(k.ty.mono)
+                        .color(k.c.text_muted)
+                        .w(graph_col_w)
+                        .max_lines(1),
+                )
+                .child(
+                    text(commit.short.clone())
+                        .font(k.ty.mono)
+                        .color(k.c.text_accent)
+                        .w(58.0)
+                        .max_lines(1),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(commit.subject.clone())
+                                .font(k.ty.ui)
+                                .color(k.c.text_base)
+                                .max_lines(1)
+                                .truncate(),
+                        )
+                        .child(
+                            text(meta)
+                                .font(k.ty.small)
+                                .color(k.c.text_faint)
+                                .max_lines(1)
+                                .truncate(),
+                        ),
+                );
+            if commit.parents.len() > 1 {
+                row_el = row_el.child(text("merge").font(k.ty.small).color(k.c.text_faint).max_lines(1));
+            }
+            list = list.child(row_el);
+        }
+        if s.history_has_more || s.history_more_loading {
+            list = list.child(
+                row()
+                    .key("history-load-more")
+                    .w_full()
+                    .py(8.0)
+                    .center()
+                    .child(
+                        Button::new(if s.history_more_loading { "Loading…" } else { "Load more commits" })
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut App, _tx: &mut Tx| s.load_more_history())
+                            .build(k),
+                    ),
+            );
+        }
     }
-    let list_col = col()
+    let list_scroll = col()
         .key("history-list")
-        .w(history_list_width(s))
-        .min_w(220.0)
-        .h_full()
+        .w_full()
+        .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec { stick_bottom: false })
         .child(list)
         .scroll_bar(k);
+    let list_col = col()
+        .key("history-list-column")
+        .w(history_list_width(s))
+        .min_w(220.0)
+        .h_full()
+        .min_h(0.0)
+        .child(search_row)
+        .child(list_scroll);
     row()
         .key("history-body")
         .w_full()
