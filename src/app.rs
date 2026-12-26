@@ -1483,6 +1483,10 @@ impl App {
         let noop_waker: Waker = std::sync::Arc::new(|| {});
         let mut lsp = LspManager::new(root.clone());
         lsp.set_enabled(false);
+        let mut diff = DiffState::new(Vec::new());
+        diff.set_mode(DiffMode::Split);
+        let mut history_diff = DiffState::new(Vec::new());
+        history_diff.set_mode(DiffMode::Split);
         App {
             project_name: root
                 .file_name()
@@ -1518,7 +1522,7 @@ impl App {
             blame_rx,
             history: Vec::new(),
             history_selected: None,
-            history_diff: DiffState::new(Vec::new()),
+            history_diff,
             history_file_selected: None,
             history_error: None,
             history_loading: false,
@@ -1545,8 +1549,8 @@ impl App {
             git_gen: 0,
             git_tx,
             git_rx,
-            diff: DiffState::new(Vec::new()),
-            diff_mode: DiffMode::Unified,
+            diff,
+            diff_mode: DiffMode::Split,
             diff_all: Vec::new(),
             diff_staged: Vec::new(),
             diff_unstaged: Vec::new(),
@@ -24528,6 +24532,17 @@ mod util {
         );
         assert!(app.completion.is_none());
         assert!(app.status.is_none(), "empty auto LSP completion does not flash a status message");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diff_views_default_to_split_mode() {
+        let dir = temp_repo("diff-default-split");
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        let app = App::load(dir.clone(), Some("a.txt".to_string()));
+        assert_eq!(app.diff_mode, DiffMode::Split);
+        assert_eq!(app.diff.mode(), DiffMode::Split);
+        assert_eq!(app.history_diff.mode(), DiffMode::Split);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
