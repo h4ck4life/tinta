@@ -49,6 +49,17 @@ pub(crate) fn key_label(keys: &str) -> String {
         .replace('↵', "Enter")
 }
 
+/// Truncates a display label to `max` characters with an ellipsis, keeping compact toolbar and
+/// status-bar layouts from being pushed out by long names.
+fn short_label(label: &str, max: usize) -> String {
+    if label.chars().count() <= max {
+        return label.to_string();
+    }
+    let mut out: String = label.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
 #[cfg(test)]
 thread_local! {
     static VIEW_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -230,6 +241,8 @@ fn brand(s: &App, k: &Kit) -> El {
         .key("brand")
         .gap(8.0)
         .items_center()
+        .min_w(0.0)
+        .help(s.project_name.clone())
         .child(
             row()
                 .size(22.0, 22.0)
@@ -238,7 +251,14 @@ fn brand(s: &App, k: &Kit) -> El {
                 .fill(k.c.bg_accent)
                 .child(text("t").font(TextStyle::new(13.0, 700.0)).color(k.c.text_inverse)),
         )
-        .child(text(s.project_name.clone()).font(k.ty.ui_medium).color(k.c.text_base).max_lines(1))
+        .child(
+            text(s.project_name.clone())
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base)
+                .max_lines(1)
+                .truncate()
+                .max_w(180.0),
+        )
 }
 
 fn top_bar(s: &App, k: &Kit, dark: bool, titlebar_inset: f32, layers: &mut Vec<El>) -> El {
@@ -388,7 +408,8 @@ fn tab_chip(s: &App, g: GroupId, i: usize, tab: &Tab, k: &Kit) -> El {
                 .font(if active { k.ty.ui_medium } else { k.ty.ui })
                 .color(if active { k.c.text_base } else { k.c.text_muted })
                 .max_w(150.0)
-                .max_lines(1),
+                .max_lines(1)
+                .truncate(),
         )
         .child(
             el()
@@ -727,10 +748,11 @@ fn files_panel(s: &App, k: &Kit) -> El {
         col()
             .key("files-footer")
             .w_full()
-            .gap(8.0)
+            .gap(6.0)
             .child(el().w_full().h(1.0).fill(k.c.border_weak))
             .child(
                 row()
+                    .key("files-footer-actions")
                     .w_full()
                     .h(28.0)
                     .gap(8.0)
@@ -760,7 +782,6 @@ fn files_panel(s: &App, k: &Kit) -> El {
                             .build(k),
                     )
                     .child(row().grow(1.0))
-                    .child(text(footer_text).font(k.ty.small).color(footer_color))
                     .child(
                         row()
                             .key("refresh-all")
@@ -772,6 +793,15 @@ fn files_panel(s: &App, k: &Kit) -> El {
                             .on_press(|s: &mut App| s.refresh_all())
                             .child(text("↻").font(TextStyle::new(12.0, 500.0)).color(k.c.text_muted)),
                     ),
+            )
+            .child(
+                text(footer_text)
+                    .key("files-footer-status")
+                    .font(k.ty.small)
+                    .color(footer_color)
+                    .max_lines(1)
+                    .truncate()
+                    .w_full(),
             ),
     );
     panel
@@ -832,14 +862,31 @@ fn problems_panel(s: &App, k: &Kit) -> El {
                 continue;
             }
             let dir = dir_of(rel);
-            let mut header = row().w_full().h(26.0).px(4.0).gap(6.0).items_center().child(
-                text(file_name(rel))
-                    .font(k.ty.ui_medium)
-                    .color(k.c.text_base)
-                    .max_lines(1),
-            );
+            let mut header = row()
+                .w_full()
+                .h(26.0)
+                .px(4.0)
+                .gap(6.0)
+                .items_center()
+                .min_w(0.0)
+                .child(
+                    text(file_name(rel))
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base)
+                        .max_lines(1)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                );
             if !dir.is_empty() {
-                header = header.child(text(dir).font(k.ty.small).color(k.c.text_faint).max_lines(1));
+                header = header.child(
+                    text(dir)
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .max_lines(1)
+                        .truncate()
+                        .min_w(0.0),
+                );
             }
             list = list.child(header);
             for (i, d) in diags.iter().enumerate() {
@@ -873,7 +920,9 @@ fn problems_panel(s: &App, k: &Kit) -> El {
                                 .font(k.ty.small)
                                 .color(k.c.text_base)
                                 .max_lines(1)
-                                .grow(1.0),
+                                .truncate()
+                                .grow(1.0)
+                                .min_w(0.0),
                         )
                         .child(
                             text(format!("{}:{}", d.range.start.line + 1, d.range.start.character + 1))
@@ -901,7 +950,15 @@ fn problems_panel(s: &App, k: &Kit) -> El {
                 .px(4.0)
                 .gap(6.0)
                 .items_center()
-                .child(text(summary).font(k.ty.ui_medium).color(k.c.text_base).grow(1.0))
+                .child(
+                    text(summary)
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base)
+                        .max_lines(1)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
                 .child(
                     Button::new("Next")
                         .variant(ButtonVariant::Ghost)
@@ -927,7 +984,13 @@ fn problems_panel(s: &App, k: &Kit) -> El {
     if let Some(hint) = lang_hint {
         panel = panel
             .child(el().w_full().h(1.0).fill(k.c.border_weak))
-            .child(text(hint).font(k.ty.small).color(k.c.text_faint).max_lines(1));
+            .child(
+                text(hint)
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .max_lines(1)
+                    .truncate(),
+            );
     }
     panel
 }
@@ -1139,14 +1202,31 @@ fn search_panel(s: &App, k: &Kit) -> El {
         for (i, hit) in s.search_hits.iter().enumerate() {
             if hit.rel != last_file {
                 let dir = dir_of(&hit.rel);
-                let mut hdr = row().w_full().h(26.0).px(4.0).gap(6.0).items_center().child(
-                    text(file_name(&hit.rel))
-                        .font(k.ty.ui_medium)
-                        .color(k.c.text_base)
-                        .max_lines(1),
-                );
+                let mut hdr = row()
+                    .w_full()
+                    .h(26.0)
+                    .px(4.0)
+                    .gap(6.0)
+                    .items_center()
+                    .min_w(0.0)
+                    .child(
+                        text(file_name(&hit.rel))
+                            .font(k.ty.ui_medium)
+                            .color(k.c.text_base)
+                            .max_lines(1)
+                            .truncate()
+                            .grow(1.0)
+                            .min_w(0.0),
+                    );
                 if !dir.is_empty() {
-                    hdr = hdr.child(text(dir).font(k.ty.small).color(k.c.text_faint).max_lines(1));
+                    hdr = hdr.child(
+                        text(dir)
+                            .font(k.ty.small)
+                            .color(k.c.text_faint)
+                            .max_lines(1)
+                            .truncate()
+                            .min_w(0.0),
+                    );
                 }
                 results = results.child(hdr);
                 last_file = hit.rel.clone();
@@ -1175,7 +1255,10 @@ fn search_panel(s: &App, k: &Kit) -> El {
                         text(hit.preview.clone())
                             .font(k.ty.small)
                             .color(k.c.text_muted)
-                            .max_lines(1),
+                            .max_lines(1)
+                            .truncate()
+                            .grow(1.0)
+                            .min_w(0.0),
                     ),
             );
         }
@@ -1209,19 +1292,14 @@ fn search_panel(s: &App, k: &Kit) -> El {
         )
     };
     let toggles = row()
+        .key("search-toggles")
         .w_full()
         .gap(4.0)
         .items_center()
         .child(toggle("search-case", "Aa", s.search_match_case, "Match case", k))
         .child(toggle("search-word", "Word", s.search_whole_word, "Match whole word", k))
         .child(toggle("search-regex", ".*", s.search_regex, "Use regular expression", k))
-        .child(row().grow(1.0))
-        .child(
-            text(summary)
-                .font(k.ty.small)
-                .color(if s.search_error.is_some() { k.c.danger.fg } else { k.c.text_faint })
-                .max_lines(1),
-        );
+        .child(row().grow(1.0));
     let replace_row = row()
         .key("search-replace-row")
         .w_full()
@@ -1305,6 +1383,18 @@ fn search_panel(s: &App, k: &Kit) -> El {
     panel = panel
         .child(filters)
         .child(toggles);
+    if !summary.is_empty() {
+        panel = panel.child(
+            text(summary.clone())
+                .key("search-summary")
+                .font(k.ty.small)
+                .color(if s.search_error.is_some() { k.c.danger.fg } else { k.c.text_faint })
+                .max_lines(1)
+                .truncate()
+                .w_full()
+                .help(summary),
+        );
+    }
     if s.search_pending || s.search_cancelled {
         let total = s.search_total;
         let scanned = s.search_scanned.min(total);
@@ -1335,7 +1425,9 @@ fn search_panel(s: &App, k: &Kit) -> El {
                     .font(k.ty.small)
                     .color(if s.search_cancelled { k.c.warning.fg } else { k.c.text_muted })
                     .max_lines(1)
-                    .grow(1.0),
+                    .truncate()
+                    .grow(1.0)
+                    .min_w(0.0),
             );
         if s.search_pending {
             progress = progress.child(
@@ -1374,50 +1466,67 @@ fn scm_panel(s: &App, k: &Kit) -> El {
     let branch_label = if s.branch.is_empty() {
         "detached".to_string()
     } else {
-        format!("⎇ {}", s.branch)
+        format!("⎇ {}", short_label(&s.branch, 28))
     };
-    let toolbar = row()
+    let branch_help = if s.branch.is_empty() {
+        "Checkout / create / rename / delete branches".to_string()
+    } else {
+        format!("Branch: {} · checkout / create / rename / delete", s.branch)
+    };
+    let toolbar = col()
         .key("scm-toolbar")
         .w_full()
-        .gap(2.0)
-        .items_center()
+        .gap(4.0)
         .child(
-            row().key("scm-branch").child(
-                Button::new(branch_label)
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
-                    .disabled(git_busy)
-                    .help("Checkout / create / rename / delete branches")
-                    .on_press(|s: &mut App, tx: &mut Tx| s.open_branches_palette(tx))
-                    .build(k),
-            ),
+            row()
+                .key("scm-branch-row")
+                .w_full()
+                .min_w(0.0)
+                .items_center()
+                .child(
+                    row().key("scm-branch").grow(1.0).min_w(0.0).child(
+                        Button::new(branch_label)
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .disabled(git_busy)
+                            .help(branch_help)
+                            .on_press(|s: &mut App, tx: &mut Tx| s.open_branches_palette(tx))
+                            .build(k),
+                    ),
+                ),
         )
-        .child(row().grow(1.0))
-        .child(scm_tool_button("scm-fetch", "Fetch", "Fetch from remote (prune)", k, git_busy, |s, _| {
-            s.fetch_remote();
-        }))
-        .child({
-            let help = format!(
-                "Pull using {} strategy (configure with Git: Set pull strategy…)",
-                s.pull_mode.label()
-            );
-            scm_tool_button("scm-pull", "Pull", &help, k, git_busy, |s, _| {
-                s.pull_remote();
-            })
-        })
-        .child({
-            let push_help = if s.push_options.trim().is_empty() {
-                "Push current branch".to_string()
-            } else {
-                format!("Push current branch with options: {}", s.push_options)
-            };
-            scm_tool_button("scm-push", "Push", &push_help, k, git_busy, |s, _| {
-                s.push_remote();
-            })
-        })
-        .child(scm_tool_button("scm-history", "History", "Show commit history", k, git_busy, |s, _| {
-            s.show_history_view();
-        }));
+        .child(
+            row()
+                .key("scm-actions-row")
+                .w_full()
+                .gap(2.0)
+                .items_center()
+                .child(scm_tool_button("scm-fetch", "Fetch", "Fetch from remote (prune)", k, git_busy, |s, _| {
+                    s.fetch_remote();
+                }))
+                .child({
+                    let help = format!(
+                        "Pull using {} strategy (configure with Git: Set pull strategy…)",
+                        s.pull_mode.label()
+                    );
+                    scm_tool_button("scm-pull", "Pull", &help, k, git_busy, |s, _| {
+                        s.pull_remote();
+                    })
+                })
+                .child({
+                    let push_help = if s.push_options.trim().is_empty() {
+                        "Push current branch".to_string()
+                    } else {
+                        format!("Push current branch with options: {}", s.push_options)
+                    };
+                    scm_tool_button("scm-push", "Push", &push_help, k, git_busy, |s, _| {
+                        s.push_remote();
+                    })
+                })
+                .child(scm_tool_button("scm-history", "History", "Show commit history", k, git_busy, |s, _| {
+                    s.show_history_view();
+                })),
+        );
     // Commit box (same pattern as VS Code's Source Control view): Enter adds a body line,
     // Cmd/Ctrl+Enter commits.
     let commit_input = TextArea::new(&s.commit_msg)
@@ -1619,7 +1728,9 @@ fn git_operation_banner(s: &App, k: &Kit) -> Option<El> {
             .font(k.ty.small)
             .color(k.c.text_base)
             .max_lines(1)
-            .grow(1.0),
+            .truncate()
+            .grow(1.0)
+            .min_w(0.0),
         );
     if op == GitOperation::Rebase && s.rebase_todo.is_some() {
         top = top.child(row().key("git-edit-todo").child(
@@ -1778,8 +1889,8 @@ fn scm_row(entry: &ChangedEntry, staged: bool, index: usize, k: &Kit, selected: 
         .key(format!("scm-row-{}-{}", if staged { "staged" } else { "unstaged" }, entry.rel))
         .w_full()
         .h(28.0)
-        .px(6.0)
-        .gap(7.0)
+        .px(5.0)
+        .gap(5.0)
         .items_center()
         .radius(5.0)
         .fill(if selected { k.c.layer_03 } else { Color::TRANSPARENT })
@@ -1788,7 +1899,7 @@ fn scm_row(entry: &ChangedEntry, staged: bool, index: usize, k: &Kit, selected: 
         .child(text(letter).font(k.ty.mono).color(color).w(12.0))
         .child(
             row()
-                .gap(5.0)
+                .gap(4.0)
                 .items_center()
                 .min_w(0.0)
                 .grow(1.0)
@@ -1796,13 +1907,18 @@ fn scm_row(entry: &ChangedEntry, staged: bool, index: usize, k: &Kit, selected: 
                     text(file_name(&entry.rel))
                         .font(k.ty.ui)
                         .color(k.c.text_base)
-                        .max_lines(1),
+                        .max_lines(1)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
                 )
                 .child(
                     text(dir_of(&entry.rel))
                         .font(k.ty.small)
                         .color(k.c.text_faint)
-                        .max_lines(1),
+                        .max_lines(1)
+                        .truncate()
+                        .min_w(0.0),
                 ),
         )
         .child(text(counts).font(k.ty.small).color(k.c.text_faint).max_lines(1))
@@ -1889,13 +2005,17 @@ fn scm_conflict_row(entry: &ChangedEntry, index: usize, k: &Kit, blocked: bool) 
                         .font(k.ty.ui)
                         .color(k.c.text_base)
                         .max_lines(1)
-                        .grow(1.0),
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
                 )
                 .child(
                     text(dir_of(&entry.rel))
                         .font(k.ty.small)
                         .color(k.c.text_faint)
-                        .max_lines(1),
+                        .max_lines(1)
+                        .truncate()
+                        .min_w(0.0),
                 )
                 .child(text("conflict").font(k.ty.small).color(k.c.danger.fg)),
         )
@@ -3096,10 +3216,10 @@ fn diagram_pane(s: &App, g: GroupId, tab: &Tab, k: &Kit, dark: bool) -> El {
             ),
     };
 
-    let mut chips = row().w_full().gap(6.0).items_center();
+    let mut preset_row = row().key("diagram-presets").gap(6.0).items_center().min_w(0.0);
     for (i, name) in DIAGRAM_PRESETS.iter().enumerate() {
         let active = preset == i;
-        chips = chips.child(
+        preset_row = preset_row.child(
             Button::new(*name)
                 .variant(if active { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
                 .control_size(ControlSize::Small)
@@ -3109,7 +3229,7 @@ fn diagram_pane(s: &App, g: GroupId, tab: &Tab, k: &Kit, dark: bool) -> El {
         );
     }
     let export_kit = k.clone();
-    chips = chips.child(row().grow(1.0)).child(
+    let export_button = row().key("diagram-export").child(
         Button::new("Export SVG")
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
@@ -3119,6 +3239,33 @@ fn diagram_pane(s: &App, g: GroupId, tab: &Tab, k: &Kit, dark: bool) -> El {
             })
             .build(k),
     );
+    // In a narrow split pane the preset buttons alone nearly fill the row; give Export SVG its
+    // own row instead of clipping it off the right edge, and keep presets horizontally scrollable
+    // for very narrow splits.
+    let chips = if pane_w >= 400.0 {
+        row()
+            .key("diagram-toolbar")
+            .w_full()
+            .gap(6.0)
+            .items_center()
+            .child(preset_row)
+            .child(row().grow(1.0))
+            .child(export_button)
+    } else {
+        col()
+            .key("diagram-toolbar")
+            .w_full()
+            .gap(6.0)
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .scroll_x()
+                    .scroll_x_wheel(true)
+                    .child(preset_row),
+            )
+            .child(row().w_full().items_center().child(row().grow(1.0)).child(export_button))
+    };
 
     let pane = col()
         .key(format!("diagram-pane{}", g.suffix()))
@@ -4056,7 +4203,11 @@ fn status_pill(
 fn status_bar(s: &App, k: &Kit) -> El {
     let mut left = row().gap(6.0).items_center().min_w(0.0).grow(1.0);
     if s.is_git {
-        let branch_label = if s.branch.is_empty() { "detached".to_string() } else { format!("⎇ {}", s.branch) };
+        let branch_label = if s.branch.is_empty() {
+            "detached".to_string()
+        } else {
+            format!("⎇ {}", short_label(&s.branch, 16))
+        };
         left = left.child(status_pill(
             "status-branch",
             branch_label,
@@ -4105,9 +4256,25 @@ fn status_bar(s: &App, k: &Kit) -> El {
         ));
     }
     if let Some(busy) = &s.git_busy {
-        left = left.child(text(format!("Git: {busy}…")).font(k.ty.small).color(k.c.text_accent).max_lines(1));
+        left = left.child(
+            text(format!("Git: {busy}…"))
+                .font(k.ty.small)
+                .color(k.c.text_accent)
+                .max_lines(1)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        );
     } else if let Some((msg, _)) = &s.status {
-        left = left.child(text(msg.clone()).font(k.ty.small).color(k.c.text_base).max_lines(1));
+        left = left.child(
+            text(msg.clone())
+                .font(k.ty.small)
+                .color(k.c.text_base)
+                .max_lines(1)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        );
     }
 
     let mut right = row().gap(8.0).items_center();

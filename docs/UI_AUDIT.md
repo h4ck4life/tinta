@@ -54,6 +54,23 @@ Each run asserts:
    results. Local member fallback excludes keywords/snippets, auto-triggered empty LSP responses
    no longer flash "No completions", and LSP `itemDefaults`, `InsertReplaceEdit` ranges,
    `labelDetails`, `preselect`, deprecation tags, and Markdown documentation are honoured.
+6. **Explorer footer overflow.** The Files panel footer packed New file, New folder, file count
+   and Refresh into one 264 pt row, clipping the count/refresh action. Actions and status now use
+   two rows, so Refresh and the file/drop hint stay fully visible.
+7. **SCM toolbar and long names.** The Source Control toolbar overflowed with any branch longer
+   than `main`; the branch selector and Fetch/Pull/Push/History actions now occupy separate rows,
+   branch labels shorten with a full-name tooltip, and long file/path names, status messages,
+   problem rows and search summaries truncate inside their containers. The search summary moved
+   to its own row instead of competing with option toggles.
+8. **Narrow diagram split toolbar.** Preset chips plus Export SVG overflowed the diagram pane in
+   a 900×560 split layout, clipping Export SVG off-screen. Narrow panes now stack Export SVG on
+   its own row and make presets horizontally scrollable; wide panes keep the single-row toolbar.
+9. **Top bar and tab bounds.** Long workspace names and tab filenames are width-bounded and
+   ellipsized instead of pushing tabs or theme controls out of the top bar.
+10. **Audit coverage.** The matrix now fails if any visible button leaves the window or any
+    sidebar/status-bar descendant overflows its container, and a dedicated regression test
+    exercises long project names, branch names, file paths, problem messages, search errors,
+    status messages, selections and the explorer footer.
 
 ## Native rendered snapshots
 

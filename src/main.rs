@@ -4183,6 +4183,152 @@ mod tests {
     }
 
     #[test]
+    fn long_sidebar_and_status_content_stays_inside_panels() {
+        use crate::app::{ChangedEntry, GroupId, SidebarTab};
+        use crate::lsp::{Diagnostic, Position, Range, Severity};
+        let assert_inside = |rt: &rune::Runtime<App>, key: &str, what: &str| {
+            let elements = rt.elements();
+            let container = elements
+                .iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some(key) && e.rect[2] > 0.0)
+                .unwrap_or_else(|| panic!("{what}: missing {key}"));
+            let bounds = container.rect;
+            let prefix = format!("{}/", container.path.trim_end_matches('/'));
+            for el in &elements {
+                if el.exiting || el.rect[2] <= 0.0 || el.rect[3] <= 0.0 || !el.path.starts_with(&prefix) {
+                    continue;
+                }
+                let r = el.rect;
+                assert!(
+                    r[0] >= bounds[0] - 0.75
+                        && r[1] >= bounds[1] - 0.75
+                        && r[0] + r[2] <= bounds[0] + bounds[2] + 0.75
+                        && r[1] + r[3] <= bounds[1] + bounds[3] + 0.75,
+                    "{what}: {} overflows {key} {:?} > {bounds:?} ({:?})",
+                    el.path,
+                    r,
+                    el.text
+                );
+            }
+        };
+        let mut rt = build_app(true).headless_runtime((900.0, 560.0), Env::new(false, 1.0));
+        rt.update(|s, _| {
+            s.sidebar_open = true;
+            s.sidebar_tab = SidebarTab::Files;
+            s.project_name = "an-extremely-long-workspace-project-name-that-would-otherwise-push-the-top-bar-controls-out-of-the-window".into();
+            s.branch = "feature/very-long-branch-name-that-used-to-push-toolbar-buttons".into();
+            s.is_git = true;
+            s.status = Some((
+                "A very long status message that must truncate instead of pushing status items out of the window. ".repeat(3),
+                std::time::Instant::now(),
+            ));
+            if let Some(tab) = s.tabs.first_mut() {
+                let len = tab.edit.text.len();
+                tab.edit.set_selection(0, len.min(1000));
+            }
+        });
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_inside(&rt, "sidebar", "files footer (long status + actions)");
+        assert_inside(&rt, "status-bar", "long status message");
+        let elements = rt.elements();
+        let brand = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("brand"))
+            .expect("brand element");
+        assert!(brand.rect[2] <= 220.0 && brand.rect[2] > 0.0, "long project name is bounded: {:?}", brand.rect);
+        let top = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("top"))
+            .expect("top bar element");
+        for el in &elements {
+            if el.exiting || el.rect[2] <= 0.0 || el.rect[3] <= 0.0 {
+                continue;
+            }
+            if el.path.contains("/top/") && !el.path.contains("/tabs") {
+                let r = el.rect;
+                let b = top.rect;
+                assert!(
+                    r[0] >= b[0] - 0.75 && r[0] + r[2] <= b[0] + b[2] + 0.75,
+                    "top-bar child {} overflows with a long project name: {:?} > {:?}",
+                    el.path,
+                    r,
+                    b
+                );
+            }
+        }
+        assert!(
+            elements.iter().any(|e| e.key.as_deref() == Some("refresh-all") && e.rect[2] >= 20.0 && e.rect[3] >= 20.0),
+            "refresh button remains visible in the files footer"
+        );
+        assert!(
+            elements.iter().any(|e| e.key.as_deref() == Some("files-footer-status")
+                && e.text.as_deref().is_some_and(|t| t.contains("files"))),
+            "file count stays visible on its own footer row"
+        );
+
+        rt.update(|s, _| {
+            s.sidebar_tab = SidebarTab::Changes;
+            s.staged = vec![ChangedEntry {
+                rel: "nested/very/long/directory/path/with/an/extremely_long_filename_that_should_truncate.rs".into(),
+                status: 'M',
+                added: 12345,
+                deleted: 6789,
+                binary: false,
+            }];
+            s.unstaged = vec![ChangedEntry {
+                rel: "another/very/long/path/file_with_a_long_name.ts".into(),
+                status: 'U',
+                added: 1,
+                deleted: 0,
+                binary: false,
+            }];
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_inside(&rt, "sidebar", "long SCM names and branch");
+        let elements = rt.elements();
+        for key in ["scm-branch", "scm-fetch", "scm-pull", "scm-push", "scm-history"] {
+            assert!(
+                elements.iter().any(|e| e.key.as_deref() == Some(key) && e.rect[2] > 0.0 && e.rect[3] > 0.0),
+                "SCM toolbar {key} stays visible with a long branch name"
+            );
+        }
+
+        rt.update(|s, _| {
+            s.sidebar_tab = SidebarTab::Problems;
+            s.diagnostics.insert(
+                "nested/very/long/path/and_filename_with_a_long_component.rs".into(),
+                vec![Diagnostic {
+                    range: Range { start: Position { line: 0, character: 0 }, end: Position { line: 0, character: 1 } },
+                    severity: Severity::Error,
+                    message: "a very long diagnostic message that should truncate rather than push its line number outside the sidebar".into(),
+                    source: "rustc".into(),
+                    code: Some("E0308".into()),
+                }],
+            );
+            let _ = GroupId::Left;
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_inside(&rt, "sidebar", "long problem path and message");
+
+        rt.update(|s, _| {
+            s.sidebar_tab = SidebarTab::Search;
+            s.search_ran = true;
+            s.search_error = Some("a very long invalid regular expression explanation that must not overflow the search panel when displayed as the summary".into());
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_inside(&rt, "sidebar", "long search error summary");
+        assert!(
+            rt.elements().iter().any(|e| e.key.as_deref() == Some("search-summary") && e.text.as_deref().is_some_and(|t| t.contains("Invalid regex"))),
+            "search summary is rendered on its own row"
+        );
+    }
+
+    #[test]
     fn completion_popup_layout_columns_docs_hover_and_deprecation() {
         let dir = std::env::temp_dir().join(format!("tinta-completion-layout-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -7626,6 +7772,49 @@ while True:
                                 where_(),
                                 el.rect
                             ));
+                        }
+                    }
+                }
+                // Sidebar and status bar content must stay inside their containers: long file
+                // names, branch names, messages, or problem summaries must not push controls
+                // outside the panel or window.
+                // Every visible button must remain fully inside the window: this catches
+                // toolbars that push controls off-screen on narrow panes or long labels.
+                for el in &elements {
+                    if el.exiting || el.role != "button" || el.rect[2] <= 0.0 || el.rect[3] <= 0.0 {
+                        continue;
+                    }
+                    if !ui_rect_inside(el.rect, window) {
+                        failures.push(format!(
+                            "{} button out of window: {} {:?} ({:?})",
+                            where_(),
+                            el.path,
+                            el.rect,
+                            el.text
+                        ));
+                    }
+                }
+                for key in ["sidebar", "status-bar"] {
+                    if let Some(container) = live(key) {
+                        let bounds = container.rect;
+                        let prefix = format!("{}/", container.path.trim_end_matches('/'));
+                        for el in &elements {
+                            if el.exiting || el.rect[2] <= 0.0 || el.rect[3] <= 0.0 {
+                                continue;
+                            }
+                            if !el.path.starts_with(&prefix) {
+                                continue;
+                            }
+                            if !ui_rect_inside(el.rect, bounds) {
+                                failures.push(format!(
+                                    "{} {key} descendant overflows {:?} > {:?}: {} ({:?})",
+                                    where_(),
+                                    el.rect,
+                                    bounds,
+                                    el.path,
+                                    el.text
+                                ));
+                            }
                         }
                     }
                 }
