@@ -2,7 +2,7 @@
 
 A lean, keyboard-first text editor built in Rust on [Rune](https://github.com/anomalyco/rune): native file tree, Git, code intelligence, and Markdown/Mermaid preview with two-way scroll sync.
 
-![Tinta — Markdown split view](assets/screenshots/markdown.png)
+![Tinta - Markdown split view](assets/screenshots/markdown.png)
 
 ## Install
 
@@ -21,23 +21,23 @@ scoop bucket add tinta https://github.com/h4ck4life/scoop-tinta
 scoop install tinta/tinta-editor
 ```
 
-The Scoop manifest is named `tinta-editor` to avoid colliding with the unrelated `tinta` app in Scoop's Extras bucket; the installed command is still `tinta`.
+The Scoop manifest is named `tinta-editor` to avoid colliding with the unrelated `tinta` app in Scoop's Extras bucket. The installed command is still `tinta`.
 
 Pre-built downloads are on the [releases page](https://github.com/h4ck4life/tinta/releases).
 
 ## Features
 
-- **Editor** — tabs, split groups, multi-cursor, undo/redo, folds, word wrap, minimap, auto-save, indentation and LF/CRLF conversion, session restore.
-- **Markdown** — GFM tables and task lists, Mermaid, local images, LaTeX math, split preview with two-way scroll sync.
-- **Code intelligence** — LSP diagnostics, completion, quick fixes, formatting, definitions, references, hover, rename, organize imports, code actions, and symbols. Heuristic fallback works without a server.
-- **Search** — quick open, command palette, find/replace, workspace search with glob filters, live progress, cancel, and undoable Replace All.
-- **Git** — staging, diffs, history, blame, branches, fetch/pull/push, conflict resolution, and merge/rebase/cherry-pick/revert.
-- **Workspace** — gitignore-aware tree, rename, drag move/copy, Trash delete, recents, system pickers, light/dark themes, and multi-window layouts.
-- **Lean by design** — no AI features, telemetry, or integrated terminal.
+- **Editor**: tabs, split groups, multi-cursor, undo/redo, folds, word wrap, minimap, auto-save, indentation and LF/CRLF conversion, session restore.
+- **Markdown**: GFM tables and task lists, Mermaid, local images, LaTeX math, split preview with two-way scroll sync.
+- **Code intelligence**: LSP diagnostics, completion, quick fixes, formatting, definitions, references, hover, rename, organize imports, code actions, and symbols. Heuristic fallback works without a server.
+- **Search**: quick open, command palette, find/replace, workspace search with glob filters, live progress, cancel, and undoable Replace All.
+- **Git**: staging, diffs, history, blame, branches, fetch/pull/push, conflict resolution, and merge/rebase/cherry-pick/revert.
+- **Workspace**: gitignore-aware tree, rename, drag move/copy, Trash delete, recents, system pickers, light/dark themes, and multi-window layouts.
+- **Lean by design**: no AI features, telemetry, or integrated terminal.
 
 ## Shortcuts
 
-macOS shortcuts shown; Windows/Linux use `Ctrl` instead of `⌘`.
+macOS shortcuts shown. Windows/Linux use `Ctrl` instead of `⌘`.
 
 | Shortcut | Action |
 | --- | --- |
@@ -75,11 +75,26 @@ TINTA_DEMO=1 cargo run -- --snap /tmp/tinta.png --scene markdown-split --size 11
 
 ## Limits
 
-- **Language servers** — found on `PATH`: `rust-analyzer`, `clangd`, `pyright-langserver`, `typescript-language-server`, `gopls`, `jdtls`, `kotlin-language-server`. Override with `TINTA_LSP_RUST`, `TINTA_LSP_CLANGD`, `TINTA_LSP_PYTHON`, `TINTA_LSP_TYPESCRIPT`, `TINTA_LSP_GO`, `TINTA_LSP_JAVA`, or `TINTA_LSP_KOTLIN`. Without one, diagnostics hovers, completion, symbols, and rename fall back to heuristics; hover, formatting, and definitions require a server.
-- **Size limits** — files must be UTF-8 under 8 MB. Workspace search skips files over 512 KB and caps at 3,000 files / 200 hits (configurable to 50,000 / 5,000). Workspace symbols index up to 2,000 files under 128 KB; Explorer lists up to 20,000 files / 10,000 folders.
-- **Platforms** — macOS arm64 is primary; CI also builds Windows x64/ARM64 and Intel macOS. System pickers use `osascript`, PowerShell, or `zenity`/`kdialog`. Window placement is native-only (compositor-owned on Wayland); up to 8 secondary windows restore. Git push options need server support; interactive rebase needs Git's merge backend.
-- **Testing gaps** — performance numbers cover macOS arm64 only ([docs/PERFORMANCE.md](docs/PERFORMANCE.md)); native Windows timing is unbenchmarked. Automated layout/theme/scale audits cover all demo scenes ([docs/UI_AUDIT.md](docs/UI_AUDIT.md)); manual testing across every display configuration and real-window interaction on Windows remain unverified.
+- **Language servers**
+  - Looked up on `PATH`: `rust-analyzer`, `clangd`, `pyright-langserver`, `typescript-language-server`, `gopls`, `jdtls`, `kotlin-language-server`.
+  - Override with `TINTA_LSP_RUST`, `TINTA_LSP_CLANGD`, `TINTA_LSP_PYTHON`, `TINTA_LSP_TYPESCRIPT`, `TINTA_LSP_GO`, `TINTA_LSP_JAVA`, or `TINTA_LSP_KOTLIN`.
+  - Without a server, diagnostics hovers, completion, symbols, and rename use heuristics. Hover, formatting, and definitions require a server.
+- **Size limits**
+  - Files must be UTF-8 under 8 MB.
+  - Workspace search skips files over 512 KB and caps at 3,000 files / 200 hits, configurable up to 50,000 files / 5,000 hits.
+  - Workspace symbols index up to 2,000 files under 128 KB each.
+  - Explorer lists up to 20,000 files / 10,000 folders.
+- **Platforms**
+  - macOS arm64 is the primary target. CI also builds Windows x64/ARM64 and Intel macOS.
+  - System pickers use `osascript`, PowerShell, or `zenity`/`kdialog`.
+  - Window placement is native-only and compositor-owned on Wayland.
+  - Up to 8 secondary windows restore.
+  - Git push options require server support. Interactive rebase requires Git's merge backend.
+- **Testing gaps**
+  - Performance numbers cover macOS arm64 only ([docs/PERFORMANCE.md](docs/PERFORMANCE.md)). Native Windows timing is unbenchmarked.
+  - Automated layout, theme, and scale audits cover all demo scenes ([docs/UI_AUDIT.md](docs/UI_AUDIT.md)).
+  - Manual testing across every display configuration and real-window interaction on Windows remain unverified.
 
 ## License
 
-MIT. Rune and its component libraries are MIT-licensed by Anomaly; fonts and tokens come from `rune-theme-opencode`.
+MIT. Rune and its component libraries are MIT-licensed by Anomaly. Fonts and tokens come from `rune-theme-opencode`.
