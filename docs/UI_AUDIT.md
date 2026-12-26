@@ -9,7 +9,7 @@ cargo test --locked ui_audit_scenes_fit
 
 ## Automated matrix
 
-All 62 demo scenes in `DEMO_SCENES` are rendered at four configurations (248 runs):
+All 64 demo scenes in `DEMO_SCENES` are rendered at four configurations (256 runs):
 
 | Configuration | Window | Theme | Display scale | Token font |
 | --- | --- | --- | --- | --- |
@@ -102,6 +102,10 @@ Each run asserts:
     documentation now open in the system browser or mail app, with a pointer cursor and hover
     underline. Relative or unsupported schemes stay plain text, and refused opens report an
     error in the status bar without launching anything.
+18. **Coverage overlay and actions popover.** The `coverage` and `coverage-popover` scenes audit
+    gutter markers, subtle line tint, the status summary, and the bottom-right coverage actions
+    popover at every matrix configuration, including minimum size, light/dark themes and large
+    text.
 
 ## Native rendered snapshots
 

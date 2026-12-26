@@ -16,6 +16,7 @@
 #![forbid(unsafe_code)]
 
 mod app;
+mod coverage;
 mod demo;
 mod format;
 mod image_view;
@@ -131,6 +132,8 @@ const DEMO_SCENES: &[(&str, fn(&mut App))] = &[
     ("multicursor", scene_multicursor),
     ("save-guard", scene_save_guard),
     ("git-error", scene_git_error),
+    ("coverage", scene_coverage),
+    ("coverage-popover", scene_coverage_popover),
 ];
 
 fn editor_spec(init: fn() -> App) -> AppSpec<App> {
@@ -1322,6 +1325,43 @@ fn scene_git_error(s: &mut App) {
     s.set_status("Pull failed: branches diverged");
 }
 
+fn demo_coverage_report() -> coverage::CoverageReport {
+    let mut files = std::collections::BTreeMap::new();
+    let mut demo_lines = std::collections::BTreeMap::new();
+    for line in [0usize, 1, 2, 5, 6, 7, 8, 11, 16, 17, 18] {
+        demo_lines.insert(line, coverage::LineCoverage::new(2, None));
+    }
+    demo_lines.insert(13, coverage::LineCoverage::new(3, Some((2, 4))));
+    demo_lines.insert(18, coverage::LineCoverage::new(2, Some((1, 2))));
+    demo_lines.insert(19, coverage::LineCoverage::new(0, None));
+    files.insert(
+        "scripts/demo.py".to_string(),
+        coverage::FileCoverage { lines: demo_lines },
+    );
+    let mut main_lines = std::collections::BTreeMap::new();
+    for line in 0..8usize {
+        main_lines.insert(line, coverage::LineCoverage::new(4, None));
+    }
+    files.insert(
+        "src/main.rs".to_string(),
+        coverage::FileCoverage { lines: main_lines },
+    );
+    coverage::CoverageReport { files }
+}
+
+fn scene_coverage(s: &mut App) {
+    open_demo_tab(s, "scripts/demo.py");
+    s.show_history = false;
+    s.coverage_popover_open = false;
+    s.set_demo_coverage("coverage/lcov.info", demo_coverage_report(), &[]);
+}
+
+fn scene_coverage_popover(s: &mut App) {
+    scene_coverage(s);
+    s.set_demo_coverage("coverage/lcov.info", demo_coverage_report(), &["scripts/demo.py"]);
+    s.coverage_popover_open = true;
+}
+
 fn scene_save_guard(s: &mut App) {
     scene_source(s);
     s.show_history = false;
@@ -1342,9 +1382,11 @@ fn setup(s: &mut App, waker: rune::Waker) {
     s.set_media_waker(waker.clone());
     s.set_lsp_waker(waker.clone());
     s.set_git_waker(waker.clone());
+    s.set_coverage_waker(waker.clone());
     s.set_format_waker(waker);
     if !s.demo {
         s.enable_lsp();
+        s.start_initial_coverage();
     }
 }
 
@@ -8041,6 +8083,7 @@ while True:
             "conflict-bar",
             "find-bar",
             "git-error-card",
+            "coverage-popover",
         ];
         let mut failures: Vec<String> = Vec::new();
         for (scene_name, scene) in DEMO_SCENES {
@@ -8878,6 +8921,126 @@ while True:
         rt.key(KeyEvent { key: Key::Escape, mods: Mods::NONE });
         rt.frame(1.0 / 60.0);
         assert!(!rt.state.show_history, "second Escape closes History");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coverage_overlay_status_popover_toggle_clear_and_stale_ui() {
+        let dir = std::env::temp_dir().join(format!("tinta-coverage-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("coverage")).unwrap();
+        std::fs::write(dir.join("src/app.ts"), "const a = 1;\nconst b = 2;\nconst c = 3;\n").unwrap();
+        std::fs::write(dir.join("src/other.ts"), "export const x = 1;\n").unwrap();
+        std::fs::write(
+            dir.join("coverage/lcov.info"),
+            "SF:src/app.ts\nDA:1,3\nDA:2,0\nDA:3,2\nBRDA:3,0,0,1\nBRDA:3,0,1,0\nend_of_record\nSF:src/other.ts\nDA:1,5\nend_of_record\n",
+        )
+        .unwrap();
+        let mut app = App::load(dir.clone(), Some("src/app.ts".to_string()));
+        app.dark_override = Some(true);
+        app.start_initial_coverage();
+        assert!(app.coverage.is_some(), "auto-detected report loaded synchronously without a waker");
+        let mut rt = configure_app(rune::App::new(editor_spec(init)).with_state(app))
+            .headless_runtime((1180.0, 760.0), Env::new(true, 1.0));
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        let texts = element_texts(&rt);
+        assert!(texts.iter().any(|t| t == "Coverage 67%"), "status summary shown: {texts:?}");
+        assert!(rt.find("status-coverage").is_some(), "coverage status pill clickable");
+        assert!(rt.find("gutter-line-fill-bar-0").is_some(), "covered gutter bar rendered");
+        assert!(rt.find("gutter-line-fill-bar-1").is_some(), "uncovered gutter bar rendered");
+        assert!(rt.find("gutter-line-fill-bar-2").is_some(), "partial gutter bar rendered");
+        let marker_help: Vec<String> = rt
+            .elements()
+            .iter()
+            .filter(|e| e.help.as_deref().is_some_and(|h| h.starts_with("Line ")))
+            .filter_map(|e| e.help.clone())
+            .collect();
+        assert!(marker_help.iter().any(|h| h.contains("Line 1: covered · 3 hits")), "covered marker help: {marker_help:?}");
+        assert!(marker_help.iter().any(|h| h.contains("Line 2: uncovered · 0 hits")), "uncovered marker help: {marker_help:?}");
+        assert!(
+            marker_help.iter().any(|h| h.contains("Line 3: partial · 2 hits · branches 1/2")),
+            "partial branch tooltip: {marker_help:?}"
+        );
+
+        let click = |rt: &mut rune::Runtime<App>, (x, y): (f32, f32)| {
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+        };
+        let (sx, sy) = rt.find("status-coverage").expect("coverage pill");
+        click(&mut rt, (sx, sy));
+        assert!(rt.state.coverage_popover_open, "clicking status pill opens coverage actions");
+        assert!(rt.find("coverage-popover").is_some());
+        let texts = element_texts(&rt);
+        for expected in [
+            "Active file",
+            "Workspace",
+            "67% lines · 50% branches",
+            "75% lines · 50% branches",
+            "Load Report…",
+            "Refresh",
+            "Hide overlay",
+            "Clear",
+        ] {
+            assert!(texts.iter().any(|t| t == expected), "popover text {expected:?} missing: {texts:?}");
+        }
+
+        let click_button = |rt: &mut rune::Runtime<App>, label: &str| {
+            let rect = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.role == "button" && e.label.as_deref() == Some(label) && e.path.contains("coverage-popover"))
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("missing coverage button {label}"));
+            click(rt, (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5));
+        };
+
+        click_button(&mut rt, "Hide overlay");
+        assert!(!rt.state.coverage_visible, "toggle hides the overlay");
+        assert!(rt.state.coverage_popover_open, "actions stay open after toggling");
+        assert!(rt.find("gutter-line-fill-bar-0").is_none(), "gutter bar and overlay disappear when hidden");
+        let texts = element_texts(&rt);
+        assert!(texts.iter().any(|t| t == "Coverage hidden"), "status reflects hidden overlay: {texts:?}");
+        assert!(texts.iter().any(|t| t == "Show overlay"), "button label flips: {texts:?}");
+        click_button(&mut rt, "Show overlay");
+        assert!(rt.state.coverage_visible);
+        assert!(rt.find("gutter-line-fill-bar-0").is_some());
+
+        // Editing marks stale; overlay stays but dims and the popover explains why.
+        rt.update(|s, tx| {
+            s.tabs[0].edit.insert("// edit\n");
+            s.note_edit(tx);
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.coverage_is_stale("src/app.ts"));
+        let texts = element_texts(&rt);
+        assert!(texts.iter().any(|t| t == "Coverage 67% stale"), "status shows stale: {texts:?}");
+        assert!(
+            texts.iter().any(|t| t.contains("Coverage may be stale")),
+            "popover explains stale state: {texts:?}"
+        );
+        assert!(
+            rt.elements().iter().any(|e| e.help.as_deref().is_some_and(|h| h.contains("stale"))),
+            "line tooltip marks stale"
+        );
+
+        // Escape closes the popover before any other Escape handling.
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::NONE });
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.coverage_popover_open);
+        assert!(rt.state.coverage.is_some());
+        let (sx, sy) = rt.find("status-coverage").expect("coverage pill");
+        click(&mut rt, (sx, sy));
+        click_button(&mut rt, "Clear");
+        assert!(rt.state.coverage.is_none(), "Clear unloads the report");
+        assert!(!rt.state.coverage_popover_open);
+        assert!(rt.find("status-coverage").is_none(), "status pill disappears when cleared");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

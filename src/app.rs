@@ -2,7 +2,7 @@
 //! diffs built from text pairs, tab management, fuzzy file ranking and the command palette.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -16,6 +16,7 @@ use rune_kit::code_editor::{toggle_fold as toggle_fold_range, FoldRange};
 use rune_kit::diff::{DiffMode, DiffState, FileDiff, LineKind, LineRef, Side};
 use rune_kit::{CodeLayoutHandle, FileNode, FileTree, SourceAnchor, TreeModel};
 
+use crate::coverage::{self, CoverageReport, FileCoverage};
 use crate::image_view::{self, ImageViewState};
 use crate::lsp::{self, LspManager};
 use crate::settings::{Settings, TabLayout};
@@ -136,6 +137,7 @@ const COMPLETION_WAKE: WakeKey = WakeKey::new(4);
 const COMPLETION_DELAY: f64 = 0.14;
 const HISTORY_SEARCH_WAKE: WakeKey = WakeKey::new(5);
 const HISTORY_SEARCH_DEBOUNCE: f64 = 0.18;
+const COVERAGE_POLL_INTERVAL: f64 = 1.0;
 
 #[derive(Clone, Debug)]
 struct SearchOutcome {
@@ -945,6 +947,22 @@ const GIT_POLL_INTERVAL_SECS: f64 = 2.0;
 enum NativePickerKind {
     Folder,
     File,
+    CoverageReport,
+}
+
+/// Loaded coverage data and report metadata shown in the editor and coverage popover.
+#[derive(Clone, Debug)]
+pub struct CoverageState {
+    pub path: PathBuf,
+    pub label: String,
+    pub report: CoverageReport,
+}
+
+struct CoverageOutcome {
+    generation: u64,
+    path: PathBuf,
+    announce: bool,
+    result: Result<coverage::LoadedCoverage, String>,
 }
 
 struct PickerOutcome {
@@ -1393,6 +1411,10 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "search-limits-default", label: "Search: Use default limits (3,000 files / 200 hits)", shortcut: "" },
     CommandSpec { id: "search-limits-extended", label: "Search: Use extended limits (10,000 files / 1,000 hits)", shortcut: "" },
     CommandSpec { id: "search-limits-max", label: "Search: Use maximum limits (50,000 files / 5,000 hits)", shortcut: "" },
+    CommandSpec { id: "coverage-load", label: "Coverage: Load Report…", shortcut: "" },
+    CommandSpec { id: "coverage-refresh", label: "Coverage: Refresh", shortcut: "" },
+    CommandSpec { id: "coverage-toggle", label: "Coverage: Toggle overlay", shortcut: "" },
+    CommandSpec { id: "coverage-clear", label: "Coverage: Clear", shortcut: "" },
     CommandSpec { id: "toggle-theme", label: "Toggle light / dark theme", shortcut: "" },
     CommandSpec { id: "git-checkout", label: "Git: Checkout branch…", shortcut: "" },
     CommandSpec { id: "git-rebase-interactive", label: "Git: Rebase (interactive)…", shortcut: "" },
@@ -1486,6 +1508,21 @@ pub struct App {
     history_search_due: Option<f64>,
     history_gen: u64,
     history_patch_gen: u64,
+    /// Coverage report currently loaded for this workspace, plus visibility/stale state.
+    pub coverage: Option<CoverageState>,
+    pub coverage_visible: bool,
+    pub coverage_popover_open: bool,
+    coverage_stale: BTreeSet<String>,
+    coverage_loading: bool,
+    coverage_error: Option<String>,
+    coverage_report_setting: Option<String>,
+    coverage_pending: Option<PathBuf>,
+    coverage_gen: u64,
+    coverage_tx: std::sync::mpsc::Sender<CoverageOutcome>,
+    coverage_rx: std::sync::mpsc::Receiver<CoverageOutcome>,
+    coverage_waker: Option<Waker>,
+    coverage_poll_acc: f64,
+    coverage_probe_sig: Option<(Option<SystemTime>, u64)>,
     /// True while the selected commit's diff is loading in the background.
     pub history_patch_loading: bool,
     /// Read-only Git worker channel (polling, history pages, commit patches).
@@ -1728,6 +1765,7 @@ impl App {
         let (git_tx, git_rx) = std::sync::mpsc::channel();
         let (git_info_tx, git_info_rx) = std::sync::mpsc::channel();
         let (picker_tx, picker_rx) = std::sync::mpsc::channel();
+        let (coverage_tx, coverage_rx) = std::sync::mpsc::channel();
         let (workspace_replace_tx, workspace_replace_rx) = std::sync::mpsc::channel();
         let (ws_tx, ws_rx) = std::sync::mpsc::channel();
         let (blame_tx, blame_rx) = std::sync::mpsc::channel();
@@ -1786,6 +1824,20 @@ impl App {
             history_gen: 0,
             history_patch_gen: 0,
             history_patch_loading: false,
+            coverage: None,
+            coverage_visible: true,
+            coverage_popover_open: false,
+            coverage_stale: BTreeSet::new(),
+            coverage_loading: false,
+            coverage_error: None,
+            coverage_report_setting: None,
+            coverage_pending: None,
+            coverage_gen: 0,
+            coverage_tx,
+            coverage_rx,
+            coverage_waker: None,
+            coverage_poll_acc: 0.0,
+            coverage_probe_sig: None,
             git_info_tx,
             git_info_rx,
             picker_tx,
@@ -2299,6 +2351,7 @@ impl App {
                 app.open_file(&rel);
             }
         }
+        app.coverage_pending = coverage::auto_detect_report(&app.root);
         app
     }
 
@@ -2417,6 +2470,7 @@ impl App {
         let right_active = self.active_tab_in(GroupId::Right);
         Settings {
             push_options: Some(self.push_options.clone()),
+            coverage_report: self.coverage_report_setting.clone(),
             open_files: left.iter().map(|t| t.rel.clone()).collect(),
             active_file: left_active.map(|t| t.rel.clone()),
             right_open_files: right.iter().map(|t| t.rel.clone()).collect(),
@@ -2499,6 +2553,13 @@ impl App {
                 self.push_options = normalize_push_options(options)
                     .map(|v| v.join(" "))
                     .unwrap_or_default();
+            }
+            if let Some(report) = &saved.coverage_report {
+                self.coverage_report_setting = Some(report.clone());
+                let path = PathBuf::from(report);
+                if path.is_file() {
+                    self.coverage_pending = Some(path);
+                }
             }
             if restore_tabs {
                 if let Some(raw) = &saved.window_placement {
@@ -2838,6 +2899,7 @@ impl App {
             auto_save: Some(self.auto_save),
             pull_mode: Some(self.pull_mode.key().to_string()),
             push_options: Some(self.push_options.clone()),
+            coverage_report: self.coverage_report_setting.clone(),
             open_files: left.iter().map(|t| t.rel.clone()).collect(),
             active_file: left_active.map(|t| t.rel.clone()),
             right_open_files: right.iter().map(|t| t.rel.clone()).collect(),
@@ -3751,6 +3813,10 @@ impl App {
 
     /// Called when the editor content changes: restarts the auto-save idle timer.
     pub fn note_edit(&mut self, tx: &mut Tx) {
+        if self.coverage.is_some() {
+            let group = self.active_group;
+            self.mark_coverage_stale_for_group(group);
+        }
         if !self.auto_save || self.demo {
             return;
         }
@@ -4249,6 +4315,270 @@ impl App {
         self.go_to_line(line.line, 1, tx);
         self.set_status(format!("{} {} · {} · {}", line.short, line.author, line.date, line.summary));
         true
+    }
+
+    // ---- coverage reports ----
+
+    pub fn set_coverage_waker(&mut self, waker: Waker) {
+        self.coverage_waker = Some(waker);
+    }
+
+    /// Starts loading the remembered or auto-detected coverage report. Called after the run-loop
+    /// waker is installed so report parsing happens off the UI thread.
+    pub fn start_initial_coverage(&mut self) {
+        if self.demo || self.coverage.is_some() || self.coverage_loading {
+            return;
+        }
+        let saved = self
+            .coverage_report_setting
+            .clone()
+            .map(PathBuf::from)
+            .filter(|path| path.is_file());
+        let pending = self.coverage_pending.clone().filter(|path| path.is_file());
+        let detected = coverage::auto_detect_report(&self.root);
+        if let Some(path) = saved.or(pending).or(detected) {
+            self.request_coverage_load(path, false);
+        }
+    }
+
+    pub fn coverage_loading(&self) -> bool {
+        self.coverage_loading
+    }
+
+    pub fn coverage_error(&self) -> Option<&str> {
+        self.coverage_error.as_deref()
+    }
+
+    pub fn coverage_is_stale(&self, rel: &str) -> bool {
+        self.coverage_stale.contains(rel)
+            || self
+                .tabs
+                .iter()
+                .chain(self.right.iter().flat_map(|group| group.tabs.iter()))
+                .any(|tab| tab.rel == rel && tab.dirty())
+    }
+
+    pub fn coverage_file(&self, rel: &str) -> Option<&FileCoverage> {
+        self.coverage.as_ref()?.report.file(rel)
+    }
+
+    /// Injects a prepared report for demo scenes and UI tests without touching disk.
+    pub fn set_demo_coverage(&mut self, label: &str, report: CoverageReport, stale: &[&str]) {
+        self.coverage = Some(CoverageState {
+            path: PathBuf::from(label),
+            label: label.to_string(),
+            report,
+        });
+        self.coverage_visible = true;
+        self.coverage_loading = false;
+        self.coverage_error = None;
+        self.coverage_stale = stale.iter().map(|rel| (*rel).to_string()).collect();
+    }
+
+    pub fn pick_coverage_report(&mut self) -> bool {
+        self.open_native_picker(NativePickerKind::CoverageReport)
+    }
+
+    pub fn load_coverage_report(&mut self, path: PathBuf) {
+        self.request_coverage_load(path, true);
+    }
+
+    fn request_coverage_load(&mut self, path: PathBuf, announce: bool) {
+        let path = if path.is_file() {
+            crate::paths::canonicalize(&path)
+        } else {
+            path
+        };
+        if !path.is_file() {
+            let message = format!("Coverage report not found: {}", path.display());
+            self.coverage_error = Some(message.clone());
+            self.set_status(message);
+            return;
+        }
+        self.coverage_gen = self.coverage_gen.wrapping_add(1);
+        let generation = self.coverage_gen;
+        self.coverage_loading = true;
+        self.coverage_pending = Some(path.clone());
+        if announce {
+            self.set_status("Loading coverage report…");
+        }
+        if let Some(waker) = self.coverage_waker.clone() {
+            let root = self.root.clone();
+            let sender = self.coverage_tx.clone();
+            let worker_path = path.clone();
+            let spawned = std::thread::Builder::new()
+                .name("tinta-coverage".into())
+                .spawn(move || {
+                    let result = coverage::load_report(&root, &worker_path);
+                    if sender
+                        .send(CoverageOutcome {
+                            generation,
+                            path: worker_path,
+                            announce,
+                            result,
+                        })
+                        .is_ok()
+                    {
+                        waker();
+                    }
+                });
+            if spawned.is_ok() {
+                return;
+            }
+        }
+        let result = coverage::load_report(&self.root, &path);
+        self.apply_coverage_outcome(CoverageOutcome {
+            generation,
+            path,
+            announce,
+            result,
+        });
+    }
+
+    fn apply_coverage_outcome(&mut self, out: CoverageOutcome) -> bool {
+        if out.generation != self.coverage_gen {
+            return false;
+        }
+        self.coverage_loading = false;
+        match out.result {
+            Ok(loaded) => {
+                let report_modified = loaded.modified;
+                let dirty: HashSet<String> = self
+                    .tabs
+                    .iter()
+                    .chain(self.right.iter().flat_map(|group| group.tabs.iter()))
+                    .filter(|tab| tab.dirty())
+                    .map(|tab| tab.rel.clone())
+                    .collect();
+                let mut stale = BTreeSet::new();
+                for rel in loaded.report.files.keys() {
+                    let source_newer = report_modified.is_some_and(|report_time| {
+                        std::fs::metadata(self.root.join(rel))
+                            .ok()
+                            .and_then(|meta| meta.modified().ok())
+                            .is_some_and(|source_time| source_time > report_time)
+                    });
+                    if dirty.contains(rel) || source_newer {
+                        stale.insert(rel.clone());
+                    }
+                }
+                let reveal = self.coverage.as_ref().is_none_or(|state| state.path != out.path);
+                let label = coverage::report_label(&self.root, &out.path);
+                self.coverage_probe_sig = Some((loaded.modified, loaded.bytes));
+                self.coverage = Some(CoverageState {
+                    path: out.path.clone(),
+                    label: label.clone(),
+                    report: loaded.report,
+                });
+                self.coverage_stale = stale;
+                self.coverage_error = None;
+                if reveal {
+                    self.coverage_visible = true;
+                }
+                self.coverage_report_setting = Some(out.path.to_string_lossy().into_owned());
+                self.mark_settings_dirty();
+                if out.announce {
+                    self.set_status(format!("Coverage loaded · {label}"));
+                }
+            }
+            Err(error) => {
+                self.coverage_error = Some(error.clone());
+                self.set_status(format!("Could not load coverage report: {error}"));
+            }
+        }
+        true
+    }
+
+    fn drain_coverage_results(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(out) = self.coverage_rx.try_recv() {
+            changed |= self.apply_coverage_outcome(out);
+        }
+        changed
+    }
+
+    fn poll_coverage_watch(&mut self) -> bool {
+        if self.demo || self.coverage_loading {
+            return false;
+        }
+        let Some(state) = &self.coverage else { return false };
+        let path = state.path.clone();
+        let Ok(meta) = std::fs::metadata(&path) else { return false };
+        let sig = (meta.modified().ok(), meta.len());
+        if self.coverage_probe_sig == Some(sig) {
+            return false;
+        }
+        self.coverage_probe_sig = Some(sig);
+        self.request_coverage_load(path, false);
+        true
+    }
+
+    pub fn refresh_coverage(&mut self) {
+        if self.coverage_loading {
+            return;
+        }
+        let path = self
+            .coverage
+            .as_ref()
+            .map(|state| state.path.clone())
+            .filter(|path| path.is_file())
+            .or_else(|| {
+                self.coverage_report_setting
+                    .clone()
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_file())
+            })
+            .or_else(|| self.coverage_pending.clone().filter(|path| path.is_file()))
+            .or_else(|| coverage::auto_detect_report(&self.root));
+        match path {
+            Some(path) => self.request_coverage_load(path, true),
+            None => self.set_status("No coverage report loaded"),
+        }
+    }
+
+    pub fn clear_coverage(&mut self) {
+        self.coverage_gen = self.coverage_gen.wrapping_add(1);
+        self.coverage = None;
+        self.coverage_stale.clear();
+        self.coverage_loading = false;
+        self.coverage_error = None;
+        self.coverage_report_setting = None;
+        self.coverage_pending = None;
+        self.coverage_probe_sig = None;
+        self.coverage_popover_open = false;
+        self.mark_settings_dirty();
+        self.set_status("Cleared coverage");
+    }
+
+    pub fn toggle_coverage_overlay(&mut self) {
+        if self.coverage.is_none() {
+            self.set_status("No coverage report loaded");
+            return;
+        }
+        self.coverage_visible = !self.coverage_visible;
+        self.set_status(if self.coverage_visible {
+            "Coverage overlay shown"
+        } else {
+            "Coverage overlay hidden"
+        });
+    }
+
+    pub fn toggle_coverage_popover(&mut self) {
+        self.coverage_popover_open = !self.coverage_popover_open;
+    }
+
+    pub fn close_coverage_popover(&mut self) {
+        self.coverage_popover_open = false;
+    }
+
+    pub fn mark_coverage_stale_for_group(&mut self, g: GroupId) {
+        if self.coverage.is_none() {
+            return;
+        }
+        let Some(rel) = self.active_tab_in(g).map(|tab| tab.rel.clone()) else { return };
+        if self.coverage.as_ref().is_some_and(|state| state.report.file(&rel).is_some()) {
+            self.coverage_stale.insert(rel);
+        }
     }
 
     pub fn load_history(&mut self) {
@@ -9899,6 +10229,7 @@ impl App {
         self.set_status(match kind {
             NativePickerKind::Folder => "Opening folder picker…",
             NativePickerKind::File => "Opening file picker…",
+            NativePickerKind::CoverageReport => "Opening coverage report picker…",
         });
         let spawned = std::thread::Builder::new()
             .name("tinta-picker".into())
@@ -9947,6 +10278,13 @@ impl App {
                             let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
                             self.window_request = Some((parent, name));
                             self.set_status("Opening file in a new window…");
+                        }
+                    }
+                    NativePickerKind::CoverageReport => {
+                        if !path.is_file() {
+                            self.set_status(format!("{} is not a file", path.display()));
+                        } else {
+                            self.load_coverage_report(path);
                         }
                     }
                 }
@@ -14129,25 +14467,41 @@ fn native_picker_command(kind: NativePickerKind) -> (String, Vec<String>) {
         let script = match kind {
             NativePickerKind::Folder => "POSIX path of (choose folder with prompt \"Open folder in Tinta\")",
             NativePickerKind::File => "POSIX path of (choose file with prompt \"Open file in Tinta\")",
+            NativePickerKind::CoverageReport => {
+                "POSIX path of (choose file with prompt \"Choose a coverage report\")"
+            }
         };
         ("osascript".to_string(), vec!["-e".to_string(), script.to_string()])
     } else if cfg!(target_os = "windows") {
         let dialog = match kind {
             NativePickerKind::Folder => "New-Object System.Windows.Forms.FolderBrowserDialog",
-            NativePickerKind::File => "New-Object System.Windows.Forms.OpenFileDialog",
+            NativePickerKind::File | NativePickerKind::CoverageReport => {
+                "New-Object System.Windows.Forms.OpenFileDialog"
+            }
         };
         let select = match kind {
             NativePickerKind::Folder => "$d.SelectedPath",
-            NativePickerKind::File => "$d.FileName",
+            NativePickerKind::File | NativePickerKind::CoverageReport => "$d.FileName",
         };
-        let script = format!(
+        let mut script = format!(
             "Add-Type -AssemblyName System.Windows.Forms; $d = {dialog}; if ($d.ShowDialog() -eq 'OK') {{ {select} }} else {{ exit 1 }}"
         );
+        if kind == NativePickerKind::CoverageReport {
+            script = script.replacen(
+                "OpenFileDialog; if",
+                "OpenFileDialog; $d.Filter = 'Coverage reports (*.info;*.lcov;*.xml)|*.info;*.lcov;*.xml|All files (*.*)|*.*'; if",
+                1,
+            );
+        }
         ("powershell".to_string(), vec!["-NoProfile".to_string(), "-Command".to_string(), script])
     } else {
         let (zenity, kdialog) = match kind {
             NativePickerKind::Folder => ("--file-selection --directory", "--getexistingdirectory"),
             NativePickerKind::File => ("--file-selection", "--getopenfilename"),
+            NativePickerKind::CoverageReport => (
+                "--file-selection --title='Choose a coverage report'",
+                "--getopenfilename --title 'Choose a coverage report'",
+            ),
         };
         let script = format!(
             "if command -v zenity >/dev/null 2>&1; then exec zenity {zenity}; elif command -v kdialog >/dev/null 2>&1; then exec kdialog {kdialog}; else echo 'no folder picker available (install zenity or kdialog)' >&2; exit 2; fi"
@@ -18858,6 +19212,12 @@ pub fn run_palette_row(s: &mut App, row: PaletteRow, tx: &mut Tx) {
             "search-limits-default" => s.set_search_limits(SEARCH_MAX_FILES, SEARCH_MAX_HITS, tx),
             "search-limits-extended" => s.set_search_limits(10_000, 1_000, tx),
             "search-limits-max" => s.set_search_limits(50_000, 5_000, tx),
+            "coverage-load" => {
+                s.pick_coverage_report();
+            }
+            "coverage-refresh" => s.refresh_coverage(),
+            "coverage-toggle" => s.toggle_coverage_overlay(),
+            "coverage-clear" => s.clear_coverage(),
             "toggle-theme" => {
                 let dark_now = s.dark_override.unwrap_or_else(|| s.system_dark.get());
                 s.toggle_theme(dark_now);
@@ -19025,6 +19385,10 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         // Navigation is global while the modal palette is open, even if a click moved focus
         // off the input field.
         return palette_key(s, ev, tx);
+    }
+    if s.coverage_popover_open && matches!(ev.key, Key::Escape) {
+        s.close_coverage_popover();
+        return true;
     }
     if s.completion.is_some() {
         match &ev.key {
@@ -19398,6 +19762,17 @@ pub fn poll(s: &mut App, dt: f64, tx: &mut Tx) -> bool {
     if s.drain_picker_results() {
         tx.instant();
         changed = true;
+    }
+    if s.drain_coverage_results() {
+        tx.instant();
+        changed = true;
+    }
+    s.coverage_poll_acc += dt.max(0.0);
+    if s.coverage_poll_acc >= COVERAGE_POLL_INTERVAL {
+        s.coverage_poll_acc = 0.0;
+        if s.poll_coverage_watch() {
+            changed = true;
+        }
     }
     if s.drain_workspace_replace(tx) {
         tx.instant();
@@ -26981,6 +27356,164 @@ mod util {
         app.history_query = TextEdit::new("Maya");
         app.load_history();
         assert_eq!(app.history.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn coverage_fixture(tag: &str, report_body: &str) -> PathBuf {
+        let dir = temp_repo(tag);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("coverage")).unwrap();
+        std::fs::write(dir.join("src/app.ts"), "const a = 1;\nconst b = 2;\nconst c = 3;\n").unwrap();
+        std::fs::write(dir.join("src/other.ts"), "export const x = 1;\n").unwrap();
+        std::fs::write(dir.join("coverage/lcov.info"), report_body).unwrap();
+        dir
+    }
+
+    #[test]
+    fn coverage_auto_detects_marks_stale_refreshes_watches_and_remembers_report() {
+        const BASE: &str = "SF:src/app.ts\nDA:1,3\nDA:2,0\nDA:3,2\nBRDA:3,0,0,1\nBRDA:3,0,1,0\nend_of_record\nSF:src/other.ts\nDA:1,5\nend_of_record\n";
+        let dir = coverage_fixture("coverage-flow", BASE);
+        let mut app = App::load(dir.clone(), Some("src/app.ts".to_string()));
+        assert!(app.coverage.is_none(), "loading waits for the setup start");
+        app.start_initial_coverage();
+        let state = app.coverage.as_ref().expect("auto-detected report loaded");
+        assert_eq!(state.label, "coverage/lcov.info");
+        assert_eq!(
+            state.report.summary(),
+            crate::coverage::CoverageSummary { lines_total: 4, lines_hit: 3, branches_total: 2, branches_hit: 1 }
+        );
+        assert_eq!(app.coverage_file("src/app.ts").unwrap().summary().line_percent(), Some(66.666664));
+        assert!(!app.coverage_is_stale("src/app.ts"));
+        assert!(app.coverage_visible);
+
+        // Editing marks the active file stale while keeping the report loaded.
+        app.tabs[0].edit.insert("// change\n");
+        app.note_edit(&mut Tx::default());
+        assert!(app.coverage_is_stale("src/app.ts"));
+        assert!(!app.coverage_is_stale("src/other.ts"));
+
+        // Saving and refreshing against the old report keeps it stale until a newer report arrives.
+        app.save_active();
+        assert!(app.coverage_is_stale("src/app.ts"), "stale sticks after save");
+        app.refresh_coverage();
+        assert!(app.coverage_is_stale("src/app.ts"), "old report still predates the saved source");
+
+        // A newer report clears stale state and updates counts. The watcher also auto-reloads.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let updated = "SF:src/app.ts\nDA:1,3\nDA:2,9\nDA:3,2\nBRDA:3,0,0,2\nBRDA:3,0,1,2\nend_of_record\nSF:src/other.ts\nDA:1,5\nend_of_record\n";
+        std::fs::write(dir.join("coverage/lcov.info"), updated).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        app.refresh_coverage();
+        assert!(!app.coverage_is_stale("src/app.ts"), "newer report clears stale state");
+        assert_eq!(app.coverage_file("src/app.ts").unwrap().lines.get(&1).unwrap().hits, 9);
+        assert_eq!(
+            app.coverage_file("src/app.ts").unwrap().lines.get(&2).unwrap().state(),
+            crate::coverage::LineState::Covered
+        );
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let watched = updated.replace("DA:2,9", "DA:2,11");
+        std::fs::write(dir.join("coverage/lcov.info"), &watched).unwrap();
+        let mut tx = Tx::default();
+        assert!(poll(&mut app, COVERAGE_POLL_INTERVAL + 0.05, &mut tx));
+        assert_eq!(
+            app.coverage_file("src/app.ts").unwrap().lines.get(&1).unwrap().hits,
+            11,
+            "mtime polling reloads a changed report"
+        );
+
+        // Toggle hides only the overlay, clear unloads everything.
+        app.toggle_coverage_overlay();
+        assert!(!app.coverage_visible);
+        assert!(app.coverage.is_some());
+        app.toggle_coverage_overlay();
+        assert!(app.coverage_visible);
+        app.clear_coverage();
+        assert!(app.coverage.is_none());
+        assert!(app.coverage_report_setting.is_none());
+
+        // A remembered report path overrides auto-detection for the same workspace.
+        std::fs::create_dir_all(dir.join("reports")).unwrap();
+        let custom = dir.join("reports/custom.xml");
+        std::fs::write(
+            &custom,
+            format!(
+                "<coverage><sources><source>{}</source></sources><packages><package><classes><class filename=\"src/app.ts\"><lines><line number=\"1\" hits=\"7\"/></lines></class></classes></package></packages></coverage>",
+                dir.display()
+            ),
+        )
+        .unwrap();
+        let mut restored = App::load(dir.clone(), Some("src/app.ts".to_string()));
+        let saved = Settings {
+            root: Some(crate::paths::canonicalize(&dir).to_string_lossy().into_owned()),
+            coverage_report: Some(custom.to_string_lossy().into_owned()),
+            ..Settings::default()
+        };
+        restored.enable_persistence(dir.join("state.conf"), saved, false);
+        restored.start_initial_coverage();
+        let state = restored.coverage.as_ref().expect("remembered coverage loaded");
+        assert_eq!(state.path, crate::paths::canonicalize(&custom));
+        assert_eq!(state.label, "reports/custom.xml");
+        assert_eq!(state.report.file("src/app.ts").unwrap().lines.get(&0).unwrap().hits, 7);
+        let snapshot = restored.snapshot_session_settings();
+        assert_eq!(snapshot.coverage_report.as_deref(), Some(crate::paths::canonicalize(&custom).to_string_lossy().as_ref()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coverage_loads_in_a_worker_and_keeps_the_last_good_report_on_error() {
+        let dir = coverage_fixture("coverage-async", "SF:src/app.ts\nDA:1,3\nend_of_record\n");
+        let mut app = App::load(dir.clone(), Some("src/app.ts".to_string()));
+        app.set_coverage_waker(std::sync::Arc::new(|| {}));
+        app.start_initial_coverage();
+        assert!(app.coverage_loading(), "worker path reports loading");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut tx = Tx::default();
+        while app.coverage.is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(4));
+            poll(&mut app, 0.016, &mut tx);
+        }
+        assert!(app.coverage.is_some(), "background worker delivers the report");
+        assert!(!app.coverage_loading());
+
+        // A corrupt refresh reports the error but keeps the last good overlay.
+        std::fs::write(dir.join("coverage/lcov.info"), "garbage\n").unwrap();
+        app.refresh_coverage();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.coverage_loading() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(4));
+            poll(&mut app, 0.016, &mut tx);
+        }
+        assert!(!app.coverage_loading());
+        assert!(app.coverage.is_some(), "last good report stays loaded");
+        assert!(app.coverage_error().is_some_and(|e| e.contains("no source line records")));
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m.contains("Could not load coverage report")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coverage_palette_commands_and_picker_outcome_work() {
+        let dir = coverage_fixture("coverage-commands", "SF:src/app.ts\nDA:1,3\nend_of_record\n");
+        let mut app = App::load(dir.clone(), Some("src/app.ts".to_string()));
+        for id in ["coverage-load", "coverage-refresh", "coverage-toggle", "coverage-clear"] {
+            assert!(COMMANDS.iter().any(|command| command.id == id), "missing command {id}");
+        }
+        let (program, args) = native_picker_command(NativePickerKind::CoverageReport);
+        let joined = format!("{program} {}", args.join(" ")).to_lowercase();
+        assert!(joined.contains("coverage"), "coverage picker prompt: {joined}");
+        app.picker_tx
+            .send(PickerOutcome {
+                kind: NativePickerKind::CoverageReport,
+                result: Ok(dir.join("coverage/lcov.info").display().to_string()),
+            })
+            .unwrap();
+        assert!(app.drain_picker_results());
+        assert_eq!(app.coverage.as_ref().map(|state| state.label.as_str()), Some("coverage/lcov.info"));
+        // Refresh with no remembered or detected report reports cleanly.
+        app.clear_coverage();
+        std::fs::remove_file(dir.join("coverage/lcov.info")).unwrap();
+        app.refresh_coverage();
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m == "No coverage report loaded"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

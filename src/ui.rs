@@ -10,8 +10,9 @@ use rune::{
 };
 use rune_kit::diff::{DiffMode, DiffView, FileStatus};
 use rune_kit::{
-    Button, ButtonVariant, CodeEditor, ControlSize, FileNode, FoldRange, Kit, Markdown, MarkdownStyle,
-    ScrollBar, SegmentedControl, TextArea, TextInput, Tree, TreeItem, TreeRow, context_menu, file_icon, MenuItem,
+    Button, ButtonVariant, CodeEditor, ControlSize, FileNode, FoldRange, GutterLineFill, GutterMarker, Kit, Markdown,
+    MarkdownStyle, ScrollBar, SegmentedControl, TextArea, TextInput, Tree, TreeItem, TreeRow, context_menu, file_icon,
+    MenuItem,
 };
 
 use crate::app::{
@@ -20,6 +21,7 @@ use crate::app::{
     file_name, image_format_for, image_pane_key, kind_for,
     language_for, palette_key, palette_rows, parse_conflict_blocks, view_from_index, view_index,
 };
+use crate::coverage::{CoverageSummary, LineState};
 use crate::lsp::{self, Diagnostic, Severity};
 use crate::theme::{DIAGRAM_PRESETS, diagram_style};
 
@@ -115,6 +117,9 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     if s.signature.is_some() {
         layers.push(signature_overlay(s, k, win_w, win_h));
+    }
+    if s.coverage_popover_open {
+        layers.push(coverage_popover_overlay(s, k, win_w, win_h));
     }
     if s.shortcuts_open {
         layers.push(shortcuts_overlay(s, k, win_h));
@@ -2675,32 +2680,33 @@ fn tab_body(s: &App, g: GroupId, tab: &Tab, k: &Kit, dark: bool, editor_h: f32) 
     };
     let folds = s.folds.get(&tab.rel).cloned().unwrap_or_default();
     let diags: &[Diagnostic] = s.diagnostics.get(&tab.rel).map(Vec::as_slice).unwrap_or(&[]);
+    let coverage = coverage_visuals(s, tab, k);
     match tab.kind {
         DocKind::Markdown => match tab.view {
-            ViewMode::Source => editor_pane(g, tab, k, editor_h, s.font_size, wrap, s.indent_width, s.use_tabs, &folds, highlights, diags, s.minimap_ui(g)),
+            ViewMode::Source => editor_pane(g, tab, k, editor_h, s.font_size, wrap, s.indent_width, s.use_tabs, &folds, highlights, diags, s.minimap_ui(g), coverage),
             ViewMode::Split => split_panes(
                 g,
-                editor_pane(g, tab, k, editor_h, s.font_size, wrap, s.indent_width, s.use_tabs, &folds, highlights, diags, s.minimap_ui(g)),
+                editor_pane(g, tab, k, editor_h, s.font_size, wrap, s.indent_width, s.use_tabs, &folds, highlights, diags, s.minimap_ui(g), coverage),
                 markdown_preview(s, g, tab, k, true, scale),
                 k,
             ),
             ViewMode::Preview => markdown_preview(s, g, tab, k, false, scale),
         },
         DocKind::Mermaid => match tab.view {
-            ViewMode::Source => editor_pane(g, tab, k, editor_h, s.font_size, wrap, s.indent_width, s.use_tabs, &folds, highlights, diags, s.minimap_ui(g)),
+            ViewMode::Source => editor_pane(g, tab, k, editor_h, s.font_size, wrap, s.indent_width, s.use_tabs, &folds, highlights, diags, s.minimap_ui(g), coverage),
             ViewMode::Split => split_panes(
                 g,
-                editor_pane(g, tab, k, editor_h, s.font_size, wrap, s.indent_width, s.use_tabs, &folds, highlights, diags, s.minimap_ui(g)),
+                editor_pane(g, tab, k, editor_h, s.font_size, wrap, s.indent_width, s.use_tabs, &folds, highlights, diags, s.minimap_ui(g), coverage),
                 diagram_pane(s, g, tab, k, dark),
                 k,
             ),
             ViewMode::Preview => diagram_pane(s, g, tab, k, dark),
         },
         DocKind::Svg => match tab.view {
-            ViewMode::Source => editor_pane(g, tab, k, editor_h, s.font_size, wrap, s.indent_width, s.use_tabs, &folds, highlights, diags, s.minimap_ui(g)),
+            ViewMode::Source => editor_pane(g, tab, k, editor_h, s.font_size, wrap, s.indent_width, s.use_tabs, &folds, highlights, diags, s.minimap_ui(g), coverage),
             ViewMode::Split => split_panes(
                 g,
-                editor_pane(g, tab, k, editor_h, s.font_size, wrap, s.indent_width, s.use_tabs, &folds, highlights, diags, s.minimap_ui(g)),
+                editor_pane(g, tab, k, editor_h, s.font_size, wrap, s.indent_width, s.use_tabs, &folds, highlights, diags, s.minimap_ui(g), coverage),
                 image_pane(s, g, tab, k, editor_h),
                 k,
             ),
@@ -2708,7 +2714,7 @@ fn tab_body(s: &App, g: GroupId, tab: &Tab, k: &Kit, dark: bool, editor_h: f32) 
         },
         DocKind::Image => image_pane(s, g, tab, k, editor_h),
         DocKind::Code | DocKind::Text => {
-            editor_pane(g, tab, k, editor_h, s.font_size, wrap, s.indent_width, s.use_tabs, &folds, highlights, diags, s.minimap_ui(g))
+            editor_pane(g, tab, k, editor_h, s.font_size, wrap, s.indent_width, s.use_tabs, &folds, highlights, diags, s.minimap_ui(g), coverage)
         }
     }
 }
@@ -2886,6 +2892,128 @@ fn editor_style(k: &Kit, font_size: f32) -> rune::TextStyle {
     rune::TextStyle { size: font_size, line_height, ..k.ty.mono }
 }
 
+struct CoverageVisuals {
+    line_fills: Vec<rune::LineFill>,
+    gutter_fills: Vec<GutterLineFill>,
+    markers: Vec<GutterMarker>,
+}
+
+fn coverage_line_color(state: LineState, k: &Kit) -> Color {
+    match state {
+        LineState::Covered => k.c.success.fg,
+        LineState::Partial => k.c.warning.fg,
+        LineState::Uncovered => k.c.danger.fg,
+    }
+}
+
+fn push_coverage_group(
+    line_fills: &mut Vec<rune::LineFill>,
+    gutter_fills: &mut Vec<GutterLineFill>,
+    starts: &[usize],
+    text_len: usize,
+    start_line: usize,
+    end_line: usize,
+    state: LineState,
+    stale: bool,
+    dark: bool,
+    k: &Kit,
+) {
+    let color = coverage_line_color(state, k);
+    let fade = if stale { 0.4 } else { 1.0 };
+    let base_alpha = match state {
+        LineState::Covered => {
+            if dark {
+                0.065
+            } else {
+                0.08
+            }
+        }
+        LineState::Partial | LineState::Uncovered => {
+            if dark {
+                0.095
+            } else {
+                0.11
+            }
+        }
+    };
+    let bg = color.alpha(base_alpha * fade);
+    let bar = color.alpha(0.92 * if stale { 0.55 } else { 1.0 });
+    let start = starts.get(start_line).copied().unwrap_or(text_len).min(text_len);
+    let end = starts
+        .get(end_line + 1)
+        .copied()
+        .unwrap_or(text_len)
+        .min(text_len);
+    if end > start {
+        line_fills.push(rune::LineFill::new(start, end).bg(bg).radius(0.0));
+    }
+    gutter_fills.push(GutterLineFill::new(start_line, end_line).left_bar(3.0, bar));
+}
+
+fn coverage_visuals(s: &App, tab: &Tab, k: &Kit) -> Option<CoverageVisuals> {
+    if !s.coverage_visible {
+        return None;
+    }
+    let file = s.coverage_file(&tab.rel)?;
+    if file.lines.is_empty() {
+        return None;
+    }
+    let starts = rune_kit::code_editor::source_line_starts(&tab.edit.text);
+    if starts.is_empty() {
+        return None;
+    }
+    let text_len = tab.edit.text.len();
+    let stale = s.coverage_is_stale(&tab.rel);
+    let dark = k.dark;
+    let mut line_fills = Vec::new();
+    let mut gutter_fills = Vec::new();
+    let mut markers = Vec::new();
+    let mut group: Option<(usize, usize, LineState)> = None;
+    for (&line0, line) in &file.lines {
+        if line0 >= starts.len() {
+            continue;
+        }
+        let state = line.state();
+        let mut detail = line.detail(line0);
+        if stale {
+            detail.push_str(" · stale");
+        }
+        let color = coverage_line_color(state, k).alpha(if stale { 0.55 } else { 1.0 });
+        let glyph = match state {
+            LineState::Covered => &rune_kit::glyphs::CIRCLE_CHECK,
+            LineState::Partial => &rune_kit::glyphs::WARNING,
+            LineState::Uncovered => &rune_kit::glyphs::CIRCLE_X,
+        };
+        markers.push(
+            GutterMarker::new(format!("coverage-{line0}"), line0, glyph)
+                .color(color)
+                .label(detail.clone())
+                .help(detail)
+                .priority(10),
+        );
+        match group {
+            Some((start_line, end_line, prev_state))
+                if prev_state == state && line0 == end_line.saturating_add(1) =>
+            {
+                group = Some((start_line, line0, prev_state));
+            }
+            Some((start_line, end_line, prev_state)) => {
+                push_coverage_group(
+                    &mut line_fills, &mut gutter_fills, &starts, text_len, start_line, end_line, prev_state, stale, dark, k,
+                );
+                group = Some((line0, line0, state));
+            }
+            None => group = Some((line0, line0, state)),
+        }
+    }
+    if let Some((start_line, end_line, state)) = group {
+        push_coverage_group(
+            &mut line_fills, &mut gutter_fills, &starts, text_len, start_line, end_line, state, stale, dark, k,
+        );
+    }
+    Some(CoverageVisuals { line_fills, gutter_fills, markers })
+}
+
 fn editor_pane(
     g: GroupId,
     tab: &Tab,
@@ -2899,6 +3027,7 @@ fn editor_pane(
     highlights: Vec<rune::TextHighlight>,
     diags: &[Diagnostic],
     minimap: Option<(&Live<[f32; 2]>, &Cell<MinimapMetrics>)>,
+    coverage: Option<CoverageVisuals>,
 ) -> El {
     let lang = match tab.kind {
         DocKind::Markdown => Some("markdown".to_string()),
@@ -2931,7 +3060,16 @@ fn editor_pane(
         .highlight_active_line(true)
         .highlight_matching_brackets(true)
         .text_highlights(highlights)
-        .text_decorations(decorations)
+        .text_decorations(decorations);
+    let editor = if let Some(coverage) = coverage {
+        editor
+            .line_fills(coverage.line_fills)
+            .gutter_line_fills(coverage.gutter_fills)
+            .markers(coverage.markers)
+    } else {
+        editor
+    };
+    let editor = editor
         .folds(folds)
         .on_fold_toggle(move |s: &mut App, start_line, _tx: &mut Tx| {
             s.toggle_fold_in(g, start_line)
@@ -2945,6 +3083,7 @@ fn editor_pane(
                 s.sync_find_after_edit();
                 s.refresh_completion();
             }
+            s.mark_coverage_stale_for_group(g);
             s.note_edit(tx);
             s.sync_folds_in(g);
             s.lsp_document_changed(g);
@@ -4671,6 +4810,256 @@ fn dimension_label(v: f32) -> String {
     }
 }
 
+fn coverage_percent_text(percent: Option<f32>) -> String {
+    percent.map_or_else(|| "—".to_string(), |value| format!("{}%", value.round() as u32))
+}
+
+fn coverage_summary_text(summary: CoverageSummary) -> String {
+    format!(
+        "{} lines · {} branches",
+        coverage_percent_text(summary.line_percent()),
+        coverage_percent_text(summary.branch_percent())
+    )
+}
+
+fn coverage_summary_help(summary: CoverageSummary) -> String {
+    format!(
+        "{}/{} lines executed · {}/{} branches taken",
+        summary.lines_hit, summary.lines_total, summary.branches_hit, summary.branches_total
+    )
+}
+
+fn coverage_popover_row(label: &str, summary: CoverageSummary, k: &Kit) -> El {
+    row()
+        .w_full()
+        .gap(8.0)
+        .items_center()
+        .help(coverage_summary_help(summary))
+        .child(text(label).font(k.ty.small).color(k.c.text_muted).w(82.0))
+        .child(
+            text(coverage_summary_text(summary))
+                .font(k.ty.small)
+                .color(k.c.text_base)
+                .max_lines(1)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+}
+
+fn coverage_status_label(s: &App, k: &Kit) -> Option<(String, Color, String)> {
+    let error = s.coverage_error();
+    let Some(state) = &s.coverage else {
+        return error.map(|message| {
+            (
+                "Coverage error".to_string(),
+                k.c.danger.fg,
+                format!("Coverage: {message} · Click for actions"),
+            )
+        });
+    };
+    if s.coverage_loading() {
+        return Some((
+            "Coverage…".to_string(),
+            k.c.text_accent,
+            "Loading coverage report · Click for actions".to_string(),
+        ));
+    }
+    if !s.coverage_visible {
+        return Some((
+            "Coverage hidden".to_string(),
+            k.c.text_faint,
+            "Coverage overlay hidden · Click for coverage actions".to_string(),
+        ));
+    }
+    let active = s
+        .tabs
+        .get(s.active)
+        .and_then(|tab| state.report.file(&tab.rel).map(|file| (tab.rel.as_str(), file.summary())));
+    let summary = active.map(|(_, summary)| summary).unwrap_or_else(|| state.report.summary());
+    let pct = coverage_percent_text(summary.line_percent());
+    let stale = active.is_some_and(|(rel, _)| s.coverage_is_stale(rel));
+    let scope = if active.is_some() { "Active file" } else { "Workspace" };
+    let (label, color) = if error.is_some() {
+        (format!("Coverage {pct} !"), k.c.danger.fg)
+    } else if stale {
+        (format!("Coverage {pct} stale"), k.c.warning.fg)
+    } else {
+        (format!("Coverage {pct}"), k.c.text_muted)
+    };
+    let help = match error {
+        Some(message) => format!("{scope}: {label} · {message} · Click for actions"),
+        None if stale => format!("{scope}: {label} · Report predates this file · Click for actions"),
+        None => format!("{scope}: {label} · Click for coverage actions"),
+    };
+    Some((label, color, help))
+}
+
+fn coverage_popover_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
+    if !s.coverage_popover_open {
+        return el();
+    }
+    let width = (win_w - 24.0).clamp(280.0, 420.0);
+    let error = s.coverage_error();
+    let active_stale = s.coverage.as_ref().is_some_and(|state| {
+        s.tabs
+            .get(s.active)
+            .is_some_and(|tab| state.report.file(&tab.rel).is_some() && s.coverage_is_stale(&tab.rel))
+    });
+    let mut card_h = 156.0_f32;
+    if error.is_some() {
+        card_h += 38.0;
+    }
+    if active_stale {
+        card_h += 32.0;
+    }
+    if s.coverage.is_none() {
+        card_h += 26.0;
+    }
+    card_h = card_h.min((win_h - 48.0).max(170.0));
+    let x = (win_w - width - 12.0).max(12.0);
+    let y = (win_h - 24.0 - 8.0 - card_h).max(12.0);
+    let title = if s.coverage_loading() {
+        "Coverage · loading…".to_string()
+    } else {
+        "Coverage".to_string()
+    };
+    let mut card = col()
+        .key("coverage-popover")
+        .role("dialog")
+        .label("Coverage")
+        .absolute(x, y)
+        .w(width)
+        .h(card_h)
+        .padding(14.0)
+        .gap(8.0)
+        .radius(10.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_strong)
+        .preserve_focus_on_press(true)
+        .on_press(|_: &mut App| {})
+        .on_escape(|s: &mut App, _tx: &mut Tx| s.close_coverage_popover())
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(text(title).font(k.ty.ui_medium).color(k.c.text_base))
+                .child(row().grow(1.0))
+                .child(text("esc close").font(k.ty.small).color(k.c.text_faint)),
+        );
+    if let Some(state) = &s.coverage {
+        card = card.child(
+            text(state.label.clone())
+                .key("coverage-report-path")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .max_lines(1)
+                .truncate()
+                .help(state.path.display().to_string()),
+        );
+        let active = s
+            .tabs
+            .get(s.active)
+            .and_then(|tab| state.report.file(&tab.rel).map(|file| (tab.rel.as_str(), file.summary())));
+        if let Some((_, summary)) = active {
+            card = card.child(coverage_popover_row("Active file", summary, k));
+        } else {
+            card = card.child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .items_center()
+                    .child(text("Active file").font(k.ty.small).color(k.c.text_muted).w(82.0))
+                    .child(text("No coverage data").font(k.ty.small).color(k.c.text_faint)),
+            );
+        }
+        card = card.child(coverage_popover_row("Workspace", state.report.summary(), k));
+        if active_stale {
+            card = card.child(
+                text("Active file changed since this report. Coverage may be stale.")
+                    .key("coverage-stale-notice")
+                    .font(k.ty.small)
+                    .color(k.c.warning.fg)
+                    .max_lines(2)
+                    .wrap(),
+            );
+        }
+    } else if s.coverage_loading() {
+        card = card.child(
+            text("Loading coverage report…")
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+        );
+    } else {
+        card = card.child(
+            text("No coverage report loaded.")
+                .font(k.ty.ui)
+                .color(k.c.text_base),
+        );
+        card = card.child(
+            text("Load an LCOV .info or Cobertura .xml report generated by your test tool.")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .max_lines(2)
+                .wrap(),
+        );
+    }
+    if let Some(message) = error {
+        card = card.child(
+            text(message.to_string())
+                .key("coverage-error")
+                .font(k.ty.small)
+                .color(k.c.danger.fg)
+                .max_lines(2)
+                .wrap(),
+        );
+    }
+    card = card.child(row().grow(1.0));
+    let load = Button::new("Load Report…")
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press(|s: &mut App, _tx: &mut Tx| {
+            s.close_coverage_popover();
+            s.pick_coverage_report();
+        })
+        .build(k);
+    let refresh = Button::new("Refresh")
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .disabled(s.coverage_loading())
+        .on_press(|s: &mut App, _tx: &mut Tx| s.refresh_coverage())
+        .build(k);
+    let toggle_label = if s.coverage_visible { "Hide overlay" } else { "Show overlay" };
+    let toggle = Button::new(toggle_label)
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .disabled(s.coverage.is_none())
+        .on_press(|s: &mut App, _tx: &mut Tx| s.toggle_coverage_overlay())
+        .build(k);
+    let clear = Button::new("Clear")
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .on_press(|s: &mut App, _tx: &mut Tx| s.clear_coverage())
+        .build(k);
+    card = card.child(
+        row()
+            .w_full()
+            .gap(6.0)
+            .items_center()
+            .child(load)
+            .child(refresh)
+            .child(toggle)
+            .child(clear),
+    );
+    col().key("coverage-scrim")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .on_press(|s: &mut App, _tx: &mut Tx| s.close_coverage_popover())
+        .child(card)
+}
+
 fn status_bar(s: &App, k: &Kit) -> El {
     let mut left = row().gap(6.0).items_center().min_w(0.0).grow(1.0);
     if s.is_git {
@@ -4725,6 +5114,20 @@ fn status_bar(s: &App, k: &Kit) -> El {
             k,
             |s: &mut App, tx: &mut Tx| s.open_problems(tx),
         ));
+    }
+    if let Some((label, color, help)) = coverage_status_label(s, k) {
+        left = left.child(
+            row()
+                .key("status-coverage")
+                .h(18.0)
+                .px(6.0)
+                .radius(4.0)
+                .center()
+                .hover_fill(k.c.layer_03)
+                .help(help)
+                .on_press(|s: &mut App, _tx: &mut Tx| s.toggle_coverage_popover())
+                .child(text(label).font(k.ty.small).color(color).max_lines(1)),
+        );
     }
     if let Some(busy) = &s.git_busy {
         left = left.child(

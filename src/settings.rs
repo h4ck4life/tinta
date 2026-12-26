@@ -54,6 +54,8 @@ pub struct Settings {
     pub pull_mode: Option<String>,
     /// Space-separated Git push options (stored without `-o`).
     pub push_options: Option<String>,
+    /// Last loaded coverage report for this workspace (absolute path).
+    pub coverage_report: Option<String>,
     /// Workspace-relative files that were open in the left group, in tab order.
     pub open_files: Vec<String>,
     /// Workspace-relative path of the active left tab.
@@ -232,6 +234,7 @@ impl Settings {
                 "auto_save" => s.auto_save = parse_bool(&val),
                 "pull_mode" => s.pull_mode = (!raw_val.is_empty()).then_some(raw_val),
                 "push_options" => s.push_options = (!raw_val.is_empty()).then_some(raw_val),
+                "coverage_report" => s.coverage_report = (!raw_val.is_empty()).then_some(raw_val),
                 "root" => s.root = (!raw_val.is_empty()).then_some(raw_val),
                 "active_file" => s.active_file = (!raw_val.is_empty()).then_some(raw_val),
                 "right_active_file" => s.right_active_file = (!raw_val.is_empty()).then_some(raw_val),
@@ -354,6 +357,9 @@ impl Settings {
         if let Some(v) = &self.push_options {
             out.push_str(&format!("push_options={}\n", escape(v)));
         }
+        if let Some(v) = &self.coverage_report {
+            out.push_str(&format!("coverage_report={}\n", escape(v)));
+        }
         if let Some(v) = &self.root {
             out.push_str(&format!("root={}\n", escape(v)));
         }
@@ -435,6 +441,7 @@ impl Settings {
             || self.right_active_file.is_some()
             || self.active_group.is_some()
             || self.window_placement.is_some()
+            || self.coverage_report.is_some()
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -958,6 +965,7 @@ mod tests {
             auto_save: Some(true),
             pull_mode: Some("rebase".into()),
             push_options: Some("ci.skip merge_request.create".into()),
+            coverage_report: Some("/tmp/ws/coverage/lcov.info".into()),
             open_files: vec!["src/main.rs".into(), "docs/a b=c\\d\n.md".into()],
             active_file: Some("src/main.rs".into()),
             right_open_files: vec!["web/app.ts".into()],

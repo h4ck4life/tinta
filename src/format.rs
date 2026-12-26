@@ -296,10 +296,21 @@ fn format_json(input: &str, indent: &str, eol: &str, _width: usize) -> Result<St
 // XML
 // ---------------------------------------------------------------------------
 
-enum XmlNode {
+pub(crate) enum XmlNode {
     Element { open: String, close: Option<String>, self_closing: bool, children: Vec<XmlNode> },
     Raw(String),
     Text(String),
+}
+
+/// Parses an XML document into its top-level nodes. The XML formatter and Cobertura coverage
+/// parser share the same balanced-tag, comment, CDATA and DOCTYPE handling.
+pub(crate) fn parse_xml_document(input: &str) -> Result<Vec<XmlNode>, String> {
+    let (_, body) = match input.strip_prefix('\u{feff}') {
+        Some(rest) => ("\u{feff}", rest),
+        None => ("", input),
+    };
+    let mut parser = XmlParser { text: body, bytes: body.as_bytes(), pos: 0 };
+    parser.parse_nodes(None, 0)
 }
 
 struct XmlParser<'a> {

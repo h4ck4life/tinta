@@ -31,6 +31,7 @@ Pre-built downloads are on the [releases page](https://github.com/h4ck4life/tint
 - **Markdown**: GFM tables and task lists, Mermaid, local images, LaTeX math, split preview with two-way scroll sync. External links in previews, hover cards, and completion documentation open in the default browser.
 - **Images & SVG**: Native read-only viewer for PNG, JPEG, GIF, WebP, BMP and ICO (first frame), plus SVG preview with editable source and XML formatting. Zoom 10%–1600% with fit/100% shortcuts, Cmd/Ctrl + wheel, trackpad pinch, scroll/drag pan, and status-bar dimensions, format and zoom; per-tab zoom restores with the session.
 - **Code intelligence**: LSP diagnostics, completion, quick fixes, formatting, definitions, references, hover, rename, organize imports, code actions, and symbols. Built-in JSON, YAML, XML and SVG-source formatting works offline; programming languages use LSP formatting or auto-detected external formatters (`prettier`, `rustfmt`, `gofmt`, `ruff`/`black`, `clang-format`, `stylua`, `shfmt`). Heuristic fallback covers diagnostics, completion, symbols and rename.
+- **Coverage**: loads existing LCOV and Cobertura XML reports with covered, partial and uncovered gutter markers plus a subtle line tint. Hover a gutter marker for line hit and branch counts. Click the status summary for active-file and workspace totals, Load Report, Refresh, Toggle overlay and Clear. Standard report paths are detected automatically, the selected report is remembered per workspace, report changes reload automatically, and edited or outdated files are marked stale until refreshed.
 - **Search**: quick open, command palette, find/replace, workspace search with glob filters, live progress, cancel, and undoable Replace All.
 - **Git**: staging, diffs, history with live full-history commit search (message, author, hash; every word must match and matches are highlighted), blame, branches, fetch/pull/push, conflict resolution, and merge/rebase/cherry-pick/revert. Failures show a persistent summary with a full details card, copyable stderr, and contextual recovery actions such as pull with rebase or merge.
 - **Workspace**: gitignore-aware tree, rename, drag move/copy, Trash delete, recents, system pickers, light/dark themes, and multi-window layouts.
@@ -89,6 +90,11 @@ TINTA_DEMO=1 cargo run -- --snap /tmp/tinta.png --scene markdown-split --size 11
   - Raster images are read-only and decode off the UI thread with a 64 MB file cap, 8192 px per side, 40 MP and a 256 MiB decoded budget. Corrupt or oversized files show an explicit viewer error.
   - GIF and WebP decode only the first frame; animations do not play. Pan and zoom reset only their tab state; zoom restores with the session.
   - SVG source is editable text under the 8 MB text cap. Preview renders locally through Rune's sandboxed SVG renderer at up to 2048 px: scripts do not execute and external files, URLs and resources are not fetched.
+- **Coverage**
+  - Reads LCOV (`.info`, `.lcov`) and Cobertura XML reports up to 32 MB. It does not run tests or generate reports.
+  - One active report per workspace. Only files inside the workspace are mapped.
+  - Line numbers come from the report. Files edited after loading are dimmed and marked stale until the report reloads.
+  - Reports provide line and branch counts, not the names of tests covering each line.
 - **Size limits**
   - Text files (including SVG source) must be UTF-8 under 8 MB.
   - Workspace search skips files over 512 KB and caps at 3,000 files / 200 hits, configurable up to 50,000 files / 5,000 hits.
