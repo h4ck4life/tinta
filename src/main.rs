@@ -4551,7 +4551,12 @@ mod tests {
                 deprecated,
             };
             let items = vec![
-                item("calculate_total", "fn(items) -> int", "Returns the total for all items.", false),
+                item(
+                    "calculate_total",
+                    "fn(items) -> int",
+                    "Returns the total for all items. [MDN Reference](https://developer.mozilla.org/docs)",
+                    false,
+                ),
                 item("calculate_tax", "fn(items) -> int", "Legacy tax helper.", true),
             ];
             s.completion = Some(app::CompletionState {
@@ -4600,6 +4605,13 @@ mod tests {
             elements.iter().any(|e| e.key.as_deref() == Some("completion-detail-1") && e.text.as_deref().is_some_and(|t| t.contains("deprecated"))),
             "deprecated item is labelled"
         );
+        let docs_url = "https://developer.mozilla.org/docs";
+        let (dx, dy) = rt.find(docs_url).expect("completion documentation link");
+        rt.pointer_move(dx, dy);
+        rt.pointer_down(dx, dy);
+        rt.pointer_up(dx, dy);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.take_url_requests(), vec![docs_url.to_string()], "completion docs link opens");
         let (cx, cy) = rt.find("completion-row-1").expect("second completion row");
         rt.pointer_move(cx, cy);
         rt.frame(1.0 / 60.0);
@@ -6842,6 +6854,55 @@ while True:
             app.status
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn markdown_links_open_external_urls_from_hover_and_preview() {
+        const DOCS: &str = "https://developer.mozilla.org/en-US/docs/Web/API/Storage/setItem";
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            scene_hover(s);
+            if let Some(hover) = s.hover.as_mut() {
+                hover.markdown =
+                    format!("Sets a storage item.\n\n[MDN Reference]({DOCS})\n\n[Local doc](notes.md)\n");
+            }
+        });
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.role == "link" && e.label.as_deref() == Some("MDN Reference")),
+            "hover documentation link rendered as a link"
+        );
+        assert!(
+            !rt.elements()
+                .iter()
+                .any(|e| e.role == "link" && e.label.as_deref() == Some("Local doc")),
+            "relative link stays plain text instead of pretending to be openable"
+        );
+        let (hx, hy) = rt.find(DOCS).expect("hover docs link hit target");
+        rt.pointer_move(hx, hy);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.cursor(), rune::Cursor::Pointer, "hover link shows a pointer cursor");
+        rt.pointer_down(hx, hy);
+        rt.pointer_up(hx, hy);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.take_url_requests(), vec![DOCS.to_string()], "hover link opens in the browser");
+
+        const RUNE: &str = "https://github.com/anomalyco/rune";
+        let mut rt = runtime();
+        rt.update(|s, _| scene_preview(s));
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (px, py) = rt.find(RUNE).expect("Markdown preview link hit target");
+        rt.pointer_move(px, py);
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.take_url_requests(), vec![RUNE.to_string()], "preview link opens in the browser");
     }
 
     #[test]

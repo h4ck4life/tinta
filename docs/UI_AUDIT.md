@@ -98,6 +98,10 @@ Each run asserts:
     match across message, author and hash. The `history-search` scene audits the filtered,
     highlighted list at every matrix configuration, and merged results now use a deterministic
     tie-breaker so paginated searches do not duplicate or skip commits.
+17. **Clickable external links.** Markdown links in the preview, LSP hover card, and completion
+    documentation now open in the system browser or mail app, with a pointer cursor and hover
+    underline. Relative or unsupported schemes stay plain text, and refused opens report an
+    error in the status bar without launching anything.
 
 ## Native rendered snapshots
 

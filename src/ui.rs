@@ -3340,6 +3340,26 @@ fn minimap_line_color(line: &str, k: &Kit) -> Color {
     }
 }
 
+/// Whether a Markdown link uses a scheme the system browser or mail handler can open. Other
+/// destinations stay plain text instead of advertising a click that cannot work.
+fn is_openable_link(url: &str) -> bool {
+    let url = url.trim();
+    let Some((scheme, rest)) = url.split_once(':') else { return false; };
+    if scheme.eq_ignore_ascii_case("mailto") {
+        !rest.is_empty() && !rest.starts_with("//")
+    } else {
+        (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) && rest.starts_with("//")
+    }
+}
+
+/// Opens a clicked Markdown link in the system browser or mail app. Invalid or unsupported
+/// links never launch anything and report why in the status bar instead.
+fn open_markdown_link(s: &mut App, url: &str, tx: &mut Tx) {
+    if let Err(err) = tx.open_url(url.trim()) {
+        s.set_status(format!("Could not open link: {err}"));
+    }
+}
+
 fn markdown_preview(s: &App, g: GroupId, tab: &Tab, k: &Kit, split: bool, scale: f32) -> El {
     // `with_text_scale` scales body, headings, code blocks and diagrams together.
     let md_kit = k.with_text_scale(scale);
@@ -3359,6 +3379,8 @@ fn markdown_preview(s: &App, g: GroupId, tab: &Tab, k: &Kit, split: bool, scale:
         .style(style)
         .selectable(true)
         .scroll_wide(true)
+        .link_targets(is_openable_link)
+        .on_link_tx(open_markdown_link)
         .on_task_tx(move |s: &mut App, _block, marker_offset, checked, tx| {
             s.toggle_markdown_task_in(g, marker_offset, checked, tx);
         });
@@ -5411,6 +5433,8 @@ fn hover_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
         .key("hover-content")
         .style(style)
         .selectable(true)
+        .link_targets(is_openable_link)
+        .on_link_tx(open_markdown_link)
         .build(k);
     col()
         .key("hover-popup")
@@ -5713,6 +5737,8 @@ fn completion_overlay(s: &App, k: &Kit, win_w: f32, win_h: f32) -> El {
                             Markdown::new(doc.to_string())
                                 .key("completion-doc-content")
                                 .style(style)
+                                .link_targets(is_openable_link)
+                                .on_link_tx(open_markdown_link)
                                 .build(k),
                         )
                         .scroll_bar(k),
