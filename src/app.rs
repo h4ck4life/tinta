@@ -713,6 +713,35 @@ pub enum GitPaneTab {
     Blame,
 }
 
+/// What the history detail pane compares the selected commit against.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HistoryCompare {
+    WorkingTree,
+    Head,
+    FileWorkingTree(String),
+    FileHead(String),
+}
+
+impl HistoryCompare {
+    pub fn label(&self) -> String {
+        match self {
+            Self::WorkingTree => "All files · vs working tree".to_string(),
+            Self::Head => "All files · vs HEAD".to_string(),
+            Self::FileWorkingTree(rel) => format!("{rel} · vs working tree"),
+            Self::FileHead(rel) => format!("{rel} · vs HEAD"),
+        }
+    }
+}
+
+/// Commit-related right-click target shared by History rows, the selected commit header, changed
+/// file chips and blame rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommitMenuTarget {
+    Commit { index: usize, hash: String, short: String },
+    Blame { hash: String, short: String },
+    File { index: usize, rel: String },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlameLine {
     /// 1-based line number in the file.
@@ -1432,6 +1461,8 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "git-push-options", label: "Git: Push with options…", shortcut: "" },
     CommandSpec { id: "git-history", label: "Git: Show commit history", shortcut: "" },
     CommandSpec { id: "git-blame", label: "Git: Show file blame", shortcut: "" },
+    CommandSpec { id: "git-copy-head-id", label: "Git: Copy HEAD commit ID", shortcut: "" },
+    CommandSpec { id: "git-copy-head-short-id", label: "Git: Copy short HEAD commit ID", shortcut: "" },
     CommandSpec { id: "git-stage-all", label: "Git: Stage all changes", shortcut: "" },
     CommandSpec { id: "git-unstage-all", label: "Git: Unstage all changes", shortcut: "" },
     CommandSpec { id: "git-commit", label: "Git: Commit staged changes", shortcut: "⌘⏎" },
@@ -1495,8 +1526,11 @@ pub struct App {
     /// Selected commit index, its parsed diff view, and optional load error.
     pub history_selected: Option<usize>,
     pub history_diff: DiffState,
+    /// Active comparison target when the detail pane is not showing the plain commit diff.
+    pub history_compare: Option<HistoryCompare>,
     pub history_file_selected: Option<usize>,
     pub history_error: Option<String>,
+    pub commit_menu: Option<(CommitMenuTarget, PointerPress)>,
     /// True while the first history page is loading in the background.
     pub history_loading: bool,
     /// True while an older page is loading in the background.
@@ -1814,8 +1848,10 @@ impl App {
             demo_history: Vec::new(),
             history_selected: None,
             history_diff,
+            history_compare: None,
             history_file_selected: None,
             history_error: None,
+            commit_menu: None,
             history_loading: false,
             history_more_loading: false,
             history_has_more: false,
@@ -4158,6 +4194,8 @@ impl App {
         self.shortcuts_open = false;
         self.tab_menu = None;
         self.tree_menu = None;
+        self.commit_menu = None;
+        self.history_compare = None;
         self.load_history();
     }
 
@@ -4179,6 +4217,8 @@ impl App {
         self.shortcuts_open = false;
         self.tab_menu = None;
         self.tree_menu = None;
+        self.commit_menu = None;
+        self.history_compare = None;
         self.load_blame();
     }
 
@@ -4188,6 +4228,8 @@ impl App {
         }
         self.git_pane_tab = tab;
         self.show_history = true;
+        self.commit_menu = None;
+        self.history_compare = None;
         match tab {
             GitPaneTab::History => self.load_history(),
             GitPaneTab::Blame => self.load_blame(),
@@ -4208,6 +4250,8 @@ impl App {
         self.history_gen = self.history_gen.wrapping_add(1);
         self.history_loading = false;
         self.history_more_loading = false;
+        self.history_compare = None;
+        self.commit_menu = None;
         if self.tabs.get(self.active).is_some() && !self.show_changes {
             self.set_status("Closed history");
         }
@@ -4737,18 +4781,39 @@ impl App {
 
     /// Loads the selected commit's first-parent patch into the read-only history diff view.
     pub fn select_history_commit(&mut self, idx: usize) {
+        self.load_history_commit_diff(idx, None);
+    }
+
+    /// Loads a comparison of the selected commit with HEAD, the working tree, or one file.
+    pub fn compare_history_commit(&mut self, idx: usize, compare: HistoryCompare) {
+        self.load_history_commit_diff(idx, Some(compare));
+    }
+
+    /// Returns from a comparison to the selected commit's normal parent diff.
+    pub fn clear_history_compare(&mut self) {
+        if let Some(idx) = self.history_selected {
+            self.select_history_commit(idx);
+        }
+    }
+
+    fn load_history_commit_diff(&mut self, idx: usize, compare: Option<HistoryCompare>) {
         let Some(commit) = self.history.get(idx).cloned() else { return };
         self.history_selected = Some(idx);
+        self.history_compare = compare.clone();
         self.history_file_selected = None;
         self.history_error = None;
         self.history_patch_gen = self.history_patch_gen.wrapping_add(1);
         let generation = self.history_patch_gen;
         self.history_patch_loading = false;
         if self.demo {
-            let files = match idx {
-                0 => self.diff_staged.clone(),
-                1 => self.diff_unstaged.clone(),
-                _ => self.diff_all.clone(),
+            let files = if compare.is_some() {
+                self.diff_all.clone()
+            } else {
+                match idx {
+                    0 => self.diff_staged.clone(),
+                    1 => self.diff_unstaged.clone(),
+                    _ => self.diff_all.clone(),
+                }
             };
             self.history_diff = DiffState::new(files);
             self.history_diff.set_mode(self.diff_mode);
@@ -4761,10 +4826,11 @@ impl App {
             let sender = self.git_info_tx.clone();
             let hash = commit.hash.clone();
             let worker_hash = commit.hash.clone();
+            let worker_compare = compare.clone();
             let spawned = std::thread::Builder::new()
                 .name("tinta-commit-diff".into())
                 .spawn(move || {
-                    let result = commit_patch(&root, &worker_hash);
+                    let result = history_diff_patch(&root, &worker_hash, worker_compare.as_ref());
                     if sender
                         .send(GitInfoDone::Patch {
                             generation,
@@ -4781,7 +4847,7 @@ impl App {
             }
             self.history_patch_loading = false;
         }
-        match commit_patch(&self.root, &commit.hash) {
+        match history_diff_patch(&self.root, &commit.hash, compare.as_ref()) {
             Ok(patch) => {
                 self.history_diff = DiffState::new(rune_kit::diff::parse(&patch));
                 self.history_diff.set_mode(self.diff_mode);
@@ -4789,8 +4855,57 @@ impl App {
             Err(e) => {
                 self.history_diff = DiffState::new(Vec::new());
                 self.history_error = Some(e.clone());
-                self.set_status(format!("Could not load commit {}: {e}", commit.short));
+                let action = if compare.is_some() { "compare" } else { "load" };
+                self.set_status(format!("Could not {action} commit {}: {e}", commit.short));
             }
+        }
+    }
+
+    /// Copies a full or short commit ID to the clipboard.
+    pub fn copy_commit_id(&mut self, hash: &str, short: bool, tx: &mut Tx) {
+        let value = if short {
+            hash.chars().take(7).collect::<String>()
+        } else {
+            hash.to_string()
+        };
+        tx.copy(value.clone());
+        self.set_status(format!(
+            "Copied {}: {value}",
+            if short { "short commit ID" } else { "commit ID" }
+        ));
+    }
+
+    /// Copies HEAD's full or abbreviated commit ID from the command palette or keyboard.
+    pub fn copy_head_commit_id(&mut self, short: bool, tx: &mut Tx) {
+        let head = if self.demo {
+            self.history.first().map(|commit| {
+                if short {
+                    commit.short.clone()
+                } else {
+                    commit.hash.clone()
+                }
+            })
+        } else if !self.is_git {
+            None
+        } else if short {
+            git(&self.root, &["rev-parse", "--short", "HEAD"])
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        } else {
+            git(&self.root, &["rev-parse", "HEAD"])
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        };
+        match head {
+            Some(value) => {
+                tx.copy(value.clone());
+                self.set_status(format!(
+                    "Copied {}: {value}",
+                    if short { "short commit ID" } else { "commit ID" }
+                ));
+            }
+            None if self.demo || !self.is_git => self.set_status("Not a Git repository"),
+            None => self.set_status("No HEAD commit to copy"),
         }
     }
 
@@ -11678,7 +11793,8 @@ impl App {
                             self.history_diff = DiffState::new(Vec::new());
                             self.history_error = Some(e.clone());
                             let short: String = hash.chars().take(7).collect();
-                            self.set_status(format!("Could not load commit {short}: {e}"));
+                            let action = if self.history_compare.is_some() { "compare" } else { "load" };
+                            self.set_status(format!("Could not {action} commit {short}: {e}"));
                         }
                     }
                     changed = true;
@@ -15502,6 +15618,41 @@ fn commit_patch(root: &Path, hash: &str) -> Result<String, String> {
     }
 }
 
+fn history_diff_patch(root: &Path, hash: &str, compare: Option<&HistoryCompare>) -> Result<String, String> {
+    let base = ["diff", "--no-color", "--no-ext-diff", "--find-renames"];
+    match compare {
+        None => commit_patch(root, hash),
+        Some(HistoryCompare::WorkingTree) => {
+            let mut args = base.to_vec();
+            args.push(hash);
+            args.push("--");
+            git_run(root, &args)
+        }
+        Some(HistoryCompare::Head) => {
+            let mut args = base.to_vec();
+            args.push(hash);
+            args.push("HEAD");
+            args.push("--");
+            git_run(root, &args)
+        }
+        Some(HistoryCompare::FileWorkingTree(rel)) => {
+            let mut args = base.to_vec();
+            args.push(hash);
+            args.push("--");
+            args.push(rel);
+            git_run(root, &args)
+        }
+        Some(HistoryCompare::FileHead(rel)) => {
+            let mut args = base.to_vec();
+            args.push(hash);
+            args.push("HEAD");
+            args.push("--");
+            args.push(rel);
+            git_run(root, &args)
+        }
+    }
+}
+
 const GIT_LOG_FORMAT: &str = "%H%x00%h%x00%P%x00%an%x00%ad%x00%D%x00%s%x00%ct";
 
 #[derive(Clone)]
@@ -19254,6 +19405,8 @@ pub fn run_palette_row(s: &mut App, row: PaletteRow, tx: &mut Tx) {
             }
             "git-history" => s.show_history_view(),
             "git-blame" => s.show_blame_view(),
+            "git-copy-head-id" => s.copy_head_commit_id(false, tx),
+            "git-copy-head-short-id" => s.copy_head_commit_id(true, tx),
             "git-stage-all" => s.stage_all(),
             "git-unstage-all" => s.unstage_all(),
             "git-commit" => {
@@ -27514,6 +27667,78 @@ mod util {
         std::fs::remove_file(dir.join("coverage/lcov.info")).unwrap();
         app.refresh_coverage();
         assert!(app.status.as_ref().is_some_and(|(m, _)| m == "No coverage report loaded"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_compare_supports_head_working_tree_files_and_commit_id_copy() {
+        use rune_kit::diff::FileStatus;
+        let dir = git_repo("historycompare", &[("a.txt", "one\n")]);
+        std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "bee\n").unwrap();
+        run_in(&dir, &["add", "."]);
+        run_in(&dir, &["commit", "-q", "-m", "second"]);
+        std::fs::write(dir.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        let root_hash = run_in(&dir, &["rev-parse", "HEAD~1"]).trim().to_string();
+        let head_hash = run_in(&dir, &["rev-parse", "HEAD"]).trim().to_string();
+        let head_short = run_in(&dir, &["rev-parse", "--short", "HEAD"]).trim().to_string();
+
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.show_history_view();
+        assert_eq!(app.history_selected, Some(0));
+        app.compare_history_commit(0, HistoryCompare::Head);
+        assert_eq!(app.history_compare, Some(HistoryCompare::Head));
+        assert!(app.history_diff.files().is_empty(), "newest commit matches HEAD");
+
+        app.compare_history_commit(0, HistoryCompare::WorkingTree);
+        let files = app.history_diff.files();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path(), "a.txt");
+        assert_eq!(files[0].status, FileStatus::Modified);
+        assert!(files[0].hunks.iter().any(|h| h.lines.iter().any(|l| l.text == "three")));
+
+        app.select_history_commit(1);
+        assert!(app.history_compare.is_none(), "selecting a commit returns to its parent diff");
+        assert_eq!(app.history_diff.files().len(), 1);
+        assert_eq!(app.history_diff.files()[0].status, FileStatus::Added);
+
+        app.compare_history_commit(1, HistoryCompare::Head);
+        let files = app.history_diff.files();
+        assert_eq!(files.len(), 2, "root to HEAD compares every changed file");
+        assert!(files.iter().any(|f| f.path() == "a.txt" && f.status == FileStatus::Modified));
+        assert!(files.iter().any(|f| f.path() == "b.txt" && f.status == FileStatus::Added));
+
+        app.compare_history_commit(1, HistoryCompare::FileWorkingTree("a.txt".into()));
+        let files = app.history_diff.files();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path(), "a.txt");
+        assert!(files[0].hunks.iter().any(|h| h.lines.iter().any(|l| l.text == "three")));
+        assert_eq!(app.history_compare.as_ref().map(HistoryCompare::label).as_deref(), Some("a.txt · vs working tree"));
+
+        app.compare_history_commit(1, HistoryCompare::FileHead("b.txt".into()));
+        let files = app.history_diff.files();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path(), "b.txt");
+        assert_eq!(files[0].status, FileStatus::Added);
+
+        app.clear_history_compare();
+        assert!(app.history_compare.is_none());
+        assert_eq!(app.history_diff.files()[0].status, FileStatus::Added);
+
+        let mut tx = Tx::default();
+        app.copy_commit_id(&root_hash, false, &mut tx);
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m == &format!("Copied commit ID: {root_hash}")));
+        let root_short: String = root_hash.chars().take(7).collect();
+        app.copy_commit_id(&root_hash, true, &mut tx);
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m == &format!("Copied short commit ID: {root_short}")));
+
+        app.copy_head_commit_id(false, &mut tx);
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m == &format!("Copied commit ID: {head_hash}")));
+        app.copy_head_commit_id(true, &mut tx);
+        assert!(app.status.as_ref().is_some_and(|(m, _)| m == &format!("Copied short commit ID: {head_short}")));
+        for id in ["git-copy-head-id", "git-copy-head-short-id"] {
+            assert!(COMMANDS.iter().any(|command| command.id == id), "missing command {id}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

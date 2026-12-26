@@ -97,6 +97,7 @@ const DEMO_SCENES: &[(&str, fn(&mut App))] = &[
     ("shortcuts", scene_shortcuts),
     ("history", scene_history),
     ("history-search", scene_history_search),
+    ("history-compare", scene_history_compare),
     ("git-graph", scene_git_graph),
     ("blame", scene_blame),
     ("search", scene_search),
@@ -732,6 +733,11 @@ fn scene_history_search(s: &mut App) {
     s.history_query = TextEdit::new("tinta review");
     s.load_history();
     s.select_history_commit(0);
+}
+
+fn scene_history_compare(s: &mut App) {
+    scene_history(s);
+    s.history_compare = Some(app::HistoryCompare::FileWorkingTree("src/main.rs".to_string()));
 }
 
 fn scene_git_graph(s: &mut App) {
@@ -3369,6 +3375,181 @@ mod tests {
     }
 
     #[test]
+    fn commit_context_menus_copy_ids_compare_and_switch_to_blame() {
+        let dir = std::env::temp_dir().join(format!("tinta-commit-menu-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            let out = test_git().arg("-C").arg(&dir).args(args).output().expect("git runs");
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "core.autocrlf", "false"]);
+        run(&["config", "user.email", "t@example.com"]);
+        run(&["config", "user.name", "T"]);
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "initial"]);
+        let root_hash = run(&["rev-parse", "HEAD"]).trim().to_string();
+        std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "bee\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "second"]);
+        let head_hash = run(&["rev-parse", "HEAD"]).trim().to_string();
+        let head_short = run(&["rev-parse", "--short", "HEAD"]).trim().to_string();
+        std::fs::write(dir.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+
+        let mut app = App::load(dir.clone(), Some("a.txt".to_string()));
+        app.dark_override = Some(true);
+        app.sidebar_open = true;
+        app.sidebar_tab = app::SidebarTab::Changes;
+        app.show_history_view();
+        assert_eq!(app.history.len(), 2);
+        assert_eq!(app.history_selected, Some(0));
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        let clip = rune::clipboard::memory();
+        rt.use_clipboard(&clip);
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        let secondary = |rt: &mut rune::Runtime<App>, (x, y): (f32, f32)| {
+            rt.button_down(x, y, PointerButton::Secondary);
+            rt.frame(1.0 / 60.0);
+            rt.button_up(x, y, PointerButton::Secondary);
+            for _ in 0..4 {
+                rt.frame(1.0 / 60.0);
+            }
+        };
+        let secondary_key = |rt: &mut rune::Runtime<App>, key: &str| {
+            let rect = rt
+                .elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("missing click target {key}"));
+            secondary(rt, (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5));
+        };
+        let menu_click = |rt: &mut rune::Runtime<App>, label: &str| {
+            let rect = rt
+                .elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.text.as_deref() == Some(label) && e.rect[2] > 0.0 && e.rect[3] > 0.0)
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("missing commit menu item {label}"));
+            let (x, y) = (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            for _ in 0..4 {
+                rt.frame(1.0 / 60.0);
+            }
+        };
+
+        // Right-click a history row: copy the full or short ID for that exact commit.
+        secondary_key(&mut rt, "history-row-1");
+        assert!(matches!(
+            rt.state.commit_menu.as_ref().map(|(target, _)| target),
+            Some(app::CommitMenuTarget::Commit { index: 1, hash, .. }) if hash == &root_hash
+        ));
+        let texts = element_texts(&rt);
+        for label in [
+            "Copy Commit ID",
+            "Copy Short Commit ID",
+            "Compare with Working Tree",
+            "Compare with HEAD",
+            "Compare a.txt with This Commit",
+        ] {
+            assert!(texts.iter().any(|t| t == label), "commit menu item {label:?}: {texts:?}");
+        }
+        menu_click(&mut rt, "Copy Commit ID");
+        assert!(rt.state.commit_menu.is_none());
+        assert_eq!(clip.text().as_deref().map(String::as_str), Some(root_hash.as_str()));
+        assert!(rt.state.status.as_ref().is_some_and(|(m, _)| m == &format!("Copied commit ID: {root_hash}")));
+
+        secondary_key(&mut rt, "history-row-0");
+        menu_click(&mut rt, "Copy Short Commit ID");
+        assert_eq!(clip.text().as_deref().map(String::as_str), Some(head_short.as_str()));
+        assert!(rt.state.status.as_ref().is_some_and(|(m, _)| m == &format!("Copied short commit ID: {head_short}")));
+
+        // Compare the selected commit with the working tree; the detail pane explains the mode.
+        secondary_key(&mut rt, "history-row-0");
+        menu_click(&mut rt, "Compare with Working Tree");
+        assert_eq!(rt.state.history_compare, Some(app::HistoryCompare::WorkingTree));
+        assert!(rt.find("history-compare-bar").is_some(), "comparison bar rendered");
+        let texts = element_texts(&rt);
+        assert!(texts.iter().any(|t| t == "All files · vs working tree"), "compare label: {texts:?}");
+        assert_eq!(rt.state.history_diff.files().len(), 1);
+        assert!(rt.state.history_diff.files()[0].hunks.iter().any(|h| h.lines.iter().any(|l| l.text == "three")));
+        let commit_btn = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.role == "button" && e.label.as_deref() == Some("Commit diff"))
+            .map(|e| e.rect)
+            .expect("Commit diff button");
+        rt.pointer_down(commit_btn[0] + commit_btn[2] * 0.5, commit_btn[1] + commit_btn[3] * 0.5);
+        rt.pointer_up(commit_btn[0] + commit_btn[2] * 0.5, commit_btn[1] + commit_btn[3] * 0.5);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.history_compare.is_none(), "Commit diff returns to the parent diff");
+        assert!(rt.find("history-compare-bar").is_none());
+
+        // Right-click the selected commit header.
+        let head_rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("history-selected"))
+            .expect("history selected header")
+            .rect;
+        secondary(&mut rt, (head_rect[0] + 54.0, head_rect[1] + head_rect[3] * 0.5));
+        assert!(matches!(
+            rt.state.commit_menu.as_ref().map(|(target, _)| target),
+            Some(app::CommitMenuTarget::Commit { index: 0, hash, .. }) if hash == &head_hash
+        ));
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::NONE });
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.commit_menu.is_none(), "Escape closes the commit menu");
+
+        // Right-click a changed-file chip: compare that file against working tree or HEAD.
+        secondary_key(&mut rt, "history-file-0");
+        assert!(matches!(
+            rt.state.commit_menu.as_ref().map(|(target, _)| target),
+            Some(app::CommitMenuTarget::File { rel, .. }) if rel == "a.txt"
+        ));
+        let texts = element_texts(&rt);
+        assert!(texts.iter().any(|t| t == "Compare File with Working Tree"));
+        assert!(texts.iter().any(|t| t == "Compare File with HEAD"));
+        assert!(texts.iter().any(|t| t == "Copy File Path"));
+        menu_click(&mut rt, "Compare File with Working Tree");
+        assert_eq!(rt.state.history_compare, Some(app::HistoryCompare::FileWorkingTree("a.txt".into())));
+        assert_eq!(rt.state.history_diff.files().len(), 1);
+        assert_eq!(rt.state.history_diff.files()[0].path(), "a.txt");
+
+        // Blame rows expose the same copy-ID menu for the commit on that line.
+        rt.update(|s, _| s.set_git_pane_tab(app::GitPaneTab::Blame));
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.find("blame-row-0").is_some(), "blame loaded");
+        secondary_key(&mut rt, "blame-row-0");
+        assert!(matches!(
+            rt.state.commit_menu.as_ref().map(|(target, _)| target),
+            Some(app::CommitMenuTarget::Blame { hash, .. }) if hash == &root_hash
+        ));
+        menu_click(&mut rt, "Copy Commit ID");
+        assert_eq!(clip.text().as_deref().map(String::as_str), Some(root_hash.as_str()));
+
+        // Command-backed HEAD copy shares the same behavior.
+        rt.update(|s, tx| s.copy_head_commit_id(false, tx));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(clip.text().as_deref().map(String::as_str), Some(head_hash.as_str()));
+        rt.update(|s, tx| s.copy_head_commit_id(true, tx));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(clip.text().as_deref().map(String::as_str), Some(head_short.as_str()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn git_blame_and_history_ui_navigate_and_render() {
         let dir = std::env::temp_dir().join(format!("tinta-blame-ui-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -5514,6 +5695,18 @@ fn main() {
             texts.iter().any(|t| t.contains(ui::reveal_in_label())),
             "reveal item rendered: {texts:?}"
         );
+        let tab_count = rt.state.tabs.len();
+        assert!(tab_count > 1, "demo has multiple tabs");
+        for i in 0..tab_count {
+            let key = format!("tab-{i}");
+            let rect = rt
+                .elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some(key.as_str()))
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("{key} vanished while the tab menu was open"));
+            assert!(rect[2] > 1.0 && rect[3] > 1.0, "{key} collapsed to {rect:?}");
+        }
         rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
         rt.frame(1.0 / 60.0);
         rt.frame(1.0 / 60.0);

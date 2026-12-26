@@ -16,9 +16,9 @@ use rune_kit::{
 };
 
 use crate::app::{
-    App, ChangedEntry, ConflictChoice, DocKind, FindState, GitOperation, GitPaneTab, GitRecovery, GroupId, MinimapMetrics,
-    PaletteKind, PaletteRow, PromptKind, PullMode, SidebarTab, Tab, TreeDrag, ViewMode, drag_copy_modifier,
-    file_name, image_format_for, image_pane_key, kind_for,
+    App, ChangedEntry, CommitMenuTarget, ConflictChoice, DocKind, FindState, GitOperation, GitPaneTab, GitRecovery, GroupId,
+    HistoryCompare, MinimapMetrics, PaletteKind, PaletteRow, PromptKind, PullMode, SidebarTab, Tab, TreeDrag, ViewMode,
+    drag_copy_modifier, file_name, image_format_for, image_pane_key, kind_for,
     language_for, palette_key, palette_rows, parse_conflict_blocks, view_from_index, view_index,
 };
 use crate::coverage::{CoverageSummary, LineState};
@@ -118,6 +118,9 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     if s.signature.is_some() {
         layers.push(signature_overlay(s, k, win_w, win_h));
     }
+    if s.commit_menu.is_some() {
+        push_commit_context_menu(s, k, &mut layers);
+    }
     if s.coverage_popover_open {
         layers.push(coverage_popover_overlay(s, k, win_w, win_h));
     }
@@ -134,6 +137,123 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         layers.push(git_error_overlay(s, k, win_w, win_h));
     }
     rune_kit::root(body, layers)
+}
+
+/// Right-click menu for commit IDs and comparisons in History, Blame, and changed-file chips.
+/// Built as an overlay without wrapping the main pane so the layout keeps its width while open.
+fn push_commit_context_menu(s: &App, k: &Kit, layers: &mut Vec<El>) {
+    let Some((target, point)) = s.commit_menu.as_ref() else { return };
+    let point = *point;
+    let target = target.clone();
+    let menu = context_menu("commit-menu", el(), Some(point));
+    let menu = match target {
+        CommitMenuTarget::Commit { index, hash, short } => {
+            let copy_hash = hash.clone();
+            let copy_short = short.clone();
+            let active_rel = s.tabs.get(s.active).map(|tab| tab.rel.clone());
+            let active_label = active_rel
+                .as_deref()
+                .map(|rel| format!("Compare {rel} with This Commit"))
+                .unwrap_or_else(|| "Compare Active File with This Commit".to_string());
+            let has_active = active_rel.is_some();
+            let compare_rel = active_rel.clone();
+            menu.item(
+                MenuItem::new("Copy Commit ID")
+                    .key("commit-copy-id")
+                    .on_select_tx(move |s: &mut App, tx: &mut Tx| {
+                        s.commit_menu = None;
+                        s.copy_commit_id(&copy_hash, false, tx);
+                    }),
+            )
+            .item(
+                MenuItem::new("Copy Short Commit ID")
+                    .key("commit-copy-short-id")
+                    .on_select_tx(move |s: &mut App, tx: &mut Tx| {
+                        s.commit_menu = None;
+                        s.copy_commit_id(&copy_short, true, tx);
+                    }),
+            )
+            .separator()
+            .item(
+                MenuItem::new("Compare with Working Tree")
+                    .key("commit-compare-working-tree")
+                    .on_select_tx(move |s: &mut App, _tx: &mut Tx| {
+                        s.commit_menu = None;
+                        s.compare_history_commit(index, HistoryCompare::WorkingTree);
+                    }),
+            )
+            .item(
+                MenuItem::new("Compare with HEAD")
+                    .key("commit-compare-head")
+                    .on_select_tx(move |s: &mut App, _tx: &mut Tx| {
+                        s.commit_menu = None;
+                        s.compare_history_commit(index, HistoryCompare::Head);
+                    }),
+            )
+            .item(
+                MenuItem::new(active_label)
+                    .key("commit-compare-active-file")
+                    .disabled(!has_active)
+                    .on_select_tx(move |s: &mut App, _tx: &mut Tx| {
+                        s.commit_menu = None;
+                        if let Some(rel) = compare_rel.clone() {
+                            s.compare_history_commit(index, HistoryCompare::FileWorkingTree(rel));
+                        }
+                    }),
+            )
+        }
+        CommitMenuTarget::Blame { hash, short } => {
+            let copy_hash = hash.clone();
+            let copy_short = short.clone();
+            menu.item(
+                MenuItem::new("Copy Commit ID")
+                    .key("commit-copy-id")
+                    .on_select_tx(move |s: &mut App, tx: &mut Tx| {
+                        s.commit_menu = None;
+                        s.copy_commit_id(&copy_hash, false, tx);
+                    }),
+            )
+            .item(
+                MenuItem::new("Copy Short Commit ID")
+                    .key("commit-copy-short-id")
+                    .on_select_tx(move |s: &mut App, tx: &mut Tx| {
+                        s.commit_menu = None;
+                        s.copy_commit_id(&copy_short, true, tx);
+                    }),
+            )
+        }
+        CommitMenuTarget::File { index, rel } => {
+            let wt_rel = rel.clone();
+            let head_rel = rel.clone();
+            let copy_rel = rel;
+            menu.item(
+                MenuItem::new("Compare File with Working Tree")
+                    .key("commit-file-working-tree")
+                    .on_select_tx(move |s: &mut App, _tx: &mut Tx| {
+                        s.commit_menu = None;
+                        s.compare_history_commit(index, HistoryCompare::FileWorkingTree(wt_rel.clone()));
+                    }),
+            )
+            .item(
+                MenuItem::new("Compare File with HEAD")
+                    .key("commit-file-head")
+                    .on_select_tx(move |s: &mut App, _tx: &mut Tx| {
+                        s.commit_menu = None;
+                        s.compare_history_commit(index, HistoryCompare::FileHead(head_rel.clone()));
+                    }),
+            )
+            .separator()
+            .item(
+                MenuItem::new("Copy File Path")
+                    .key("commit-file-copy-path")
+                    .on_select_tx(move |s: &mut App, tx: &mut Tx| {
+                        s.commit_menu = None;
+                        s.copy_path(&copy_rel, false, tx);
+                    }),
+            )
+        }
+    };
+    let _ = menu.on_close(|s: &mut App| s.commit_menu = None).build(k, layers);
 }
 
 /// A 6 pt drag strip between the sidebar and the main pane: drag to resize, double-click to reset.
@@ -334,7 +454,11 @@ fn tab_strip(s: &App, g: GroupId, k: &Kit, layers: &mut Vec<El>) -> El {
         return tabs;
     }
     let target = s.tab_menu.as_ref().map(|(i, _)| *i).unwrap_or(0);
-    context_menu("tab-menu", tabs, s.tab_menu.as_ref().map(|(_, p)| *p))
+    let point = s.tab_menu.as_ref().map(|(_, p)| *p);
+    // Push the context menu as an overlay without wrapping the growing, horizontally scrolling
+    // tab strip in an unsized anchor row: that wrapper collapsed the strip and hid every other
+    // tab while the menu was open.
+    let _ = context_menu("tab-menu", el(), point)
         .item(
             MenuItem::new("Close Tab")
                 .on_select_tx(move |s: &mut App, tx: &mut Tx| {
@@ -366,7 +490,8 @@ fn tab_strip(s: &App, g: GroupId, k: &Kit, layers: &mut Vec<El>) -> El {
                 }),
         )
         .on_close(|s: &mut App| s.tab_menu = None)
-        .build(k, layers)
+        .build(k, layers);
+    tabs
 }
 
 fn tab_chip(s: &App, g: GroupId, i: usize, tab: &Tab, k: &Kit) -> El {
@@ -4002,6 +4127,8 @@ fn history_body(s: &App, k: &Kit) -> El {
                 meta.push_str(&format!(" · {}", commit.refs));
             }
             let selected = s.history_selected == Some(i);
+            let menu_hash = commit.hash.clone();
+            let menu_short = commit.short.clone();
             let mut row_el = row()
                 .key(format!("history-row-{i}"))
                 .w_full()
@@ -4015,6 +4142,18 @@ fn history_body(s: &App, k: &Kit) -> El {
                 .hover_fill(k.c.hover)
                 .help(commit.hash.clone())
                 .on_press(move |s: &mut App, _tx: &mut Tx| s.select_history_commit(i))
+                .on_secondary_press(move |s: &mut App, p, _tx: &mut Tx| {
+                    s.tree_menu = None;
+                    s.tab_menu = None;
+                    s.commit_menu = Some((
+                        CommitMenuTarget::Commit {
+                            index: i,
+                            hash: menu_hash.clone(),
+                            short: menu_short.clone(),
+                        },
+                        p,
+                    ));
+                })
                 .child(
                     history_styled_text(&commit.short, k.c.text_accent, k.ty.mono, &query, k)
                         .w(64.0)
@@ -4193,6 +4332,8 @@ fn blame_body(s: &App, k: &Kit) -> El {
     for (i, line) in blame.lines.iter().enumerate() {
         let preview: String = line.code.trim_end().chars().take(180).collect();
         let help = format!("{} · {} · {}\n{}\n{}", line.hash, line.author, line.date, line.summary, line.code);
+        let menu_hash = line.hash.clone();
+        let menu_short = line.short.clone();
         list = list.child(
             row()
                 .key(format!("blame-row-{i}"))
@@ -4207,6 +4348,17 @@ fn blame_body(s: &App, k: &Kit) -> El {
                 .help(help)
                 .on_press(move |s: &mut App, tx: &mut Tx| {
                     s.open_blame_line(i, tx);
+                })
+                .on_secondary_press(move |s: &mut App, p, _tx: &mut Tx| {
+                    s.tree_menu = None;
+                    s.tab_menu = None;
+                    s.commit_menu = Some((
+                        CommitMenuTarget::Blame {
+                            hash: menu_hash.clone(),
+                            short: menu_short.clone(),
+                        },
+                        p,
+                    ));
                 })
                 .child(
                     text(line.line.to_string())
@@ -4317,11 +4469,25 @@ fn history_detail(s: &App, k: &Kit) -> El {
         })
         .build(k);
     let query = s.history_query.text.trim();
+    let menu_hash = commit.hash.clone();
+    let menu_short = commit.short.clone();
     let commit_line = row()
         .w_full()
         .min_w(0.0)
         .gap(8.0)
         .items_center()
+        .on_secondary_press(move |s: &mut App, p, _tx: &mut Tx| {
+            s.tree_menu = None;
+            s.tab_menu = None;
+            s.commit_menu = Some((
+                CommitMenuTarget::Commit {
+                    index: idx,
+                    hash: menu_hash.clone(),
+                    short: menu_short.clone(),
+                },
+                p,
+            ));
+        })
         .child(history_styled_text(&commit.short, k.c.text_accent, k.ty.mono, query, k).max_lines(1))
         .child(
             history_styled_text(&commit.subject, k.c.text_base, k.ty.ui_medium, query, k)
@@ -4360,6 +4526,40 @@ fn history_detail(s: &App, k: &Kit) -> El {
             .child(mode_control)
     };
     let detail = detail.child(head).child(el().w_full().h(1.0).fill(k.c.border_weak));
+    let detail = if let Some(compare) = &s.history_compare {
+        detail.child(
+            row()
+                .key("history-compare-bar")
+                .w_full()
+                .min_h(30.0)
+                .px(12.0)
+                .py(4.0)
+                .gap(8.0)
+                .items_center()
+                .fill(k.c.layer_02)
+                .child(text("Comparing").font(k.ty.small).color(k.c.text_muted).max_lines(1))
+                .child(
+                    text(compare.label())
+                        .key("history-compare-label")
+                        .font(k.ty.small)
+                        .color(k.c.text_accent)
+                        .max_lines(1)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    Button::new("Commit diff")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .help("Show this commit against its first parent")
+                        .on_press(|s: &mut App, _tx: &mut Tx| s.clear_history_compare())
+                        .build(k),
+                ),
+        )
+    } else {
+        detail
+    };
     if s.history_patch_loading {
         return detail.child(
             col()
@@ -4388,6 +4588,11 @@ fn history_detail(s: &App, k: &Kit) -> El {
     }
     let files = s.history_diff.files();
     if files.is_empty() {
+        let (title, detail_text) = if s.history_compare.is_some() {
+            ("No differences in this comparison", "The selected commit matches the comparison target for these files.")
+        } else {
+            ("No file changes in this commit", "Empty or merge commit with no first-parent changes.")
+        };
         return detail.child(
             col()
                 .key("history-empty-diff")
@@ -4396,8 +4601,8 @@ fn history_detail(s: &App, k: &Kit) -> El {
                 .min_h(0.0)
                 .center()
                 .gap(6.0)
-                .child(text("No file changes in this commit").font(k.ty.ui_medium).color(k.c.text_base))
-                .child(text("Empty or merge commit with no first-parent changes.").font(k.ty.ui).color(k.c.text_muted)),
+                .child(text(title).font(k.ty.ui_medium).color(k.c.text_base))
+                .child(text(detail_text).font(k.ty.ui).color(k.c.text_muted)),
         );
     }
     let mut chips = row()
@@ -4418,6 +4623,7 @@ fn history_detail(s: &App, k: &Kit) -> El {
             format!("+{} −{}", file.additions(), file.deletions())
         };
         let path = file.path().to_string();
+        let menu_rel = path.clone();
         chips = chips.child(
             row()
                 .key(format!("history-file-{i}"))
@@ -4431,6 +4637,17 @@ fn history_detail(s: &App, k: &Kit) -> El {
                 .on_press(move |s: &mut App, tx: &mut Tx| {
                     s.history_file_selected = Some(i);
                     s.history_diff.scroll_to_file(i, tx);
+                })
+                .on_secondary_press(move |s: &mut App, p, _tx: &mut Tx| {
+                    s.tree_menu = None;
+                    s.tab_menu = None;
+                    s.commit_menu = Some((
+                        CommitMenuTarget::File {
+                            index: idx,
+                            rel: menu_rel.clone(),
+                        },
+                        p,
+                    ));
                 })
                 .child(text(letter).font(k.ty.mono).color(color))
                 .child(

@@ -9,7 +9,7 @@ cargo test --locked ui_audit_scenes_fit
 
 ## Automated matrix
 
-All 64 demo scenes in `DEMO_SCENES` are rendered at four configurations (256 runs):
+All 65 demo scenes in `DEMO_SCENES` are rendered at four configurations (260 runs):
 
 | Configuration | Window | Theme | Display scale | Token font |
 | --- | --- | --- | --- | --- |
@@ -106,6 +106,10 @@ Each run asserts:
     gutter markers, subtle line tint, the status summary, and the bottom-right coverage actions
     popover at every matrix configuration, including minimum size, light/dark themes and large
     text.
+19. **Commit comparison bar and tab context menu.** The `history-compare` scene audits the
+    comparison status bar and return action at every matrix configuration. Tab context menus now
+    mount as overlays instead of wrapping the horizontally scrolling tab strip, so every other
+    open tab stays visible while the menu is open.
 
 ## Native rendered snapshots
 
