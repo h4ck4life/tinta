@@ -4183,6 +4183,99 @@ mod tests {
     }
 
     #[test]
+    fn clear_buttons_clear_recommended_fields_and_keep_focus() {
+        use crate::app::{FindState, SidebarTab};
+        let dir = std::env::temp_dir().join(format!("tinta-clear-fields-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("alpha.txt"), "alpha beta\nalpha\n").unwrap();
+        std::fs::write(dir.join("beta.txt"), "beta\n").unwrap();
+        let mut app = App::load(dir.clone(), Some("alpha.txt".to_string()));
+        app.dark_override = Some(true);
+        app.filter = TextEdit::new("alp");
+        app.apply_tree_filter();
+        app.search_query = TextEdit::new("alpha");
+        app.search_replace = TextEdit::new("beta");
+        app.search_include = TextEdit::new("src/");
+        app.search_exclude = TextEdit::new("vendor/");
+        app.find = Some(FindState::new(
+            TextEdit::new("alpha"),
+            Some(TextEdit::new("omega")),
+            true,
+        ));
+        let mut rt = rune::Runtime::new(app, ui::view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let click_clear = |rt: &mut rune::Runtime<App>, label: &str| {
+            let el = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.role == "button" && e.label.as_deref() == Some(label))
+                .unwrap_or_else(|| panic!("missing clear button {label}"));
+            assert!(el.rect[2] > 0.0 && el.rect[3] > 0.0, "clear button {label} has a box");
+            let (x, y) = (el.rect[0] + el.rect[2] * 0.5, el.rect[1] + el.rect[3] * 0.5);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+        };
+        // Files filter.
+        click_clear(&mut rt, "Clear file filter");
+        assert!(rt.state.filter.text.is_empty(), "files filter cleared");
+        assert!(rt.state.tree.get("beta.txt").is_some(), "tree filter reset to full tree");
+        let is_focused = |rt: &rune::Runtime<App>, field: &str| {
+            rt.elements().iter().any(|e| e.focused && !e.exiting && e.path.contains(field))
+        };
+        assert!(is_focused(&rt, "files-filter"), "files filter keeps focus after clear");
+        assert!(
+            rt.elements().iter().all(|e| e.exiting || e.label.as_deref() != Some("Clear file filter")),
+            "files filter clear button hides when empty"
+        );
+
+        // Find query and replace: query clear updates matches, replace clear keeps query.
+        click_clear(&mut rt, "Clear find query");
+        let find = rt.state.find.as_ref().expect("find bar stays open");
+        assert!(find.query.text.is_empty(), "find query cleared");
+        assert!(find.matches.is_empty(), "find matches cleared");
+        assert_eq!(find.replace.text, "omega", "find replace untouched by query clear");
+        assert!(is_focused(&rt, "find-input"), "find query keeps focus after clear");
+        click_clear(&mut rt, "Clear replace field");
+        let find = rt.state.find.as_ref().expect("find bar stays open");
+        assert!(find.replace.text.is_empty(), "find replace cleared");
+        assert!(is_focused(&rt, "replace-input"), "find replace keeps focus after clear");
+        assert!(rt.elements().iter().any(|e| e.rect[2] > 0.0 && e.path.contains("find-input")), "find bar remains visible");
+
+        // Workspace search query and filters.
+        rt.update(|s, _| s.sidebar_tab = SidebarTab::Search);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        click_clear(&mut rt, "Clear workspace search");
+        assert!(rt.state.search_query.text.is_empty(), "workspace search cleared");
+        assert!(is_focused(&rt, "search-input"), "workspace search keeps focus after clear");
+        rt.update(|s, _| {
+            s.search_replace = TextEdit::new("beta");
+            s.search_include = TextEdit::new("src/");
+            s.search_exclude = TextEdit::new("vendor/");
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        click_clear(&mut rt, "Clear include filter");
+        assert!(rt.state.search_include.text.is_empty(), "include filter cleared");
+        assert_eq!(rt.state.search_exclude.text, "vendor/", "exclude filter untouched");
+        assert!(is_focused(&rt, "search-include"), "include filter keeps focus after clear");
+        click_clear(&mut rt, "Clear exclude filter");
+        assert!(rt.state.search_exclude.text.is_empty(), "exclude filter cleared");
+        assert_eq!(rt.state.search_replace.text, "beta", "workspace replace untouched");
+        assert!(is_focused(&rt, "search-exclude"), "exclude filter keeps focus after clear");
+        click_clear(&mut rt, "Clear workspace replacement");
+        assert!(rt.state.search_replace.text.is_empty(), "workspace replacement cleared");
+        assert!(is_focused(&rt, "search-replace"), "workspace replace keeps focus after clear");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn long_sidebar_and_status_content_stays_inside_panels() {
         use crate::app::{ChangedEntry, GroupId, SidebarTab};
         use crate::lsp::{Diagnostic, Position, Range, Severity};

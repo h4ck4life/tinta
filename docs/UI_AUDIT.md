@@ -79,6 +79,11 @@ Each run asserts:
 12. **Hover popup cadence.** Pointer hover now waits 450 ms before showing and keeps a 300 ms
     hide grace, up from 220 ms / 250 ms. Pointer jitter within 4 px of the same hovered target
     no longer restarts the dwell timer. Keyboard `Cmd+I` hover stays immediate and sticky.
+13. **Clear buttons on filter and search inputs.** The Files filter, Find query, Find replace,
+    workspace search query, workspace replace, include filter and exclude filter show an
+    accessible clear button only while non-empty. Clearing keeps focus in the field and runs the
+    same update path as typing an empty value: the tree refilters, find matches reset, or a
+    workspace search is cancelled and cleared.
 
 ## Native rendered snapshots
 

@@ -544,13 +544,23 @@ fn sidebar_switcher(s: &App, k: &Kit) -> El {
 }
 
 fn files_panel(s: &App, k: &Kit) -> El {
-    let filter = TextInput::new(&s.filter)
+    let mut filter_builder = TextInput::new(&s.filter)
         .placeholder("Filter files…")
         .label("Filter files")
         .width(None)
         .on_edit(|s: &mut App| &mut s.filter)
-        .on_change(|s: &mut App, _| s.apply_tree_filter())
-        .build(k);
+        .on_change(|s: &mut App, _| s.apply_tree_filter());
+    if !s.filter.text.is_empty() {
+        filter_builder = filter_builder
+            .clear_button()
+            .clear_button_label("Clear file filter")
+            .on_action(|s: &mut App, tx: &mut Tx| {
+                s.filter.clear();
+                s.apply_tree_filter();
+                tx.focus_when_shown("files-filter", true);
+            });
+    }
+    let filter = filter_builder.build(k);
     let row_kit = k.clone();
     let tree = Tree::new(
         |s: &App| &s.tree,
@@ -1082,37 +1092,76 @@ fn replace_input_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn search_panel(s: &App, k: &Kit) -> El {
-    let input = TextInput::new(&s.search_query)
+    let mut input_builder = TextInput::new(&s.search_query)
         .placeholder("Search in files…")
         .label("Search in files")
         .width(None)
         .on_edit(|s: &mut App| &mut s.search_query)
         .on_change(|s: &mut App, tx: &mut Tx| s.search_query_changed(tx))
-        .on_key_preview(search_input_key)
-        .build(k);
-    let replace_input = TextInput::new(&s.search_replace)
+        .on_key_preview(search_input_key);
+    if !s.search_query.text.is_empty() {
+        input_builder = input_builder
+            .clear_button()
+            .clear_button_label("Clear workspace search")
+            .on_action(|s: &mut App, tx: &mut Tx| {
+                s.search_query.clear();
+                s.search_query_changed(tx);
+                tx.focus_when_shown("search-input", true);
+            });
+    }
+    let input = input_builder.build(k);
+    let mut replace_builder = TextInput::new(&s.search_replace)
         .placeholder("Replace with…")
         .label("Replace with")
         .width(None)
         .on_edit(|s: &mut App| &mut s.search_replace)
-        .on_key_preview(replace_input_key)
-        .build(k);
-    let include_input = TextInput::new(&s.search_include)
+        .on_key_preview(replace_input_key);
+    if !s.search_replace.text.is_empty() {
+        replace_builder = replace_builder
+            .clear_button()
+            .clear_button_label("Clear workspace replacement")
+            .on_action(|s: &mut App, tx: &mut Tx| {
+                s.search_replace.clear();
+                tx.focus_when_shown("search-replace", true);
+            });
+    }
+    let replace_input = replace_builder.build(k);
+    let mut include_builder = TextInput::new(&s.search_include)
         .placeholder("include: src/, *.rs")
         .label("Files to include")
         .width(None)
         .on_edit(|s: &mut App| &mut s.search_include)
         .on_change(|s: &mut App, tx: &mut Tx| s.search_query_changed(tx))
-        .on_key_preview(search_input_key)
-        .build(k);
-    let exclude_input = TextInput::new(&s.search_exclude)
+        .on_key_preview(search_input_key);
+    if !s.search_include.text.is_empty() {
+        include_builder = include_builder
+            .clear_button()
+            .clear_button_label("Clear include filter")
+            .on_action(|s: &mut App, tx: &mut Tx| {
+                s.search_include.clear();
+                s.search_query_changed(tx);
+                tx.focus_when_shown("search-include", true);
+            });
+    }
+    let include_input = include_builder.build(k);
+    let mut exclude_builder = TextInput::new(&s.search_exclude)
         .placeholder("exclude: vendor/, *.min.js")
         .label("Files to exclude")
         .width(None)
         .on_edit(|s: &mut App| &mut s.search_exclude)
         .on_change(|s: &mut App, tx: &mut Tx| s.search_query_changed(tx))
-        .on_key_preview(search_input_key)
-        .build(k);
+        .on_key_preview(search_input_key);
+    if !s.search_exclude.text.is_empty() {
+        exclude_builder = exclude_builder
+            .clear_button()
+            .clear_button_label("Clear exclude filter")
+            .on_action(|s: &mut App, tx: &mut Tx| {
+                s.search_exclude.clear();
+                s.search_query_changed(tx);
+                tx.focus_when_shown("search-exclude", true);
+            });
+    }
+    let exclude_input = exclude_builder.build(k);
     let summary = if let Some(err) = &s.search_error {
         format!("Invalid regex: {err}")
     } else if s.search_pending || s.search_cancelled {
@@ -2255,7 +2304,7 @@ fn find_bar_height(find: &FindState) -> f32 {
 }
 
 fn find_bar(find: &FindState, k: &Kit) -> El {
-    let input = TextInput::new(&find.query)
+    let mut input_builder = TextInput::new(&find.query)
         .placeholder("Find in file…")
         .label("Find in file")
         .width(Some(240.0))
@@ -2271,8 +2320,20 @@ fn find_bar(find: &FindState, k: &Kit) -> El {
                 true
             }
             _ => false,
-        })
-        .build(k);
+        });
+    if !find.query.text.is_empty() {
+        input_builder = input_builder
+            .clear_button()
+            .clear_button_label("Clear find query")
+            .on_action(|s: &mut App, tx: &mut Tx| {
+                if let Some(find) = &mut s.find {
+                    find.query.clear();
+                }
+                s.update_find(tx);
+                tx.focus_when_shown("find-input", true);
+            });
+    }
+    let input = input_builder.build(k);
     let count = if let Some(err) = &find.error {
         format!("Invalid regex: {err}")
     } else if find.query.text.is_empty() {
@@ -2345,7 +2406,7 @@ fn find_bar(find: &FindState, k: &Kit) -> El {
         .child(keyed_button("find-close", "×", k, |s, tx| s.close_find(tx)));
     let mut bar = col().key("find-bar").w_full().fill(k.c.layer_01).gap(0.0).child(top.px(14.0));
     if find.show_replace {
-        let replace_input = TextInput::new(&find.replace)
+        let mut replace_builder = TextInput::new(&find.replace)
             .placeholder("Replace…")
             .label("Replace with")
             .width(Some(240.0))
@@ -2362,8 +2423,19 @@ fn find_bar(find: &FindState, k: &Kit) -> El {
                     true
                 }
                 _ => false,
-            })
-            .build(k);
+            });
+        if !find.replace.text.is_empty() {
+            replace_builder = replace_builder
+                .clear_button()
+                .clear_button_label("Clear replace field")
+                .on_action(|s: &mut App, tx: &mut Tx| {
+                    if let Some(find) = &mut s.find {
+                        find.replace.clear();
+                    }
+                    tx.focus_when_shown("replace-input", true);
+                });
+        }
+        let replace_input = replace_builder.build(k);
         let row_el = row()
             .w_full()
             .h(34.0)
