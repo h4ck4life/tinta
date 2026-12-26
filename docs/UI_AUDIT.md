@@ -109,7 +109,8 @@ Each run asserts:
 19. **Commit comparison bar and tab context menu.** The `history-compare` scene audits the
     comparison status bar and return action at every matrix configuration. Tab context menus now
     mount as overlays instead of wrapping the horizontally scrolling tab strip, so every other
-    open tab stays visible while the menu is open.
+    open tab stays visible while the menu is open. The tab menu separates Show in Files (which
+    keeps the current editor tab active) from the real OS Reveal in Finder / File Explorer action.
 20. **File compare view and file context menu.** The `file-compare` scene audits the single-file
     comparison header, target summary, diff mode control and close action at every matrix
     configuration. Files tree context menus now mount as overlays and add Previous and Specific

@@ -5918,9 +5918,10 @@ fn main() {
         assert_eq!(rt.state.tab_menu.as_ref().map(|(i, _)| *i), Some(0));
         let texts: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
         assert!(texts.iter().any(|t| t.contains("Close Other Tabs")), "tab menu rendered: {texts:?}");
+        assert!(texts.iter().any(|t| t == "Show in Files"), "Show in Files item rendered: {texts:?}");
         assert!(
             texts.iter().any(|t| t.contains(ui::reveal_in_label())),
-            "reveal item rendered: {texts:?}"
+            "OS reveal item rendered: {texts:?}"
         );
         let tab_count = rt.state.tabs.len();
         assert!(tab_count > 1, "demo has multiple tabs");
@@ -5938,6 +5939,57 @@ fn main() {
         rt.frame(1.0 / 60.0);
         rt.frame(1.0 / 60.0);
         assert!(rt.state.tab_menu.is_none(), "Esc closes the tab menu");
+
+        // Show in Files reveals an inactive tab's file without switching the active editor tab.
+        let active_before = rt.state.active;
+        let active_rel_before = rt.state.active_tab().map(|tab| tab.rel.clone());
+        let target_rel = rt.state.tabs[1].rel.clone();
+        rt.update(|s, _| {
+            s.sidebar_open = false;
+            s.sidebar_tab = app::SidebarTab::Search;
+            s.filter = TextEdit::new("zzzz");
+            s.apply_tree_filter();
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let r = rt
+            .elements()
+            .iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("tab-1"))
+            .map(|e| e.rect)
+            .expect("tab-1");
+        let (x, y) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+        rt.button_down(x, y, PointerButton::Secondary);
+        rt.frame(1.0 / 60.0);
+        rt.button_up(x, y, PointerButton::Secondary);
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(rt.state.tab_menu.as_ref().map(|(i, _)| *i), Some(1));
+        let item = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.text.as_deref() == Some("Show in Files"))
+            .expect("Show in Files menu item")
+            .rect;
+        rt.pointer_down(item[0] + item[2] * 0.5, item[1] + item[3] * 0.5);
+        rt.pointer_up(item[0] + item[2] * 0.5, item[1] + item[3] * 0.5);
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(rt.state.active, active_before, "Show in Files keeps the current editor tab active");
+        assert_eq!(rt.state.active_tab().map(|tab| tab.rel.clone()), active_rel_before);
+        assert!(rt.state.sidebar_open, "Show in Files opens the sidebar");
+        assert_eq!(rt.state.sidebar_tab, app::SidebarTab::Files);
+        assert!(rt.state.filter.text.is_empty(), "Show in Files clears a hidden-file filter");
+        assert_eq!(rt.state.tree.cursor().map(str::to_string), Some(target_rel.clone()));
+        assert!(rt.state.tree.is_expanded("src") || !target_rel.contains('/'));
+        assert!(
+            rt.state.status.as_ref().is_some_and(|(message, _)| message.contains("Showing") && message.contains(&target_rel)),
+            "status confirms the revealed file: {:?}",
+            rt.state.status
+        );
+        assert!(rt.find("sidebar").is_some(), "Files sidebar is visible");
     }
 
     #[test]

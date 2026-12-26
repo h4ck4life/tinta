@@ -500,8 +500,19 @@ fn tab_strip(s: &App, g: GroupId, k: &Kit, layers: &mut Vec<El>) -> El {
                 }),
         )
         .item(
+            MenuItem::new("Show in Files")
+                .key("tab-show-in-files")
+                .on_select_tx(move |s: &mut App, _tx: &mut Tx| s.show_tab_in_files_in(g, target)),
+        )
+        .item(
             MenuItem::new(reveal_in_label())
-                .on_select_tx(move |s: &mut App, _tx: &mut Tx| s.reveal_tab_in_explorer_in(g, target)),
+                .key("tab-reveal-in-file-manager")
+                .on_select_tx(move |s: &mut App, _tx: &mut Tx| {
+                    s.tab_menu = None;
+                    if let Some(rel) = s.group_tabs(g).get(target).map(|tab| tab.rel.clone()) {
+                        s.reveal_in_file_manager(&rel);
+                    }
+                }),
         )
         .item(
             MenuItem::new("Open in New Window")

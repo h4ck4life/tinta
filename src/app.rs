@@ -3700,6 +3700,25 @@ impl App {
         self.mark_settings_dirty();
     }
 
+    /// Reveals the tab's file in Tinta's Files sidebar without changing the active editor tab.
+    pub fn show_tab_in_files_in(&mut self, g: GroupId, index: usize) {
+        self.tab_menu = None;
+        if !self.active_group_exists(g) || index >= self.group_tabs(g).len() {
+            return;
+        }
+        let Some(rel) = self.group_tabs(g).get(index).map(|tab| tab.rel.clone()) else { return };
+        self.sidebar_open = true;
+        self.sidebar_tab = SidebarTab::Files;
+        if !self.filter.text.is_empty() {
+            self.filter.clear();
+            self.apply_tree_filter();
+        }
+        self.tree.expand_to(&rel);
+        self.tree.select(&rel);
+        self.mark_settings_dirty();
+        self.set_status(format!("Showing {rel} in Files"));
+    }
+
     /// Selects the tab for `index` and reveals its file in the Explorer tree.
     #[allow(dead_code)]
     pub fn reveal_tab_in_explorer(&mut self, index: usize) {
