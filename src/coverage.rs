@@ -651,7 +651,8 @@ fn rel_slash(path: &Path) -> Option<String> {
 }
 
 fn strip_under_root(root: &Path, candidate: &Path) -> Option<String> {
-    if let Ok(canon) = std::fs::canonicalize(candidate) {
+    // Shared helper strips Windows verbatim prefixes so paths match the canonical root.
+    if let Some(canon) = crate::paths::canonicalize_existing(candidate) {
         return canon.strip_prefix(root).ok().and_then(rel_slash);
     }
     let normalized = lexical_normalize(candidate);
@@ -711,7 +712,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("tinta-coverage-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("src")).unwrap();
-        fs::canonicalize(root).unwrap()
+        crate::paths::canonicalize(root)
     }
 
     #[test]
