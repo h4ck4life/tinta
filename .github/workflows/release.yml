@@ -12,9 +12,10 @@ permissions:
 jobs:
   macos-universal:
     name: macOS universal (arm64 + x86_64)
-    # Intel runner label: standard macOS arm64 runners are not available to every plan, and both
-    # slices are cross-compiled anyway before `lipo` merges them.
-    runs-on: macos-15-intel
+    # Both slices are cross-compiled and merged with `lipo`, so the standard macOS runner works
+    # regardless of its host architecture. `macos-latest` is available to public repositories,
+    # unlike some fixed Intel labels that can sit queued indefinitely.
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
