@@ -1,6 +1,6 @@
 # Tinta
 
-A lean, keyboard-first text editor built in Rust on [Rune](https://github.com/anomalyco/rune): native file tree, Git, code intelligence, and Markdown/Mermaid preview with two-way scroll sync.
+A lean, keyboard-first text editor built with a Rust backend and [Tauri 2](https://tauri.app): file tree, Git, code intelligence, and Markdown/Mermaid preview with two-way scroll sync. The webview UI is bundled with CodeMirror 6, marked, KaTeX and Mermaid.
 
 ![Tinta - Markdown split view](assets/screenshots/markdown.png)
 
@@ -57,7 +57,11 @@ Open the command palette and run **Help: Keyboard shortcuts** for the full list.
 
 ## Build
 
+The frontend in `web/` is bundled into `dist/` (committed so `cargo build` works offline). Rebuild it after frontend edits:
+
 ```sh
+npm ci
+npm run build
 cargo run --release -- /path/to/workspace
 ```
 
@@ -72,9 +76,11 @@ open target/bundle/Tinta.app
 
 ```sh
 cargo test
+npm test
 cargo check --release
-TINTA_DEMO=1 cargo run -- --snap /tmp/tinta.png --scene markdown-split --size 1180x760
 ```
+
+Releases are cut with `scripts/release.sh <version>`, which runs the checks and pushes a tag. GitHub Actions builds the macOS universal and Windows x64/ARM64 Tauri binaries and updates the Homebrew/Scoop manifests.
 
 ## Limits
 
@@ -87,9 +93,9 @@ TINTA_DEMO=1 cargo run -- --snap /tmp/tinta.png --scene markdown-split --size 11
   - Override any language with `TINTA_FORMAT_RUST`, `TINTA_FORMAT_PYTHON`, `TINTA_FORMAT_JAVASCRIPT`, `TINTA_FORMAT_TYPESCRIPT`, `TINTA_FORMAT_GO`, `TINTA_FORMAT_CPP`, `TINTA_FORMAT_JAVA`, `TINTA_FORMAT_LUA`, `TINTA_FORMAT_SHELL`, `TINTA_FORMAT_CSS`, `TINTA_FORMAT_HTML`, `TINTA_FORMAT_MARKDOWN`, or `TINTA_FORMAT_JSONC`. The value is a command line, and `{file}` expands to the workspace-relative path.
   - Format-on-save is not implemented.
 - **Images and SVG**
-  - Raster images are read-only and decode off the UI thread with a 64 MB file cap, 8192 px per side, 40 MP and a 256 MiB decoded budget. Corrupt or oversized files show an explicit viewer error.
-  - GIF and WebP decode only the first frame; animations do not play. Pan and zoom reset only their tab state; zoom restores with the session.
-  - SVG source is editable text under the 8 MB text cap. Preview renders locally through Rune's sandboxed SVG renderer at up to 2048 px: scripts do not execute and external files, URLs and resources are not fetched.
+  - Raster images are read-only with a 64 MB file cap. Corrupt or oversized files show an explicit viewer error.
+  - GIF and WebP previews use the webview decoder. Pan and zoom reset only their tab state; zoom restores with the session.
+  - SVG source is editable text under the 8 MB text cap. Preview renders inside an isolated image context: scripts do not execute and external files, URLs and resources are not fetched.
 - **Coverage**
   - Reads LCOV (`.info`, `.lcov`) and Cobertura XML reports up to 32 MB. It does not run tests or generate reports.
   - One active report per workspace. Only files inside the workspace are mapped.
@@ -107,10 +113,9 @@ TINTA_DEMO=1 cargo run -- --snap /tmp/tinta.png --scene markdown-split --size 11
   - Up to 8 secondary windows restore.
   - Git push options require server support. Interactive rebase requires Git's merge backend.
 - **Testing gaps**
-  - Performance numbers cover macOS arm64 only ([docs/PERFORMANCE.md](docs/PERFORMANCE.md)). Native Windows timing is unbenchmarked.
-  - Automated layout, theme, and scale audits cover all demo scenes ([docs/UI_AUDIT.md](docs/UI_AUDIT.md)).
+  - Build and test instructions are in [docs/PERFORMANCE.md](docs/PERFORMANCE.md) and the UI/UX checklist is in [docs/UI_AUDIT.md](docs/UI_AUDIT.md).
   - Manual testing across every display configuration and real-window interaction on Windows remain unverified.
 
 ## License
 
-MIT. Rune and its component libraries are MIT-licensed by Anomaly. Fonts and tokens come from `rune-theme-opencode`.
+MIT. Tauri is MIT/Apache-2.0 licensed. The frontend uses CodeMirror (MIT), marked (MIT), DOMPurify (MPL-2.0/Apache-2.0), KaTeX (MIT) and Mermaid (MIT).

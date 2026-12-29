@@ -1,0 +1,405 @@
+// CodeMirror 6 editor integration for Tinta.
+import { EditorState, Compartment, RangeSetBuilder } from '@codemirror/state';
+import {
+  EditorView,
+  keymap,
+  lineNumbers,
+  highlightActiveLine,
+  highlightActiveLineGutter,
+  highlightSpecialChars,
+  drawSelection,
+  dropCursor,
+  rectangularSelection,
+  crosshairCursor,
+  Decoration,
+  gutter,
+  GutterMarker,
+} from '@codemirror/view';
+import {
+  defaultKeymap,
+  history,
+  historyKeymap,
+  indentWithTab,
+} from '@codemirror/commands';
+import {
+  syntaxHighlighting,
+  HighlightStyle,
+  indentOnInput,
+  bracketMatching,
+  foldGutter,
+  foldKeymap,
+  indentUnit,
+  StreamLanguage,
+} from '@codemirror/language';
+import { tags as t } from '@lezer/highlight';
+import {
+  autocompletion,
+  closeBrackets,
+  closeBracketsKeymap,
+  completionKeymap,
+  startCompletion,
+} from '@codemirror/autocomplete';
+import { searchKeymap, highlightSelectionMatches } from '@codemirror/search';
+import { setDiagnostics } from '@codemirror/lint';
+
+import { javascript } from '@codemirror/lang-javascript';
+import { json } from '@codemirror/lang-json';
+import { python } from '@codemirror/lang-python';
+import { rust } from '@codemirror/lang-rust';
+import { cpp } from '@codemirror/lang-cpp';
+import { java } from '@codemirror/lang-java';
+import { go } from '@codemirror/lang-go';
+import { html } from '@codemirror/lang-html';
+import { css } from '@codemirror/lang-css';
+import { xml } from '@codemirror/lang-xml';
+import { yaml } from '@codemirror/lang-yaml';
+import { markdown } from '@codemirror/lang-markdown';
+import { sql } from '@codemirror/lang-sql';
+
+import { toml } from '@codemirror/legacy-modes/mode/toml';
+import { shell } from '@codemirror/legacy-modes/mode/shell';
+import { ruby } from '@codemirror/legacy-modes/mode/ruby';
+import { lua } from '@codemirror/legacy-modes/mode/lua';
+import { haskell } from '@codemirror/legacy-modes/mode/haskell';
+import { dockerFile } from '@codemirror/legacy-modes/mode/dockerfile';
+import { properties } from '@codemirror/legacy-modes/mode/properties';
+import { powerShell } from '@codemirror/legacy-modes/mode/powershell';
+import { clojure } from '@codemirror/legacy-modes/mode/clojure';
+import { protobuf } from '@codemirror/legacy-modes/mode/protobuf';
+import { r } from '@codemirror/legacy-modes/mode/r';
+import { perl } from '@codemirror/legacy-modes/mode/perl';
+import { swift } from '@codemirror/legacy-modes/mode/swift';
+
+export const highlightStyle = HighlightStyle.define([
+  { tag: [t.keyword, t.controlKeyword, t.operatorKeyword, t.modifier, t.moduleKeyword], color: 'var(--syn-keyword)' },
+  { tag: [t.string, t.special(t.string), t.docString], color: 'var(--syn-string)' },
+  { tag: [t.regexp, t.escape], color: 'var(--syn-number)' },
+  { tag: [t.number, t.bool, t.null, t.atom], color: 'var(--syn-number)' },
+  { tag: [t.comment, t.lineComment, t.blockComment, t.docComment], color: 'var(--syn-comment)', fontStyle: 'italic' },
+  { tag: [t.function(t.variableName), t.function(t.propertyName), t.macroName], color: 'var(--syn-function)' },
+  { tag: [t.typeName, t.className, t.namespace], color: 'var(--syn-type)' },
+  { tag: [t.tagName], color: 'var(--syn-tag)' },
+  { tag: [t.attributeName, t.attributeValue], color: 'var(--syn-attr)' },
+  { tag: [t.propertyName], color: 'var(--syn-property)' },
+  { tag: [t.variableName, t.definition(t.variableName)], color: 'var(--syn-variable)' },
+  { tag: [t.heading], color: 'var(--syn-heading)', fontWeight: '600' },
+  { tag: [t.link, t.url], color: 'var(--syn-link)', textDecoration: 'underline' },
+  { tag: [t.emphasis], fontStyle: 'italic' },
+  { tag: [t.strong], fontWeight: '700' },
+  { tag: [t.quote], color: 'var(--syn-comment)' },
+  { tag: [t.meta, t.processingInstruction], color: 'var(--syn-comment)' },
+  { tag: [t.invalid], color: 'var(--danger)' },
+  { tag: [t.operator, t.punctuation, t.bracket], color: 'var(--syn-punctuation)' },
+]);
+
+export function languageForRel(rel) {
+  const ext = (rel.includes('.') ? rel.split('.').pop() : '').toLowerCase();
+  switch (ext) {
+    case 'js':
+    case 'mjs':
+    case 'cjs':
+      return javascript();
+    case 'jsx':
+      return javascript({ jsx: true });
+    case 'ts':
+      return javascript({ typescript: true });
+    case 'tsx':
+      return javascript({ typescript: true, jsx: true });
+    case 'json':
+    case 'jsonc':
+      return json();
+    case 'py':
+      return python();
+    case 'rs':
+      return rust();
+    case 'c':
+    case 'h':
+    case 'cc':
+    case 'cpp':
+    case 'cxx':
+    case 'hpp':
+    case 'hh':
+      return cpp();
+    case 'java':
+      return java();
+    case 'go':
+      return go();
+    case 'html':
+    case 'htm':
+      return html();
+    case 'css':
+    case 'scss':
+      return css();
+    case 'xml':
+    case 'svg':
+      return xml();
+    case 'yaml':
+    case 'yml':
+      return yaml();
+    case 'md':
+    case 'markdown':
+    case 'mdx':
+      return markdown({ codeLanguages: [] });
+    case 'sql':
+      return sql();
+    case 'toml':
+      return StreamLanguage.define(toml);
+    case 'sh':
+    case 'bash':
+    case 'zsh':
+      return StreamLanguage.define(shell);
+    case 'rb':
+      return StreamLanguage.define(ruby);
+    case 'lua':
+      return StreamLanguage.define(lua);
+    case 'hs':
+      return StreamLanguage.define(haskell);
+    case 'dockerfile':
+      return StreamLanguage.define(dockerFile);
+    case 'properties':
+    case 'ini':
+    case 'conf':
+      return StreamLanguage.define(properties);
+    case 'ps1':
+      return StreamLanguage.define(powerShell);
+    case 'clj':
+      return StreamLanguage.define(clojure);
+    case 'proto':
+      return StreamLanguage.define(protobuf);
+    case 'r':
+      return StreamLanguage.define(r);
+    case 'pl':
+      return StreamLanguage.define(perl);
+    case 'swift':
+      return StreamLanguage.define(swift);
+    case 'diff':
+    case 'patch':
+      return StreamLanguage.define({
+        token(stream) {
+          if (stream.sol()) {
+            const ch = stream.peek();
+            if (ch === '+' || ch === '-' || ch === '@') {
+              stream.skipToEnd();
+              return ch === '+' ? 'inserted' : ch === '-' ? 'deleted' : 'meta';
+            }
+          }
+          stream.skipToEnd();
+          return null;
+        },
+      });
+    default:
+      return [];
+  }
+}
+
+export function extensionOf(rel) {
+  const name = rel.split('/').pop() || '';
+  const dot = name.lastIndexOf('.');
+  return dot > 0 ? name.slice(dot + 1).toLowerCase() : '';
+}
+
+export function isRasterImage(rel) {
+  return ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico'].includes(extensionOf(rel));
+}
+
+export function isSvg(rel) {
+  return extensionOf(rel) === 'svg';
+}
+
+export function isMarkdown(rel) {
+  return ['md', 'markdown', 'mdx'].includes(extensionOf(rel));
+}
+
+export function isDiagram(rel) {
+  return ['mmd', 'mermaid'].includes(extensionOf(rel));
+}
+
+export function isImageTab(rel) {
+  return isRasterImage(rel) || isSvg(rel);
+}
+
+export function isTextTab(rel) {
+  return !isRasterImage(rel);
+}
+
+export function applyDiagnosticsToView(view, diagnostics, rel) {
+  if (!view) return;
+  const doc = view.state.doc;
+  const list = [];
+  for (const d of diagnostics || []) {
+    const line = doc.line(Math.min(Math.max(1, (d.range?.start?.line ?? 0) + 1), doc.lines));
+    const endLine = doc.line(Math.min(Math.max(1, (d.range?.end?.line ?? 0) + 1), doc.lines));
+    const from = Math.min(line.to, line.from + utf16ToOffset(line.text, d.range?.start?.character ?? 0));
+    const to = Math.min(endLine.to, endLine.from + utf16ToOffset(endLine.text, d.range?.end?.character ?? 0));
+    let severity = 'info';
+    if (d.severity === 'error') severity = 'error';
+    else if (d.severity === 'warning') severity = 'warning';
+    list.push({
+      from: Math.min(from, doc.length),
+      to: Math.max(from, Math.min(to, doc.length)),
+      severity,
+      message: d.message,
+      source: d.source || 'lsp',
+    });
+  }
+  view.dispatch(setDiagnostics(view.state, list));
+}
+
+function utf16ToOffset(text, units) {
+  let count = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (count >= units) return i;
+    const cp = text.codePointAt(i);
+    count += cp > 0xffff ? 2 : 1;
+    if (cp > 0xffff) i++;
+  }
+  return text.length;
+}
+
+export function coverageDecorations(lines) {
+  if (!lines || !lines.length) return Decoration.none;
+  const builder = new RangeSetBuilder();
+  // Caller passes full line definitions; use EditorView.decorations.of instead for positions.
+  return builder;
+}
+
+export function createTabState({ text, rel, wordWrap, indentWidth, useTabs, callbacks, coverageComp }) {
+  const extensions = [
+    lineNumbers({
+      formatNumber: (n) => String(n),
+    }),
+    highlightActiveLineGutter(),
+    highlightSpecialChars(),
+    history(),
+    foldGutter({
+      openText: '▾',
+      closedText: '▸',
+    }),
+    drawSelection(),
+    dropCursor(),
+    EditorState.allowMultipleSelections.of(true),
+    indentOnInput(),
+    syntaxHighlighting(highlightStyle),
+    bracketMatching(),
+    closeBrackets(),
+    rectangularSelection(),
+    crosshairCursor(),
+    highlightSelectionMatches(),
+    autocompletion({
+      override: [
+        async (context) => {
+          if (!callbacks.complete) return null;
+          return callbacks.complete(context);
+        },
+      ],
+      activateOnTyping: true,
+      defaultKeymap: true,
+      icons: false,
+      maxRenderedOptions: 80,
+    }),
+    keymap.of([
+      ...(callbacks.keymap || []),
+      indentWithTab,
+      ...closeBracketsKeymap,
+      ...defaultKeymap,
+      ...searchKeymap,
+      ...historyKeymap,
+      ...foldKeymap,
+      ...completionKeymap,
+    ]),
+    languageForRel(rel),
+    wordWrap ? EditorView.lineWrapping : [],
+    EditorState.tabSize.of(indentWidth || 4),
+    indentUnit.of(useTabs ? '\t' : ' '.repeat(indentWidth || 4)),
+    coverageComp.of([]),
+    EditorView.updateListener.of((update) => {
+      if (update.docChanged) callbacks.onChange?.(update);
+      if (update.selectionSet || update.docChanged) callbacks.onCursor?.(update);
+      if (update.focusChanged) callbacks.onFocus?.(update);
+      callbacks.onState?.(update);
+    }),
+    EditorView.domEventHandlers({
+      contextmenu(event, view) {
+        callbacks.onContextMenu?.(event, view);
+        return false;
+      },
+      mousedown(event, view) {
+        callbacks.onMouseDown?.(event, view);
+        return false;
+      },
+      keydown(event, view) {
+        callbacks.onKeyDown?.(event, view);
+        return false;
+      },
+    }),
+  ];
+  return EditorState.create({ doc: text, extensions });
+}
+
+export function setWordWrap(state, wordWrap) {
+  return state;
+}
+
+class CoverageMarker extends GutterMarker {
+  constructor(info) {
+    super();
+    this.info = info;
+  }
+  eq(other) {
+    return (
+      other instanceof CoverageMarker &&
+      other.info.line === this.info.line &&
+      other.info.state === this.info.state &&
+      other.info.detail === this.info.detail
+    );
+  }
+  toDOM() {
+    const marker = document.createElement('span');
+    const info = this.info;
+    marker.className = `gutter-marker cov-${info.state}`;
+    marker.textContent = info.state === 'uncovered' ? '●' : info.state === 'partial' ? '◐' : '✓';
+    marker.title = info.detail;
+    marker.setAttribute('aria-label', info.detail);
+    marker.dataset.coverage = info.state;
+    return marker;
+  }
+}
+
+class CoverageSpacer extends GutterMarker {
+  toDOM() {
+    const spacer = document.createElement('span');
+    spacer.className = 'gutter-marker-spacer';
+    spacer.textContent = '●';
+    return spacer;
+  }
+}
+
+export function coverageDecorationsExtension(lines) {
+  if (!lines || !lines.length) return [];
+  const byLine = new Map(lines.map((line) => [line.line, line]));
+  return [
+    EditorView.decorations.compute(['doc'], (state) => {
+      const ranges = [];
+      for (const line of lines) {
+        if (line.line < 1 || line.line > state.doc.lines) continue;
+        const info = state.doc.line(line.line);
+        const cls = `cm-coverage-${line.state}`;
+        ranges.push(Decoration.line({ class: cls, attributes: { title: line.detail } }).range(info.from));
+      }
+      ranges.sort((a, b) => a.from - b.from);
+      return Decoration.set(ranges, true);
+    }),
+    gutter({
+      class: 'cm-coverage-gutter',
+      lineMarker(view, line) {
+        const lineNo = view.state.doc.lineAt(line.from).number;
+        const info = byLine.get(lineNo);
+        if (!info) return null;
+        return new CoverageMarker(info);
+      },
+      initialSpacer() {
+        return new CoverageSpacer();
+      },
+    }),
+  ];
+}

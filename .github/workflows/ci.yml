@@ -20,8 +20,18 @@ jobs:
       RUST_BACKTRACE: "1"
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Build frontend
+        run: npm ci && npm run build
+      - name: Install Playwright browser
+        run: npx playwright install chromium
+      - name: Test frontend
+        run: npm test
       - name: Test
         run: cargo test --locked
       - name: Check release build

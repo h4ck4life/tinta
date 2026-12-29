@@ -1,0 +1,21 @@
+[package]
+name = "tinta"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "A lean, keyboard-first text editor with file browser, git diff and Markdown/Mermaid preview, built on Tauri."
+default-run = "tinta"
+
+[lib]
+name = "tinta_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+base64 = "0.22"

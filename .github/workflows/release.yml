@@ -17,6 +17,12 @@ jobs:
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Build frontend
+        run: npm ci && npm run build
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
@@ -49,6 +55,12 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Build frontend
+        run: npm ci && npm run build
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build
@@ -72,6 +84,12 @@ jobs:
     runs-on: windows-11-arm
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Build frontend
+        run: npm ci && npm run build
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build
@@ -109,7 +127,7 @@ jobs:
           body: |
             ## tinta ${{ github.ref_name }}
 
-            Native Rust/Rune text editor with file tree, git working tree, Markdown/Mermaid diagrams and a diagram studio.
+            Native Rust/Tauri text editor with file tree, git working tree, Markdown/Mermaid diagrams and a diagram studio.
 
             | Asset | Platform |
             | --- | --- |
