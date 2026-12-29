@@ -10,14 +10,6 @@ permissions:
   contents: write
 
 jobs:
-  probe-macos:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-13, macos-14, macos-15, macos-15-intel, macos-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - run: uname -a && sw_vers
   macos-universal:
     name: macOS universal (arm64 + x86_64)
     # Both slices are cross-compiled and merged with `lipo`, so the standard macOS runner works
