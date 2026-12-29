@@ -1653,3 +1653,294 @@ pub fn markdown_line_anchors(text: &str) -> Vec<(usize, std::ops::Range<usize>, 
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn masking_keeps_symbols_words_and_rename_out_of_strings_and_comments() {
+        let rs = "fn real() {\n    let s = \"fn fake() { real(); }\";\n    let r = r#\"struct Nope; real();\"#;\n    // fn comment_real() { real(); }\n    /* real(); fn block_fake() {} */\n    real();\n}\n";
+        let syms = document_symbols(rs, "m.rs");
+        assert_eq!(syms.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), vec!["real"]);
+        let pool = completion_candidates(rs, "m.rs");
+        assert!(pool.iter().any(|i| i.label == "real"));
+        assert!(!pool.iter().any(|i| i.label == "fake" || i.label == "comment_real" || i.label == "Nope"));
+        let hits = find_code_occurrences(rs, "m.rs", "real");
+        assert_eq!(hits.len(), 2, "definition and call only: {hits:?}");
+        for (a, b) in hits {
+            assert_eq!(&rs[a..b], "real");
+        }
+        assert!(is_in_masked_region(rs, "m.rs", rs.find("fake").unwrap()));
+        assert!(!is_in_masked_region(rs, "m.rs", rs.find("fn real").unwrap() + 4));
+
+        // Markdown fences, frontmatter and HTML comments never contribute headings.
+        let md = "---\ntitle: x\n# Meta\n---\n# Real\n```rust\n# Not heading\nfn hidden() {}\n```\n## Second\n<!--\n# Hidden\n-->\n";
+        let syms = document_symbols(md, "README.md");
+        assert_eq!(syms.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), vec!["Real", "Second"]);
+
+        // Nested functions stay functions; impl/trait methods are classified by container state.
+        let rust = "fn outer() {\n    fn inner() {}\n}\nimpl A {\n    fn method(&self) {}\n}\n";
+        let syms = document_symbols(rust, "n.rs");
+        assert!(syms.iter().any(|s| s.name == "inner" && s.kind == SymbolKind::Function));
+        assert!(syms.iter().any(|s| s.name == "method" && s.kind == SymbolKind::Method));
+
+        // Python triple-quoted docstrings are masked and nested defs are not methods.
+        let py = "class Service:\n    \"\"\"\ndef fake(): pass\n\"\"\"\n    def run(self):\n        def inner():\n            pass\n        return inner\n";
+        let syms = document_symbols(py, "s.py");
+        assert!(syms.iter().all(|s| s.name != "fake"));
+        assert!(syms.iter().any(|s| s.name == "run" && s.kind == SymbolKind::Method));
+        assert!(syms.iter().any(|s| s.name == "inner" && s.kind == SymbolKind::Function));
+
+        // JS strings, templates and comments do not produce declarations.
+        let js = "// function nope() {}\nconst msg = `function hidden() {}`;\nexport function ok() {}\n";
+        let syms = document_symbols(js, "a.js");
+        assert_eq!(syms.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), vec!["msg", "ok"]);
+        // Plain text is not code: no generic symbol heuristics.
+        assert!(document_symbols("function prose is nice\nclass story\n", "notes.txt").is_empty());
+    }
+
+    #[test]
+    fn snippet_renderer_expands_placeholders_indentation_and_escapes() {
+        let (text, ph, caret) = render_snippet("fn ${1:name}(${2}) {\n    $0\n}", "    ", "\n");
+        assert_eq!(text, "fn name() {\n        \n    }");
+        let (a, b) = ph.expect("first placeholder selected");
+        assert_eq!(&text[a..b], "name");
+        let caret = caret.expect("final caret recorded");
+        assert!(text[..caret].ends_with("        "), "final caret sits on indented body line");
+
+        // Lowest numbered placeholder wins even when written later in the template.
+        let (text, ph, _) = render_snippet("${2:second} ${1:first}", "", "\n");
+        assert_eq!(text, "second first");
+        let (a, b) = ph.unwrap();
+        assert_eq!(&text[a..b], "first");
+        // No numbered tabstop: final caret position is returned instead.
+        let (text, ph, caret) = render_snippet("x = $0;", "", "\n");
+        assert_eq!(text, "x = ;");
+        assert!(ph.is_none());
+        assert_eq!(caret, Some(4));
+        // Empty placeholder gives an empty selection at its position.
+        let (text, ph, _) = render_snippet("f(${1})", "", "\n");
+        let (a, b) = ph.unwrap();
+        assert_eq!(a, b);
+        assert_eq!(text, "f()");
+        // Escaped dollar and braces stay literal.
+        let (text, ph, _) = render_snippet(r"cost \${1:5}", "", "\n");
+        assert_eq!(text, "cost ${1:5}");
+        assert!(ph.is_none());
+        // CRLF files keep CRLF for every inserted line break and placeholder offset.
+        let (text, ph, _) = render_snippet("fn ${1:name}() {\n    $0\n}", "  ", "\r\n");
+        assert_eq!(text, "fn name() {\r\n      \r\n  }");
+        let (a, b) = ph.unwrap();
+        assert_eq!(&text[a..b], "name");
+        assert!(!text.replace("\r\n", "").contains('\n'));
+    }
+
+    #[test]
+    fn identifier_helpers_handle_boundaries_and_unicode() {
+        assert_eq!(identifier_prefix_at("let total = calc", 16).2, "calc");
+        assert_eq!(identifier_prefix_at("let x = ", 8).2, "");
+        let (a, b, name) = identifier_at_caret("fn greeter() {}", 5).unwrap();
+        assert_eq!((a, b, name.as_str()), (3, 10, "greeter"));
+        let text = "αβ αβγ αβ";
+        assert_eq!(find_identifier_occurrences(text, "αβ").len(), 2, "Unicode whole-word occurrences");
+        assert!(valid_identifier("_naïve1"));
+        assert!(valid_identifier("$el"));
+        assert!(!valid_identifier("1bad"));
+        assert!(!valid_identifier("two words"));
+        assert!(!valid_identifier(""));
+        assert!(identifier_at_caret("   ", 2).is_none());
+    }
+
+    #[test]
+    fn completion_filtering_ranks_prefix_camel_case_and_frequency() {
+        let item = |label: &str, kind: CompletionKind, insert: Option<&str>, template: Option<&str>| {
+            CompletionItem {
+                label: label.into(),
+                detail: String::new(),
+                kind,
+                template: template.map(str::to_string),
+                insert_text: insert.map(str::to_string),
+                filter_text: None,
+                sort_text: None,
+                edit_range: None,
+                documentation: None,
+                deprecated: false,
+            }
+        };
+        let words = vec![
+            item("frequent", CompletionKind::Word, None, None),
+            item("rare", CompletionKind::Word, None, None),
+        ];
+        assert_eq!(
+            filter_completion_items(&words, "")
+                .iter()
+                .map(|i| i.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["frequent", "rare"],
+            "higher-frequency words keep their source order"
+        );
+
+        let pool = vec![
+            item("parseFileTree", CompletionKind::Symbol, None, None),
+            item("perfect", CompletionKind::Word, None, None),
+            item("Iterable", CompletionKind::Word, None, None),
+        ];
+        assert_eq!(
+            filter_completion_items(&pool, "ft")
+                .iter()
+                .map(|i| i.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["parseFileTree"],
+            "CamelCase boundaries score above scattered weak matches"
+        );
+        assert!(!filter_completion_items(&pool, "ta").iter().any(|i| i.label == "Iterable"));
+
+        let py = completion_candidates("", "a.py");
+        assert!(
+            !filter_completion_items(&py, "ta").iter().any(|i| i.label == "dataclass" && i.kind == CompletionKind::Snippet),
+            "snippet triggers only match from the start of the trigger"
+        );
+        assert!(
+            filter_completion_items(&py, "da").iter().any(|i| i.label == "dataclass" && i.kind == CompletionKind::Snippet),
+            "prefix snippet trigger still matches"
+        );
+
+        let candidates = completion_candidates("value = 1\nvalue = 2\n", "a.rs");
+        let value = candidates.iter().find(|i| i.label == "value").expect("word candidate");
+        assert_eq!(value.detail, "×2", "word badge and use count are not duplicated");
+
+        let exact_value = [item("print", CompletionKind::Keyword, Some("print($0)"), None)];
+        assert_eq!(visible_completion_items(&exact_value, "print").len(), 1, "exact match stays when insertion differs");
+        let exact_plain = [item("print", CompletionKind::Keyword, None, None)];
+        assert!(visible_completion_items(&exact_plain, "print").is_empty(), "plain exact duplicate is hidden");
+        let exact_snippet = [item("print", CompletionKind::Snippet, None, Some("print($0)"))];
+        assert_eq!(visible_completion_items(&exact_snippet, "print").len(), 1, "snippet trigger stays");
+    }
+
+    #[test]
+    fn completion_respects_lsp_filter_and_sort_text() {
+        let item = |label: &str, filter: Option<&str>, sort: Option<&str>| CompletionItem {
+            label: label.to_string(),
+            detail: String::new(),
+            kind: CompletionKind::Lsp("fn"),
+            template: None,
+            insert_text: None,
+            filter_text: filter.map(str::to_string),
+            sort_text: sort.map(str::to_string),
+            edit_range: None,
+            documentation: None,
+            deprecated: false,
+        };
+        let all = vec![
+            item("zebra", None, Some("b")),
+            item("alpha", Some("beta_target"), Some("a")),
+            item("gamma", None, Some("0")),
+        ];
+        let ranked = filter_completion_items(&all, "");
+        assert_eq!(
+            ranked.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(),
+            vec!["gamma", "alpha", "zebra"],
+            "LSP sortText and server order beat label length/sort"
+        );
+        let filtered = filter_completion_items(&all, "bet");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].label, "alpha", "filterText drives matching");
+    }
+
+    #[test]
+    fn signature_help_detects_calls_active_parameter_and_languages() {
+        let rust_src = "fn greet(name: &str, count: usize) -> String {\n    String::new()\n}\nfn main() {\n    greet(\"x\", );\n}\n";
+        let caret = rust_src.find("greet(\"x\", ").unwrap() + "greet(\"x\", ".len();
+        let sig = signature_help_at(rust_src, "m.rs", caret).unwrap();
+        assert_eq!(sig.name, "greet");
+        assert_eq!(sig.params, vec!["name: &str", "count: usize"]);
+        assert_eq!(sig.return_type.as_deref(), Some("String"));
+        assert_eq!(sig.active_param, 1);
+        let py = "def connect(host: str, port: int = 8080) -> bool:\n    return True\nconnect(\"x\", ";
+        let sig = signature_help_at(py, "a.py", py.len()).unwrap();
+        assert_eq!(sig.name, "connect");
+        assert_eq!(sig.params, vec!["host: str", "port: int = 8080"]);
+        assert_eq!(sig.active_param, 1);
+        let ts = "export function send(url: string, retries: number): Promise<void> {}\nsend(\"a\", ";
+        let sig = signature_help_at(ts, "a.ts", ts.len()).unwrap();
+        assert_eq!(sig.name, "send");
+        assert_eq!(sig.active_param, 1);
+        let string_call = "fn greet(name: &str) {}\nfn main() { let s = \"greet(\"; }";
+        let in_str = string_call.find("greet(\"").unwrap() + "greet(".len();
+        assert!(signature_help_at(string_call, "s.rs", in_str).is_none());
+        assert!(signature_help_at("fn greet(name: &str) {}\nunknown(", "s.rs", 35).is_none());
+        assert!(signature_help_at("fn greet(name: &str) {}", "not.txt", 15).is_none());
+        assert!(signature_help_at(rust_src, "m.rs", 0).is_none());
+    }
+
+    #[test]
+    fn document_symbols_extract_rust_python_js_go_and_markdown() {
+        let rs = r#"pub struct Config {
+}
+
+impl Config {
+    pub(crate) async fn load(&self) -> Self {
+        Config {}
+    }
+}
+
+const MAX: usize = 3;
+mod util {
+}
+// fn commented_out() {}
+"#;
+        let syms = document_symbols(rs, "src/lib.rs");
+        let pairs: Vec<(&str, SymbolKind)> = syms.iter().map(|s| (s.name.as_str(), s.kind)).collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("Config", SymbolKind::Struct),
+                ("load", SymbolKind::Method),
+                ("MAX", SymbolKind::Const),
+                ("util", SymbolKind::Module),
+            ]
+        );
+        for s in &syms {
+            assert_eq!(&rs[s.byte..s.byte + s.name.len()], s.name, "byte offsets point at the symbol");
+        }
+
+        let py = "class Task:\n    def run(self):\n        pass\n\ndef helper():\n    pass\n";
+        let syms = document_symbols(py, "demo.py");
+        assert_eq!(
+            syms.iter().map(|s| (s.name.as_str(), s.kind)).collect::<Vec<_>>(),
+            vec![
+                ("Task", SymbolKind::Class),
+                ("run", SymbolKind::Method),
+                ("helper", SymbolKind::Function),
+            ]
+        );
+
+        let ts = "export async function load() {}\ninterface Row { id: number }\nclass Store {\n  get(id: number) { return id; }\n}\nconst count = 1;\n";
+        let syms = document_symbols(ts, "web/app.ts");
+        assert!(syms.iter().any(|s| s.name == "load" && s.kind == SymbolKind::Function));
+        assert!(syms.iter().any(|s| s.name == "Row" && s.kind == SymbolKind::Interface));
+        assert!(syms.iter().any(|s| s.name == "Store" && s.kind == SymbolKind::Class));
+        assert!(syms.iter().any(|s| s.name == "get" && s.kind == SymbolKind::Method));
+        assert!(syms.iter().any(|s| s.name == "count" && s.kind == SymbolKind::Const));
+
+        let go = "package main\n\ntype Server struct {}\ntype Handler interface {}\nfunc (s *Server) Start() {}\nfunc main() {}\n";
+        let syms = document_symbols(go, "main.go");
+        assert!(syms.iter().any(|s| s.name == "Server" && s.kind == SymbolKind::Struct));
+        assert!(syms.iter().any(|s| s.name == "Handler" && s.kind == SymbolKind::Interface));
+        assert!(syms.iter().any(|s| s.name == "Start" && s.kind == SymbolKind::Method));
+        assert!(syms.iter().any(|s| s.name == "main" && s.kind == SymbolKind::Function));
+
+        let md = "# Title\n\n## Usage ##\nplain\n### Deep Dive\n";
+        let syms = document_symbols(md, "README.md");
+        assert_eq!(
+            syms.iter().map(|s| (s.name.as_str(), s.kind, s.line)).collect::<Vec<_>>(),
+            vec![
+                ("Title", SymbolKind::Heading, 0),
+                ("Usage", SymbolKind::Heading, 2),
+                ("Deep Dive", SymbolKind::Heading, 4),
+            ]
+        );
+    }
+
+}
