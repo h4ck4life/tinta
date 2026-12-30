@@ -266,6 +266,28 @@ const tests = {
     assert.equal(await press(false), 0, 'an ordinary click counts once');
   },
 
+  async 'the other side follows when the scroll is reported before the wheel'(open) {
+    const page = await open(() => {
+      window.__E2E__.files['README.md'] = Array.from({ length: 200 }, (_, i) => `para ${i}\n`).join('\n');
+    });
+    await page.click('.tree-row[data-rel="README.md"]');
+    await page.click('[data-action="tab-view"][data-view="split"]');
+    await page.waitForFunction(() => document.querySelector('.preview-pane').textContent.includes('para 199'));
+    for (const [from, to] of [['.preview-pane', '.cm-scroller'], ['.cm-scroller', '.preview-pane']]) {
+      const follows = await page.evaluate(async ([a, b]) => {
+        const [el, other] = [document.querySelector(a), document.querySelector(b)];
+        const before = other.scrollTop;
+        const scrolled = new Promise((done) => { el.addEventListener('scroll', done, { once: true }); });
+        el.scrollTop = el.scrollTop > 1500 ? 500 : 2500;
+        await scrolled;
+        el.dispatchEvent(new WheelEvent('wheel'));
+        const part = (e) => e.scrollTop / (e.scrollHeight - e.clientHeight);
+        return Math.abs(other.scrollTop - before) > 100 && Math.abs(part(el) - part(other)) < 0.01;
+      }, [from, to]);
+      assert.ok(follows, `${to} follows ${from}`);
+    }
+  },
+
   async 'a preview redraw does not undo scrolling to the top'(open) {
     const page = await open(() => {
       window.__E2E__.files['README.md'] = Array.from({ length: 200 }, (_, i) => `para ${i}\n`).join('\n');
