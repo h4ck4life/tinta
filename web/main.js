@@ -35,6 +35,7 @@ import {
   languageEffects,
   foldedLines,
   foldLinesEffects,
+  changeEffects,
   openHover,
   showSignature,
   signatureShown,
@@ -43,7 +44,8 @@ import {
 import { parseUnifiedDiff, buildUnifiedDiff, rowsToHtml, rowsToSplitHtml, escapeHtml } from './diff.js';
 import { renderMarkdownTo, renderMermaidTo, markdownToSafeHtml, scrollToAnchor } from './preview.js';
 import {
-  applyChanges, branchName, branchNameProblem, detectEol, editsToChanges, hasConflictMarkers, hasMixedEol, minimalChange, positionToOffset, resolveRel, toCodeMirrorSnippet, toDiskText, toEditorText,
+  applyChanges, branchName, branchNameProblem, detectEol, editsToChanges, hasConflictMarkers, hasMixedEol, lineChanges, minimalChange, positionToOffset, rebaseChanges, resolveRel, tidyChanges,
+  toCodeMirrorSnippet, toDiskText, toEditorText,
 } from './text.js';
 
 // ---------------------------------------------------------------------------
@@ -74,6 +76,9 @@ const state = {
     searchMaxFiles: 100000,
     searchMaxHits: 2000,
     autoSave: false,
+    formatOnSave: false,
+    trimOnSave: false,
+    finalNewline: false,
     pullMode: 'ff-only',
     pushOptions: '',
     coverageReport: null,
@@ -426,9 +431,9 @@ function updateTab(tab, spec) {
     return;
   }
   if (!tab.cmState) createStateForTab(tab);
-  const { state: next, docChanged } = tab.cmState.update(spec);
-  tab.cmState = next;
-  if (docChanged) onTabDocChanged(tab);
+  const tr = tab.cmState.update(spec);
+  tab.cmState = tr.state;
+  if (tr.docChanged) onTabDocChanged(tab, tr.changes);
 }
 
 function setTabText(tab, text) {
@@ -436,8 +441,12 @@ function setTabText(tab, text) {
   if (change) updateTab(tab, { changes: change });
 }
 
-function onTabDocChanged(tab) {
+function onTabDocChanged(tab, changes) {
   tab.text = tab.cmState.doc.toString();
+  for (const place of [...places.back, ...places.forward]) {
+    if (place.rel === tab.rel && place.pos <= changes.length) place.pos = changes.mapPos(place.pos);
+  }
+  scheduleChangeMarkers();
   markDirty(tab);
   schedulePreview(tab.id);
   scheduleLspChange(tab);
@@ -477,11 +486,12 @@ function createStateForTab(tab) {
   const callbacks = {
     completionSources: [(context) => completeCode(findTab(tab.id), context)],
     hover: (view, pos) => hoverContent(findTab(tab.id), pos),
+    onChangeMarker: () => openChangeDiff(findTab(tab.id).rel, false),
     onChange: (update) => {
       const t = findTab(tab.id);
       if (!t) return;
       t.cmState = update.state;
-      onTabDocChanged(t);
+      onTabDocChanged(t, update.changes);
       scheduleMinimap();
     },
     onCursor: (update) => {
@@ -516,12 +526,32 @@ function createStateForTab(tab) {
     text: tab.text,
     rel: tab.rel,
     wordWrap: state.settings.wordWrap,
-    indentWidth: state.settings.indentWidth,
-    useTabs: state.settings.useTabs,
+    ...indentOf(tab),
     callbacks,
     coverageComp: tab._coverageComp,
   });
   tab._callbacks = callbacks;
+}
+
+const loadStyle = (root, rel) => invoke('file_style', { root, rel }).then((style) => style || {}, () => ({}));
+
+/** Indentation for a file: chosen for it by hand, set by `.editorconfig`, or the usual one. */
+function indentOf(tab) {
+  const pick = (key) => tab?.indent?.[key] ?? tab?.style?.[key] ?? state.settings[key];
+  return { indentWidth: pick('indentWidth'), useTabs: pick('useTabs') };
+}
+
+/** Reads `.editorconfig` again for the open files. */
+async function refreshStyles() {
+  const { root } = state;
+  await Promise.all(allTabs().filter((t) => t.kind !== 'image').map(async (tab) => {
+    const { rel } = tab;
+    const style = await loadStyle(root, rel);
+    if (root !== state.root || tab.rel !== rel || !findTab(tab.id) || JSON.stringify(style) === JSON.stringify(tab.style)) return;
+    tab.style = style;
+    if (tab.cmState) updateTab(tab, { effects: settingsEffects({ ...state.settings, ...indentOf(tab) }) });
+  }));
+  renderStatusBar();
 }
 
 function shouldComplete(context) {
@@ -607,6 +637,22 @@ async function completeFromServer(tab, context) {
     const lead = text.slice(from, word.from);
     if (lead && filter.startsWith(lead)) filter = filter.slice(lead.length);
     const insert = completionApply({ snippet: e.isSnippet, text: toEditorText(e.insertText || e.label) });
+    // Many servers send documentation and the import an entry needs only when asked about it.
+    let full = e.additionalEdits?.length || !list.resolvable ? e : null;
+    let asked = null;
+    const resolve = () => {
+      asked ??= lspRequest('lsp_completion_resolve', { rel: tab.rel, list: list.token, index: e.index }, 4000)
+        .catch(() => null)
+        .then((entry) => (full = entry || e));
+      return full || asked;
+    };
+    /** The changes elsewhere in the file, such as an import, moved to where they belong in `now`. */
+    const extra = (now) => {
+      if (!full?.additionalEdits?.length) return [];
+      const changes = rebaseChanges(editsToChanges(text, full.additionalEdits), text, now);
+      if (!changes) toast(`Could not add the import for ${e.label}: the file changed`, 'error');
+      return changes || [];
+    };
     return {
       label: filter,
       displayLabel: e.label,
@@ -615,11 +661,9 @@ async function completeFromServer(tab, context) {
       deprecated: e.deprecated,
       boost: (e.preselect ? 30 : 0) - (e.deprecated ? 20 : 0) + Math.max(-20, 20 - rank / 4),
       info: async () => {
-        // Many servers send signatures and documentation only when asked about one entry.
-        const full = (!e.documentation && list.resolvable
-          && (await lspRequest('lsp_completion_resolve', { rel: tab.rel, list: list.token, index: e.index }, 4000).catch(() => null))) || e;
-        const detail = full.detail || e.detail || '';
-        const documentation = full.documentation || e.documentation || '';
+        const known = e.documentation ? e : await resolve();
+        const detail = known.detail || e.detail || '';
+        const documentation = known.documentation || e.documentation || '';
         if (!documentation && (!detail || (detail === e.detail && detail.length <= 30))) return null;
         const el = document.createElement('div');
         el.className = 'completion-docs';
@@ -628,8 +672,18 @@ async function completeFromServer(tab, context) {
         return el;
       },
       apply: (view, completion, _from, to) => {
-        if (typeof insert === 'function') insert(view, completion, from, to + after);
-        else view.dispatch({ ...insertCompletionText(view.state, insert, from, to + after), annotations: pickedCompletion.of(completion) });
+        const imports = extra(view.state.doc.toString());
+        if (typeof insert === 'function') {
+          insert(view, completion, from, to + after);
+          if (imports.length) view.dispatch({ changes: extra(view.state.doc.toString()) });
+        } else {
+          view.dispatch({ ...insertCompletionText(view.state, insert, from, to + after), annotations: pickedCompletion.of(completion) }, { changes: imports });
+        }
+        if (full) return;
+        Promise.resolve(resolve()).then(() => {
+          const changes = findTab(tab.id) ? extra(tab.text) : [];
+          if (changes.length) updateTab(tab, { changes });
+        });
       },
     };
   });
@@ -898,6 +952,13 @@ function wireGlobalEvents() {
       renderOverlays();
     }
   });
+  // The back and forward buttons of a mouse.
+  document.addEventListener('mouseup', (ev) => {
+    if ((ev.button !== 3 && ev.button !== 4) || topDialog()) return;
+    ev.preventDefault();
+    if (ev.button === 3) goBack();
+    else goForward();
+  });
   window.addEventListener('blur', closeContextMenu);
   window.addEventListener('resize', () => {
     closeContextMenu();
@@ -996,9 +1057,9 @@ function handleDataClick(el, ev) {
   } else if (kind === 'history-file') {
     selectHistoryFile(el.dataset.rel);
   } else if (kind === 'blame-row') {
-    openFile(el.dataset.rel).then(() => revealInEditor(el.dataset.rel, Number(el.dataset.line), 1, 0));
+    openAt(el.dataset.rel, Number(el.dataset.line));
   } else if (kind === 'problem-row') {
-    openFile(el.dataset.rel).then(() => revealInEditor(el.dataset.rel, Number(el.dataset.line), Number(el.dataset.col), 0));
+    openAt(el.dataset.rel, Number(el.dataset.line), Number(el.dataset.col));
   } else if (kind === 'coverage-row') {
     openFile(el.dataset.rel);
   } else if (kind === 'recent-file') {
@@ -1281,7 +1342,8 @@ async function openFile(rel, options = {}) {
       loadImageTab(tab);
       return tab;
     }
-    const file = await invoke('read_text_file', { root, rel });
+    const [file, style] = await Promise.all([invoke('read_text_file', { root, rel }), loadStyle(root, rel)]);
+    tab.style = style;
     tab.text = tab.savedText = toEditorText(file.text);
     tab.eol = tab.savedEol = detectEol(file.text);
     tab.mixedEol = hasMixedEol(file.text);
@@ -1357,7 +1419,65 @@ function noteOpened(rel) {
   revealTreeRow(rel);
 }
 
+// Where the cursor was before each jump, so it is easy to look something up and return.
+const places = { back: [], forward: [] };
+let returning = false;
+
+function currentPlace() {
+  const tab = activeTab();
+  if (!tab) return null;
+  const selection = tab.cmState?.selection.main;
+  return { rel: tab.rel, pos: selection?.head ?? 0 };
+}
+
+function samePlace(a, b) {
+  if (a.rel !== b.rel) return false;
+  const doc = allTabs().find((t) => t.rel === a.rel)?.cmState?.doc;
+  const line = (place) => doc?.lineAt(Math.min(place.pos, doc.length)).number;
+  return line(a) === line(b);
+}
+
+/** Notes the current position before the cursor jumps elsewhere. */
+function rememberPlace() {
+  const place = !returning && state.booted && currentPlace();
+  if (!place) return;
+  places.forward = [];
+  if (places.back.length && samePlace(places.back.at(-1), place)) places.back.pop();
+  places.back.push(place);
+  if (places.back.length > 100) places.back.shift();
+}
+
+/** Goes to the last place in `from`, and notes the current one in `to`. */
+async function returnTo(from, to) {
+  if (returning) return;
+  const here = currentPlace();
+  while (here && from.length && samePlace(from.at(-1), here)) from.pop();
+  const place = from.pop();
+  if (!place) {
+    setStatus(from === places.back ? 'No earlier position' : 'No later position');
+    return;
+  }
+  returning = true;
+  try {
+    const tab = await openFile(place.rel);
+    if (!tab) return;
+    if (here) to.push(here);
+    const view = groupDom[groupOfTab(tab)]?.view;
+    if (tab.kind === 'image' || tab.view === 'preview' || !view) return;
+    const pos = Math.min(place.pos, view.state.doc.length);
+    view.focus();
+    revealRange(view, pos, pos, here?.rel !== place.rel);
+    updateCursorStatus(view.state);
+  } finally {
+    returning = false;
+  }
+}
+
+const goBack = () => returnTo(places.back, places.forward);
+const goForward = () => returnTo(places.forward, places.back);
+
 function activateTab(group, id) {
+  if (activeTab()?.id !== id) rememberPlace();
   const g = state.groups[group];
   if (g.activeId === id && g.tabs.some((t) => t.id === id)) {
     state.activeGroup = group;
@@ -1369,6 +1489,7 @@ function activateTab(group, id) {
   state.activeView = 'editor';
   noteOpened(findTab(id)?.rel);
   renderGroup(group);
+  loadGitBase(findTab(id));
   renderTabStrips();
   renderStatusBar();
   saveSessionSoon();
@@ -1966,6 +2087,9 @@ function serializeSettings() {
     searchMaxFiles: state.settings.searchMaxFiles,
     searchMaxHits: state.settings.searchMaxHits,
     autoSave: state.settings.autoSave,
+    formatOnSave: state.settings.formatOnSave,
+    trimOnSave: state.settings.trimOnSave,
+    finalNewline: state.settings.finalNewline,
     pullMode: state.settings.pullMode,
     pushOptions: state.settings.pushOptions,
     coverageReport: state.coverage.reportPath || null,
@@ -2058,7 +2182,7 @@ function applySettingsFromSaved(saved) {
   const assign = (key) => {
     if (saved[key] !== undefined && saved[key] !== null) s[key] = saved[key];
   };
-  ['fontSize', 'sidebarW', 'sidebarOpen', 'sidebarTab', 'splitRatio', 'scrollSync', 'wordWrap', 'minimap', 'indentWidth', 'useTabs', 'searchMaxFiles', 'searchMaxHits', 'autoSave', 'pullMode', 'pushOptions'].forEach(assign);
+  ['fontSize', 'sidebarW', 'sidebarOpen', 'sidebarTab', 'splitRatio', 'scrollSync', 'wordWrap', 'minimap', 'indentWidth', 'useTabs', 'searchMaxFiles', 'searchMaxHits', 'autoSave', 'formatOnSave', 'trimOnSave', 'finalNewline', 'pullMode', 'pushOptions'].forEach(assign);
   // The limits older versions saved without being asked.
   if (s.searchMaxFiles === 3000) s.searchMaxFiles = 100000;
   if (s.searchMaxHits === 200) s.searchMaxHits = 2000;
@@ -2375,12 +2499,16 @@ async function moveOrCopyRel(from, targetDir, copy) {
 }
 
 function updateOpenTabsAfterMove(from, to) {
+  for (const place of [...places.back, ...places.forward]) {
+    if (place.rel === from || place.rel.startsWith(from + '/')) place.rel = to + place.rel.slice(from.length);
+  }
   for (const tab of allTabs()) {
     if (tab.rel !== from && !tab.rel.startsWith(from + '/')) continue;
     closeLspDocument(tab.rel);
     retargetTab(tab, to + tab.rel.slice(from.length));
     openLspDocument(tab);
   }
+  refreshStyles();
   scheduleDraftSave();
   renderEditorGroups();
 }
@@ -2538,6 +2666,7 @@ async function openSearchHit(index) {
   if (!hit) return;
   state.search.selected = hit;
   for (const row of document.querySelectorAll('.search-hit')) row.classList.toggle('selected', Number(row.dataset.index) === index);
+  const before = activeTab();
   const tab = await openFile(hit.rel);
   if (!tab || state.search.selected !== hit) return;
   // The file may have changed since the search, so look for the matched line where it is now.
@@ -2557,7 +2686,7 @@ async function openSearchHit(index) {
     line = nearest((text) => text.includes(match));
     column = line < 0 ? 0 : lines[line].indexOf(match);
   }
-  revealInEditor(hit.rel, line < 0 ? hit.line : line + 1, column + 1, line < 0 ? 0 : match.length);
+  revealInEditor(hit.rel, line < 0 ? hit.line : line + 1, column + 1, line < 0 ? 0 : match.length, tab === before);
   if (line < 0) toast('This match is gone: the file changed since the search');
 }
 
@@ -2773,7 +2902,7 @@ function renderStatusBar() {
       right += `<button class="status-item" data-action="zoom-actual" title="Actual size">1:1</button>`;
     } else {
       right += `<button class="status-item" id="status-cursor" data-action="goto-line" title="Go to line">Ln ${state.lastCursor.line}, Col ${state.lastCursor.col}${state.lastCursor.selected ? ` (${state.lastCursor.selected} selected)` : ''}</button>`;
-      right += `<button class="status-item" data-action="change-indent" title="Indentation">${state.settings.useTabs ? 'Tabs' : 'Spaces'}: ${state.settings.indentWidth}</button>`;
+      right += `<button class="status-item" data-action="change-indent" title="Indentation${!tab.indent && (tab.style?.indentWidth ?? tab.style?.useTabs) != null ? ', set by .editorconfig' : ''}">${indentOf(tab).useTabs ? 'Tabs' : 'Spaces'}: ${indentOf(tab).indentWidth}</button>`;
       right += `<button class="status-item" data-action="toggle-eol" title="Line endings">${tab.eol === '\r\n' ? 'CRLF' : 'LF'}</button>`;
       right += `<span class="status-item">${escapeHtml(languageLabel(tab.rel))}</span>`;
       right += `<button class="status-item" data-action="font-down" title="Smaller text" aria-label="Smaller text">−</button>`;
@@ -2812,9 +2941,18 @@ function applyDiagnosticsForTab(tab, view) {
   }
 }
 
-async function revealInEditor(rel, line, col = 1, len = 0) {
+/** Opens a file at a one-based line and column. */
+async function openAt(rel, line, col = 1, len = 0) {
+  const before = activeTab();
+  const tab = await openFile(rel);
+  if (tab) await revealInEditor(rel, line, col, len, tab === before);
+}
+
+/** `remember` is off when opening the file has already noted where the cursor was. */
+async function revealInEditor(rel, line, col = 1, len = 0, remember = true) {
   const tab = allTabs().find((t) => t.rel === rel);
   if (!tab) return;
+  if (remember) rememberPlace();
   const group = groupOfTab(tab);
   // A preview alone has no lines to show, so bring up the source beside it.
   if (tab.view === 'preview') tab.view = 'split';
@@ -3155,9 +3293,62 @@ async function refreshGit() {
     console.warn('git status failed', err);
   }
   if (!changed) return;
+  loadGitBases();
   renderSidebar();
   applyDomSettings();
   renderStatusBar();
+}
+
+let changeTimer = null;
+
+/** Compares with the staged version, so the markers show what is not staged yet. */
+async function loadGitBase(tab) {
+  if (!tab || tab.kind === 'image') return;
+  const { root } = state;
+  const { rel } = tab;
+  const text = state.git?.isRepo ? await invoke('git_file_at_rev', { root, rev: '', rel }).catch(() => null) : null;
+  if (root !== state.root || tab.rel !== rel || !findTab(tab.id)) return;
+  tab.gitBase = text == null ? null : toEditorText(text);
+  showChangeMarkers(tab);
+}
+
+function loadGitBases() {
+  for (const group of ['left', 'right']) loadGitBase(activeTab(group));
+}
+
+function changesOf(tab) {
+  if (tab.gitBase == null || tab.gitBase.length + tab.text.length > 4_000_000) return [];
+  return lineChanges(tab.gitBase, tab.text);
+}
+
+function showChangeMarkers(tab) {
+  if (!tab?.cmState) return;
+  const blocks = changesOf(tab);
+  if (!blocks.length && !tab.marked) return;
+  tab.marked = blocks.length > 0;
+  updateTab(tab, { effects: changeEffects(tab.cmState.doc, blocks) });
+}
+
+function scheduleChangeMarkers() {
+  clearTimeout(changeTimer);
+  changeTimer = setTimeout(() => {
+    for (const group of ['left', 'right']) showChangeMarkers(activeTab(group));
+  }, 200);
+}
+
+/** Moves to the next or previous block of lines that differ from Git. */
+function goToChange(step) {
+  const tab = activeTab();
+  const blocks = tab?.cmState ? changesOf(tab) : [];
+  if (!blocks.length) {
+    toast('No changes in this file');
+    return;
+  }
+  const line = state.lastCursor.line - 1;
+  const last = tab.cmState.doc.lines - 1;
+  const starts = blocks.map((b) => Math.min(b.from, last));
+  const next = step > 0 ? starts.find((n) => n > line) ?? starts[0] : starts.findLast((n) => n < line) ?? starts.at(-1);
+  revealInEditor(tab.rel, next + 1);
 }
 
 async function refreshGitAndView() {
@@ -3189,6 +3380,8 @@ function runGitAction(context, fn, options = {}) {
       state.gitBusy = null;
       await refreshGit();
       await checkDisk();
+      loadGitBases();
+      refreshStyles();
       if (!options.keepTree) await refreshTree();
       if (state.activeView === 'changes' && state.diff) {
         const { rel } = state.diff;
@@ -3444,6 +3637,9 @@ function gitMenuItems() {
     { label: 'Rebase onto Branch…', action: promptRebaseBranch },
     { label: 'Interactive Rebase…', action: promptInteractiveRebase },
     { separator: true },
+    { label: 'Stash Changes…', action: promptStash },
+    { label: 'Stashes…', action: showStashes },
+    { separator: true },
     { label: 'Push with Options…', action: promptPushOptions },
     { label: 'Discard All Changes…', danger: true, action: discardAll },
   ];
@@ -3492,6 +3688,75 @@ async function createBranch(from = '') {
     },
   });
 }
+/** Puts all changes aside, to bring back later. */
+async function promptStash() {
+  if (!state.git?.isRepo) {
+    toast('This folder is not a Git repository');
+    return;
+  }
+  if (!(await confirmDirty({ title: 'Save before stashing?' }))) return;
+  await refreshGit();
+  const { root } = state;
+  if (!state.git?.changes.length) {
+    toast('No changes to stash');
+    return;
+  }
+  openPrompt({
+    title: 'Stash changes',
+    message: 'Puts your changes aside and goes back to the last commit. Bring them back from More Git actions → Stashes.',
+    placeholder: 'Description (optional)',
+    okLabel: 'Stash',
+    fields: { untracked: true },
+    bodyHtml: '<label class="prompt-check"><input type="checkbox" data-prompt-field="untracked" checked /> Include new files</label>',
+    onOk: async (message, { untracked }) => {
+      const before = (await invoke('git_stash_list', { root })).length;
+      if (!(await runGitAction('Stash failed', () => invoke('git_stash', { root, message, untracked })))) return;
+      const after = (await invoke('git_stash_list', { root })).length;
+      toast(after > before ? 'Changes stashed' : 'Nothing was stashed: there are only new files');
+    },
+  });
+}
+
+async function showStashes() {
+  const { root } = state;
+  const stashes = state.git?.isRepo ? await invoke('git_stash_list', { root }) : [];
+  if (!stashes.length) {
+    toast('No stashes');
+    return;
+  }
+  openPalette('stashes', stashes.map((stash) => ({
+    label: stash.message,
+    detail: formatDate(stash.date),
+    action: () => openStash(root, stash),
+  })), 'Choose a stash…');
+}
+
+async function openStash(root, { hash, message }) {
+  const files = await invoke('git_stash_files', { root, hash }).catch(() => []);
+  const listed = files.slice(0, 8).join(', ');
+  const answer = await ask({
+    title: message,
+    message: `${files.length} file${files.length === 1 ? '' : 's'}: ${listed}${files.length > 8 ? ` and ${files.length - 8} more` : ''}`,
+    buttons: [
+      { label: 'Cancel', value: null },
+      { label: 'Delete…', kind: 'danger', value: 'drop' },
+      { label: 'Bring Back and Keep', value: 'apply' },
+      { label: 'Bring Back', kind: 'primary', value: 'pop' },
+    ],
+  });
+  if (answer === 'drop') {
+    const sure = await ask({
+      title: 'Delete stash?',
+      message: `The changes in “${message}” will be lost.`,
+      buttons: [{ label: 'Cancel', value: null }, { label: 'Delete', kind: 'danger', value: 'delete' }],
+    });
+    if (sure) await runGitAction('Could not delete the stash', () => invoke('git_stash_drop', { root, hash }), { keepTree: true });
+  } else if (answer && (await confirmDirty({ title: 'Save before bringing back the stash?' }))) {
+    const done = await runGitAction('Could not bring back the stash', () => invoke('git_stash_restore', { root, hash, remove: answer === 'pop' }));
+    if (done) toast('Changes brought back');
+  }
+}
+
 function promptMergeBranch() {
   openPrompt({
     title: 'Merge branch',
@@ -3939,7 +4204,7 @@ function renderShortcutsOverlay() {
     ['Quick open', m('⌘P')], ['Command palette', m('⇧⌘P') + ' / F1'], ['Workspace symbols', m('⌘T')],
     ['Find / Replace', m('⌘F') + ' / ' + m('⌥⌘F')], ['Next / previous match', m('⌘G') + ' / ' + m('⇧⌘G')], ['Workspace search', m('⇧⌘F')],
     ['Save / Save as', m('⌘S') + ' / ' + m('⇧⌘S')], ['Go to line', m('⌘G')],
-    ['Go to definition', 'F12'], ['Rename symbol', 'F2'], ['Trigger completion', 'Ctrl+Space'],
+    ['Go to definition', 'F12'], ['Go back / forward', isMac ? '⌃− / ⌃⇧−' : 'Alt+← / Alt+→'], ['Next / previous change', m('⌥F3') + ' / ' + m('⇧⌥F3')], ['Rename symbol', 'F2'], ['Trigger completion', 'Ctrl+Space'],
     ['Toggle line comment', m('⌘/')], ['Delete line', m('⇧⌘K')], ['Move line up / down', m('⌥↑') + ' / ' + m('⌥↓')],
     ['Copy line up / down', m('⇧⌥↑') + ' / ' + m('⇧⌥↓')], ['Add cursor above / below', m('⌥⌘↑') + ' / ' + m('⌥⌘↓')],
     ['Add next occurrence', m('⌘D')], ['Split editor', m('⌘\\')], ['Toggle sidebar', m('⌘B')],
@@ -4137,6 +4402,9 @@ function commandItems() {
     { label: 'Toggle Minimap', action: () => toggleMinimap() },
     { label: 'Toggle Side-by-Side / Unified Diff', action: () => { state.diffMode = state.diffMode === 'split' ? 'unified' : 'split'; if (state.activeView !== 'editor') renderMainView(); } },
     { label: 'Toggle Auto Save', action: () => toggleAutoSave() },
+    { label: 'Toggle Format on Save', action: () => toggleOnSave('formatOnSave', 'Format') },
+    { label: 'Toggle Trim Trailing Spaces on Save', action: () => toggleOnSave('trimOnSave', 'Trim trailing spaces') },
+    { label: 'Toggle Final Newline on Save', action: () => toggleOnSave('finalNewline', 'Final newline') },
     { label: 'Toggle Light / Dark Theme', action: () => toggleTheme() },
     { label: 'Increase Font Size', hint: modKey('+'), action: () => adjustFont(1) },
     { label: 'Decrease Font Size', hint: modKey('−'), action: () => adjustFont(-1) },
@@ -4149,6 +4417,10 @@ function commandItems() {
     { label: 'Workspace Symbols', hint: modKey('T'), action: () => openWorkspaceSymbols() },
     { label: 'Go to Symbol in File…', hint: modKey('Shift+O'), action: () => openFileSymbols() },
     { label: 'Go to Line…', hint: modKey('G'), action: () => promptGotoLine() },
+    { label: 'Go Back', hint: state.isMac ? '⌃−' : 'Alt+←', action: () => goBack() },
+    { label: 'Go Forward', hint: state.isMac ? '⌃⇧−' : 'Alt+→', action: () => goForward() },
+    { label: 'Next Change', hint: state.isMac ? '⌥F3' : 'Alt+F3', action: () => goToChange(1) },
+    { label: 'Previous Change', hint: state.isMac ? '⇧⌥F3' : 'Shift+Alt+F3', action: () => goToChange(-1) },
     { label: 'Undo Workspace Replace All', hint: modKey('Alt+Z'), action: () => undoWorkspaceReplace() },
     { label: 'Redo Workspace Replace All', hint: modKey('Alt+Shift+Z'), action: () => redoWorkspaceReplace() },
     { label: 'Command Palette', hint: modKey('Shift+P'), action: () => openCommandPalette() },
@@ -4167,7 +4439,7 @@ function commandItems() {
     { label: 'Compare Active File with Previous (HEAD)', action: () => { const t = activeTab(); if (t) compareFileWithHead(t.rel); } },
     { label: 'Compare Active File with Specific Revision…', action: () => promptCompareWith(activeTab()?.rel) },
     { label: 'Search Commits for Active File…', action: () => { const t = activeTab(); if (t) openFileHistory(t.rel); } },
-    { label: 'Format Document', hint: state.isMac ? '⇧⌥F' : 'Shift+Alt+F', action: () => formatActiveDocument() },
+    { label: 'Format Document', hint: state.isMac ? '⇧⌥F' : 'Shift+Alt+F', action: () => formatTab(activeTab()) },
     { label: 'Trigger Completion', hint: 'Ctrl+Space', action: () => { const dom = groupDom[state.activeGroup]; if (dom?.view) startCompletion(dom.view); } },
     { label: 'Show Hover', hint: modKey('I'), action: () => requestHoverAtCursor() },
     { label: 'Go to Definition', hint: 'F12', action: () => goToDefinition() },
@@ -4327,8 +4599,7 @@ async function openWorkspaceSymbols() {
 
 /** Opens a file and selects a zero-based position. */
 async function goTo(rel, line, character = 0, length = 0) {
-  const tab = await openFile(rel);
-  if (tab) await revealInEditor(rel, line + 1, character + 1, length);
+  await openAt(rel, line + 1, character + 1, length);
 }
 
 async function openFileSymbols() {
@@ -4493,6 +4764,8 @@ async function changeWorkspace(root, openRel) {
   const saved = await invoke('load_state', { windowId: state.windowId, root }).catch(() => null);
   await restoreSession(saved?.settings && { ...saved.settings, windowPlacement: null });
   await restoreDrafts();
+  places.back = [];
+  places.forward = [];
   renderSidebar();
   applyDomSettings();
   renderMainView();
@@ -5101,9 +5374,26 @@ async function saveTab(tab, options = {}) {
     return false;
   }
   // One save at a time per file, so an older version can never land on top of a newer one.
-  const run = (tab.saving || Promise.resolve()).then(() => writeTab(tab, options));
+  const run = (tab.saving || Promise.resolve()).then(() => prepareToSave(tab, tab.style, options.auto)).then(() => writeTab(tab, options));
   tab.saving = run.catch(() => {});
   return run;
+}
+
+/** Applies what `.editorconfig` and the settings ask for when a file is saved. */
+async function prepareToSave(tab, style = {}, auto = false) {
+  if (style.eol && tab.eol !== style.eol) {
+    tab.eol = style.eol;
+    renderStatusBar();
+  }
+  // Saving by itself must not move text about while someone is typing.
+  if (auto) return;
+  if (state.settings.formatOnSave) await formatTab(tab, true);
+  const changes = tidyChanges(tab.text, {
+    // Two spaces at the end of a line mean a line break in Markdown.
+    trim: style.trim ?? (state.settings.trimOnSave && tab.kind !== 'markdown'),
+    finalNewline: style.finalNewline ?? state.settings.finalNewline,
+  });
+  if (changes.length) updateTab(tab, { changes });
 }
 
 async function writeTab(tab, options) {
@@ -5129,6 +5419,7 @@ async function writeTab(tab, options) {
       toast(`${rel} mixed two kinds of line endings. They are all ${eol === '\r\n' ? 'CRLF' : 'LF'} now.`, 'info', 7000);
     }
     if (!options.quiet) setStatus(`Saved ${rel}`);
+    if (tab.name === '.editorconfig') refreshStyles();
     if (state.lspOpen.has(rel)) lspSend('lsp_save', { root: state.root, rel, text }).catch(() => {});
     scheduleSessionSave();
     scheduleDraftSave();
@@ -5219,6 +5510,7 @@ function saveTabAs(tab) {
         await saveTab(tab);
         return;
       }
+      await prepareToSave(tab, await loadStyle(state.root, rel));
       const { text, eol } = tab;
       const write = (createNew) => invoke('write_text_file', { root: state.root, rel, text: toDiskText(text, eol), expectedMtime: null, createNew });
       let stat;
@@ -5255,6 +5547,8 @@ function saveTabAs(tab) {
       markDirty(tab);
       openLspDocument(tab);
       renderEditorGroups();
+      refreshStyles();
+      loadGitBase(tab);
       setStatus(`Saved ${rel}`);
       await refreshTree();
       await refreshGit();
@@ -5494,6 +5788,12 @@ function toggleAutoSave() {
   scheduleSessionSave();
 }
 
+function toggleOnSave(key, name) {
+  state.settings[key] = !state.settings[key];
+  toast(`${name} on save: ${state.settings[key] ? 'on' : 'off'}`);
+  scheduleSessionSave();
+}
+
 function adjustFont(delta) {
   if (zoomImageActive(delta > 0 ? 'in' : 'out')) return;
   state.settings.fontSize = Math.min(32, Math.max(8, state.settings.fontSize + delta));
@@ -5504,7 +5804,7 @@ function adjustFont(delta) {
 
 function applyEditorSettings() {
   for (const tab of allTabs()) {
-    if (tab.cmState) updateTab(tab, { effects: settingsEffects(state.settings) });
+    if (tab.cmState) updateTab(tab, { effects: settingsEffects({ ...state.settings, ...indentOf(tab) }) });
   }
   scheduleMinimap();
 }
@@ -5567,18 +5867,23 @@ function promptGotoLine() {
 }
 
 function promptChangeIndent() {
+  const tab = activeTab();
+  const current = indentOf(tab);
+  const configured = (tab?.style?.indentWidth ?? tab?.style?.useTabs) != null;
   const choose = (indentWidth, useTabs) => ({
     label: useTabs ? `Tabs, ${indentWidth} wide` : `${indentWidth} spaces`,
-    hint: state.settings.useTabs === useTabs && state.settings.indentWidth === indentWidth ? 'current' : '',
+    hint: current.useTabs === useTabs && current.indentWidth === indentWidth ? 'current' : '',
     action: () => {
-      Object.assign(state.settings, { indentWidth, useTabs });
+      // `.editorconfig` speaks for the project, so going against it only affects this file.
+      if (configured) tab.indent = { indentWidth, useTabs };
+      else Object.assign(state.settings, { indentWidth, useTabs });
       applyEditorSettings();
       renderStatusBar();
       scheduleSessionSave();
       focusActiveEditor();
     },
   });
-  openPalette('indent', [2, 3, 4, 8].flatMap((n) => [choose(n, false), choose(n, true)]), 'Indent with…');
+  openPalette('indent', [2, 3, 4, 8].flatMap((n) => [choose(n, false), choose(n, true)]), configured ? 'Indent this file with… (.editorconfig sets the default)' : 'Indent with…');
 }
 
 function toggleLineEndings() {
@@ -5816,58 +6121,46 @@ async function redoWorkspaceReplace() {
   }
 }
 
-async function formatActiveDocument() {
-  const tab = activeTab();
+/** Formats with the built-in formatter, the language server or a formatter of the project. */
+async function formatTab(tab, onSave = false) {
   if (!tab || tab.kind === 'image') return;
-  if (state.lspOpen.has(tab.rel)) {
-    try {
-      const out = await invoke('format_document', {
-        root: state.root,
-        rel: tab.rel,
-        text: tab.text,
-        indentWidth: state.settings.indentWidth,
-        useTabs: state.settings.useTabs,
-        allowExternal: false,
-      });
-      applyFormatted(tab, out.text, out.formatter || out.source);
-      return;
-    } catch {
-      // fall through to LSP
+  const { rel, text } = tab;
+  const { indentWidth, useTabs } = indentOf(tab);
+  let late = false;
+  const run = (allowExternal) => invoke('format_document', { root: state.root, rel, text, indentWidth, useTabs, allowExternal });
+  const apply = (changes, by) => {
+    if (late) return;
+    if (tab.text !== text) throw new Error('the file changed in the meantime; try again');
+    if (changes.length) updateTab(tab, { changes });
+    setStatus(`Formatted ${by}`);
+  };
+  const applyText = (out) => {
+    const change = minimalChange(text, toEditorText(out.text));
+    apply(change ? [change] : [], `with ${out.formatter || out.source}`);
+  };
+  const format = async () => {
+    if (state.lspOpen.has(rel)) {
+      const out = await run(false).catch(() => null);
+      if (out) return applyText(out);
+      const edits = await lspRequest('lsp_formatting', { rel, text, tabSize: indentWidth, insertSpaces: !useTabs });
+      if (edits) return apply(editsToChanges(text, edits), 'by the language server');
     }
-    const { text } = tab;
-    try {
-      const edits = await lspRequest('lsp_formatting', { rel: tab.rel, text, tabSize: state.settings.indentWidth, insertSpaces: !state.settings.useTabs });
-      if (edits) {
-        if (tab.text !== text) throw new Error('the file changed in the meantime; try again');
-        if (edits.length) updateTab(tab, { changes: editsToChanges(text, edits) });
-        setStatus('Formatted by the language server');
-        return;
-      }
-    } catch (err) {
-      logError('Format failed', err);
-      return;
-    }
+    return applyText(await run(true));
+  };
+  if (!onSave) {
+    await format().catch((err) => toast(`Format unavailable: ${errMessage(err)}`, 'error'));
+    return;
   }
-  const { text: before } = tab;
+  // Saving matters more than formatting, so it only waits a moment and never fails for it.
+  const waited = new Promise((resolve) => setTimeout(() => resolve('timeout'), 5000));
   try {
-    const out = await invoke('format_document', {
-      root: state.root,
-      rel: tab.rel,
-      text: tab.text,
-      indentWidth: state.settings.indentWidth,
-      useTabs: state.settings.useTabs,
-      allowExternal: true,
-    });
-    if (tab.text !== before) throw new Error('the file changed in the meantime; try again');
-    applyFormatted(tab, out.text, out.formatter || out.source);
+    if ((await Promise.race([format(), waited])) !== 'timeout') return;
+    late = true;
+    toast(`Saved ${rel} without formatting: the formatter took too long`, 'error');
   } catch (err) {
-    toast(`Format unavailable: ${errMessage(err)}`, 'error');
+    const why = errMessage(err);
+    if (!/no formatter|not trusted/i.test(why)) toast(`Saved ${rel} without formatting: ${why}`, 'error', 6000);
   }
-}
-
-function applyFormatted(tab, text, formatter) {
-  setTabText(tab, toEditorText(text));
-  setStatus(`Formatted with ${formatter}`);
 }
 
 async function exportDiagramSvg() {
@@ -6467,6 +6760,13 @@ function onGlobalKeydown(ev) {
   const chord = `${mod ? 'Mod+' : ''}${ev.ctrlKey && (state.isMac || !mod) ? 'Ctrl+' : ''}${ev.altKey ? 'Alt+' : ''}${ev.shiftKey ? 'Shift+' : ''}${name}`;
   // "+" needs Shift on most layouts.
   const command = SHORTCUTS[chord.replace(/^Mod\+(Shift\+)?\+$|^Mod\+Shift\+=$/, 'Mod+=')];
+  if (!state.isMac && ev.altKey && !mod && !ev.shiftKey && (key === 'ArrowLeft' || key === 'ArrowRight')) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (key === 'ArrowLeft') goBack();
+    else goForward();
+    return;
+  }
   if (!command) return;
   // Elsewhere the chord belongs to the editor, which adds a line below.
   if (chord === 'Mod+Enter' && ev.target.id !== 'commit-message') return;
@@ -6504,10 +6804,16 @@ const SHORTCUTS = {
   F2: [() => renameSymbol(), true],
   F8: () => goToProblem(1),
   'Shift+F8': () => goToProblem(-1),
+  'Alt+F3': () => goToChange(1),
+  'Alt+Shift+F3': () => goToChange(-1),
+  // On macOS ⌥ with an arrow moves by words, and Ctrl+minus is what other editors use.
+  'Ctrl+-': () => state.isMac && goBack(),
+  'Ctrl+Shift+_': () => state.isMac && goForward(),
+  'Ctrl+Shift+-': () => state.isMac && goForward(),
   F12: () => goToDefinition(),
   'Shift+F12': () => findReferences(),
-  'Alt+Shift+f': () => formatActiveDocument(),
-  'Mod+Alt+Shift+f': () => formatActiveDocument(),
+  'Alt+Shift+f': () => formatTab(activeTab()),
+  'Mod+Alt+Shift+f': () => formatTab(activeTab()),
   'Mod+Alt+f': () => findInActive(true),
   'Mod+f': () => findInActive(),
   'Mod+Shift+f': () => showSidebarTab('search', 'search-query'),
@@ -6686,6 +6992,7 @@ async function boot() {
       refreshGit();
       checkDisk();
       refreshTree();
+      refreshStyles();
     });
     setInterval(() => {
       if (!state.coverage.reportPath || state.coverage.loading || document.hidden) return;

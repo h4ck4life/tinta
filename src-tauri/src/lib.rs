@@ -5,6 +5,7 @@ mod commands;
 mod conflict;
 mod coverage;
 mod editor_logic;
+mod editorconfig;
 mod format;
 mod lsp;
 mod offsets;
@@ -17,7 +18,7 @@ mod trust;
 use tauri::Manager;
 
 use commands::editor::{
-    coverage_auto_detect, coverage_load, coverage_modified, format_document, heuristic_completions, 
+    coverage_auto_detect, coverage_load, coverage_modified, file_style, format_document, heuristic_completions,
     heuristic_identifier_at, heuristic_rename_occurrences, heuristic_signature, heuristic_symbols,
     workspace_symbols,
 };
@@ -32,7 +33,7 @@ use commands::git::{
     git_commit_detail, git_commit_file_diff, git_continue, git_create_branch, git_diff,
     git_diff_range, git_discard, git_fetch, git_file_at_rev, git_file_history, git_history,
     git_merge, git_pull, git_push, git_rebase, git_rebase_todo, git_revert, git_rev_parse,
-    git_stage, git_status, git_unstage, git_write_rebase_todo,
+    git_stage, git_stash, git_stash_drop, git_stash_files, git_stash_list, git_stash_restore, git_status, git_unstage, git_write_rebase_todo,
 };
 use commands::lsp_cmds::{
     lsp_change, lsp_close, lsp_organize_imports, lsp_restart, lsp_code_actions, lsp_completion, lsp_definition, lsp_document_symbols,
@@ -44,12 +45,12 @@ use commands::search::{
     workspace_search, SearchState,
 };
 use commands::settings_cmds::{
-    clear_recents, load_drafts, load_state, save_drafts, record_recent_file, record_recent_folder, 
+    clear_recents, load_drafts, load_state, save_drafts, record_recent_file, record_recent_folder,
     save_state,
 };
 use commands::window_cmds::{
     answer_quit, apply_window_placement, close_window, guard_quit, QuitState, get_window_placement, open_editor_window,
-    restore_windows, 
+    restore_windows,
 };
 
 /// The editor is one page. Anything that tries to take a window elsewhere is refused.
@@ -159,6 +160,11 @@ pub fn run() {
             git_diff_range,
             git_stage,
             git_unstage,
+            git_stash,
+            git_stash_drop,
+            git_stash_files,
+            git_stash_list,
+            git_stash_restore,
             git_discard,
             git_commit,
             git_history,
@@ -205,13 +211,13 @@ pub fn run() {
             apply_window_placement,
             guard_quit,
             answer_quit,
-            
             heuristic_completions,
             heuristic_symbols,
             heuristic_signature,
             heuristic_identifier_at,
             heuristic_rename_occurrences,
             workspace_symbols,
+            file_style,
             format_document,
             coverage_auto_detect,
             coverage_load,

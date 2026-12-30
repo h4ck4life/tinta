@@ -218,6 +218,11 @@ fn run_git(root: &Path, args: &[&str]) -> std::process::Output {
     {
         command.env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes");
     }
+    // Stash names no files here, and passes a pattern of its own to the commands it runs: read
+    // literally, new files would stay behind.
+    if args.first() == Some(&"stash") {
+        command.env_remove("GIT_LITERAL_PATHSPECS");
+    }
     command.args(args).output().unwrap_or_else(could_not_run)
 }
 
@@ -1128,6 +1133,83 @@ pub fn git_skip(root: String) -> Result<GitActionResult, GitFailure> {
     action_result(&root, &[command, "--skip"], "Skip failed")
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitStash {
+    pub hash: String,
+    pub message: String,
+    pub date: String,
+}
+
+/// Puts all uncommitted changes aside.
+#[tauri::command(async)]
+pub fn git_stash(root: String, message: String, untracked: bool) -> Result<GitActionResult, GitFailure> {
+    let mut args = vec!["stash", "push"];
+    if untracked {
+        args.push("--include-untracked");
+    }
+    let message = message.trim();
+    if !message.is_empty() {
+        args.extend(["-m", message]);
+    }
+    action_result(&root, &args, "Stash failed")
+}
+
+#[tauri::command(async)]
+pub fn git_stash_list(root: String) -> Vec<GitStash> {
+    git_stdout(&paths::canonicalize(&root), &["stash", "list", "-z", "--format=%H%x1f%cI%x1f%gs"])
+        .unwrap_or_default()
+        .split('\0')
+        .filter_map(|entry| {
+            let mut fields = entry.splitn(3, '\x1f').map(str::to_string);
+            Some(GitStash { hash: fields.next()?, date: fields.next()?, message: fields.next()? })
+        })
+        .collect()
+}
+
+/// Stashes are numbered from the newest, so a number seen earlier may now mean another one.
+fn stash_name(root: &str, hash: &str) -> Result<String, GitFailure> {
+    git_stash_list(root.to_string())
+        .iter()
+        .position(|stash| stash.hash == hash)
+        .map(|n| format!("stash@{{{n}}}"))
+        .ok_or_else(|| failure("That stash no longer exists", ""))
+}
+
+/// The files a stash holds, new ones included.
+#[tauri::command(async)]
+pub fn git_stash_files(root: String, hash: String) -> Vec<String> {
+    let root_path = paths::canonicalize(&root);
+    let names = |args: &[&str]| -> Vec<String> {
+        git_stdout(&root_path, args).unwrap_or_default().split('\0').filter(|n| !n.is_empty()).map(str::to_string).collect()
+    };
+    let mut files = names(&["diff", "--name-only", "--no-renames", "-z", &format!("{hash}^1"), &hash]);
+    // New files are kept in a third parent, which most stashes do not have.
+    files.extend(names(&["ls-tree", "-r", "--full-tree", "--name-only", "-z", &format!("{hash}^3")]));
+    files
+}
+
+/// Brings a stash back. With `remove` it is deleted afterwards, unless there were conflicts.
+#[tauri::command(async)]
+pub fn git_stash_restore(root: String, hash: String, remove: bool) -> Result<GitActionResult, GitFailure> {
+    let name = stash_name(&root, &hash)?;
+    let action = if remove { "pop" } else { "apply" };
+    action_result(&root, &["stash", action, &name], "Could not bring back the stash").map_err(|mut error| {
+        // There is no operation to continue or abort, unlike after a merge.
+        if error.recovery.iter().any(|r| r == "continue") {
+            error.recovery.retain(|r| r == "open-conflicts");
+            error.guidance = "Resolve the conflicts in the editor and stage the files. The stash was kept.".into();
+        }
+        error
+    })
+}
+
+#[tauri::command(async)]
+pub fn git_stash_drop(root: String, hash: String) -> Result<GitActionResult, GitFailure> {
+    let name = stash_name(&root, &hash)?;
+    action_result(&root, &["stash", "drop", &name], "Could not delete the stash")
+}
+
 #[tauri::command(async)]
 pub fn git_merge(root: String, branch: String) -> Result<GitActionResult, GitFailure> {
     action_result(&root, &["merge", &branch], "Merge failed")
@@ -1266,6 +1348,60 @@ mod tests {
             let _ = Command::new("git").arg("-C").arg(&dir).args(["config", k, v]).status();
         }
         dir
+    }
+
+    #[test]
+    fn stashes_are_kept_apart_and_come_back() {
+        let repo = temp_repo("stash");
+        let r = repo.to_string_lossy().into_owned();
+        let write = |name: &str, text: &str| std::fs::write(repo.join(name), text).unwrap();
+        let read = |name: &str| std::fs::read_to_string(repo.join(name)).ok();
+        write("a.txt", "one\n");
+        git_stage(r.clone(), vec!["a.txt".into()]).unwrap();
+        git_commit(r.clone(), "first".into(), false).unwrap();
+        assert!(git_stash_list(r.clone()).is_empty());
+
+        write("a.txt", "two\n");
+        write("new.txt", "new\n");
+        git_stash(r.clone(), "with new".into(), true).unwrap();
+        assert_eq!((read("a.txt").as_deref(), read("new.txt")), (Some("one\n"), None));
+        write("a.txt", "three\n");
+        git_stash(r.clone(), String::new(), false).unwrap();
+        let list = git_stash_list(r.clone());
+        assert_eq!(list.len(), 2);
+        assert!(list[1].message.ends_with("with new"), "{:?}", list[1]);
+        assert_eq!(git_stash_files(r.clone(), list[1].hash.clone()), ["a.txt", "new.txt"]);
+        assert_eq!(git_stash_files(r.clone(), list[0].hash.clone()), ["a.txt"]);
+
+        // The older one is still found by its hash after the newer one is gone.
+        git_stash_drop(r.clone(), list[0].hash.clone()).unwrap();
+        assert!(git_stash_drop(r.clone(), list[0].hash.clone()).is_err());
+        git_stash_restore(r.clone(), list[1].hash.clone(), false).unwrap();
+        assert_eq!((read("a.txt").as_deref(), read("new.txt").as_deref()), (Some("two\n"), Some("new\n")));
+        assert_eq!(git_stash_list(r.clone()).len(), 1);
+
+        // A conflict keeps the stash and does not offer to continue an operation.
+        std::fs::remove_file(repo.join("new.txt")).unwrap();
+        write("a.txt", "four\n");
+        git_stage(r.clone(), vec!["a.txt".into()]).unwrap();
+        git_commit(r.clone(), "second".into(), false).unwrap();
+        let error = git_stash_restore(r.clone(), list[1].hash.clone(), true).unwrap_err();
+        assert_eq!(error.recovery, ["open-conflicts"], "{error:?}");
+        assert_eq!(git_stash_list(r.clone()).len(), 1);
+        assert_eq!(git_status(r).conflicts.len(), 1);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn the_staged_version_of_a_file_can_be_read() {
+        let repo = temp_repo("index");
+        let r = repo.to_string_lossy().into_owned();
+        std::fs::write(repo.join("a.txt"), "staged\n").unwrap();
+        assert_eq!(git_file_at_rev(r.clone(), String::new(), "a.txt".into()).unwrap(), None);
+        git_stage(r.clone(), vec!["a.txt".into()]).unwrap();
+        std::fs::write(repo.join("a.txt"), "edited\n").unwrap();
+        assert_eq!(git_file_at_rev(r, String::new(), "a.txt".into()).unwrap().as_deref(), Some("staged\n"));
+        let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[test]

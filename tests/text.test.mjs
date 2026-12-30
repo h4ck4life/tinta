@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { EditorState } from '@codemirror/state';
 import { snippet } from '@codemirror/autocomplete';
 import {
-  applyChanges, branchName, branchNameProblem, detectEol, editsToChanges, hasConflictMarkers, hasMixedEol, minimalChange, resolveRel, slugify, toCodeMirrorSnippet, toDiskText, toEditorText,
+  applyChanges, branchName, branchNameProblem, detectEol, editsToChanges, hasConflictMarkers, hasMixedEol, lineChanges, minimalChange, rebaseChanges, resolveRel, slugify, tidyChanges, toCodeMirrorSnippet, toDiskText, toEditorText,
 } from '../web/text.js';
 
 test('line endings survive a round trip', () => {
@@ -83,4 +83,52 @@ test('mixed line endings are noticed', () => {
   assert.equal(hasMixedEol('\nb\r\n'), true);
   assert.equal(hasMixedEol('a\r\nb\r\n'), false);
   assert.equal(hasMixedEol('a\nb\n'), false);
+});
+
+test('saving can trim lines and end the file with a line break', () => {
+  const tidy = (text, options) => applyChanges(text, tidyChanges(text, options));
+  assert.equal(tidy('a  \n\tb\t\n  \nc ', { trim: true, finalNewline: true }), 'a\n\tb\n\nc\n');
+  assert.equal(tidy('a  \nb', { finalNewline: true }), 'a  \nb\n');
+  assert.equal(tidy('', { trim: true, finalNewline: true }), '');
+  assert.deepEqual(tidyChanges('a \nb', {}), []);
+});
+
+test('edits follow the text when it changed after they were made', () => {
+  const add = [{ from: 0, to: 0, insert: 'import x\n' }];
+  const before = 'one\ntwo\nfo\nend';
+  assert.equal(applyChanges('one\ntwo\nfoo()\nend', rebaseChanges(add, before, 'one\ntwo\nfoo()\nend')), 'import x\none\ntwo\nfoo()\nend');
+  const last = [{ from: before.length, to: before.length, insert: '!' }];
+  assert.equal(applyChanges('one\ntwo\nfoo()\nend', rebaseChanges(last, before, 'one\ntwo\nfoo()\nend')), 'one\ntwo\nfoo()\nend!');
+  assert.equal(rebaseChanges([{ from: 4, to: 7, insert: 'x' }], before, 'one\nt--o\nfo\nend'), null);
+});
+
+test('line changes name what was added, changed and removed', () => {
+  assert.deepEqual(lineChanges('a\nb\nc\nd\n', 'a\nB\nc\nd\ne\n'), [{ from: 1, to: 2, removed: 1 }, { from: 4, to: 5, removed: 0 }]);
+  assert.deepEqual(lineChanges('a\nb\nc\n', 'a\nc\n'), [{ from: 1, to: 1, removed: 1 }]);
+  assert.deepEqual(lineChanges('same', 'same'), []);
+  let seed = 1;
+  const random = (n) => (seed = (seed * 48271) % 2147483647) % n;
+  for (let round = 0; round < 500; round++) {
+    const make = () => Array.from({ length: 1 + random(12) }, () => 'abc'[random(3)]);
+    const [a, b] = [make(), make()];
+    const out = [];
+    let at = 0;
+    let gone = 0;
+    let end = 0;
+    for (const block of lineChanges(a.join('\n'), b.join('\n'))) {
+      const same = block.from - end;
+      out.push(...a.slice(at, at + same), ...b.slice(block.from, block.to));
+      at += same + block.removed;
+      gone += block.removed + block.to - block.from;
+      end = block.to;
+    }
+    out.push(...a.slice(at));
+    assert.deepEqual(out, b);
+    // The shortest description: every line that is not in it belongs to a longest common subsequence.
+    const lcs = Array.from({ length: a.length + 1 }, () => new Array(b.length + 1).fill(0));
+    for (let i = a.length - 1; i >= 0; i--) for (let j = b.length - 1; j >= 0; j--) lcs[i][j] = a[i] === b[j] ? lcs[i + 1][j + 1] + 1 : Math.max(lcs[i + 1][j], lcs[i][j + 1]);
+    assert.equal(gone, a.length + b.length - 2 * lcs[0][0]);
+  }
+  const big = Array.from({ length: 20000 }, (_, i) => `a${i}`).join('\n');
+  assert.equal(lineChanges(big, big.replaceAll('a', 'b')).length, 1);
 });

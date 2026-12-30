@@ -361,7 +361,21 @@ export function mockInitScript(hostPlatform) {
         return '--- a/note.txt\n+++ b/note.txt\n@@ -1 +1 @@\n-old\n+new\n';
       case 'git_blame':
         return [{ line: 1, hash: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', short: 'aaaaaaa', author: 'Alice', date: '2026-01-01', summary: 'Initial commit', code: 'alpha' }];
+      case 'file_style':
+        return E2E.styles?.[args.rel] || {};
+      case 'git_stash_list':
+        return E2E.stashes || [];
+      case 'git_stash_files':
+        return ['note.txt', 'new.txt'];
+      case 'git_stash':
+        (E2E.stashes ??= []).unshift({ hash: 'c'.repeat(40), message: `On main: ${args.message}`, date: '2026-01-03T10:00:00+00:00' });
+        return { ok: true, output: 'Saved working directory' };
+      case 'git_stash_restore':
+      case 'git_stash_drop':
+        E2E.stashes = E2E.stashes.filter((s) => s.hash !== args.hash || args.remove === false);
+        return { ok: true, output: '' };
       case 'git_file_at_rev':
+        if (args.rev === '') return E2E.gitBase?.[args.rel] ?? null;
         return 'alpha\nold line\n';
       case 'git_file_history':
         return E2E.commits;

@@ -37,6 +37,10 @@ async function testScrollStability(browser, url, errors) {
     return top;
   };
 
+  const scrolledTo = (top, message) => page
+    .waitForFunction((t) => Math.abs(document.querySelector('.cm-scroller').scrollTop - t) <= 25, top)
+    .catch(async () => assert.fail(`${message}: at ${await editorTop()}, not ${top}`));
+
   await page.click('.tree-row[data-rel="src/main.rs"]');
   await page.waitForFunction(() => window.__tinta.state.groups.left.tabs.length === 2);
   const rustTop = await editMiddle();
@@ -52,6 +56,7 @@ async function testScrollStability(browser, url, errors) {
   await page.waitForFunction(() => document.querySelector('.cm-scroller').scrollTop === 0);
   await page.waitForFunction(() => new DOMMatrix(getComputedStyle(document.querySelector('.minimap-thumb')).transform).f === 0);
   await page.evaluate((top) => (document.querySelector('.cm-scroller').scrollTop = top), rustTop);
+  await scrolledTo(rustTop, 'the editor scrolls back');
 
   // Markdown source and split view.
   await page.click('.tree-row[data-rel="README.md"]');
@@ -67,8 +72,7 @@ async function testScrollStability(browser, url, errors) {
 
   // Switching tabs returns to where each file was scrolled.
   await page.locator('.tab-chip .tab-name', { hasText: 'main.rs' }).click();
-  await page.waitForTimeout(200);
-  assert.ok(Math.abs((await editorTop()) - rustTop) <= 25, 'tab switch restores the scroll position');
+  await scrolledTo(rustTop, 'tab switch restores the scroll position');
 
   // Middle-click closes a clean tab, but asks first when there are unsaved changes.
   const tabRels = () => page.evaluate(() => window.__tinta.state.groups.left.tabs.map((t) => t.rel));
