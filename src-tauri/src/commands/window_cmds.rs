@@ -79,17 +79,6 @@ pub fn open_editor_window(
     Ok(id)
 }
 
-#[tauri::command]
-pub fn unregister_editor_window(window_id: String) -> bool {
-    if window_id == "main" {
-        return false;
-    }
-    let Some(state_path) = settings::default_path() else {
-        return false;
-    };
-    settings::unregister_window(&state_path, &window_id)
-}
-
 /// Lists secondary windows that should be restored at startup.
 #[tauri::command]
 pub fn restore_windows(app: tauri::AppHandle) -> Vec<String> {
@@ -142,13 +131,6 @@ pub fn close_window(app: tauri::AppHandle, label: Option<String>) -> Result<(), 
         window.close().map_err(|e| e.to_string())?;
     }
     Ok(())
-}
-
-#[tauri::command]
-pub fn focus_window(app: tauri::AppHandle, label: String) {
-    if let Some(window) = app.get_webview_window(&label) {
-        let _ = window.set_focus();
-    }
 }
 
 /// Reads the current native window placement in the same `x,y,w,h,scale,maximized,fullscreen`
@@ -236,11 +218,6 @@ pub fn request_quit(app: &tauri::AppHandle) {
     if app.emit("tinta-quit", ()).is_err() {
         *state.waiting.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
-}
-
-#[tauri::command]
-pub fn quit_app(app: tauri::AppHandle) {
-    request_quit(&app);
 }
 
 /// A window's answer: its work is safe (`ready`), or the user cancelled.

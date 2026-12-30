@@ -1,5 +1,4 @@
 import './styles.css';
-import 'katex/dist/katex.min.css';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
@@ -42,9 +41,9 @@ import {
   closePopovers,
 } from './editor.js';
 import { parseUnifiedDiff, buildUnifiedDiff, rowsToHtml, rowsToSplitHtml, escapeHtml } from './diff.js';
-import { initMarkdown, renderMarkdownTo, renderMermaidTo, configureMermaid, markdownToSafeHtml, scrollToAnchor } from './preview.js';
+import { renderMarkdownTo, renderMermaidTo, markdownToSafeHtml, scrollToAnchor } from './preview.js';
 import {
-  applyChanges, branchName, branchNameProblem, detectEol, editsToChanges, hasConflictMarkers, minimalChange, positionToOffset, resolveRel, toCodeMirrorSnippet, toDiskText, toEditorText,
+  applyChanges, branchName, branchNameProblem, detectEol, editsToChanges, hasConflictMarkers, hasMixedEol, minimalChange, positionToOffset, resolveRel, toCodeMirrorSnippet, toDiskText, toEditorText,
 } from './text.js';
 
 // ---------------------------------------------------------------------------
@@ -537,11 +536,12 @@ function completionApply(entry) {
 
 async function completeFromFile(tab, context) {
   if (!tab || tab.kind === 'image' || !shouldComplete(context)) return null;
+  // Going through a file this large on every key would be felt.
+  if (context.state.doc.length > 1_000_000) return null;
   const text = context.state.doc.toString();
-  const ctx = await invoke('heuristic_context', { text, anchor: context.pos, focus: context.pos });
-  if (context.aborted) return null;
-  const member = /(^|[^.])\.$|->$/.test(text.slice(Math.max(0, ctx.start - 2), ctx.start));
-  const items = await invoke('heuristic_completions', { text, rel: tab.rel, prefix: ctx.prefix, member });
+  const { from, text: prefix } = context.matchBefore(/[\p{L}\p{N}\p{M}_$]*/u);
+  const member = /(^|[^.])\.$|->$/.test(text.slice(Math.max(0, from - 2), from));
+  const items = await invoke('heuristic_completions', { text, rel: tab.rel, prefix, member });
   const options = items.filter((item) => item.label).map((item) => ({
     label: item.label,
     detail: item.detail || undefined,
@@ -549,7 +549,7 @@ async function completeFromFile(tab, context) {
     apply: completionApply({ snippet: !!item.template, text: item.template || item.insertText || item.label }),
     boost: item.kind === 'snippet' ? 1 : item.kind === 'word' ? -20 : -10,
   }));
-  return options.length ? { from: ctx.start, options, validFor: /^[\w$]*$/ } : null;
+  return options.length ? { from, options, validFor: /^[\w$]*$/ } : null;
 }
 
 const SERVER_GRACE = 250;
@@ -743,7 +743,7 @@ function createShell() {
       <button class="icon-btn" data-action="open-folder" title="Open folder">Open Folder</button>
       <button class="icon-btn" data-action="show-history" title="Git history">History</button>
       <button class="icon-btn" data-action="toggle-theme" title="Toggle light / dark theme">◐</button>
-      <button class="icon-btn" data-action="command-palette" title="Command palette (${modKey('Shift+P')})">⌘ Commands</button>
+      <button class="icon-btn" data-action="command-palette" title="Command palette (${modKey('Shift+P')})">Commands</button>
     </div>
     <div class="body-row">
       <aside class="sidebar" id="sidebar"></aside>
@@ -870,7 +870,6 @@ function applyDomSettings() {
   const toggleBtn = document.querySelector('[data-action="toggle-sidebar"]');
   toggleBtn?.classList.toggle('active', state.settings.sidebarOpen);
   document.getElementById('project-title').textContent = state.projectName ? `${state.projectName}${state.git?.isRepo && state.git.branch ? ' — ' + state.git.branch : ''}` : '';
-  configureMermaid(state.theme);
 }
 
 function wireGlobalEvents() {
@@ -1285,6 +1284,7 @@ async function openFile(rel, options = {}) {
     const file = await invoke('read_text_file', { root, rel });
     tab.text = tab.savedText = toEditorText(file.text);
     tab.eol = tab.savedEol = detectEol(file.text);
+    tab.mixedEol = hasMixedEol(file.text);
     tab.mtime = file.mtime;
   } catch (err) {
     if (!options.allowMissing) {
@@ -1343,6 +1343,20 @@ async function loadImageTab(tab) {
   }
 }
 
+let openedRels = [];
+
+/** Remembers a file for Quick Open and selects it in the tree. */
+function noteOpened(rel) {
+  if (!rel) return;
+  openedRels = [rel, ...openedRels.filter((r) => r !== rel)].slice(0, 30);
+  state.treeSelected = rel;
+  if (state.settings.sidebarTab !== 'files' || !document.getElementById('tree-list')) return;
+  let opened = false;
+  for (let dir = dirname(rel); dir; dir = dirname(dir)) opened = state.treeCollapsed.delete(dir) || opened;
+  if (opened) refreshTreeRows();
+  revealTreeRow(rel);
+}
+
 function activateTab(group, id) {
   const g = state.groups[group];
   if (g.activeId === id && g.tabs.some((t) => t.id === id)) {
@@ -1353,6 +1367,7 @@ function activateTab(group, id) {
   g.activeId = id;
   state.activeGroup = group;
   state.activeView = 'editor';
+  noteOpened(findTab(id)?.rel);
   renderGroup(group);
   renderTabStrips();
   renderStatusBar();
@@ -1569,6 +1584,9 @@ function renderTabToolbar(group, tab) {
   }
 }
 
+// Kept between two looks at the disk, so typing does not read every picture again.
+const previewImages = new Map();
+
 async function renderPreviewForGroup(group) {
   const tab = activeTab(group);
   if (!tab) return;
@@ -1583,8 +1601,11 @@ async function renderPreviewForGroup(group) {
         try {
           const rel = resolveRel(dirname(tab.rel), src);
           if (!rel) return null;
-          const media = await invoke('read_media', { root: state.root, rel });
-          return `data:${media.mime};base64,${media.base64}`;
+          if (!previewImages.has(rel)) {
+            const loading = invoke('read_media', { root: state.root, rel });
+            previewImages.set(rel, loading.then((media) => `data:${media.mime};base64,${media.base64}`));
+          }
+          return await previewImages.get(rel);
         } catch {
           return null;
         }
@@ -2119,11 +2140,11 @@ function renderSidebar() {
   const diag = totalDiagnostics();
   const tab = state.settings.sidebarTab;
   sidebar.innerHTML = `
-    <div class="side-tabs">
-      <button class="side-tab ${tab === 'files' ? 'active' : ''}" data-action="sidebar-tab" data-tab="files">Files</button>
-      <button class="side-tab ${tab === 'search' ? 'active' : ''}" data-action="sidebar-tab" data-tab="search">Search</button>
-      <button class="side-tab ${tab === 'scm' ? 'active' : ''}" data-action="sidebar-tab" data-tab="scm">Git ${scmCount ? `<span class="badge">${scmCount}</span>` : ''}</button>
-      <button class="side-tab ${tab === 'problems' ? 'active' : ''}" data-action="sidebar-tab" data-tab="problems">Problems ${diag.total ? `<span class="badge">${diag.total}</span>` : ''}</button>
+    <div class="side-tabs" role="tablist" aria-label="Sidebar">
+      <button class="side-tab ${tab === 'files' ? 'active' : ''}" role="tab" aria-selected="${tab === 'files'}" data-action="sidebar-tab" data-tab="files">Files</button>
+      <button class="side-tab ${tab === 'search' ? 'active' : ''}" role="tab" aria-selected="${tab === 'search'}" data-action="sidebar-tab" data-tab="search">Search</button>
+      <button class="side-tab ${tab === 'scm' ? 'active' : ''}" role="tab" aria-selected="${tab === 'scm'}" data-action="sidebar-tab" data-tab="scm">Git ${scmCount ? `<span class="badge">${scmCount}</span>` : ''}</button>
+      <button class="side-tab ${tab === 'problems' ? 'active' : ''}" role="tab" aria-selected="${tab === 'problems'}" data-action="sidebar-tab" data-tab="problems">Problems ${diag.total ? `<span class="badge">${diag.total}</span>` : ''}</button>
     </div>
     <div class="panel" id="sidebar-panel"></div>
   `;
@@ -2253,6 +2274,14 @@ function revealTreeRow(rel) {
 }
 
 function onTreeKeydown(ev) {
+  if (ev.key === 'ContextMenu' || (ev.key === 'F10' && ev.shiftKey)) {
+    const row = document.getElementById('tree-selected');
+    if (!row) return;
+    ev.preventDefault();
+    const { left, bottom } = row.getBoundingClientRect();
+    row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: left + 40, clientY: bottom }));
+    return;
+  }
   if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
   const entries = state.treeEntries || [];
   const at = entries.findIndex((e) => e.rel === state.treeSelected);
@@ -2747,7 +2776,9 @@ function renderStatusBar() {
       right += `<button class="status-item" data-action="change-indent" title="Indentation">${state.settings.useTabs ? 'Tabs' : 'Spaces'}: ${state.settings.indentWidth}</button>`;
       right += `<button class="status-item" data-action="toggle-eol" title="Line endings">${tab.eol === '\r\n' ? 'CRLF' : 'LF'}</button>`;
       right += `<span class="status-item">${escapeHtml(languageLabel(tab.rel))}</span>`;
-      right += `<button class="status-item" data-action="font-down" title="Decrease font size">${state.settings.fontSize}px</button>`;
+      right += `<button class="status-item" data-action="font-down" title="Smaller text" aria-label="Smaller text">−</button>`;
+      right += `<span class="status-item">${state.settings.fontSize}px</span>`;
+      right += `<button class="status-item" data-action="font-up" title="Larger text" aria-label="Larger text">+</button>`;
     }
   }
   bar.innerHTML = `
@@ -4009,15 +4040,29 @@ function openPalette(kind, items, placeholder) {
   renderOverlays();
 }
 
+function paletteScore(kind, query, item) {
+  const whole = fuzzyScore(query, item.label || '');
+  if (kind !== 'files') return Math.max(whole, item.hint ? fuzzyScore(query, `${item.label} ${item.hint}`) - 20 : -1);
+  // The file's own name counts for more than its folders, and a file used lately for a little more.
+  const name = fuzzyScore(query, item.name);
+  const best = Math.max(whole, name < 0 ? -1 : name + 100);
+  return best < 0 ? -1 : best + (item.recent < 10 ? 20 - item.recent : 0);
+}
+
 function updatePaletteRows(resetSelection = false) {
   const p = state.palette;
   if (!p) return;
-  const q = p.query.trim();
+  let q = p.query.trim();
+  if (p.kind === 'files') {
+    const at = /^(.+?):(\d*)(?::(\d*))?$/.exec(q);
+    p.at = at && at[2] ? { line: Math.max(1, Number(at[2])), column: Math.max(1, Number(at[3]) || 1) } : null;
+    if (at) q = at[1];
+  }
   if (!q) {
     p.rows = p.items;
   } else {
     p.rows = p.items
-      .map((item) => ({ item, score: Math.max(fuzzyScore(q, item.label || ''), item.hint ? fuzzyScore(q, `${item.label} ${item.hint}`) - 20 : -1) }))
+      .map((item) => ({ item, score: paletteScore(p.kind, q, item) }))
       .filter((x) => x.score >= 0)
       .sort((a, b) => b.score - a.score)
       .map((x) => x.item);
@@ -4038,12 +4083,13 @@ function updatePaletteList() {
   }
   list.innerHTML = p.rows
     .slice(0, 200)
-    .map((row, i) => `<div class="palette-row ${i === p.selected ? 'selected' : ''}" role="option" aria-selected="${i === p.selected}" data-action="palette-pick" data-index="${i}">
+    .map((row, i) => `<div class="palette-row ${i === p.selected ? 'selected' : ''}" id="palette-option-${i}" role="option" aria-selected="${i === p.selected}" data-action="palette-pick" data-index="${i}">
       <span class="label">${escapeHtml(row.label)}${row.detail ? ` <span class="detail">${escapeHtml(row.detail)}</span>` : ''}</span>
       ${row.hint ? `<span class="hint">${escapeHtml(row.hint)}</span>` : ''}
     </div>`)
     .join('');
   const selectedEl = list.querySelector('.palette-row.selected');
+  document.getElementById('palette-input')?.setAttribute('aria-activedescendant', selectedEl?.id || '');
   selectedEl?.scrollIntoView({ block: 'nearest' });
 }
 
@@ -4053,9 +4099,7 @@ function pickPaletteRow(index) {
   const row = p.rows[index];
   state.palette = null;
   renderOverlays();
-  if (row?.action) {
-    row.action();
-  }
+  row?.action?.(p.at);
 }
 
 function commandItems() {
@@ -4081,6 +4125,11 @@ function commandItems() {
     { label: 'Unfold All', action: () => editorCommand(unfoldAll) },
     { label: 'Indentation…', action: () => promptChangeIndent() },
     { label: 'Toggle Line Endings (LF / CRLF)', action: () => toggleLineEndings() },
+    ...(['markdown', 'svg', 'diagram'].includes(activeTab()?.kind) ? [
+      { label: 'Show Source', action: () => setTabView('source') },
+      { label: 'Show Source and Preview', action: () => setTabView('split') },
+      { label: 'Show Preview', action: () => setTabView('preview') },
+    ] : []),
     { label: 'Toggle Preview Scroll Sync', action: () => toggleScrollSync() },
     { label: 'Toggle Sidebar', hint: modKey('B'), action: () => toggleSidebar() },
     { label: 'Toggle Split Editor', hint: modKey('\\'), action: () => toggleSplit() },
@@ -4094,8 +4143,9 @@ function commandItems() {
     { label: 'Reset Font Size', hint: modKey('0'), action: () => { state.settings.fontSize = 13; applyDomSettings(); scheduleSessionSave(); } },
     { label: 'Quick Open', hint: modKey('P'), action: () => openQuickOpen() },
     { label: 'Find in File', hint: modKey('F'), action: () => findInActive() },
-    { label: 'Replace in File', hint: modKey('Alt+F'), action: () => findInActive() },
+    { label: 'Replace in File', hint: modKey('Alt+F'), action: () => findInActive(true) },
     { label: 'Workspace Search', hint: modKey('Shift+F'), action: () => { state.settings.sidebarTab = 'search'; if (!state.settings.sidebarOpen) state.settings.sidebarOpen = true; applyDomSettings(); renderSidebar(); document.getElementById('search-query')?.focus(); } },
+    { label: 'Search Limits…', action: () => promptSearchLimits() },
     { label: 'Workspace Symbols', hint: modKey('T'), action: () => openWorkspaceSymbols() },
     { label: 'Go to Symbol in File…', hint: modKey('Shift+O'), action: () => openFileSymbols() },
     { label: 'Go to Line…', hint: modKey('G'), action: () => promptGotoLine() },
@@ -4228,14 +4278,24 @@ function openCommandPalette() {
   openPalette('commands', commandItems(), 'Type a command…');
 }
 
+/** Files opened lately, newest first, without the one on screen. */
+function recentRels() {
+  const inside = `${state.root}/`;
+  const recent = state.recents.files.filter((path) => path.startsWith(inside)).map((path) => path.slice(inside.length));
+  return [...new Set([...openedRels, ...recent])].filter((rel) => rel !== activeTab()?.rel);
+}
+
 function openQuickOpen() {
-  const files = state.tree.filter((e) => !e.isDir);
-  const items = files.map((f) => ({
-    label: f.rel,
-    hint: f.rel.split('/').slice(-2, -1)[0] || '',
-    action: () => openFile(f.rel),
+  const recent = new Map(recentRels().map((rel, i) => [rel, i]));
+  const items = state.tree.filter((e) => !e.isDir).map(({ rel, name }) => ({
+    label: rel,
+    name,
+    recent: recent.get(rel) ?? Infinity,
+    hint: recent.has(rel) ? 'recent' : '',
+    action: (at) => (at ? goTo(rel, at.line - 1, at.column - 1) : openFile(rel)),
   }));
-  openPalette('files', items, 'Search files by name…');
+  items.sort((a, b) => (a.recent === b.recent ? 0 : a.recent - b.recent)); // stable, so the rest keep their order
+  openPalette('files', items, 'Search files by name… (add :12 for line 12)');
 }
 
 async function openWorkspaceSymbols() {
@@ -4398,6 +4458,7 @@ async function changeWorkspace(root, openRel) {
   state.lspOpen.clear();
   state.lspUnavailable.clear();
   state.closedTabs = [];
+  openedRels = [];
   state.groups.left = { tabs: [], activeId: null };
   state.groups.right = { tabs: [], activeId: null };
   state.splitOpen = false;
@@ -4424,6 +4485,7 @@ async function changeWorkspace(root, openRel) {
   clearTimeout(draftTimer);
   state.root = root;
   state.projectName = basename(root.replace(/\/+$/, '')) || root;
+  previewImages.clear();
   state.tree = tree.entries;
   state.treeTruncated = tree.truncated;
   state.trusted = trusted;
@@ -4552,15 +4614,9 @@ async function handleAction(action, el, ev) {
     case 'replace-all':
       replaceAllWorkspace();
       break;
-    case 'tab-view': {
-      const tab = activeTab();
-      if (!tab) break;
-      tab.view = el.dataset.view;
-      renderGroup(state.activeGroup);
-      if (tab.kind === 'markdown' || tab.kind === 'svg' || tab.kind === 'diagram') renderPreviewForGroup(state.activeGroup);
-      scheduleSessionSave();
+    case 'tab-view':
+      setTabView(el.dataset.view);
       break;
-    }
     case 'refresh-preview': {
       const tab = activeTab();
       const group = groupOfTab(tab);
@@ -4755,6 +4811,9 @@ async function handleAction(action, el, ev) {
       break;
     case 'toggle-eol':
       toggleLineEndings();
+      break;
+    case 'font-up':
+      adjustFont(1);
       break;
     case 'font-down':
       adjustFont(-1);
@@ -5065,6 +5124,10 @@ async function writeTab(tab, options) {
     tab.conflict = false;
     tab.dirty = isDirty(tab);
     renderTabStrips();
+    if (tab.mixedEol) {
+      tab.mixedEol = false;
+      toast(`${rel} mixed two kinds of line endings. They are all ${eol === '\r\n' ? 'CRLF' : 'LF'} now.`, 'info', 7000);
+    }
     if (!options.quiet) setStatus(`Saved ${rel}`);
     if (state.lspOpen.has(rel)) lspSend('lsp_save', { root: state.root, rel, text }).catch(() => {});
     scheduleSessionSave();
@@ -5230,6 +5293,7 @@ let diskCheck = null;
 function checkDisk() {
   diskCheck ??= (async () => {
     const { root } = state;
+    previewImages.clear();
     const tabs = allTabs().filter((t) => t.kind !== 'image' && t.mtime != null);
     if (!tabs.length) return;
     const known = tabs.map((t) => t.mtime);
@@ -5359,6 +5423,14 @@ function closeAllTabs(group) {
 // Toggles, editor commands, coverage, search replace
 // ---------------------------------------------------------------------------
 
+function setTabView(view) {
+  const tab = activeTab();
+  if (!tab) return;
+  tab.view = view;
+  renderGroup(state.activeGroup); // draws the preview too
+  scheduleSessionSave();
+}
+
 function toggleSidebar() {
   state.settings.sidebarOpen = !state.settings.sidebarOpen;
   applyDomSettings();
@@ -5369,7 +5441,6 @@ function toggleTheme() {
   state.theme = state.theme === 'dark' ? 'light' : 'dark';
   state.settings.darkOverride = state.theme === 'dark';
   applyDomSettings();
-  configureMermaid(state.theme);
   if (state.settings.sidebarTab === 'scm') renderSidebar();
   renderEditorGroups();
   scheduleSessionSave();
@@ -5459,10 +5530,14 @@ function focusActiveEditor() {
   if (view) view.focus();
 }
 
-function findInActive() {
+function findInActive(replace = false) {
   const view = activeEditorView();
   if (!view) return;
   openSearchPanel(view);
+  if (!replace) return;
+  const field = view.dom.querySelector('.cm-search [name="replace"]');
+  field?.focus();
+  field?.select();
 }
 
 /** Moves to another match while the find bar is open. */
@@ -6433,7 +6508,7 @@ const SHORTCUTS = {
   'Shift+F12': () => findReferences(),
   'Alt+Shift+f': () => formatActiveDocument(),
   'Mod+Alt+Shift+f': () => formatActiveDocument(),
-  'Mod+Alt+f': () => findInActive(),
+  'Mod+Alt+f': () => findInActive(true),
   'Mod+f': () => findInActive(),
   'Mod+Shift+f': () => showSidebarTab('search', 'search-query'),
   'Mod+Shift+e': () => showSidebarTab('files', 'tree-list'),
@@ -6567,7 +6642,6 @@ async function boot() {
     state.recents = { files: loaded.recentFiles || [], folders: loaded.recentFolders || [] };
     state.windowPlacement = loaded.settings?.windowPlacement || null;
 
-    initMarkdown(state.theme);
     createShell();
     wireSidebarGrip();
     applyDomSettings();

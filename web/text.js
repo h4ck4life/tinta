@@ -8,6 +8,10 @@ export function detectEol(text) {
   return crlf > lf ? '\r\n' : '\n';
 }
 
+export function hasMixedEol(text) {
+  return /\r\n/.test(text) && /(^|[^\r])\n/.test(text);
+}
+
 export function toEditorText(text) {
   return text.includes('\r') ? text.replace(/\r\n?/g, '\n') : text;
 }

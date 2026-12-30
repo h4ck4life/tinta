@@ -27,7 +27,7 @@
   --border-soft: #222630;
   --text: #e2e6ee;
   --text-muted: #8c95a6;
-  --text-faint: #5d6676;
+  --text-faint: #7d8798;
   --shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
   --diff-add-bg: rgba(64, 160, 99, 0.16);
   --diff-add-fg: #8ddb9a;
@@ -41,7 +41,7 @@
   --syn-keyword: #c792ea;
   --syn-string: #c3e88d;
   --syn-number: #f78c6c;
-  --syn-comment: #697386;
+  --syn-comment: #7f8a9e;
   --syn-function: #82aaff;
   --syn-type: #ffcb6b;
   --syn-tag: #f07178;
@@ -735,6 +735,21 @@ button {
   border-radius: 4px;
   font-size: 12px;
   padding: 2px 6px;
+}
+
+.cm-panel.cm-search button {
+  background-image: none !important;
+  cursor: pointer;
+}
+
+.cm-panel.cm-search button:hover {
+  background: var(--bg-hover) !important;
+}
+
+.cm-panel.cm-search [name="close"] {
+  border: none !important;
+  background: transparent !important;
+  font-size: 16px;
 }
 
 .cm-panel.cm-search label {

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { EditorState } from '@codemirror/state';
 import { snippet } from '@codemirror/autocomplete';
 import {
-  applyChanges, branchName, branchNameProblem, detectEol, editsToChanges, hasConflictMarkers, minimalChange, resolveRel, slugify, toCodeMirrorSnippet, toDiskText, toEditorText,
+  applyChanges, branchName, branchNameProblem, detectEol, editsToChanges, hasConflictMarkers, hasMixedEol, minimalChange, resolveRel, slugify, toCodeMirrorSnippet, toDiskText, toEditorText,
 } from '../web/text.js';
 
 test('line endings survive a round trip', () => {
@@ -76,4 +76,11 @@ test('branch names are checked the way Git checks them', async () => {
   assert.match(branchNameProblem('main', ['main']), /already exists/);
   assert.match(branchNameProblem('main/x', ['main']), /conflicts/);
   assert.match(branchNameProblem('feature', ['feature/x']), /conflicts/);
+});
+
+test('mixed line endings are noticed', () => {
+  assert.equal(hasMixedEol('a\r\nb\n'), true);
+  assert.equal(hasMixedEol('\nb\r\n'), true);
+  assert.equal(hasMixedEol('a\r\nb\r\n'), false);
+  assert.equal(hasMixedEol('a\nb\n'), false);
 });

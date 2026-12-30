@@ -151,59 +151,6 @@ impl Settings {
         }
     }
 
-    /// Returns only global preference fields that differ from `baseline`.
-    pub fn prefs_diff(&self, baseline: &Settings) -> Settings {
-        let cur = self.global_prefs();
-        let base = baseline.global_prefs();
-        let mut out = Settings::default();
-        if cur.font_size != base.font_size {
-            out.font_size = cur.font_size;
-        }
-        if cur.sidebar_w != base.sidebar_w {
-            out.sidebar_w = cur.sidebar_w;
-        }
-        if cur.sidebar_open != base.sidebar_open {
-            out.sidebar_open = cur.sidebar_open;
-        }
-        if cur.sidebar_tab != base.sidebar_tab {
-            out.sidebar_tab = cur.sidebar_tab.clone();
-        }
-        if cur.split_ratio != base.split_ratio {
-            out.split_ratio = cur.split_ratio;
-        }
-        if cur.dark_override != base.dark_override {
-            out.dark_override = cur.dark_override;
-        }
-        if cur.scroll_sync != base.scroll_sync {
-            out.scroll_sync = cur.scroll_sync;
-        }
-        if cur.word_wrap != base.word_wrap {
-            out.word_wrap = cur.word_wrap;
-        }
-        if cur.minimap != base.minimap {
-            out.minimap = cur.minimap;
-        }
-        if cur.indent_width != base.indent_width {
-            out.indent_width = cur.indent_width;
-        }
-        if cur.use_tabs != base.use_tabs {
-            out.use_tabs = cur.use_tabs;
-        }
-        if cur.search_max_files != base.search_max_files {
-            out.search_max_files = cur.search_max_files;
-        }
-        if cur.search_max_hits != base.search_max_hits {
-            out.search_max_hits = cur.search_max_hits;
-        }
-        if cur.auto_save != base.auto_save {
-            out.auto_save = cur.auto_save;
-        }
-        if cur.pull_mode != base.pull_mode {
-            out.pull_mode = cur.pull_mode.clone();
-        }
-        out
-    }
-
     pub fn parse(text: &str) -> Settings {
         let mut s = Settings::default();
         for line in text.lines() {
@@ -813,24 +760,6 @@ pub fn register_open_window(
     Ok(record)
 }
 
-/// Removes only the registry entry for a secondary window, leaving its session/journal files
-/// intact (used when a window handle fails to open so the saved tabs are not destroyed).
-pub fn remove_window_record(state_path: &Path, window_id: &str) -> bool {
-    if window_id == "main" {
-        return false;
-    }
-    let path = windows_path(state_path);
-    let Some(_lock) = acquire_file_lock(&path.with_extension("lock")) else {
-        return false;
-    };
-    let mut registry = WindowRegistry::load(&path);
-    let Some(pos) = registry.windows.iter().position(|w| w.id == window_id) else {
-        return false;
-    };
-    registry.windows.remove(pos);
-    registry.save(&path).is_ok()
-}
-
 fn take_window_record(state_path: &Path, window_id: &str) -> Option<WindowRecord> {
     if window_id == "main" {
         return None;
@@ -1167,38 +1096,6 @@ mod tests {
         assert!(!path.with_extension("tmp").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
-    #[test]
-    fn global_prefs_diff_and_apply_ignores_session_fields() {
-        let baseline = Settings {
-            font_size: Some(13.0),
-            minimap: Some(true),
-            word_wrap: Some(false),
-            open_files: vec!["a.txt".into()],
-            root: Some("/ws".into()),
-            ..Settings::default()
-        };
-        let current = Settings {
-            font_size: Some(16.0),
-            minimap: Some(false),
-            word_wrap: Some(false),
-            open_files: vec!["b.txt".into()],
-            push_options: Some("ci.skip".into()),
-            ..Settings::default()
-        };
-        let diff = current.prefs_diff(&baseline);
-        assert_eq!(diff.font_size, Some(16.0));
-        assert_eq!(diff.minimap, Some(false));
-        assert_eq!(diff.word_wrap, None, "unchanged prefs omitted");
-        assert!(diff.open_files.is_empty() && diff.push_options.is_none(), "session fields excluded");
-        let mut merged = baseline.global_prefs();
-        merged.apply_prefs(&diff);
-        assert_eq!(merged.font_size, Some(16.0));
-        assert_eq!(merged.minimap, Some(false));
-        assert_eq!(merged.word_wrap, Some(false));
-        assert!(merged.open_files.is_empty());
-        assert_eq!(crate::settings::prefs_path(Path::new("/tmp/dir/state.conf")), Path::new("/tmp/dir/prefs.conf"));
-    }
-
 
     #[test]
     fn allocate_id_exhaustion_does_not_loop_forever() {
@@ -1273,26 +1170,6 @@ mod tests {
         assert_eq!(parsed_reg.windows[0].root, "/tmp/ws ");
         assert_eq!(parsed_reg.windows[0].open_rel.as_deref(), Some("note "));
     }
-
-    #[test]
-    fn remove_window_record_preserves_saved_session_and_journal() {
-        let dir = std::env::temp_dir().join(format!("tinta-remove-record-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let state = dir.join("state.conf");
-        let rec = register_open_window(&state, "/tmp/ws", None).unwrap();
-        let session = session_path(&state, &rec.id, &rec.root);
-        std::fs::create_dir_all(session.parent().unwrap()).unwrap();
-        std::fs::write(&session, "session").unwrap();
-        let journal = replace_journal_path(&state, &rec.id, &rec.root);
-        std::fs::write(&journal, "journal").unwrap();
-        assert!(remove_window_record(&state, &rec.id));
-        assert!(session.is_file(), "session survives failed window open");
-        assert!(journal.is_file(), "journal survives failed window open");
-        assert!(WindowRegistry::load(&windows_path(&state)).windows.is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
 
     #[test]
     fn recent_lists_dedupe_cap_preserve_spaces_and_save_atomically() {

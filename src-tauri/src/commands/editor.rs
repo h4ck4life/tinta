@@ -15,21 +15,6 @@ use crate::paths;
 // Heuristic intelligence
 // ---------------------------------------------------------------------------
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CompletionContext {
-    pub start: usize,
-    pub end: usize,
-    pub prefix: String,
-}
-
-#[tauri::command(async)]
-pub fn heuristic_context(text: String, anchor: usize, focus: usize) -> CompletionContext {
-    let (start, end, prefix) =
-        editor_logic::completion_context(&text, to_byte(&text, anchor), to_byte(&text, focus));
-    CompletionContext { start: to_utf16(&text, start), end: to_utf16(&text, end), prefix }
-}
-
 #[tauri::command(async)]
 pub fn heuristic_completions(text: String, rel: String, prefix: String, member: bool) -> Vec<Value> {
     editor_logic::completions_for(&text, &rel, &prefix, member)
@@ -92,17 +77,6 @@ pub fn heuristic_rename_occurrences(text: String, rel: String, name: String) -> 
             units += to_utf16(&text[byte..], start - byte);
             byte = start;
             json!({ "start": units, "end": units + to_utf16(&text[start..], end - start) })
-        })
-        .collect()
-}
-
-#[tauri::command(async)]
-pub fn markdown_anchors(text: String) -> Vec<Value> {
-    editor_logic::markdown_line_anchors(&text)
-        .into_iter()
-        .enumerate()
-        .map(|(i, (line, range, _id))| {
-            json!({ "line": line, "start": range.start, "end": range.end, "index": i })
         })
         .collect()
 }
@@ -314,8 +288,6 @@ mod tests {
     #[test]
     fn heuristic_commands_expose_symbols_and_completions() {
         let text = "fn greet(name: &str) -> String {\n    let message = \"hi\";\n    String::new()\n}\n";
-        let context = heuristic_context(text.into(), text.find("greet").unwrap() + 3, text.find("greet").unwrap() + 3);
-        assert_eq!(context.prefix, "gre");
         let items = heuristic_completions(text.into(), "src/main.rs".into(), "gre".into(), false);
         assert!(items.iter().any(|i| i["label"] == "greet"));
         let symbols = heuristic_symbols(text.into(), "src/main.rs".into());
@@ -326,12 +298,9 @@ mod tests {
     fn offsets_are_utf16_on_both_sides_of_the_command_boundary() {
         let text = "日本語 abc".to_string();
         for caret in 0..=7 {
-            heuristic_context(text.clone(), caret, caret);
             heuristic_identifier_at(text.clone(), caret);
             heuristic_signature(text.clone(), "a.rs".into(), caret);
         }
-        let ctx = heuristic_context(text, 7, 7);
-        assert_eq!((ctx.start, ctx.end, ctx.prefix.as_str()), (4, 7, "abc"));
         let code = "// é 😀\nlet foo = 1;\nfoo + foo;\n";
         let utf16: Vec<u16> = code.encode_utf16().collect();
         let found = heuristic_rename_occurrences(code.into(), "a.rs".into(), "foo".into());

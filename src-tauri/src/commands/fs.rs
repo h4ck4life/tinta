@@ -489,28 +489,6 @@ pub fn read_media(root: String, rel: String) -> Result<MediaData, String> {
     })
 }
 
-#[tauri::command(async)]
-pub fn file_stat(root: String, rel: String) -> Result<FileStat, String> {
-    let (abs, _) = readable_path(&root, &rel)?;
-    match std::fs::metadata(&abs) {
-        Ok(meta) => Ok(FileStat {
-            exists: true,
-            is_dir: meta.is_dir(),
-            is_file: meta.is_file(),
-            mtime: mtime_ms(&meta),
-            size: meta.len(),
-        }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(FileStat {
-            exists: false,
-            is_dir: false,
-            is_file: false,
-            mtime: None,
-            size: 0,
-        }),
-        Err(e) => Err(format!("Could not stat {rel}: {e}")),
-    }
-}
-
 /// Stats several files at once so open tabs can notice changes made by other programs.
 #[tauri::command(async)]
 pub fn files_stat(root: String, rels: Vec<String>) -> Vec<Option<u64>> {
@@ -669,12 +647,6 @@ pub fn delete_path(root: String, rel: String) -> Result<String, String> {
     }
     trash::move_to_trash(&abs)?;
     Ok(rel)
-}
-
-#[tauri::command(async)]
-pub fn absolute_path(root: String, rel: String) -> Result<String, String> {
-    let (abs, _) = workspace_path(&root, &rel)?;
-    Ok(paths::strip_verbatim_prefix(abs).to_string_lossy().into_owned())
 }
 
 #[tauri::command(async)]

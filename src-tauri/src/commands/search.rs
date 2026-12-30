@@ -223,7 +223,8 @@ fn workspace_files(root: &std::path::Path) -> Vec<String> {
         .collect()
 }
 
-pub fn search_impl(root: &str, query: &str, opts: SearchOptions) -> SearchResult {
+#[cfg(test)]
+fn search_impl(root: &str, query: &str, opts: SearchOptions) -> SearchResult {
     search_impl_with(root, query, opts, &mut |_| false)
 }
 
@@ -488,7 +489,8 @@ fn replace_impl_tracked(
     (out, journal)
 }
 
-pub fn replace_impl(root: &str, query: &str, replacement: &str, opts: SearchOptions) -> ReplaceResult {
+#[cfg(test)]
+fn replace_impl(root: &str, query: &str, replacement: &str, opts: SearchOptions) -> ReplaceResult {
     replace_impl_tracked(root, query, replacement, opts).0
 }
 
@@ -647,16 +649,6 @@ pub fn search_expand_replacement(
     let mut out = String::new();
     caps.expand(&replacement, &mut out);
     Ok(out)
-}
-
-/// Lists workspace files for quick open.
-#[tauri::command(async)]
-pub fn list_files(root: String) -> Result<Vec<String>, String> {
-    let root_path = PathBuf::from(&root);
-    if !root_path.is_dir() {
-        return Err(format!("Workspace not found: {root}"));
-    }
-    Ok(workspace_files(&root_path))
 }
 
 #[cfg(test)]

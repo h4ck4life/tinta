@@ -309,8 +309,6 @@ export function mockInitScript(hostPlatform) {
         return args.to;
       case 'read_media':
         return { rel: args.rel, ...E2E.media[args.rel] };
-      case 'file_stat':
-        return { exists: args.rel in E2E.files, isDir: false, isFile: args.rel in E2E.files, mtime: 1000, size: 10 };
       case 'git_status':
         return E2E.untrusted ? { ...gitStatus(), isRepo: false, staged: [], unstaged: [], conflicts: [], branches: [] } : gitStatus();
       case 'git_diff':
@@ -433,14 +431,6 @@ export function mockInitScript(hostPlatform) {
       case 'format_document':
         if (args.rel.endsWith('.rs')) throw new Error('No formatter available for this file');
         return { text: args.text.trimEnd() + '\n', source: 'builtin', formatter: null };
-      case 'heuristic_context': {
-        const text = args.text;
-        const pos = args.focus;
-        let start = pos;
-        while (start > 0 && /[\w$]/.test(text[start - 1])) start--;
-        const prefix = text.slice(start, pos);
-        return { start, end: pos, prefix };
-      }
       case 'heuristic_completions':
         return E2E.localCompletions || [{ label: 'println', detail: 'macro', kind: 'snippet', insertText: 'println!()' }];
       case 'heuristic_symbols':
@@ -453,8 +443,6 @@ export function mockInitScript(hostPlatform) {
         return { start: 0, end: 5, name: 'alpha' };
       case 'heuristic_rename_occurrences':
         return [];
-      case 'markdown_anchors':
-        return [];
       case 'workspace_symbols':
         return [{ rel: 'src/main.rs', name: 'main', kind: 'fn', line: 0, col: 0 }];
       case 'get_window_placement':
@@ -462,9 +450,7 @@ export function mockInitScript(hostPlatform) {
       case 'apply_window_placement':
       case 'open_external':
       case 'reveal_in_file_manager':
-      case 'focus_window':
       case 'close_window':
-      case 'unregister_editor_window':
         return null;
       case 'record_recent_file':
       case 'record_recent_folder':

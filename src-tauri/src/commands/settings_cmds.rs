@@ -124,16 +124,6 @@ pub fn load_drafts(window_id: String, root: String) -> Vec<serde_json::Value> {
 }
 
 #[tauri::command]
-pub fn save_global_prefs(settings: Settings) -> Result<(), String> {
-    let Some(state_path) = settings::default_path() else {
-        return Ok(());
-    };
-    let prefs = settings.global_prefs();
-    prefs.save(&settings::prefs_path(&state_path)).map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-#[tauri::command]
 pub fn record_recent_file(path: String) -> RecentLists {
     let Some(state_path) = settings::default_path() else {
         return RecentLists::default();

@@ -876,6 +876,60 @@ const tests = {
     await page.waitForFunction(() => window.__E2E__.files['note.txt'].endsWith('x'));
   },
 
+  async 'math and code in Markdown keep their meaning'(open) {
+    const page = await open(() => {
+      window.__E2E__.files['README.md'] = 'If $a < b \\& c_1 > c_2$ then **yes**.\n\n$$\n\\frac{1}{2}\n$$\n\nIt costs $5 and then $10.\n\n`$x$`\n\n```js\nconst answer = 42;\n```\n';
+    });
+    assert.equal(await page.evaluate(() => performance.getEntriesByType('resource').filter((r) => /katex|mermaid/.test(r.name)).length), 0, 'loaded only when needed');
+    await page.click('.tree-row[data-rel="README.md"]');
+    await page.waitForFunction(() => document.querySelector('.cm-line span[class]')?.closest('.cm-content').textContent.includes('answer'));
+    await runCommand(page, 'Show Source and Preview');
+    await page.waitForSelector('.preview-pane .katex-display');
+    const seen = await page.evaluate(() => {
+      const pane = document.querySelector('.preview-pane');
+      return {
+        tex: [...pane.querySelectorAll('annotation')].map((a) => a.textContent),
+        errors: pane.querySelectorAll('.katex-error').length,
+        prices: pane.textContent.includes('It costs $5 and then $10.'),
+        code: pane.querySelector('p > code')?.textContent,
+      };
+    });
+    assert.deepEqual(seen, { tex: ['a < b \\& c_1 > c_2', '\\frac{1}{2}'], errors: 0, prices: true, code: '$x$' });
+  },
+
+  async 'typing does not draw diagrams or read pictures again'(open) {
+    const page = await open(() => { window.__E2E__.files['README.md'] = '![x](img.png)\n\n```mermaid\ngraph TD; A-->B;\n```\n'; });
+    await page.click('.tree-row[data-rel="README.md"]');
+    await page.click('[data-action="tab-view"][data-view="split"]');
+    await page.waitForSelector('.preview-pane .mermaid-card svg');
+    await page.evaluate(() => {
+      window.gaps = 0;
+      new MutationObserver(() => { if (!document.querySelector('.preview-pane .mermaid-card svg')) window.gaps++; }).observe(document.querySelector('.preview-pane'), { childList: true, subtree: true });
+    });
+    await typeAtEnd(page, 'more text');
+    await page.waitForFunction(() => document.querySelector('.preview-pane').textContent.includes('more text'));
+    assert.equal(await page.evaluate(() => window.gaps), 0);
+    assert.ok((await called(page, 'read_media')).length <= 2);
+  },
+
+  async 'quick open prefers file names and recent files, and goes to a line'(open) {
+    const page = await open(() => {
+      window.__E2E__.files['main/zebra/notes.txt'] = 'x';
+      window.__E2E__.files['src/main_helpers.rs'] = 'a\nb\nc\nd\n';
+    });
+    await page.evaluate(() => window.__tinta.openFile('src/main_helpers.rs'));
+    await page.evaluate(() => window.__tinta.openFile('note.txt'));
+    await page.keyboard.press(`${MOD}+p`);
+    const first = () => page.textContent('.palette-row .label');
+    assert.match(await first(), /main_helpers/);
+    await page.fill('#palette-input', 'main');
+    assert.match(await first(), /src\/main/);
+    await page.fill('#palette-input', 'main_h:3:1');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => document.getElementById('status-cursor').textContent.startsWith('Ln 3'));
+    assert.equal(await page.evaluate(() => document.getElementById('tree-selected').dataset.rel), 'src/main_helpers.rs');
+  },
+
   async 'folds come back with the session'(open) {
     const page = await open();
     await page.click('.tree-row[data-rel="src/main.rs"]');

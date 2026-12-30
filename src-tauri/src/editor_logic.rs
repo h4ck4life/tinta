@@ -1,7 +1,6 @@
 //! Pure editor intelligence: identifiers, symbol extraction, completion, snippets and
 //! signature help. Shared by the built-in heuristics and the LSP bridge.
 
-#![allow(dead_code)]
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -66,7 +65,6 @@ pub enum CompletionKind {
     Word,
     /// A word whose use in the file shows what it is, such as `.name(` for a method.
     Usage(SymbolKind),
-    Lsp(&'static str),
 }
 
 impl CompletionKind {
@@ -77,7 +75,6 @@ impl CompletionKind {
             CompletionKind::Keyword => "keyword",
             CompletionKind::Word => "word",
             CompletionKind::Usage(kind) => kind.label(),
-            CompletionKind::Lsp(label) => label,
         }
     }
 }
@@ -110,46 +107,6 @@ pub fn is_identifier_char(c: char) -> bool {
 
 fn is_combining_mark(c: char) -> bool {
     matches!(c as u32, 0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F)
-}
-
-/// Identifier-like word immediately before `caret` (byte offset), used for completion filtering.
-pub fn identifier_prefix_at(text: &str, caret: usize) -> (usize, usize, String) {
-    let mut end = caret.min(text.len());
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    let mut start = end;
-    for (idx, ch) in text[..end].char_indices().rev() {
-        if is_identifier_char(ch) {
-            start = idx;
-        } else {
-            break;
-        }
-    }
-    (start, end, text[start..end].to_string())
-}
-
-/// Replacement range for completion: an explicit identifier selection, else the whole identifier
-/// touching the caret (so accepting mid-word never leaves a duplicated suffix), plus typed prefix.
-pub fn completion_context(text: &str, anchor: usize, focus: usize) -> (usize, usize, String) {
-    let len = text.len();
-    let a = anchor.min(len);
-    let f = focus.min(len);
-    let (sel_start, sel_end) = (a.min(f), a.max(f));
-    if sel_start < sel_end && text[sel_start..sel_end].chars().all(is_identifier_char) {
-        return (sel_start, sel_end, text[sel_start..sel_end].to_string());
-    }
-    let (start, _, prefix) = identifier_prefix_at(text, f);
-    let mut end = f;
-    while end < len {
-        let Some(ch) = text[end..].chars().next() else { break };
-        if is_identifier_char(ch) {
-            end += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    (start, end, prefix)
 }
 
 /// Identifier word containing or immediately adjacent to `caret` (for symbol rename).
@@ -189,13 +146,6 @@ pub fn identifier_at_caret(text: &str, caret: usize) -> Option<(usize, usize, St
     } else {
         None
     }
-}
-
-pub fn valid_identifier(name: &str) -> bool {
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else { return false };
-    (first.is_alphabetic() || first == '_' || first == '$')
-        && chars.all(is_identifier_char)
 }
 
 /// Whole-word identifier occurrences (UTF-8 byte ranges) for symbol rename.
@@ -483,93 +433,6 @@ fn indent_width(s: &str) -> usize {
         .take_while(|c| *c == ' ' || *c == '\t')
         .map(|c| if c == '\t' { 4 } else { 1 })
         .sum()
-}
-
-/// Lean document symbol extraction for common languages (plus Markdown headings). Strings and
-/// comments are masked out first; Markdown skips frontmatter, fences and HTML comments.
-fn lsp_symbol_kind(kind: u32) -> SymbolKind {
-    match kind {
-        2 | 3 | 4 => SymbolKind::Module,
-        5 => SymbolKind::Class,
-        6 | 9 => SymbolKind::Method,
-        7 | 8 | 13 => SymbolKind::Variable,
-        10 => SymbolKind::Enum,
-        11 => SymbolKind::Interface,
-        12 => SymbolKind::Function,
-        14 => SymbolKind::Const,
-        23 => SymbolKind::Struct,
-        26 => SymbolKind::Type,
-        _ => SymbolKind::Other,
-    }
-}
-
-fn convert_lsp_document_symbols(
-    text: &str,
-    entries: &[lsp::DocumentSymbolEntry],
-) -> Vec<DocumentSymbol> {
-    entries
-        .iter()
-        .filter_map(|entry| {
-            let line = (entry.line as usize).min(u32::MAX as usize);
-            let byte = lsp::position_to_byte(
-                text,
-                lsp::Position { line: entry.line, character: entry.character },
-            )
-            .min(text.len());
-            Some(DocumentSymbol {
-                name: entry.name.clone(),
-                kind: lsp_symbol_kind(entry.kind),
-                line,
-                col: entry.character as usize,
-                byte,
-            })
-        })
-        .collect()
-}
-
-fn convert_lsp_workspace_symbols(
-    root: &Path,
-    open: &HashMap<String, String>,
-    entries: &[lsp::WorkspaceSymbolEntry],
-) -> Vec<WorkspaceSymbolHit> {
-    let mut texts: HashMap<String, Option<String>> = HashMap::new();
-    let mut out = Vec::new();
-    for entry in entries {
-        let text = texts
-            .entry(entry.rel.clone())
-            .or_insert_with(|| {
-                open.get(&entry.rel)
-                    .cloned()
-                    .or_else(|| std::fs::read_to_string(root.join(&entry.rel)).ok())
-            });
-        let Some(text) = text.as_deref() else { continue };
-        let mut byte = lsp::position_to_byte(
-            text,
-            lsp::Position { line: entry.line, character: entry.character },
-        )
-        .min(text.len());
-        let mut line = entry.line as usize;
-        let mut col = entry.character as usize;
-        if entry.line == 0 && entry.character == 0 {
-            if let Some(pos) = text.find(&entry.name) {
-                byte = pos;
-                line = text[..byte].bytes().filter(|b| *b == b'\n').count();
-                let line_start = text[..byte].rfind('\n').map(|i| i + 1).unwrap_or(0);
-                col = text[line_start..byte].chars().count();
-            }
-        }
-        out.push(WorkspaceSymbolHit {
-            rel: entry.rel.clone(),
-            symbol: DocumentSymbol {
-                name: entry.name.clone(),
-                kind: lsp_symbol_kind(entry.kind),
-                line,
-                col,
-                byte,
-            },
-        });
-    }
-    out
 }
 
 pub fn document_symbols(text: &str, rel: &str) -> Vec<DocumentSymbol> {
@@ -1164,31 +1027,17 @@ fn filter_completion_items(all: &[CompletionItem], prefix: &str) -> Vec<Completi
     scored.sort_by(|a, b| {
         let sa = if a.4 { 0 } else { 1 };
         let sb = if b.4 { 0 } else { 1 };
-        let both_lsp = matches!(a.2.kind, CompletionKind::Lsp(_)) && matches!(b.2.kind, CompletionKind::Lsp(_));
-        if both_lsp {
-            return sa.cmp(&sb)
-                .then_with(|| {
-                    a.2.sort_text
-                        .as_deref()
-                        .unwrap_or("")
-                        .cmp(b.2.sort_text.as_deref().unwrap_or(""))
-                })
-                .then(a.1.cmp(&b.1))
-                .then(a.2.label.cmp(&b.2.label));
-        }
         let ka = match a.2.kind {
             CompletionKind::Symbol => 0,
             CompletionKind::Snippet => 1,
             CompletionKind::Keyword => 2,
             CompletionKind::Word | CompletionKind::Usage(_) => 3,
-            CompletionKind::Lsp(_) => 0,
         };
         let kb = match b.2.kind {
             CompletionKind::Symbol => 0,
             CompletionKind::Snippet => 1,
             CompletionKind::Keyword => 2,
             CompletionKind::Word | CompletionKind::Usage(_) => 3,
-            CompletionKind::Lsp(_) => 0,
         };
         sa.cmp(&sb)
             .then(ka.cmp(&kb))
@@ -1666,11 +1515,6 @@ pub fn completions_for(text: &str, rel: &str, prefix: &str, member: bool) -> Vec
     visible_completion_items(&all, prefix)
 }
 
-/// Formats a snippet template into plain text with placeholders resolved.
-pub fn snippet_text(template: &str) -> String {
-    render_snippet(template, "", "\n").0
-}
-
 fn extension(rel: &str) -> String {
     Path::new(rel).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase()
 }
@@ -1715,30 +1559,6 @@ pub fn language_for(rel: &str) -> Option<&'static str> {
         "svelte" => "svelte",
         _ => return None,
     })
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WorkspaceSymbolHit {
-    pub rel: String,
-    pub symbol: DocumentSymbol,
-}
-
-pub fn markdown_line_anchors(text: &str) -> Vec<(usize, std::ops::Range<usize>, String)> {
-    const MAX_LINES: usize = 800;
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    for (line, part) in text.split('\n').enumerate() {
-        if line >= MAX_LINES {
-            break;
-        }
-        let content = part.strip_suffix('\r').unwrap_or(part);
-        let end = start + content.len();
-        if end > start {
-            out.push((line, start..end, format!("mll-{line}")));
-        }
-        start += part.len() + 1;
-    }
-    out
 }
 
 #[cfg(test)]
@@ -1825,17 +1645,10 @@ mod tests {
 
     #[test]
     fn identifier_helpers_handle_boundaries_and_unicode() {
-        assert_eq!(identifier_prefix_at("let total = calc", 16).2, "calc");
-        assert_eq!(identifier_prefix_at("let x = ", 8).2, "");
         let (a, b, name) = identifier_at_caret("fn greeter() {}", 5).unwrap();
         assert_eq!((a, b, name.as_str()), (3, 10, "greeter"));
         let text = "αβ αβγ αβ";
         assert_eq!(find_identifier_occurrences(text, "αβ").len(), 2, "Unicode whole-word occurrences");
-        assert!(valid_identifier("_naïve1"));
-        assert!(valid_identifier("$el"));
-        assert!(!valid_identifier("1bad"));
-        assert!(!valid_identifier("two words"));
-        assert!(!valid_identifier(""));
         assert!(identifier_at_caret("   ", 2).is_none());
     }
 
@@ -1935,36 +1748,6 @@ mod tests {
             .collect();
         assert_eq!(members, [("items".into(), "property".into()), ("total".into(), "method".into())]);
         assert!(!completions_for(kt, "k.kt", "", true).iter().any(|i| i.label == "fun"));
-    }
-
-    #[test]
-    fn completion_respects_lsp_filter_and_sort_text() {
-        let item = |label: &str, filter: Option<&str>, sort: Option<&str>| CompletionItem {
-            label: label.to_string(),
-            detail: String::new(),
-            kind: CompletionKind::Lsp("fn"),
-            template: None,
-            insert_text: None,
-            filter_text: filter.map(str::to_string),
-            sort_text: sort.map(str::to_string),
-            edit_range: None,
-            documentation: None,
-            deprecated: false,
-        };
-        let all = vec![
-            item("zebra", None, Some("b")),
-            item("alpha", Some("beta_target"), Some("a")),
-            item("gamma", None, Some("0")),
-        ];
-        let ranked = filter_completion_items(&all, "");
-        assert_eq!(
-            ranked.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(),
-            vec!["gamma", "alpha", "zebra"],
-            "LSP sortText and server order beat label length/sort"
-        );
-        let filtered = filter_completion_items(&all, "bet");
-        assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].label, "alpha", "filterText drives matching");
     }
 
     #[test]

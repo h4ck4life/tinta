@@ -40,6 +40,8 @@ import {
   foldEffect,
   ensureSyntaxTree,
   indentUnit,
+  Language,
+  LanguageSupport,
   StreamLanguage,
 } from '@codemirror/language';
 import { tags as t } from '@lezer/highlight';
@@ -69,7 +71,15 @@ import { sql } from '@codemirror/lang-sql';
 import { toml } from '@codemirror/legacy-modes/mode/toml';
 import { shell } from '@codemirror/legacy-modes/mode/shell';
 import { ruby } from '@codemirror/legacy-modes/mode/ruby';
-import { kotlin } from '@codemirror/legacy-modes/mode/clike';
+import { csharp, dart, kotlin, objectiveC, scala } from '@codemirror/legacy-modes/mode/clike';
+import { cmake } from '@codemirror/legacy-modes/mode/cmake';
+import { elm } from '@codemirror/legacy-modes/mode/elm';
+import { erlang } from '@codemirror/legacy-modes/mode/erlang';
+import { groovy } from '@codemirror/legacy-modes/mode/groovy';
+import { julia } from '@codemirror/legacy-modes/mode/julia';
+import { fSharp, oCaml } from '@codemirror/legacy-modes/mode/mllike';
+import { nginx } from '@codemirror/legacy-modes/mode/nginx';
+import { php } from '@codemirror/lang-php';
 import { lua } from '@codemirror/legacy-modes/mode/lua';
 import { haskell } from '@codemirror/legacy-modes/mode/haskell';
 import { dockerFile } from '@codemirror/legacy-modes/mode/dockerfile';
@@ -103,9 +113,66 @@ export const highlightStyle = HighlightStyle.define([
   { tag: [t.operator, t.punctuation, t.bracket], color: 'var(--syn-punctuation)' },
 ]);
 
+// Files known by their name, and the names Markdown uses for code.
+const LANGUAGE_NAMES = {
+  dockerfile: 'dockerfile', containerfile: 'dockerfile', makefile: 'sh', gnumakefile: 'sh', justfile: 'sh', gemfile: 'rb', rakefile: 'rb',
+  jenkinsfile: 'groovy', 'cmakelists.txt': 'cmake', 'nginx.conf': 'nginx', '.bashrc': 'sh', '.zshrc': 'sh', '.profile': 'sh',
+  '.gitconfig': 'ini', '.editorconfig': 'ini', '.env': 'ini',
+};
+const CODE_NAMES = {
+  javascript: 'js', typescript: 'ts', python: 'py', rust: 'rs', golang: 'go', shell: 'sh', console: 'sh', 'c++': 'cpp', csharp: 'cs', 'c#': 'cs',
+  kotlin: 'kt', ruby: 'rb', haskell: 'hs', powershell: 'ps1', perl: 'pl', docker: 'dockerfile', make: 'sh', makefile: 'sh', objc: 'm', clojure: 'clj', ocaml: 'ml',
+};
+
+function languageKey(rel) {
+  const name = rel.split('/').pop().toLowerCase();
+  return LANGUAGE_NAMES[name] || (/^dockerfile\./.test(name) ? 'dockerfile' : name.includes('.') ? name.split('.').pop() : '');
+}
+
+/** The language of a fenced code block in Markdown. */
+function languageForFence(info) {
+  const name = /^[^\s{,]*/.exec(info)[0].toLowerCase();
+  const found = name && languageForKey(CODE_NAMES[name] || name);
+  return found instanceof LanguageSupport ? found.language : found instanceof Language ? found : null;
+}
+
 export function languageForRel(rel) {
-  const ext = (rel.includes('.') ? rel.split('.').pop() : '').toLowerCase();
+  return languageForKey(languageKey(rel));
+}
+
+function languageForKey(ext) {
   switch (ext) {
+    case 'cs':
+      return StreamLanguage.define(csharp);
+    case 'dart':
+      return StreamLanguage.define(dart);
+    case 'scala':
+    case 'sbt':
+      return StreamLanguage.define(scala);
+    case 'm':
+    case 'mm':
+      return StreamLanguage.define(objectiveC);
+    case 'cmake':
+      return StreamLanguage.define(cmake);
+    case 'elm':
+      return StreamLanguage.define(elm);
+    case 'erl':
+      return StreamLanguage.define(erlang);
+    case 'groovy':
+    case 'gradle':
+      return StreamLanguage.define(groovy);
+    case 'jl':
+      return StreamLanguage.define(julia);
+    case 'ml':
+    case 'mli':
+      return StreamLanguage.define(oCaml);
+    case 'fs':
+    case 'fsx':
+      return StreamLanguage.define(fSharp);
+    case 'nginx':
+      return StreamLanguage.define(nginx);
+    case 'php':
+      return php();
     case 'js':
     case 'mjs':
     case 'cjs':
@@ -137,6 +204,8 @@ export function languageForRel(rel) {
       return go();
     case 'html':
     case 'htm':
+    case 'vue':
+    case 'svelte':
       return html();
     case 'css':
     case 'scss':
@@ -150,7 +219,7 @@ export function languageForRel(rel) {
     case 'md':
     case 'markdown':
     case 'mdx':
-      return markdown({ codeLanguages: [] });
+      return markdown({ codeLanguages: languageForFence });
     case 'sql':
       return sql();
     case 'toml':
@@ -443,6 +512,7 @@ export function createTabState({ text, rel, wordWrap, indentWidth, useTabs, call
       ],
       maxRenderedOptions: 80,
     }),
+    EditorView.contentAttributes.of({ 'aria-label': `Editor, ${rel}` }),
     popovers(callbacks.hover),
     flashPlugin,
     keymap.of([
