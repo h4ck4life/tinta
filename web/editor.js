@@ -90,6 +90,7 @@ import { protobuf } from '@codemirror/legacy-modes/mode/protobuf';
 import { r } from '@codemirror/legacy-modes/mode/r';
 import { perl } from '@codemirror/legacy-modes/mode/perl';
 import { swift } from '@codemirror/legacy-modes/mode/swift';
+import { icon } from './icons.js';
 
 export const highlightStyle = HighlightStyle.define([
   { tag: [t.keyword, t.controlKeyword, t.operatorKeyword, t.modifier, t.moduleKeyword], color: 'var(--syn-keyword)' },
@@ -417,6 +418,31 @@ const findPhrases = EditorState.phrases.of({
   next: 'Next', previous: 'Previous', all: 'Select all', 'match case': 'Match case', regexp: 'Regex', 'by word': 'Whole word', replace: 'Replace', 'replace all': 'Replace all',
 });
 
+/** Shows or hides the second row of the find bar, where text is replaced. */
+export function setReplaceOpen(view, open) {
+  addReplaceToggle(view);
+  const panel = view.dom.querySelector('.cm-search');
+  panel?.classList.toggle('replacing', open);
+  panel?.querySelector('.replace-toggle')?.setAttribute('aria-expanded', open);
+}
+
+function addReplaceToggle(view) {
+  const panel = view.dom.querySelector('.cm-search');
+  if (!panel?.querySelector('[name="replace"]') || panel.querySelector('.replace-toggle')) return;
+  const toggle = document.createElement('button');
+  toggle.type = 'button';
+  toggle.className = 'replace-toggle';
+  toggle.title = 'Replace';
+  toggle.setAttribute('aria-label', 'Replace');
+  toggle.setAttribute('aria-expanded', 'false');
+  toggle.innerHTML = icon('chevron');
+  toggle.onclick = () => {
+    setReplaceOpen(view, !panel.classList.contains('replacing'));
+    if (panel.classList.contains('replacing')) panel.querySelector('[name="replace"]').focus();
+  };
+  panel.prepend(toggle);
+}
+
 const MOST_COUNTED = 1000;
 
 /** Shows "3 of 12" in the find bar. Counts once typing pauses, and stops at `MOST_COUNTED`. */
@@ -448,6 +474,7 @@ const findCount = ViewPlugin.fromClass(
       const { state } = this.view;
       const field = this.view.dom.querySelector('.cm-search [name="search"]');
       if (!field) return;
+      addReplaceToggle(this.view);
       let el = this.view.dom.querySelector('.find-count');
       if (!el) {
         el = document.createElement('span');
