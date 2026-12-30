@@ -31,10 +31,11 @@ use commands::git::{
     git_discard_all, git_apply_lines, git_head_message, git_resolve_conflict, git_remote_branches, git_checkout_remote, git_rename_branch, git_delete_branch, git_rebase_interactive, git_skip,
     git_abort, git_blame, git_checkout, git_cherry_pick, git_commit,
     git_commit_detail, git_commit_file_diff, git_continue, git_create_branch, git_diff,
-    git_diff_range, git_discard, git_fetch, git_file_at_rev, git_file_history, git_history,
-    git_merge, git_pull, git_push, git_rebase, git_rebase_todo, git_revert, git_rev_parse,
+    git_diff_range, git_discard, git_file_at_rev, git_file_history, git_history,
+    git_merge, git_rebase, git_rebase_todo, git_revert, git_rev_parse,
     git_stage, git_stash, git_stash_drop, git_stash_files, git_stash_list, git_stash_restore, git_status, git_unstage, git_write_rebase_todo,
 };
+use commands::git_sync::{git_add_remote, git_cancel, git_fetch, git_force_push_preview, git_pull, git_push};
 use commands::lsp_cmds::{
     lsp_change, lsp_close, lsp_organize_imports, lsp_restart, lsp_code_actions, lsp_completion, lsp_definition, lsp_document_symbols,
     lsp_completion_resolve, lsp_formatting, lsp_hover, lsp_open, lsp_poll, lsp_prepare_rename, lsp_references, lsp_rename,
@@ -178,6 +179,9 @@ pub fn run() {
             git_fetch,
             git_pull,
             git_push,
+            git_force_push_preview,
+            git_add_remote,
+            git_cancel,
             git_merge,
             git_rebase,
             git_cherry_pick,
@@ -248,9 +252,11 @@ pub fn run() {
             commands::window_cmds::request_quit(app);
         }
     });
-    builder
-        .run(tauri::generate_context!())
-        .expect("error while running Tinta");
+    builder.build(tauri::generate_context!()).expect("error while running Tinta").run(|_, event| {
+        if let tauri::RunEvent::Exit = event {
+            commands::git_sync::stop_all();
+        }
+    });
 }
 
 /// Diagnostic hook used by the frontend boot guard to report errors to stderr/log files.

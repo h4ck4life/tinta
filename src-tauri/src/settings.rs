@@ -55,6 +55,7 @@ pub struct Settings {
     pub search_max_hits: Option<usize>,
     pub auto_save: Option<bool>,
     pub format_on_save: Option<bool>,
+    pub auto_fetch: Option<bool>,
     pub trim_on_save: Option<bool>,
     pub final_newline: Option<bool>,
     /// Git pull strategy: "ff-only", "merge" or "rebase".
@@ -101,6 +102,7 @@ impl Settings {
             search_max_hits: self.search_max_hits,
             auto_save: self.auto_save,
             format_on_save: self.format_on_save,
+            auto_fetch: self.auto_fetch,
             trim_on_save: self.trim_on_save,
             final_newline: self.final_newline,
             pull_mode: self.pull_mode.clone(),
@@ -155,6 +157,9 @@ impl Settings {
         if let Some(v) = from.format_on_save {
             self.format_on_save = Some(v);
         }
+        if let Some(v) = from.auto_fetch {
+            self.auto_fetch = Some(v);
+        }
         if let Some(v) = from.trim_on_save {
             self.trim_on_save = Some(v);
         }
@@ -199,6 +204,7 @@ impl Settings {
                 }
                 "auto_save" => s.auto_save = parse_bool(&val),
                 "format_on_save" => s.format_on_save = parse_bool(&val),
+                "auto_fetch" => s.auto_fetch = parse_bool(&val),
                 "trim_on_save" => s.trim_on_save = parse_bool(&val),
                 "final_newline" => s.final_newline = parse_bool(&val),
                 "pull_mode" => s.pull_mode = (!raw_val.is_empty()).then_some(raw_val),
@@ -322,6 +328,9 @@ impl Settings {
         }
         if let Some(v) = self.format_on_save {
             out.push_str(&format!("format_on_save={v}\n"));
+        }
+        if let Some(v) = self.auto_fetch {
+            out.push_str(&format!("auto_fetch={v}\n"));
         }
         if let Some(v) = self.trim_on_save {
             out.push_str(&format!("trim_on_save={v}\n"));
@@ -943,6 +952,7 @@ mod tests {
             search_max_hits: Some(1000),
             auto_save: Some(true),
             format_on_save: Some(true),
+            auto_fetch: Some(true),
             trim_on_save: Some(true),
             final_newline: Some(true),
             pull_mode: Some("rebase".into()),

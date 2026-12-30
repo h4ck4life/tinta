@@ -78,6 +78,7 @@ const state = {
     searchMaxHits: 2000,
     autoSave: false,
     formatOnSave: false,
+    autoFetch: false,
     trimOnSave: false,
     finalNewline: false,
     pullMode: 'ff-only',
@@ -102,7 +103,9 @@ const state = {
   activeView: 'editor',
   status: { message: '', kind: 'info' },
   git: null,
-  gitBusy: null,
+  gitBusy: null, // what is running, such as 'Pushing'
+  gitRemote: null, // 'fetch', 'pull' or 'push' while one runs; these can be cancelled
+  gitCancelling: false,
   gitError: null,
   diff: null,
   diffStaged: false,
@@ -2150,6 +2153,7 @@ function serializeSettings() {
     searchMaxHits: state.settings.searchMaxHits,
     autoSave: state.settings.autoSave,
     formatOnSave: state.settings.formatOnSave,
+    autoFetch: state.settings.autoFetch,
     trimOnSave: state.settings.trimOnSave,
     finalNewline: state.settings.finalNewline,
     pullMode: state.settings.pullMode,
@@ -2236,7 +2240,7 @@ function applySettingsFromSaved(saved) {
   const assign = (key) => {
     if (saved[key] !== undefined && saved[key] !== null) s[key] = saved[key];
   };
-  ['fontSize', 'sidebarW', 'sidebarOpen', 'sidebarTab', 'splitRatio', 'scrollSync', 'wordWrap', 'minimap', 'indentWidth', 'useTabs', 'searchMaxFiles', 'searchMaxHits', 'autoSave', 'formatOnSave', 'trimOnSave', 'finalNewline', 'pullMode', 'pushOptions'].forEach(assign);
+  ['fontSize', 'sidebarW', 'sidebarOpen', 'sidebarTab', 'splitRatio', 'scrollSync', 'wordWrap', 'minimap', 'indentWidth', 'useTabs', 'searchMaxFiles', 'searchMaxHits', 'autoSave', 'formatOnSave', 'trimOnSave', 'finalNewline', 'autoFetch', 'pullMode', 'pushOptions'].forEach(assign);
   // The limits older versions saved without being asked.
   if (s.searchMaxFiles === 3000) s.searchMaxFiles = 100000;
   if (s.searchMaxHits === 200) s.searchMaxHits = 2000;
@@ -2756,6 +2760,28 @@ function conflictRowHtml(entry) {
 
 const PULL_MODES = { 'ff-only': 'fast-forward only', merge: 'merge', rebase: 'rebase' };
 
+function timeAgo(ms) {
+  const minutes = Math.floor((Date.now() - ms) / 60000);
+  if (minutes < 1) return 'just now';
+  if (minutes < 60) return `${minutes} min ago`;
+  if (minutes < 60 * 24) return `${Math.floor(minutes / 60)} h ago`;
+  return minutes < 60 * 48 ? 'yesterday' : `${Math.floor(minutes / 60 / 24)} days ago`;
+}
+
+/** The line under the buttons: what is running, or how this branch relates to the server. */
+function syncLineHtml(g) {
+  if (state.gitRemote) {
+    return `<span class="grow">${state.gitCancelling ? 'Cancelling' : escapeHtml(state.gitBusy)}…</span>
+      <button class="link-btn" data-action="git-cancel" ${state.gitCancelling ? 'disabled' : ''}>Cancel</button>`;
+  }
+  if (g.hasRemote === false) return '<span class="grow">No remote yet</span><button class="link-btn" data-action="add-remote">Add…</button>';
+  if (g.detached) return '<span class="grow">Not on a branch</span>';
+  if (g.upstreamGone) return `<span class="grow">${escapeHtml(g.upstream)} was deleted on the server</span>`;
+  if (!g.upstream) return '<span class="grow">This branch is only on this computer</span>';
+  const fetched = g.lastFetch ? ` · fetched <span id="fetched-ago">${timeAgo(g.lastFetch)}</span>` : '';
+  return `<span class="grow" title="Counts are as of the last fetch">${escapeHtml(g.upstream)}${fetched}</span>`;
+}
+
 function renderScmPanel(panel) {
   const index = state.git;
   if (!state.trusted) {
@@ -2801,22 +2827,27 @@ function renderScmPanel(panel) {
     ? `<div class="section-title">Changes <span class="badge">${g.unstaged.length}</span><span class="grow"></span><button class="icon-btn" data-action="discard-all" title="Discard all" aria-label="Discard all">${icon('discard')}</button><button class="icon-btn" data-action="stage-all" title="Stage all" aria-label="Stage all">${icon('plus')}</button></div>${g.unstaged.map((e) => rowHtml(e, false)).join('')}`
     : '';
   const clean = !g.staged.length && !g.unstaged.length && !g.conflicts.length;
+  const unpublished = g.hasRemote && !g.detached && (!g.upstream || g.upstreamGone);
+  const remoteButton = (action, label, title, count = '') =>
+    `<button class="btn" data-action="git-${action}" title="${title}" ${state.gitBusy ? 'disabled' : ''}>${state.gitRemote === action ? '<span class="spinner"></span>' : ''}${label}${count ? ` <span class="count">${count}</span>` : ''}</button>`;
   panel.innerHTML = `
     <div class="panel-header scm-header">
       <div class="scm-row">
-        <select id="branch-select" class="input grow" title="Current branch" aria-label="Current branch">${g.branch && (g.branches || []).some((b) => b.name === g.branch) ? '' : `<option value="" selected>${escapeHtml(g.branch || 'detached HEAD')}</option>`}${branchOptions}</select>
+        <select id="branch-select" class="input grow" title="Current branch" aria-label="Current branch" ${state.gitBusy ? 'disabled' : ''}>${g.branch && (g.branches || []).some((b) => b.name === g.branch) ? '' : `<option value="" selected>${escapeHtml(g.branch || 'detached HEAD')}</option>`}${branchOptions}</select>
         <button class="icon-btn" data-action="new-branch" title="New branch" aria-label="New branch" ${state.gitBusy ? 'disabled' : ''}>${icon('plus')}</button>
         <button class="icon-btn" data-action="git-more" title="More Git actions" aria-label="More Git actions">${icon('more')}</button>
       </div>
       <div class="scm-row">
         <span class="button-group">
-          <button class="btn" data-action="git-fetch" title="Fetch" ${state.gitBusy ? 'disabled' : ''}>Fetch</button>
-          <button class="btn" data-action="git-pull" title="Pull (${PULL_MODES[state.settings.pullMode] || 'fast-forward only'})" ${state.gitBusy ? 'disabled' : ''}>Pull${g.behind ? ` <span class="count">↓${g.behind}</span>` : ''}</button>
-          <button class="btn" data-action="git-push" title="Push" ${state.gitBusy ? 'disabled' : ''}>Push${g.ahead ? ` <span class="count">↑${g.ahead}</span>` : ''}</button>
+          ${remoteButton('fetch', 'Fetch', 'See what is new on the server without changing your files')}
+          ${remoteButton('pull', 'Pull', `Pull (${PULL_MODES[state.settings.pullMode] || 'fast-forward only'})`, g.behind ? `↓${g.behind}` : '')}
+          ${unpublished ? remoteButton('push', 'Publish', 'Put this branch on the server') : remoteButton('push', 'Push', 'Push', g.ahead ? `↑${g.ahead}` : '')}
         </span>
         <button class="icon-btn" data-action="show-history" title="History" aria-label="History">${icon('history')}</button>
         <button class="icon-btn" data-action="show-blame" title="Blame the open file" aria-label="Blame the open file">${icon('blame')}</button>
       </div>
+      <div class="scm-sync">${syncLineHtml(g)}</div>
+      ${state.settings.pushOptions ? `<div class="scm-sync"><button class="link-btn grow" data-action="push-options" title="Used for every push. Click to change.">Push options: ${escapeHtml(state.settings.pushOptions)}</button><button class="link-btn" data-action="clear-push-options">Clear</button></div>` : ''}
     </div>
     ${opBanner}
     <div class="panel-scroll">
@@ -2909,7 +2940,11 @@ function renderStatusBar() {
   if (git?.isRepo) {
     left += `<button class="status-item" data-action="show-changes" title="Changes">${icon('git')}${escapeHtml(git.branch || 'detached')}${git.ahead ? ` ↑${git.ahead}` : ''}${git.behind ? ` ↓${git.behind}` : ''}</button>`;
   }
-  if (state.gitBusy) left += `<span class="status-item">${escapeHtml(state.gitBusy)}…</span>`;
+  if (state.gitRemote) {
+    left += `<button class="status-item" data-action="git-cancel" title="Cancel"><span class="spinner"></span>${state.gitCancelling ? 'Cancelling…' : `${escapeHtml(state.gitBusy)}… (cancel)`}</button>`;
+  } else if (state.gitBusy) {
+    left += `<span class="status-item">${escapeHtml(state.gitBusy)}…</span>`;
+  }
   if (state.gitError) {
     left += `<button class="status-item status-pill" data-action="show-git-error">${icon('problems')}Git error</button>`;
   }
@@ -3397,26 +3432,42 @@ async function refreshGitAndView() {
 
 let retryGit = null;
 
+const GIT_PROGRESS = {
+  'Fetch failed': 'Fetching', 'Pull failed': 'Pulling', 'Push failed': 'Pushing', 'Commit failed': 'Committing',
+  'Checkout failed': 'Switching branch', 'Merge failed': 'Merging', 'Rebase failed': 'Rebasing',
+  'Interactive rebase failed': 'Rebasing', 'Stage failed': 'Staging', 'Unstage failed': 'Unstaging', 'Stash failed': 'Stashing',
+};
+
 function runGitAction(context, fn, options = {}) {
   if (state.gitBusy) {
     toast('Another Git operation is running', 'error');
     return Promise.resolve(null);
   }
-  state.gitBusy = context;
+  const { root } = state;
+  state.gitBusy = GIT_PROGRESS[context] || 'Working';
+  state.gitRemote = options.remote || null;
+  state.gitCancelling = false;
+  state.status = { message: '', kind: 'info' };
   retryGit = null;
   renderSidebar();
   renderStatusBar();
   return (async () => {
     try {
+      if (options.remote) await stopAutoFetch();
       const result = await fn();
       setStatus(result?.output ? result.output.split('\n')[0].slice(0, 160) : `${context.replace(/ failed$/i, '')} complete`);
       return result;
     } catch (err) {
-      retryGit = () => runGitAction(context, fn, options);
+      if (err?.cancelled) {
+        setStatus(context.replace(/ failed$/, ' cancelled'));
+        return null;
+      }
+      retryGit = options.retry || (() => runGitAction(context, fn, options));
       logError(context, err);
       return null;
     } finally {
       state.gitBusy = null;
+      state.gitRemote = null;
       await refreshGit();
       await checkDisk();
       loadGitBases();
@@ -3689,7 +3740,10 @@ function gitMenuItems() {
       },
     })),
     { separator: true },
+    { label: 'Fetch Automatically', checked: state.settings.autoFetch, action: toggleAutoFetch },
+    { separator: true },
     { label: 'Push with Options…', action: promptPushOptions },
+    { label: 'Force Push…', action: forcePush },
     { label: 'Discard All Changes…', danger: true, action: discardAll },
   ];
 }
@@ -3837,13 +3891,115 @@ function promptRebaseBranch() {
 }
 
 function fetchGit() {
-  runGitAction('Fetch failed', () => invoke('git_fetch', { root: state.root }), { keepTree: true });
+  if (needsRemote(fetchGit)) return;
+  const { root } = state;
+  runGitAction('Fetch failed', () => invoke('git_fetch', { root }), { keepTree: true, remote: 'fetch' });
 }
-function pullGit(mode) {
-  runGitAction('Pull failed', () => invoke('git_pull', { root: state.root, mode: mode || state.settings.pullMode }), { keepTree: false });
+
+let lastPull = {};
+
+/** Pulls; `thenPush` pushes as well when that worked. */
+async function pullGit({ mode = state.settings.pullMode, autostash = false, thenPush = false } = {}) {
+  if (needsRemote(() => pullGit({ mode, autostash, thenPush }))) return;
+  const { root } = state;
+  if (!state.gitBusy) lastPull = { mode, thenPush };
+  const done = await runGitAction('Pull failed', () => invoke('git_pull', { root, mode, autostash }), {
+    remote: 'pull',
+    retry: () => pullGit({ mode, autostash, thenPush }),
+  });
+  if (!done) return;
+  if (/conflict/.test(done.output || '')) toast(done.output, 'error', 12000);
+  if (thenPush && root === state.root) pushGit();
 }
-function pushGit() {
-  runGitAction('Push failed', () => invoke('git_push', { root: state.root, options: state.settings.pushOptions.split(/\s+/).filter(Boolean) }), { keepTree: true });
+
+/** `how`: 'publish' under the branch's own name, 'upstream' to the branch it follows, or 'force'. */
+function pushGit(how = null, expect = null) {
+  if (needsRemote(() => pushGit(how, expect))) return;
+  const { root } = state;
+  const options = state.settings.pushOptions.split(/\s+/).filter(Boolean);
+  runGitAction('Push failed', () => invoke('git_push', { root, options, how, expect }), { keepTree: true, remote: 'push' });
+}
+
+/** Asks for a remote first when there is none, and then goes on with `next`. */
+function needsRemote(next) {
+  if (!state.git?.isRepo || state.git.hasRemote !== false) return false;
+  promptAddRemote(next);
+  return true;
+}
+
+function promptAddRemote(next = null) {
+  const { root } = state;
+  openPrompt({
+    title: 'Add a remote',
+    message: 'This repository is only on this computer. Enter the address of an empty repository on your Git server.',
+    placeholder: 'git@github.com:me/project.git',
+    okLabel: 'Add Remote',
+    onOk: async (url) => {
+      if (!url.trim()) return;
+      const done = await runGitAction('Add remote failed', () => invoke('git_add_remote', { root, url: url.trim() }), { keepTree: true });
+      if (done && root === state.root) next?.();
+    },
+  });
+}
+
+async function forcePush() {
+  const { root } = state;
+  let preview;
+  try {
+    preview = await invoke('git_force_push_preview', { root });
+  } catch (err) {
+    logError('Force push failed', err);
+    return;
+  }
+  if (root !== state.root) return;
+  const { upstream, lost, lostCount, expect } = preview;
+  if (!lostCount) {
+    pushGit();
+    return;
+  }
+  const more = lostCount > lost.length ? `\n…and ${lostCount - lost.length} more` : '';
+  const answer = await ask({
+    title: `Replace ${upstream} with your version?`,
+    message: `${lostCount === 1 ? 'This commit is' : `These ${lostCount} commits are`} on the server but not in your branch, and will be removed there:\n\n${lost.join('\n')}${more}\n\nNothing is replaced if someone pushed after your last fetch.`,
+    buttons: [{ label: 'Cancel', value: 'no', focus: true }, { label: 'Force Push', kind: 'danger', value: 'yes' }],
+  });
+  if (answer === 'yes' && root === state.root) pushGit('force', expect);
+}
+
+function cancelGit() {
+  if (!state.gitRemote || state.gitCancelling) return;
+  state.gitCancelling = true;
+  renderSidebar();
+  renderStatusBar();
+  invoke('git_cancel', { root: state.root }).catch((err) => console.warn('cancel failed', err));
+}
+
+const AUTO_FETCH_EVERY = 5 * 60 * 1000;
+let autoFetch = null;
+
+/** Looks for new commits on the server without getting in the way. Only when the user turned it on. */
+async function fetchQuietly() {
+  const { root, git } = state;
+  if (!state.settings.autoFetch || autoFetch || state.gitBusy || document.hidden || !state.trusted || !git?.hasRemote) return;
+  if (Date.now() - (git.lastFetch || 0) < AUTO_FETCH_EVERY) return;
+  autoFetch = { root, done: invoke('git_fetch', { root }).catch((err) => console.warn('background fetch failed', err)) };
+  await autoFetch.done;
+  autoFetch = null;
+  if (root === state.root && !state.gitBusy) refreshGit();
+}
+
+/** Two of these at once would trip over each other, and the one the user asked for goes first. */
+async function stopAutoFetch() {
+  if (!autoFetch) return;
+  invoke('git_cancel', { root: autoFetch.root }).catch(() => {});
+  await autoFetch.done;
+}
+
+function toggleAutoFetch() {
+  state.settings.autoFetch = !state.settings.autoFetch;
+  toast(state.settings.autoFetch ? 'New commits are looked for every 5 minutes' : 'Automatic fetch is off');
+  scheduleSessionSave();
+  fetchQuietly();
 }
 
 async function loadHistory(debounce = false) {
@@ -4272,26 +4428,36 @@ function renderShortcutsOverlay() {
   </div>`;
 }
 
+const RECOVERY_LABELS = {
+  continue: 'Continue', abort: 'Abort', 'open-conflicts': 'Show Conflicts', retry: 'Retry', fetch: 'Fetch',
+  'pull-rebase': 'Pull with Rebase', 'pull-merge': 'Pull with Merge',
+  'pull-rebase-push': 'Rebase and Push', 'pull-merge-push': 'Merge and Push', 'pull-autostash': 'Set Aside and Pull',
+  'force-push': 'Force Push…', publish: 'Publish Branch', 'push-upstream': 'Push to Followed Branch',
+  stash: 'Stash…', commit: 'Commit…', 'new-branch': 'New Branch…', 'add-remote': 'Add Remote…',
+};
+
 function renderGitErrorOverlay() {
   const e = state.gitError;
-  const labels = {
-    continue: 'Continue', abort: 'Abort', 'pull-rebase': 'Pull with rebase', 'pull-merge': 'Pull with merge',
-    commit: 'Commit staged changes', 'open-conflicts': 'Open Source Control', retry: 'Retry', copy: 'Copy stderr',
-  };
+  const title = e.context || 'Git error';
+  const message = e.message.startsWith(`${title}: `) ? e.message.slice(title.length + 2) : e.message;
+  const details = e.stderr || (e.guidance && message !== title ? message : '');
+  // The first way out is the usual one; it goes last, where the main button of a dialog is.
+  const recovery = (e.recovery || []).map((r, i) =>
+    `<button class="btn ${i === 0 ? 'primary' : r === 'abort' ? 'danger' : ''}" data-action="git-recovery" data-recovery="${escapeHtml(r)}">${escapeHtml(RECOVERY_LABELS[r] || r)}</button>`);
   return `<div class="overlay-backdrop center" data-overlay-backdrop="git-error">
-    <div class="git-error-card" role="dialog" aria-modal="true" aria-label="Git error">
-      <div class="panel-header" style="justify-content:space-between;border-bottom:1px solid var(--border)">
-        <strong>${escapeHtml(e.context || 'Git error')}</strong>
+    <div class="git-error-card" role="dialog" aria-modal="true" aria-label="${escapeHtml(title)}">
+      <div class="panel-header">
+        <strong class="grow">${escapeHtml(title)}</strong>
         <button class="icon-btn" data-action="close-git-error" title="Close" aria-label="Close">${icon('close')}</button>
       </div>
-      <div style="padding:12px;display:flex;flex-direction:column;gap:10px;overflow:auto">
-        ${e.message ? `<div style="color:var(--danger)">${escapeHtml(e.message)}</div>` : ''}
-        ${e.guidance ? `<div style="color:var(--text-muted);font-size:12px">${escapeHtml(e.guidance)}</div>` : ''}
-        <pre>${escapeHtml(e.stderr || e.message || '')}</pre>
+      <div class="git-error-body">
+        <p>${escapeHtml(e.guidance || message)}</p>
+        ${details ? `<details ${e.guidance ? '' : 'open'}><summary>Details from Git</summary><pre>${escapeHtml(details)}</pre></details>` : ''}
         <div class="modal-actions">
-          <button class="btn" data-action="copy-git-error">Copy stderr</button>
-          ${(e.recovery || []).map((r) => `<button class="btn ${r === 'abort' ? 'danger' : r === 'continue' ? 'primary' : ''}" data-action="git-recovery" data-recovery="${escapeHtml(r)}">${escapeHtml(labels[r] || r)}</button>`).join('')}
+          ${details ? '<button class="btn" data-action="copy-git-error">Copy Details</button>' : ''}
+          <span class="grow"></span>
           <button class="btn" data-action="close-git-error">Dismiss</button>
+          ${recovery.reverse().join('')}
         </div>
       </div>
     </div>
@@ -4483,6 +4649,8 @@ function commandItems() {
     { label: 'Fetch', action: () => fetchGit() },
     { label: 'Pull', action: () => pullGit() },
     { label: 'Push', action: () => pushGit() },
+    { label: 'Force Push…', action: forcePush },
+    { label: 'Toggle Automatic Fetch', action: toggleAutoFetch },
     { label: 'New Branch…', action: () => createBranch() },
     ...gitMenuItems().filter((item) => !item.separator),
     { label: 'Compare Active File with Previous (HEAD)', action: () => { const t = activeTab(); if (t) compareFileWithHead(t.rel); } },
@@ -5040,6 +5208,20 @@ async function handleAction(action, el, ev) {
     case 'git-push':
       pushGit();
       break;
+    case 'git-cancel':
+      cancelGit();
+      break;
+    case 'add-remote':
+      promptAddRemote();
+      break;
+    case 'push-options':
+      promptPushOptions();
+      break;
+    case 'clear-push-options':
+      state.settings.pushOptions = '';
+      scheduleSessionSave();
+      renderSidebar();
+      break;
     case 'new-branch':
       createBranch();
       break;
@@ -5187,6 +5369,19 @@ function currentDirContext() {
   return '';
 }
 
+const GIT_RECOVERY = {
+  'pull-rebase-push': () => pullGit({ mode: 'rebase', thenPush: true }),
+  'pull-merge-push': () => pullGit({ mode: 'merge', thenPush: true }),
+  'pull-autostash': () => pullGit({ ...lastPull, autostash: true }),
+  'force-push': () => forcePush(),
+  publish: () => pushGit('publish'),
+  'push-upstream': () => pushGit('upstream'),
+  fetch: () => fetchGit(),
+  stash: () => promptStash(),
+  'new-branch': () => createBranch(),
+  'add-remote': () => promptAddRemote(),
+};
+
 function handleGitRecovery(action) {
   if (action === 'continue') {
     closeGitError();
@@ -5196,10 +5391,13 @@ function handleGitRecovery(action) {
     runGitAction('Abort failed', () => invoke('git_abort', { root: state.root }));
   } else if (action === 'pull-rebase') {
     closeGitError();
-    pullGit('rebase');
+    pullGit({ mode: 'rebase' });
   } else if (action === 'pull-merge') {
     closeGitError();
-    pullGit('merge');
+    pullGit({ mode: 'merge' });
+  } else if (GIT_RECOVERY[action]) {
+    closeGitError();
+    GIT_RECOVERY[action]();
   } else if (action === 'commit') {
     closeGitError();
     state.settings.sidebarTab = 'scm';
@@ -5223,6 +5421,7 @@ function handleGitRecovery(action) {
 function closeGitError() {
   state.gitError = null;
   renderOverlays();
+  renderStatusBar();
 }
 
 async function showRebaseTodo() {
@@ -7048,6 +7247,9 @@ async function boot() {
       if (!document.hasFocus() && ++tick % 4) return;
       refreshGit();
       checkDisk();
+      fetchQuietly();
+      const ago = document.getElementById('fetched-ago');
+      if (ago && state.git?.lastFetch) ago.textContent = timeAgo(state.git.lastFetch);
     }, 4500);
     window.addEventListener('focus', () => {
       if (state.gitBusy) return;

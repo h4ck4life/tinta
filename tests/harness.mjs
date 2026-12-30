@@ -199,6 +199,10 @@ export function mockInitScript(hostPlatform) {
     detached: false,
     ahead: 1,
     behind: 0,
+    upstream: 'origin/main',
+    upstreamGone: false,
+    hasRemote: true,
+    lastFetch: Date.now(),
     changes: [
       { rel: 'note.txt', oldRel: null, status: 'M ', staged: true, unstaged: false, conflicted: false },
       { rel: 'README.md', oldRel: null, status: ' M', staged: false, unstaged: true, conflicted: false },
@@ -330,6 +334,19 @@ export function mockInitScript(hostPlatform) {
       case 'git_fetch':
       case 'git_pull':
       case 'git_push':
+      case 'git_add_remote':
+        if (E2E.gitHangs === cmd) return new Promise((_, reject) => { E2E.stopGit = () => reject({ message: '', stderr: '', guidance: '', recovery: [], cancelled: true }); });
+        if (E2E.gitFails?.[cmd]) {
+          const failure = E2E.gitFails[cmd];
+          delete E2E.gitFails[cmd];
+          throw { message: `${failure.context}: fatal: raw text`, stderr: 'fatal: raw text', guidance: 'What to do.', cancelled: false, ...failure };
+        }
+        return { ok: true, output: E2E.gitOutput || 'done' };
+      case 'git_cancel':
+        E2E.stopGit?.();
+        return true;
+      case 'git_force_push_preview':
+        return { upstream: 'origin/main', expect: 'a'.repeat(40), lost: ['abc1234 Old words (Sam)'], lostCount: 1, ahead: 1 };
       case 'git_checkout':
       case 'git_continue':
       case 'git_abort':
