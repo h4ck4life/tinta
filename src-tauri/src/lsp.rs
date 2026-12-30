@@ -1241,7 +1241,7 @@ fn parse_edit_range(value: &Json) -> Option<Range> {
 fn parse_completion_documentation(value: Option<&Json>) -> Option<String> {
     let text = match value? {
         Json::String(s) => s.clone(),
-        Json::Object(_) => value?.get("value").and_then(|v| v.as_str())?.to_string(),
+        Json::Object(_) => markup_text(value?)?,
         _ => return None,
     };
     (!text.trim().is_empty()).then_some(text)
@@ -1509,6 +1509,36 @@ fn parse_code_actions(root: &Path, result: &Json) -> Vec<ParsedCodeAction> {
     out
 }
 
+/// Popovers render Markdown, so plain text has its punctuation escaped and its line breaks kept.
+fn plain_to_markdown(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next() {
+        let content = line.trim_start();
+        out.extend(std::iter::repeat_n('\u{a0}', if content.is_empty() { 0 } else { line.len() - content.len() }));
+        for ch in content.trim_end().chars() {
+            if ch.is_ascii_punctuation() {
+                out.push('\\');
+            }
+            out.push(ch);
+        }
+        if let Some(next) = lines.peek() {
+            if !content.is_empty() && !next.trim().is_empty() {
+                out.push('\\');
+            }
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// The text of a MarkupContent value as Markdown.
+fn markup_text(value: &Json) -> Option<String> {
+    let text = value.get("value").and_then(|v| v.as_str())?;
+    let plain = value.get("kind").and_then(|v| v.as_str()) == Some("plaintext");
+    Some(if plain { plain_to_markdown(text) } else { text.to_string() })
+}
+
 fn collect_hover_parts(value: &Json, parts: &mut Vec<String>) {
     match value {
         Json::String(text) => {
@@ -1524,9 +1554,9 @@ fn collect_hover_parts(value: &Json, parts: &mut Vec<String>) {
         Json::Object(_) => {
             if value.get("kind").and_then(|v| v.as_str()).is_some() {
                 // MarkupContent: { kind, value }
-                if let Some(text) = value.get("value").and_then(|v| v.as_str()) {
+                if let Some(text) = markup_text(value) {
                     if !text.is_empty() {
-                        parts.push(text.to_string());
+                        parts.push(text);
                     }
                 }
             } else if let Some(language) = value.get("language").and_then(|v| v.as_str()) {
@@ -2180,8 +2210,8 @@ impl LspManager {
                                             (
                                                 "documentationFormat",
                                                 Json::Array(vec![
-                                                    jstr("plaintext"),
                                                     jstr("markdown"),
+                                                    jstr("plaintext"),
                                                 ]),
                                             ),
                                             (
@@ -2198,6 +2228,13 @@ impl LspManager {
                                     ),
                                     ("contextSupport", Json::Bool(true)),
                                 ]),
+                            ),
+                            (
+                                "hover",
+                                jobj(vec![(
+                                    "contentFormat",
+                                    Json::Array(vec![jstr("markdown"), jstr("plaintext")]),
+                                )]),
                             ),
                             (
                                 "formatting",
@@ -4570,6 +4607,9 @@ while True:
             array.markdown,
             "Intro\n\nDetails\n\n```rs\nfn f() {}\n```"
         );
+
+        let plaintext = hover(r#"{"contents":{"kind":"plaintext","value":"int\nArgs:\n  - a_b\n\nEnd"}}"#).unwrap();
+        assert_eq!(plaintext.markdown, "int\\\nArgs\\:\\\n\u{a0}\u{a0}\\- a\\_b\n\nEnd");
 
         let strings = hover(r#"{"contents":["one","two"]}"#).unwrap();
         assert_eq!(strings.markdown, "one\n\ntwo");

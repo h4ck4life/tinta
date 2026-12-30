@@ -104,14 +104,14 @@ async function testWorkflows(browser, url, errors) {
   // Theme colors reach both the editor gutter and cards mounted on <body>.
   const colors = await page.evaluate(() => {
     const card = document.createElement('div');
-    card.className = 'hover-card';
+    card.className = 'cm-tooltip';
     document.body.appendChild(card);
     const bg = (el) => getComputedStyle(el).backgroundColor;
     const result = { card: bg(card), gutter: bg(document.querySelector('.cm-gutters')), app: bg(document.getElementById('app')) };
     card.remove();
     return result;
   });
-  assert.notEqual(colors.card, 'rgba(0, 0, 0, 0)', 'hover card has a themed background');
+  assert.notEqual(colors.card, 'rgba(0, 0, 0, 0)', 'popovers have a themed background');
   assert.equal(colors.gutter, colors.app, 'editor gutter follows the app theme');
 
   // 1. Boot: workspace title, restored file tab, tree, coverage markers, diagnostics.

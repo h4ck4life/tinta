@@ -420,7 +420,7 @@ export function mockInitScript(hostPlatform) {
       case 'heuristic_symbols':
         return [{ name: 'main', kind: 'fn', line: 0, col: 0, byte: 0 }];
       case 'heuristic_signature':
-        return null;
+        return E2E.signature || null;
       case 'search_expand_replacement':
         return args.replacement;
       case 'heuristic_identifier_at':
@@ -493,7 +493,7 @@ export function mockInitScript(hostPlatform) {
           token: args.token,
           language: 'rust',
           rel: args.rel,
-          result: { Ok: { markdown: '**lsp hover** details', range: null } },
+          result: { Ok: { markdown: E2E.hover || '**lsp hover** details', range: null } },
         });
         return true;
       case 'lsp_definition':
