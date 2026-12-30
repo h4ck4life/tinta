@@ -595,6 +595,8 @@ pub fn document_symbols(text: &str, rel: &str) -> Vec<DocumentSymbol> {
     let mut md_frontmatter = false;
     let mut md_html_comment = false;
     let mut py_stack: Vec<(usize, bool)> = Vec::new();
+    // Declarations around the current line in other languages: (indent, holds members).
+    let mut outer: Vec<(usize, bool)> = Vec::new();
     let mut rust_depth = 0usize;
     let mut rust_impl_depths: Vec<usize> = Vec::new();
     let mut rust_pending_impl = false;
@@ -842,7 +844,13 @@ pub fn document_symbols(text: &str, rel: &str) -> Vec<DocumentSymbol> {
                     Regex::new(r"^\s*(?:(?:export|public|private|protected|static|final|abstract|async|pub|local|declare)\s+)*(fn|func|fun|def|function|sub|proc|class|struct|interface|trait|enum|record|object|protocol|union|const|let|var|val|type|module|namespace)\s+([\p{Alphabetic}_][\p{Alphabetic}\p{Nd}_]*)").unwrap()
                 });
                 if let Some(c) = re.captures(code) {
+                    while outer.last().is_some_and(|(ind, _)| *ind >= indent) {
+                        outer.pop();
+                    }
+                    let member = outer.last().is_some_and(|(_, holds)| *holds);
                     let kind = match &c[1] {
+                        "fn" | "func" | "fun" | "def" | "function" | "sub" | "proc" if member => SymbolKind::Method,
+                        "const" | "val" | "let" | "var" if member => SymbolKind::Property,
                         "fn" | "func" | "fun" | "def" | "function" | "sub" | "proc" => SymbolKind::Function,
                         "class" => SymbolKind::Class,
                         "struct" | "record" | "union" => SymbolKind::Struct,
@@ -854,6 +862,11 @@ pub fn document_symbols(text: &str, rel: &str) -> Vec<DocumentSymbol> {
                         "type" => SymbolKind::Type,
                         _ => SymbolKind::Module,
                     };
+                    let value = matches!(&c[1], "const" | "val" | "let" | "var" | "type");
+                    if !value {
+                        let holds = !matches!(kind, SymbolKind::Function | SymbolKind::Method | SymbolKind::Module);
+                        outer.push((indent, holds));
+                    }
                     let m = c.get(2).unwrap();
                     push_symbol(&mut out, c[2].to_string(), kind, line_idx, line_start, line, m.start());
                 }
@@ -887,6 +900,20 @@ fn language_keywords(lang: &str) -> &'static [&'static str] {
             "func", "package", "import", "var", "const", "type", "struct", "interface", "return",
             "if", "else", "for", "range", "switch", "case", "default", "go", "defer", "chan",
             "map", "select", "break", "continue", "nil", "true", "false", "string", "int", "error",
+        ],
+        "java" => &[
+            "abstract", "boolean", "break", "byte", "case", "catch", "char", "class", "continue", "default",
+            "do", "double", "else", "enum", "extends", "final", "finally", "float", "for", "if", "implements",
+            "import", "instanceof", "int", "interface", "long", "new", "null", "package", "private",
+            "protected", "public", "record", "return", "short", "static", "super", "switch", "synchronized",
+            "this", "throw", "throws", "true", "false", "try", "var", "void", "while", "String",
+        ],
+        "kotlin" => &[
+            "abstract", "as", "break", "by", "catch", "class", "companion", "const", "continue", "data", "do",
+            "else", "enum", "false", "finally", "for", "fun", "if", "import", "in", "interface", "internal",
+            "is", "lateinit", "null", "object", "open", "override", "package", "private", "protected",
+            "public", "return", "sealed", "super", "suspend", "this", "throw", "true", "try", "typealias",
+            "val", "var", "when", "while", "Boolean", "Double", "Int", "List", "Long", "Map", "String", "Unit",
         ],
         "markdown" => &[],
         _ => &[
@@ -954,7 +981,7 @@ fn local_completion_candidates_in(text: &str, rel: &str, member_context: bool) -
     let mut all = completion_candidates(text, rel);
     if member_context {
         all.retain(|item| match item.kind {
-            CompletionKind::Symbol => item.detail == SymbolKind::Method.label(),
+            CompletionKind::Symbol => [SymbolKind::Method.label(), SymbolKind::Property.label()].contains(&item.detail.as_str()),
             CompletionKind::Usage(kind) => matches!(kind, SymbolKind::Method | SymbolKind::Property),
             CompletionKind::Word => true,
             _ => false,
@@ -1899,6 +1926,15 @@ mod tests {
         for name in ["Cart", "render", "return", "forof"] {
             assert!(!members.contains_key(name), "{name} is not a member");
         }
+
+        let kt = "class Cart {\n    val items = mutableListOf<String>()\n    fun total(tax: Double): Double {\n        val sum = 1\n        return sum * tax\n    }\n}\nfun main() {\n    val cart = Cart()\n}\n";
+        let members: Vec<(String, String)> = completions_for(kt, "k.kt", "", true)
+            .into_iter()
+            .filter(|i| i.kind != CompletionKind::Word)
+            .map(|i| (i.label, i.detail))
+            .collect();
+        assert_eq!(members, [("items".into(), "property".into()), ("total".into(), "method".into())]);
+        assert!(!completions_for(kt, "k.kt", "", true).iter().any(|i| i.label == "fun"));
     }
 
     #[test]

@@ -69,6 +69,7 @@ import { sql } from '@codemirror/lang-sql';
 import { toml } from '@codemirror/legacy-modes/mode/toml';
 import { shell } from '@codemirror/legacy-modes/mode/shell';
 import { ruby } from '@codemirror/legacy-modes/mode/ruby';
+import { kotlin } from '@codemirror/legacy-modes/mode/clike';
 import { lua } from '@codemirror/legacy-modes/mode/lua';
 import { haskell } from '@codemirror/legacy-modes/mode/haskell';
 import { dockerFile } from '@codemirror/legacy-modes/mode/dockerfile';
@@ -160,6 +161,9 @@ export function languageForRel(rel) {
       return StreamLanguage.define(shell);
     case 'rb':
       return StreamLanguage.define(ruby);
+    case 'kt':
+    case 'kts':
+      return StreamLanguage.define(kotlin);
     case 'lua':
       return StreamLanguage.define(lua);
     case 'hs':
