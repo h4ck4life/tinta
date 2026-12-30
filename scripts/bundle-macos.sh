@@ -6,7 +6,9 @@ set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="${1:-$ROOT/target/bundle}"
 APP="$OUT/Tinta.app"
-VERSION="${TINTA_VERSION:-0.1.0}"
+VERSION="${TINTA_VERSION:-}"
+[ -n "$VERSION" ] || VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/src-tauri/Cargo.toml" | head -1)"
+VERSION="${VERSION#v}"
 
 if [ -n "${TINTA_BUNDLE_BIN:-}" ]; then
   BIN="$TINTA_BUNDLE_BIN"
@@ -35,12 +37,21 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleDisplayName</key><string>Tinta</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
-  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleVersion</key><string>$VERSION</string>
   <key>LSMinimumSystemVersion</key><string>12.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
 </dict>
 </plist>
 PLIST
+
+# Signs for distribution when TINTA_SIGN_IDENTITY names a "Developer ID Application" certificate.
+# Without one the app still gets a local signature, which Apple Silicon needs to run it.
+if [ -n "${TINTA_SIGN_IDENTITY:-}" ]; then
+  codesign --force --options runtime --timestamp --sign "$TINTA_SIGN_IDENTITY" "$APP"
+else
+  codesign --force --sign - "$APP"
+fi
+codesign --verify --strict "$APP"
 
 printf '%s\n' "$APP"
