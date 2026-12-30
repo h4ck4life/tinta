@@ -16,10 +16,18 @@ pub struct GitFailure {
     pub stderr: String,
     pub guidance: String,
     pub recovery: Vec<String>,
+    /// The user stopped it, so there is nothing to explain.
+    pub cancelled: bool,
 }
 
 impl GitFailure {
-    fn from_output(context: &str, out: &std::process::Output) -> Self {
+    /// Replaces the general advice with advice for the case at hand.
+    pub(super) fn explain(&mut self, guidance: impl Into<String>, recovery: &[&str]) {
+        self.guidance = guidance.into();
+        self.recovery = recovery.iter().map(|r| r.to_string()).collect();
+    }
+
+    pub(super) fn from_output(context: &str, out: &std::process::Output) -> Self {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
         let raw = if stderr.is_empty() { stdout.clone() } else { stderr.clone() };
@@ -27,19 +35,22 @@ impl GitFailure {
         let message = if raw.is_empty() {
             format!("{context} failed with status {}", out.status)
         } else {
-            format!("{context}: {}", raw.lines().next().unwrap_or(&raw))
+            // The line that says what went wrong, which is rarely the first one when a server is involved.
+            let telling = raw.lines().find(|l| ["fatal: ", "error: ", "ERROR: "].iter().any(|p| l.starts_with(p)));
+            format!("{context}: {}", telling.or(raw.lines().next()).unwrap_or(&raw))
         };
-        GitFailure { message, stderr: if stderr.is_empty() { stdout } else { stderr }, guidance, recovery }
+        GitFailure { message, stderr: if stderr.is_empty() { stdout } else { stderr }, guidance, recovery, cancelled: false }
     }
 }
 
 pub fn classify_git_failure(raw: &str, context: &str) -> (String, Vec<String>) {
     let lower = raw.to_lowercase();
-    let mentions_conflict = lower.contains("conflict")
+    // A push merges nothing, but what the server prints may mention conflicts.
+    let mentions_conflict = !context.starts_with("Push") && (lower.contains("conflict")
         || lower.contains("could not apply")
         || lower.contains("needs merge")
         || lower.contains("unmerged paths")
-        || lower.contains("you have not concluded your merge");
+        || lower.contains("you have not concluded your merge"));
     if mentions_conflict {
         return (
             "Resolve the conflicts in the editor, stage the resolved files, then continue the operation.".into(),
@@ -57,8 +68,41 @@ pub fn classify_git_failure(raw: &str, context: &str) -> (String, Vec<String>) {
     }
     if lower.contains("fetch first") || lower.contains("non-fast-forward") || lower.contains("updates were rejected") {
         return (
-            "The remote has commits you do not have. Pull with rebase, then push again.".into(),
-            vec!["pull-rebase".into(), "pull-merge".into()],
+            "The server has commits you do not have yet. Pull them, then your commits can be pushed.".into(),
+            vec!["pull-rebase-push".into(), "pull-merge-push".into()],
+        );
+    }
+    if lower.contains("remote host identification has changed") {
+        return (
+            "This server's SSH key is not the one it had before. Someone may be intercepting the connection. Check the new key with whoever runs the server before you accept it in a terminal.".into(),
+            Vec::new(),
+        );
+    }
+    if lower.contains("host key verification failed") {
+        return (
+            "This computer does not know the server's SSH key yet. Connect to it once with ssh in a terminal, check the key and accept it, then retry.".into(),
+            vec!["retry".into()],
+        );
+    }
+    if [
+        "could not resolve host", "connection refused", "connection timed out", "operation timed out", "network is unreachable",
+        "failed to connect", "couldn't connect", "no route to host", "connection reset",
+    ]
+    .iter()
+    .any(|sign| lower.contains(sign))
+    {
+        return ("The server could not be reached. Check your internet connection, VPN or the remote's address.".into(), vec!["retry".into()]);
+    }
+    if lower.contains("protected branch") || lower.contains("hook declined") {
+        return (
+            "The server does not accept this push. The branch may be protected: push to a new branch instead, or see the details.".into(),
+            vec!["new-branch".into()],
+        );
+    }
+    if lower.contains("no such ref was fetched") {
+        return (
+            "The branch no longer exists on the server, so there is nothing to pull. Publish it to create it again.".into(),
+            vec!["publish".into()],
         );
     }
     if lower.contains("authentication failed")
@@ -79,7 +123,7 @@ pub fn classify_git_failure(raw: &str, context: &str) -> (String, Vec<String>) {
     {
         return (
             "Commit or stash your local changes before running this Git operation.".into(),
-            vec!["commit".into(), "retry".into()],
+            vec!["stash".into(), "commit".into(), "retry".into()],
         );
     }
     if lower.contains("no configured push option validation") || lower.contains("push option") {
@@ -88,7 +132,9 @@ pub fn classify_git_failure(raw: &str, context: &str) -> (String, Vec<String>) {
             vec!["retry".into()],
         );
     }
-    let _ = context;
+    if lower.contains("repository not found") || lower.contains("does not appear to be a git repository") {
+        return ("There is no repository at the remote's address, or you do not have access to it.".into(), vec!["retry".into()]);
+    }
     (String::new(), Vec::new())
 }
 
@@ -110,6 +156,10 @@ pub struct GitBranch {
     pub current: bool,
     pub short_hash: String,
     pub subject: String,
+    #[serde(skip)]
+    pub upstream: String,
+    #[serde(skip)]
+    pub upstream_gone: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Default)]
@@ -120,6 +170,12 @@ pub struct GitStatus {
     pub detached: bool,
     pub ahead: u32,
     pub behind: u32,
+    /// Such as `origin/main`; empty for a branch that is only on this computer.
+    pub upstream: String,
+    pub upstream_gone: bool,
+    pub has_remote: bool,
+    /// When the last fetch or pull was, in milliseconds since 1970.
+    pub last_fetch: Option<u64>,
     pub changes: Vec<GitChange>,
     pub staged: Vec<GitChange>,
     pub unstaged: Vec<GitChange>,
@@ -179,7 +235,7 @@ pub struct GitActionResult {
 }
 
 /// A git invocation that can never stop to ask for input: there is no terminal to answer in.
-fn git_command(root: &Path) -> Command {
+pub(super) fn git_command(root: &Path) -> Command {
     let mut command = crate::proc::command("git");
     command.arg("-C").arg(root).args(["-c", "credential.interactive=false", "-c", "core.quotePath=false"]);
     for key in [
@@ -196,6 +252,8 @@ fn git_command(root: &Path) -> Command {
     command
         // File names are names, not patterns: `[id].tsx` must not also mean `i.tsx`.
         .env("GIT_LITERAL_PATHSPECS", "1")
+        // Failures are recognized by their English text.
+        .env("LANGUAGE", "en")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")
         .env("GIT_EDITOR", "true")
@@ -209,15 +267,6 @@ fn run_git(root: &Path, args: &[&str]) -> std::process::Output {
         return could_not_run("this folder is not trusted");
     }
     let mut command = git_command(root);
-    // Keep ssh from asking for a password, unless the user chose their own ssh command.
-    let remote = matches!(args.first(), Some(&("fetch" | "pull" | "push")));
-    if remote
-        && std::env::var_os("GIT_SSH_COMMAND").is_none()
-        && std::env::var_os("GIT_SSH").is_none()
-        && git_stdout(root, &["config", "core.sshCommand"]).is_none()
-    {
-        command.env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes");
-    }
     // Stash names no files here, and passes a pattern of its own to the commands it runs: read
     // literally, new files would stay behind.
     if args.first() == Some(&"stash") {
@@ -226,7 +275,7 @@ fn run_git(root: &Path, args: &[&str]) -> std::process::Output {
     command.args(args).output().unwrap_or_else(could_not_run)
 }
 
-fn could_not_run(error: impl std::fmt::Display) -> std::process::Output {
+pub(super) fn could_not_run(error: impl std::fmt::Display) -> std::process::Output {
     #[cfg(unix)]
     use std::os::unix::process::ExitStatusExt;
     #[cfg(windows)]
@@ -240,7 +289,7 @@ fn could_not_run(error: impl std::fmt::Display) -> std::process::Output {
 
 fn failure(message: impl Into<String>, guidance: &str) -> GitFailure {
     let message = message.into();
-    GitFailure { stderr: message.clone(), message, guidance: guidance.into(), recovery: Vec::new() }
+    GitFailure { stderr: message.clone(), message, guidance: guidance.into(), recovery: Vec::new(), cancelled: false }
 }
 
 /// The open folder's path inside its repository, `""` at the top or `"sub/dir/"` below it.
@@ -276,7 +325,7 @@ fn git_dir(root: &Path) -> std::path::PathBuf {
 
 const DIFF: [&str; 6] = ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/"];
 
-fn git_stdout(root: &Path, args: &[&str]) -> Option<String> {
+pub(super) fn git_stdout(root: &Path, args: &[&str]) -> Option<String> {
     let out = run_git(root, args);
     if out.status.success() {
         Some(String::from_utf8_lossy(&out.stdout).into_owned())
@@ -285,7 +334,7 @@ fn git_stdout(root: &Path, args: &[&str]) -> Option<String> {
     }
 }
 
-fn action_result(root: &str, args: &[&str], context: &str) -> Result<GitActionResult, GitFailure> {
+pub(super) fn action_result(root: &str, args: &[&str], context: &str) -> Result<GitActionResult, GitFailure> {
     let root_path = paths::canonicalize(root);
     let out = run_git(&root_path, args);
     if out.status.success() {
@@ -298,7 +347,7 @@ fn action_result(root: &str, args: &[&str], context: &str) -> Result<GitActionRe
     }
 }
 
-fn parse_status(root: &Path) -> (String, bool, u32, u32, Vec<GitChange>) {
+pub(super) fn parse_status(root: &Path) -> (String, bool, u32, u32, Vec<GitChange>) {
     let out = run_git(
         root,
         &["--no-optional-locks", "status", "--porcelain=v1", "-b", "-z", "--untracked-files=all"],
@@ -398,25 +447,26 @@ fn parse_status(root: &Path) -> (String, bool, u32, u32, Vec<GitChange>) {
 
 fn list_branches(root: &Path) -> Vec<GitBranch> {
     let mut branches = Vec::new();
-    if let Some(out) = git_stdout(root, &["branch", "--format=%(refname:short)%09%(HEAD)%09%(objectname:short)%09%(subject)"]) {
+    if let Some(out) = git_stdout(root, &["branch", "--format=%(refname:short)%09%(HEAD)%09%(objectname:short)%09%(upstream:short)%09%(upstream:track)%09%(subject)"]) {
         for line in out.lines() {
-            let parts: Vec<&str> = line.splitn(4, '\t').collect();
-            if parts.len() < 4 {
+            let parts: Vec<&str> = line.splitn(6, '\t').collect();
+            if parts.len() < 6 {
                 continue;
             }
             branches.push(GitBranch {
                 name: parts[0].to_string(),
                 current: parts[1].trim() == "*",
                 short_hash: parts[2].to_string(),
-                subject: parts[3].to_string(),
+                upstream: parts[3].to_string(),
+                upstream_gone: parts[4].contains("gone"),
+                subject: parts[5].to_string(),
             });
         }
     }
     branches
 }
 
-fn detect_operation(root: &Path) -> (String, Vec<String>) {
-    let git_dir = git_dir(root);
+fn detect_operation(git_dir: &Path) -> (String, Vec<String>) {
     let mut operation = String::new();
     if git_dir.join("rebase-merge").is_dir() || git_dir.join("rebase-apply").is_dir() {
         let dir = if git_dir.join("rebase-merge").is_dir() { "rebase-merge" } else { "rebase-apply" };
@@ -461,6 +511,12 @@ pub fn git_status(root: String) -> GitStatus {
     status.ahead = ahead;
     status.behind = behind;
     status.branches = list_branches(&root_path);
+    if let Some(current) = status.branches.iter().find(|b| b.current && !detached) {
+        status.upstream = current.upstream.clone();
+        status.upstream_gone = current.upstream_gone;
+    }
+    status.has_remote =
+        !status.upstream.is_empty() || git_stdout(&root_path, &["remote"]).is_some_and(|out| !out.trim().is_empty());
     for change in &changes {
         if change.conflicted {
             status.conflicts.push(change.clone());
@@ -473,7 +529,10 @@ pub fn git_status(root: String) -> GitStatus {
             }
         }
     }
-    let (operation, todo) = detect_operation(&root_path);
+    let git_dir = git_dir(&root_path);
+    let fetched = std::fs::metadata(git_dir.join("FETCH_HEAD")).and_then(|m| m.modified()).ok();
+    status.last_fetch = fetched.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64);
+    let (operation, todo) = detect_operation(&git_dir);
     status.operation = operation;
     status.rebase_todo = todo;
     status.changes = changes;
@@ -1027,38 +1086,6 @@ pub fn git_create_branch(
     action_result(&root, &args, "Create branch failed")
 }
 
-#[tauri::command(async)]
-pub fn git_fetch(root: String) -> Result<GitActionResult, GitFailure> {
-    action_result(&root, &["fetch", "--prune"], "Fetch failed")
-}
-
-#[tauri::command(async)]
-pub fn git_pull(root: String, mode: Option<String>) -> Result<GitActionResult, GitFailure> {
-    match mode.as_deref().unwrap_or("ff-only") {
-        "rebase" => action_result(&root, &["pull", "--rebase"], "Pull failed"),
-        "merge" => action_result(&root, &["pull", "--no-rebase"], "Pull failed"),
-        _ => action_result(&root, &["pull", "--ff-only"], "Pull failed"),
-    }
-}
-
-#[tauri::command(async)]
-pub fn git_push(root: String, options: Option<Vec<String>>) -> Result<GitActionResult, GitFailure> {
-    let root_path = paths::canonicalize(&root);
-    let mut args: Vec<String> = vec!["push".into(), "--no-follow-tags".into()];
-    args.extend(options.unwrap_or_default().iter().map(|option| format!("--push-option={option}")));
-    // First push of a branch: publish it under the same name and track it.
-    if git_stdout(&root_path, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]).is_none() {
-        let remotes = git_stdout(&root_path, &["remote"]).unwrap_or_default();
-        let remote = remotes.lines().find(|r| *r == "origin").or_else(|| remotes.lines().next());
-        let branch = git_stdout(&root_path, &["symbolic-ref", "--short", "-q", "HEAD"]);
-        if let (Some(remote), Some(branch)) = (remote, branch) {
-            args.extend(["--set-upstream".into(), remote.into(), branch.trim().into()]);
-        }
-    }
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    action_result(&root, &refs, "Push failed")
-}
-
 /// Remote branches as `remote/name`, newest first.
 #[tauri::command(async)]
 pub fn git_remote_branches(root: String) -> Vec<String> {
@@ -1101,7 +1128,7 @@ pub fn git_delete_branch(root: String, name: String, force: bool) -> Result<GitA
 #[tauri::command(async)]
 pub fn git_rebase_interactive(root: String, onto: String) -> Result<GitActionResult, GitFailure> {
     let root_path = paths::canonicalize(&root);
-    if !detect_operation(&root_path).0.is_empty() {
+    if !detect_operation(&git_dir(&root_path)).0.is_empty() {
         return Err(failure("Finish or abort the current Git operation first", ""));
     }
     if onto.starts_with('-') || git_stdout(&root_path, &["rev-parse", "--verify", "-q", &format!("{onto}^{{commit}}")]).is_none() {
@@ -1125,7 +1152,7 @@ pub fn git_rebase_interactive(root: String, onto: String) -> Result<GitActionRes
 /// Skips the current commit of a rebase, cherry-pick or revert.
 #[tauri::command(async)]
 pub fn git_skip(root: String) -> Result<GitActionResult, GitFailure> {
-    let command = match detect_operation(&paths::canonicalize(&root)).0.as_str() {
+    let command = match detect_operation(&git_dir(&paths::canonicalize(&root))).0.as_str() {
         "cherry-pick" => "cherry-pick",
         "revert" => "revert",
         _ => "rebase",
@@ -1233,7 +1260,7 @@ pub fn git_revert(root: String, hash: String) -> Result<GitActionResult, GitFail
 #[tauri::command(async)]
 pub fn git_continue(root: String) -> Result<GitActionResult, GitFailure> {
     let root_path = paths::canonicalize(&root);
-    let (operation, _) = detect_operation(&root_path);
+    let (operation, _) = detect_operation(&git_dir(&root_path));
     let env_args = match operation.as_str() {
         "merge" => vec!["commit", "--no-edit"],
         "cherry-pick" => vec!["cherry-pick", "--continue"],
@@ -1246,7 +1273,7 @@ pub fn git_continue(root: String) -> Result<GitActionResult, GitFailure> {
 #[tauri::command(async)]
 pub fn git_abort(root: String) -> Result<GitActionResult, GitFailure> {
     let root_path = paths::canonicalize(&root);
-    let (operation, _) = detect_operation(&root_path);
+    let (operation, _) = detect_operation(&git_dir(&root_path));
     let args = match operation.as_str() {
         "merge" => vec!["merge", "--abort"],
         "cherry-pick" => vec!["cherry-pick", "--abort"],
@@ -1259,7 +1286,7 @@ pub fn git_abort(root: String) -> Result<GitActionResult, GitFailure> {
 #[tauri::command(async)]
 pub fn git_rebase_todo(root: String) -> Vec<String> {
     let root_path = paths::canonicalize(&root);
-    detect_operation(&root_path).1
+    detect_operation(&git_dir(&root_path)).1
 }
 
 #[tauri::command(async)]
@@ -1277,6 +1304,7 @@ pub fn git_write_rebase_todo(root: String, lines: Vec<String>) -> Result<(), Git
             stderr: String::new(),
             guidance: "Start an interactive rebase first.".into(),
             recovery: Vec::new(),
+            cancelled: false,
         });
     }
     std::fs::write(&todo, lines.join("\n") + "\n").map_err(|e| GitFailure {
@@ -1284,6 +1312,7 @@ pub fn git_write_rebase_todo(root: String, lines: Vec<String>) -> Result<(), Git
         stderr: e.to_string(),
         guidance: String::new(),
         recovery: Vec::new(),
+        cancelled: false,
     })
 }
 
@@ -1691,65 +1720,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    fn git_ok(dir: &std::path::Path, args: &[&str]) {
-        let out = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}\n{}",
-            args,
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-
-    #[test]
-    fn fetch_pull_and_push_roundtrip_with_local_origin() {
-        let base = std::env::temp_dir().join(format!(
-            "tinta-remote-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).unwrap();
-        let origin = base.join("origin.git");
-        let a = base.join("a");
-        let b = base.join("b");
-        let _ = Command::new("git").args(["init", "--bare", "-q", "-b", "main"]).arg(&origin).status();
-        git_ok(&base, &["clone", origin.to_str().unwrap(), a.to_str().unwrap()]);
-        let _ = Command::new("git").arg("-C").arg(&a).args(["config", "user.name", "A"]).status();
-        let _ = Command::new("git").arg("-C").arg(&a).args(["config", "core.autocrlf", "false"]).status();
-        let _ = Command::new("git").arg("-C").arg(&a).args(["config", "user.email", "a@example.com"]).status();
-        let root_a = a.to_string_lossy().into_owned();
-        write_commit(&a, &root_a, "file.txt", "one\n", "Initial");
-        git_ok(&a, &["push", "-u", "origin", "main"]);
-        git_ok(&base, &["clone", origin.to_str().unwrap(), b.to_str().unwrap()]);
-        let _ = Command::new("git").arg("-C").arg(&b).args(["config", "user.name", "B"]).status();
-        let _ = Command::new("git").arg("-C").arg(&b).args(["config", "core.autocrlf", "false"]).status();
-        let _ = Command::new("git").arg("-C").arg(&b).args(["config", "user.email", "b@example.com"]).status();
-        let root_b = b.to_string_lossy().into_owned();
-        write_commit(&b, &root_b, "file.txt", "two\n", "From B");
-        git_ok(&b, &["push", "origin", "main"]);
-
-        git_fetch(root_a.clone()).unwrap();
-        let status_after_fetch = git_status(root_a.clone());
-        assert_eq!(status_after_fetch.behind, 1);
-        git_pull(root_a.clone(), Some("ff-only".into())).unwrap();
-        assert_eq!(std::fs::read_to_string(a.join("file.txt")).unwrap(), "two\n");
-        assert_eq!(git_status(root_a.clone()).behind, 0);
-
-        write_commit(&a, &root_a, "file.txt", "three\n", "From A");
-        git_push(root_a.clone(), None).unwrap();
-        let origin_head = Command::new("git")
-            .arg("-C")
-            .arg(&origin)
-            .args(["rev-parse", "main"])
-            .output()
-            .unwrap();
-        let local_head = Command::new("git").arg("-C").arg(&a).args(["rev-parse", "HEAD"]).output().unwrap();
-        assert_eq!(origin_head.stdout, local_head.stdout);
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
     #[test]
     fn classify_errors_provides_recovery() {
         let (g, r) = classify_git_failure("CONFLICT (content): Merge conflict in a.txt", "Merge failed");
@@ -1758,6 +1728,16 @@ mod tests {
         let (g, r) = classify_git_failure("fatal: Not possible to fast-forward, aborting.", "Pull failed");
         assert!(g.contains("diverged"));
         assert!(r.contains(&"pull-rebase".to_string()));
+        let (g, r) = classify_git_failure("remote: CONFLICT ignored\n ! [rejected] main -> main (fetch first)", "Push failed");
+        assert!(g.contains("server has commits"));
+        assert_eq!(r, ["pull-rebase-push", "pull-merge-push"]);
+        let (g, r) = classify_git_failure("ssh: Could not resolve hostname x: nodename\nfatal: Could not read from remote repository.", "Fetch failed");
+        assert!(g.contains("could not be reached"), "{g}");
+        assert_eq!(r, ["retry"]);
+        let (g, r) = classify_git_failure("@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\nHost key verification failed.", "Push failed");
+        assert!(g.contains("intercepting") && r.is_empty());
+        let (g, _) = classify_git_failure("Host key verification failed.", "Push failed");
+        assert!(g.contains("ssh"));
         let (g, _) = classify_git_failure("fatal: Authentication failed for 'https://example.com'", "Push failed");
         assert!(g.contains("authenticate"));
     }

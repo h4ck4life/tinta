@@ -1092,6 +1092,112 @@ const tests = {
     assert.equal(await indent(), 'Spaces: 4');
   },
 
+  async 'fetch, pull and push show progress and can be cancelled'(open) {
+    const page = await open();
+    await page.click('[data-action="sidebar-tab"][data-tab="scm"]');
+    const sync = page.locator('.scm-sync').first();
+    assert.match(await sync.textContent(), /origin\/main · fetched just now/);
+    await page.evaluate(() => { window.__E2E__.gitHangs = 'git_push'; });
+    await page.click('[data-action="git-push"]');
+    await page.waitForSelector('[data-action="git-push"] .spinner');
+    assert.match(await page.textContent('#statusbar'), /Pushing… \(cancel\)/);
+    assert.doesNotMatch(await page.textContent('#statusbar'), /failed/);
+    assert.equal(await page.isDisabled('#branch-select'), true);
+    await sync.locator('[data-action="git-cancel"]').click();
+    await page.waitForFunction(() => !window.__tinta.state.gitBusy);
+    assert.match(await page.textContent('#statusbar'), /Push cancelled/);
+    assert.equal(await page.locator('.git-error-card').count(), 0);
+    assert.equal(await page.isDisabled('[data-action="git-push"]'), false);
+  },
+
+  async 'a rejected push is pulled and pushed in one go'(open) {
+    const page = await open();
+    await page.click('[data-action="sidebar-tab"][data-tab="scm"]');
+    await page.evaluate(() => {
+      window.__E2E__.gitFails = {
+        git_push: { context: 'Push failed', recovery: ['pull-rebase-push', 'pull-merge-push'] },
+        git_pull: { context: 'Pull failed', recovery: ['pull-autostash', 'commit'] },
+      };
+    });
+    await page.click('[data-action="git-push"]');
+    const card = page.locator('.git-error-card');
+    await card.waitFor();
+    assert.equal((await card.locator('p').textContent()).trim(), 'What to do.');
+    assert.equal((await card.locator('.btn.primary').textContent()).trim(), 'Rebase and Push');
+    await page.click('[data-action="close-git-error"] >> nth=0');
+    assert.doesNotMatch(await page.textContent('#statusbar'), /Git error/);
+    await page.evaluate(() => { window.__E2E__.gitFails.git_push = { context: 'Push failed', recovery: ['pull-rebase-push'] }; });
+    await page.click('[data-action="git-push"]');
+    await card.getByRole('button', { name: 'Rebase and Push' }).click();
+    // The pull stops at uncommitted changes, and still ends in the push that was asked for.
+    await card.getByRole('button', { name: 'Set Aside and Pull' }).click();
+    await page.waitForFunction(() => window.__E2E__.calls.filter((c) => c.cmd === 'git_push').length === 3);
+    const pulls = (await called(page, 'git_pull')).map(({ mode, autostash }) => [mode, autostash]);
+    assert.deepEqual(pulls, [['rebase', false], ['rebase', true]]);
+  },
+
+  async 'a force push says what it removes and asks first'(open) {
+    const page = await open();
+    await page.click('[data-action="sidebar-tab"][data-tab="scm"]');
+    const choose = async () => {
+      await page.click('[data-action="git-more"]');
+      await page.locator('.context-menu button', { hasText: 'Force Push' }).click();
+      await page.getByText('abc1234 Old words (Sam)').waitFor();
+    };
+    await choose();
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => !window.__tinta.state.modal);
+    assert.equal((await called(page, 'git_push')).length, 0, 'Enter must not replace anything');
+    await choose();
+    await button(page, 'Force Push').click();
+    await waitCall(page, 'git_push');
+    const [push] = await called(page, 'git_push');
+    assert.deepEqual([push.how, push.expect], ['force', 'a'.repeat(40)]);
+  },
+
+  async 'the Git panel tells how a branch relates to the server'(open) {
+    const page = await open();
+    await page.click('[data-action="sidebar-tab"][data-tab="scm"]');
+    const show = (change) => page.evaluate((c) => {
+      const { state } = window.__tinta;
+      window.__E2E__.status = { ...state.git, ...c };
+      window.dispatchEvent(new Event('focus'));
+    }, change);
+    const push = page.locator('[data-action="git-push"]');
+    await show({ upstream: '', ahead: 0 });
+    await page.getByText('This branch is only on this computer').waitFor();
+    assert.equal((await push.textContent()).trim(), 'Publish');
+    await show({ upstream: 'origin/main', upstreamGone: true });
+    await page.getByText('origin/main was deleted on the server').waitFor();
+    await show({ upstream: '', upstreamGone: false, hasRemote: false });
+    await page.getByText('No remote yet').waitFor();
+    await push.click();
+    await page.fill('#prompt-input', 'git@example.com:me/x.git');
+    await show({ hasRemote: true });
+    await page.waitForFunction(() => window.__tinta.state.git.hasRemote);
+    await page.press('#prompt-input', 'Enter');
+    await waitCall(page, 'git_push');
+    assert.equal((await called(page, 'git_add_remote'))[0].url, 'git@example.com:me/x.git');
+  },
+
+  async 'automatic fetch is off until it is turned on'(open) {
+    const page = await open();
+    await page.click('[data-action="sidebar-tab"][data-tab="scm"]');
+    await page.evaluate(() => { window.__E2E__.status = { ...window.__tinta.state.git, lastFetch: Date.now() - 3600e3 }; window.dispatchEvent(new Event('focus')); });
+    await page.getByText('fetched 1 h ago').waitFor();
+    await page.waitForTimeout(5000);
+    assert.equal((await called(page, 'git_fetch')).length, 0);
+    await page.evaluate(() => { window.__E2E__.gitHangs = 'git_fetch'; });
+    await page.click('[data-action="git-more"]');
+    await page.locator('.context-menu button', { hasText: 'Fetch Automatically' }).click();
+    await waitCall(page, 'git_fetch');
+    assert.equal(await page.isDisabled('[data-action="git-push"]'), false, 'it stays out of the way');
+    // What the user asks for goes first.
+    await page.click('[data-action="git-push"]');
+    await waitCall(page, 'git_push');
+    assert.equal((await called(page, 'git_cancel')).length, 1);
+  },
+
   async 'lines that differ from Git are marked'(open) {
     const page = await open(() => { window.__E2E__.gitBase = { 'note.txt': 'alpha\nneedle\nthird line\ngone\n' }; });
     const marks = () => page.evaluate(() => [...document.querySelectorAll('.change-marker')].map((m) => m.className.replace('change-marker ', '')));
