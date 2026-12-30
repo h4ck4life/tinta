@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildUnifiedDiff, parseUnifiedDiff } from '../web/diff.js';
+import { pairRows, buildUnifiedDiff, parseUnifiedDiff } from '../web/diff.js';
 
 test('unified diff detects additions and deletions', () => {
   const diff = buildUnifiedDiff('one\ntwo\nthree\n', 'one\nTWO\nthree\nfour\n', 'old', 'new');
@@ -34,4 +34,10 @@ test('parseUnifiedDiff tracks line numbers and hunk headers', () => {
   const add = rows.find((r) => r.type === 'add');
   assert.equal(del.oldNo, 2);
   assert.equal(add.newNo, 2);
+});
+
+test('side-by-side rows pair deletions with additions and pad the shorter side', () => {
+  const rows = parseUnifiedDiff('@@ -1,4 +1,3 @@\n same\n-a\n-b\n+c\n tail\n');
+  const pairs = pairRows(rows).map((p) => (p.full ? 'hunk' : [p.left?.text ?? null, p.right?.text ?? null]));
+  assert.deepEqual(pairs, ['hunk', ['same', 'same'], ['a', 'c'], ['b', null], ['tail', 'tail']]);
 });

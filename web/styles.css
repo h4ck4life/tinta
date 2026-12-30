@@ -1111,6 +1111,30 @@ button {
   font-weight: 600;
 }
 
+.diff-split {
+  width: 100%;
+}
+
+.diff-pair {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+
+.diff-cell + .diff-cell {
+  border-left: 1px solid var(--border);
+}
+
+.diff-cell.empty {
+  background: var(--bg-panel);
+}
+
+/* Wrapping keeps both sides aligned without separate horizontal scrollbars. */
+.diff-split .code {
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .git-error-card {
   max-width: 680px;
   width: 90vw;
@@ -1605,6 +1629,18 @@ button.status-item:hover {
   overflow: hidden;
   cursor: pointer;
   position: relative;
+}
+
+.minimap-thumb {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  border: 1px solid var(--accent);
+  border-radius: 2px;
+  background: var(--accent-soft);
+  opacity: 0.6;
+  pointer-events: none;
 }
 
 .minimap canvas {

@@ -32,7 +32,7 @@ import {
   isDiagram,
   isTextTab,
 } from './editor.js';
-import { parseUnifiedDiff, buildUnifiedDiff, rowsToHtml, escapeHtml } from './diff.js';
+import { parseUnifiedDiff, buildUnifiedDiff, rowsToHtml, rowsToSplitHtml, escapeHtml } from './diff.js';
 import { initMarkdown, renderMarkdownTo, renderMermaidTo, configureMermaid, markdownToSafeHtml } from './preview.js';
 
 // ---------------------------------------------------------------------------
@@ -57,7 +57,7 @@ const state = {
     darkOverride: null,
     scrollSync: true,
     wordWrap: false,
-    minimap: false,
+    minimap: true,
     indentWidth: 4,
     useTabs: false,
     searchMaxFiles: 3000,
@@ -86,6 +86,7 @@ const state = {
   gitError: null,
   diff: null,
   diffStaged: false,
+  diffMode: 'split',
   diffAllText: null,
   history: {
     query: '',
@@ -154,7 +155,6 @@ let autosaveTimer = null;
 let sessionTimer = null;
 let hoverTimer = null;
 let hoverCoords = { x: 0, y: 0 };
-let syncingScroll = false;
 let pendingHoverToken = null;
 
 const invokeSafe = async (cmd, args) => {
@@ -441,7 +441,11 @@ function createStateForTab(tab) {
     },
     onState: (update) => {
       const t = findTab(tab.id);
-      if (t) t.cmState = update.state;
+      if (!t) return;
+      t.cmState = update.state;
+      const { anchor, head } = update.state.selection.main;
+      t.lastSelection = { anchor, head };
+      if (update.geometryChanged && !update.docChanged) scheduleMinimap();
     },
     keymap: [
       { key: 'Mod-s', run: () => { const t = activeTab(); if (t) saveTab(t); return true; } },
@@ -460,9 +464,12 @@ function createStateForTab(tab) {
   tab._callbacks = callbacks;
 }
 
+let minimapFrame = 0;
+
 function scheduleMinimap() {
-  if (!state.settings.minimap) return;
-  requestAnimationFrame(() => {
+  if (!state.settings.minimap || minimapFrame) return;
+  minimapFrame = requestAnimationFrame(() => {
+    minimapFrame = 0;
     drawMinimapForGroup('left');
     drawMinimapForGroup('right');
   });
@@ -486,12 +493,9 @@ function schedulePreview(tabId) {
     const tab = findTab(tabId);
     if (!tab) return;
     const group = groupOfTab(tab);
-    if (group && state.activeView === 'editor' && state.groups[group].activeId === tab.id) {
-      renderGroup(group);
-    }
-    if (tab.kind === 'markdown' || tab.kind === 'svg' || tab.kind === 'diagram') {
-      renderPreviewForGroup(group);
-    }
+    if (!group || state.groups[group].activeId !== tab.id) return;
+    // Only the preview pane depends on the text; the editor already shows it.
+    if (groupDom[group].preview.style.display !== 'none') renderPreviewForGroup(group);
   }, 220);
 }
 
@@ -605,7 +609,7 @@ function buildEditorGroups() {
       <div class="tab-toolbar" data-toolbar="${group}" style="display:none"></div>
       <div class="editor-host">
         <div class="editor-pane" data-editor="${group}" style="display:none"></div>
-        <div class="minimap" data-minimap="${group}" style="display:none"><canvas></canvas></div>
+        <div class="minimap" data-minimap="${group}" style="display:none"><canvas></canvas><div class="minimap-thumb"></div></div>
         <div class="preview-pane" data-preview="${group}" style="display:none"></div>
         <div class="image-viewer" data-image="${group}" style="display:none"></div>
         <div class="welcome" data-welcome="${group}" style="display:none"></div>
@@ -624,7 +628,11 @@ function buildEditorGroups() {
       welcome: section.querySelector(`[data-welcome="${group}"]`),
       view: null,
       renderedTabId: null,
+      viewTabId: null, // tab whose document the CodeMirror view holds
+      scrollDriver: 'editor',
     };
+    wireScrollDriver(group);
+    wireMinimap(group);
   }
   const splitGrip = document.createElement('div');
   splitGrip.className = 'split-grip';
@@ -1038,17 +1046,16 @@ async function openFile(rel, options = {}) {
     logError(`Could not open ${rel}`, err);
     return null;
   }
-  state.groups[group].tabs.push(tab);
-  activateTab(group, tab.id);
-  if (state.activeView !== 'editor') {
-    state.activeView = 'editor';
-    renderMainView();
-  }
+  // Set before activating so it applies on open, not on some later render while typing.
   if (options.caret != null) {
     setPendingSelection(tab, options.caret);
   } else if (options.scrollLine != null) {
     setPendingLine(tab, options.scrollLine);
   }
+  state.groups[group].tabs.push(tab);
+  const wasEditor = state.activeView === 'editor';
+  activateTab(group, tab.id);
+  if (!wasEditor) renderMainView();
   openLspDocument(tab);
   return tab;
 }
@@ -1090,11 +1097,6 @@ function activateTab(group, id) {
     renderGroup(group);
     return;
   }
-  const dom = groupDom[group];
-  const previous = g.tabs.find((t) => t.id === g.activeId);
-  if (previous && dom.view) {
-    previous.cmState = dom.view.state;
-  }
   g.activeId = id;
   state.activeGroup = group;
   state.activeView = 'editor';
@@ -1124,11 +1126,10 @@ function renderGroup(group) {
   const dom = groupDom[group];
   if (!dom) return;
   const g = state.groups[group];
-  // Save current editor state before switching.
-  const prevTab = dom.renderedTabId ? findTab(dom.renderedTabId) : null;
-  if (prevTab && dom.view && prevTab.kind !== 'image' && prevTab.id !== g.activeId) {
-    prevTab.cmState = dom.view.state;
-  }
+  // Remember where the shown document is scrolled; tab.cmState is kept current by onState.
+  const sourceWasVisible = !!dom.view && dom.editorPane.clientHeight > 0;
+  const shownTab = dom.viewTabId ? findTab(dom.viewTabId) : null;
+  if (shownTab && sourceWasVisible) shownTab.scrollSnapshot = dom.view.scrollSnapshot();
   renderTabStrip(group);
   const tab = activeTab(group);
   dom.renderedTabId = tab?.id || null;
@@ -1167,9 +1168,22 @@ function renderGroup(group) {
   dom.toolbar.style.display = tab.kind === 'markdown' || tab.kind === 'svg' || tab.kind === 'diagram' ? 'flex' : 'none';
   if (showSource) {
     const view = ensureGroupEditor(group);
-    if (!tab.cmState) createStateForTab(tab);
-    const stateToUse = tab.cmState;
-    dom.view.setState(stateToUse);
+    if (!tab.cmState) {
+      const last = tab.lastSelection;
+      createStateForTab(tab);
+      if (last) {
+        const max = tab.cmState.doc.length;
+        tab.cmState = tab.cmState.update({ selection: { anchor: Math.min(last.anchor, max), head: Math.min(last.head, max) } }).state;
+      }
+    }
+    // setState rebuilds the whole view and loses its measured scroll geometry, so only swap when
+    // the document shown really changes, never as part of a routine re-render.
+    const swapped = view.state !== tab.cmState;
+    if (swapped) view.setState(tab.cmState);
+    dom.viewTabId = tab.id;
+    if ((swapped || !sourceWasVisible) && tab.scrollSnapshot) {
+      view.dispatch({ effects: tab.scrollSnapshot });
+    }
     if (tab._coverageComp) {
       const lines = coverageLinesForTab(tab);
       dom.view.dispatch({ effects: tab._coverageComp.reconfigure(coverageDecorationsExtension(lines)) });
@@ -1187,7 +1201,7 @@ function renderGroup(group) {
     applyDiagnosticsForTab(tab, dom.view);
   }
   dom.minimap.style.display = state.settings.minimap && showSource ? 'block' : 'none';
-  if (state.settings.minimap && showSource) drawMinimapForGroup(group);
+  if (state.settings.minimap && showSource) scheduleMinimap();
   renderTabToolbar(group, tab);
   if (showPreview) renderPreviewForGroup(group);
   renderStatusBar();
@@ -1265,8 +1279,11 @@ function renderTabToolbar(group, tab) {
 async function renderPreviewForGroup(group) {
   const tab = activeTab(group);
   if (!tab) return;
-  const el = groupDom[group].preview;
+  const dom = groupDom[group];
+  const el = dom.preview;
   if (tab.kind === 'markdown') {
+    const keepTop = el.dataset.tabId === tab.id ? el.scrollTop : 0;
+    el.dataset.tabId = tab.id;
     await renderMarkdownTo(el, tab.text, {
       theme: state.theme,
       resolveImage: async (src) => {
@@ -1283,7 +1300,8 @@ async function renderPreviewForGroup(group) {
       },
       openLink: (url) => invoke('open_external', { url }).catch((e) => logError('Could not open link', e)),
     });
-    wirePreviewScrollSync(group, tab);
+    if (tab.view === 'split' && dom.scrollDriver !== 'preview') syncSplitScroll(group);
+    else if (keepTop) el.scrollTop = keepTop;
   } else if (tab.kind === 'svg') {
     const blob = new Blob([tab.text], { type: 'image/svg+xml' });
     const url = URL.createObjectURL(blob);
@@ -1294,41 +1312,42 @@ async function renderPreviewForGroup(group) {
   }
 }
 
-function wirePreviewScrollSync(group, tab) {
+/**
+ * Split-view scroll sync is one-way: only the pane the user last interacted with moves the other.
+ * Scroll events caused by re-rendering, layout or the sync itself never feed back.
+ */
+function wireScrollDriver(group) {
   const dom = groupDom[group];
-  const preview = dom.preview;
-  preview.onscroll = () => {
-    if (!state.settings.scrollSync || tab.view !== 'split' || syncingScroll) return;
-    const view = dom.view;
-    if (!view) return;
-    syncingScroll = true;
-    const maxP = preview.scrollHeight - preview.clientHeight;
-    const maxE = view.scrollDOM.scrollHeight - view.scrollDOM.clientHeight;
-    if (maxP > 0 && maxE > 0) {
-      view.scrollDOM.scrollTop = (preview.scrollTop / maxP) * maxE;
+  const track = (el, name) => {
+    for (const type of ['wheel', 'mousedown', 'touchstart', 'keydown', 'focusin']) {
+      el.addEventListener(type, () => (dom.scrollDriver = name), { passive: true, capture: true });
     }
-    setTimeout(() => (syncingScroll = false), 30);
   };
+  track(dom.editorPane, 'editor');
+  track(dom.preview, 'preview');
+  dom.preview.addEventListener('scroll', () => {
+    if (dom.scrollDriver === 'preview') syncSplitScroll(group);
+  }, { passive: true });
+}
+
+function syncSplitScroll(group) {
+  const dom = groupDom[group];
+  const tab = activeTab(group);
+  if (!dom?.view || !tab || tab.kind !== 'markdown' || tab.view !== 'split' || !state.settings.scrollSync) return;
+  const editor = dom.view.scrollDOM;
+  const [from, to] = dom.scrollDriver === 'preview' ? [dom.preview, editor] : [editor, dom.preview];
+  const maxFrom = from.scrollHeight - from.clientHeight;
+  const maxTo = to.scrollHeight - to.clientHeight;
+  if (maxFrom > 0 && maxTo > 0) to.scrollTop = (from.scrollTop / maxFrom) * maxTo;
 }
 
 function onEditorScroll(group) {
   const dom = groupDom[group];
   const tab = activeTab(group);
   if (!dom?.view || !tab) return;
-  if (tab.kind === 'markdown' && tab.view === 'split' && state.settings.scrollSync && !syncingScroll) {
-    syncingScroll = true;
-    const preview = dom.preview;
-    const maxP = preview.scrollHeight - preview.clientHeight;
-    const maxE = dom.view.scrollDOM.scrollHeight - dom.view.scrollDOM.clientHeight;
-    if (maxP > 0 && maxE > 0) {
-      preview.scrollTop = (dom.view.scrollDOM.scrollTop / maxE) * maxP;
-    }
-    setTimeout(() => (syncingScroll = false), 30);
-  }
-  if (state.settings.minimap) drawMinimapForGroup(group);
-  const line = Math.floor(dom.view.state.doc.lineAt(dom.view.state.selection.main.head).number - 1);
-  const tabForLayout = tab;
-  tabForLayout.scrollLine = dom.view.state.doc.lineAt(dom.view.state.selection.main.head).number - 1;
+  if (dom.scrollDriver !== 'preview') syncSplitScroll(group);
+  positionMinimapThumb(group);
+  tab.scrollLine = dom.view.state.doc.lineAt(dom.view.state.selection.main.head).number - 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -1498,51 +1517,91 @@ function zoomImageActive(kind) {
 // Minimap
 // ---------------------------------------------------------------------------
 
+const MINIMAP_WIDTH = 78;
+const MINIMAP_MAX_LINE_PX = 3;
+
+/** Scale shared by minimap drawing, the viewport thumb and dragging. */
+function minimapMetrics(dom) {
+  const scroller = dom.view.scrollDOM;
+  const trackH = dom.minimap.clientHeight;
+  const docH = Math.max(1, dom.view.contentHeight);
+  const drawnH = Math.min(trackH, (docH / dom.view.defaultLineHeight) * MINIMAP_MAX_LINE_PX);
+  const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+  const thumbH = Math.min(drawnH, Math.max(8, (scroller.clientHeight / docH) * drawnH));
+  return { scroller, trackH, docH, drawnH, maxScroll, thumbH };
+}
+
+function minimapVisible(dom) {
+  return !!(dom?.view && state.settings.minimap && dom.minimap.clientHeight > 0);
+}
+
+function positionMinimapThumb(group) {
+  const dom = groupDom[group];
+  if (!minimapVisible(dom)) return;
+  const m = minimapMetrics(dom);
+  const frac = m.maxScroll > 0 ? Math.min(1, m.scroller.scrollTop / m.maxScroll) : 0;
+  const thumb = dom.minimap.querySelector('.minimap-thumb');
+  thumb.style.height = `${m.thumbH}px`;
+  thumb.style.transform = `translateY(${frac * (m.drawnH - m.thumbH)}px)`;
+}
+
 function drawMinimapForGroup(group) {
   const dom = groupDom[group];
-  if (!dom || !state.settings.minimap || dom.minimap.style.display === 'none') return;
-  const view = dom.view;
+  if (!minimapVisible(dom)) return;
+  const { view } = dom;
   const canvas = dom.minimap.querySelector('canvas');
-  if (!view || !canvas) return;
-  const width = 78;
-  const height = dom.minimap.clientHeight || 400;
+  const m = minimapMetrics(dom);
   const dpr = window.devicePixelRatio || 1;
-  canvas.width = Math.floor(width * dpr);
-  canvas.height = Math.floor(height * dpr);
+  canvas.width = Math.floor(MINIMAP_WIDTH * dpr);
+  canvas.height = Math.floor(m.trackH * dpr);
   const ctx = canvas.getContext('2d');
   ctx.scale(dpr, dpr);
-  ctx.clearRect(0, 0, width, height);
+  ctx.fillStyle = getComputedStyle(dom.minimap).getPropertyValue('--text-muted');
+  ctx.globalAlpha = 0.6;
   const doc = view.state.doc;
-  const lines = doc.lines;
-  const lineH = Math.max(1, Math.min(3, height / Math.max(1, lines)));
-  const totalH = lineH * lines;
-  const offset = totalH > height ? Math.floor((view.scrollDOM.scrollTop / Math.max(1, view.scrollDOM.scrollHeight - view.scrollDOM.clientHeight)) * (totalH - height)) : 0;
-  const styles = getComputedStyle(document.getElementById('app'));
-  const muted = styles.getPropertyValue('--text-faint') || '#5d6676';
-  const accent = styles.getPropertyValue('--accent') || '#4c9aff';
-  for (let i = 0; i < lines; i++) {
-    const y = i * lineH - offset;
-    if (y < -lineH || y > height) continue;
-    const text = doc.line(i + 1).text;
-    const len = Math.min(text.length, 80);
-    ctx.fillStyle = text.trim().length ? muted : 'transparent';
-    ctx.globalAlpha = 0.55;
-    ctx.fillRect(4, y, (len / 80) * (width - 10), Math.max(0.5, lineH - 0.3));
+  const tab = ' '.repeat(state.settings.indentWidth || 4);
+  const step = Math.max(1, Math.floor(doc.lines / (m.trackH * 2)));
+  const barH = Math.max(0.75, Math.min(MINIMAP_MAX_LINE_PX, (m.drawnH / doc.lines) * step) - 1);
+  for (let n = 1; n <= doc.lines; n += step) {
+    const line = doc.line(n);
+    const text = line.text.slice(0, 200).replaceAll('\t', tab).trimEnd();
+    if (!text) continue;
+    const indent = Math.min(80, text.length - text.trimStart().length);
+    const y = (view.lineBlockAt(line.from).top / m.docH) * m.drawnH;
+    const unit = (MINIMAP_WIDTH - 10) / 80;
+    ctx.fillRect(5 + indent * unit, y, Math.max(1, (Math.min(80, text.length) - indent) * unit), barH);
   }
-  // viewport indicator
-  const firstLine = doc.lineAt(view.state.selection.main.head).number - 1;
-  const vy = Math.floor((firstLine / Math.max(1, lines)) * height);
-  ctx.globalAlpha = 1;
-  ctx.fillStyle = accent;
-  ctx.fillRect(0, vy, width, Math.max(2, Math.floor((view.scrollDOM.clientHeight / Math.max(1, view.scrollDOM.scrollHeight)) * height)));
-  dom.minimap.onclick = (ev) => {
-    const rect = dom.minimap.getBoundingClientRect();
-    const frac = (ev.clientY - rect.top) / rect.height;
-    const lineNo = Math.min(lines, Math.max(1, Math.round(frac * lines)));
-    const line = doc.line(lineNo);
-    view.dispatch({ selection: { anchor: line.from }, scrollIntoView: true });
-    view.focus();
+  positionMinimapThumb(group);
+}
+
+/** Clicking or dragging scrolls the editor; the cursor and focus stay where they are. */
+function wireMinimap(group) {
+  const dom = groupDom[group];
+  const scrollTo = (ev) => {
+    if (!minimapVisible(dom)) return;
+    const m = minimapMetrics(dom);
+    const y = ev.clientY - dom.minimap.getBoundingClientRect().top;
+    dom.scrollDriver = 'editor';
+    m.scroller.scrollTop = (y / m.drawnH) * m.docH - m.scroller.clientHeight / 2;
   };
+  dom.minimap.addEventListener('mousedown', (ev) => {
+    if (ev.button !== 0) return;
+    ev.preventDefault();
+    scrollTo(ev);
+    const stop = () => {
+      window.removeEventListener('mousemove', scrollTo);
+      window.removeEventListener('mouseup', stop);
+    };
+    window.addEventListener('mousemove', scrollTo);
+    window.addEventListener('mouseup', stop);
+  });
+  dom.minimap.addEventListener('wheel', (ev) => {
+    if (!dom.view) return;
+    ev.preventDefault();
+    dom.scrollDriver = 'editor';
+    dom.view.scrollDOM.scrollTop += ev.deltaY;
+  }, { passive: false });
+  new ResizeObserver(() => scheduleMinimap()).observe(dom.minimap);
 }
 
 // ---------------------------------------------------------------------------
@@ -2333,6 +2392,17 @@ function changesListHtml(g) {
   return html;
 }
 
+function diffHtml(rows) {
+  return state.diffMode === 'split'
+    ? `<div class="diff-view diff-split">${rowsToSplitHtml(rows)}</div>`
+    : `<div class="diff-view">${rowsToHtml(rows)}</div>`;
+}
+
+function diffModeToggle() {
+  const button = (mode, label) => `<button data-action="diff-mode" data-mode="${mode}" class="${state.diffMode === mode ? 'active' : ''}">${label}</button>`;
+  return `<div class="segmented">${button('split', 'Side by side')}${button('unified', 'Unified')}</div>`;
+}
+
 function renderChangesView(root) {
   const g = state.git;
   if (!g || !g.isRepo) {
@@ -2347,7 +2417,7 @@ function renderChangesView(root) {
     } else if (state.diff.error) {
       detail = `<div class="empty-hint" style="color:var(--danger)">${escapeHtml(state.diff.error)}</div>`;
     } else {
-      detail = `<div class="diff-view">${rowsToHtml(parseUnifiedDiff(state.diff.patch || ''))}</div>`;
+      detail = `${diffHtml(parseUnifiedDiff(state.diff.patch || ''))}`;
     }
   } else {
     detail = `<div class="empty-hint">Select a changed file to view its diff.</div>`;
@@ -2371,6 +2441,8 @@ function renderChangesView(root) {
           <div class="git-header">
             ${state.diff ? `<strong>${escapeHtml(state.diff.rel)}</strong><span class="badge">${state.diffStaged ? 'staged' : 'working'}</span>
               ${state.diffStaged ? `<button class="btn" data-action="unstage-file" data-rel="${escapeHtml(state.diff.rel)}">Unstage</button>` : `<button class="btn" data-action="stage-file" data-rel="${escapeHtml(state.diff.rel)}">Stage</button>`}` : '<span>Diff</span>'}
+            <span class="grow"></span>
+            ${diffModeToggle()}
           </div>
           <div class="git-detail-scroll">${detail}</div>
         </div>
@@ -2433,10 +2505,11 @@ function renderHistoryView(root) {
       <div class="git-header">
         <strong>${escapeHtml(h.compare.label || 'Compare')}</strong>
         <span class="grow"></span>
+        ${diffModeToggle()}
         <button class="btn" data-action="clear-history-compare">Back to commit</button>
       </div>
       <div class="git-detail-scroll">
-        ${h.compare.loading ? '<div class="empty-hint">Loading comparison…</div>' : `<div class="diff-view">${rowsToHtml(parseUnifiedDiff(h.compare.patch || ''))}</div>`}
+        ${h.compare.loading ? '<div class="empty-hint">Loading comparison…</div>' : diffHtml(parseUnifiedDiff(h.compare.patch || ''))}
       </div>
     `;
   } else if (selected && h.detail) {
@@ -2458,11 +2531,12 @@ function renderHistoryView(root) {
           <button class="btn" data-action="compare-history-head">Compare with HEAD</button>
           <button class="btn" data-action="cherry-pick-commit" data-hash="${escapeHtml(c.hash)}">Cherry-pick</button>
           <button class="btn" data-action="revert-commit" data-hash="${escapeHtml(c.hash)}">Revert</button>
+          ${diffModeToggle()}
         </div>
         ${files.length ? `<div style="display:flex;gap:4px;flex-wrap:wrap">${fileChips}</div>` : ''}
       </div>
       <div class="git-detail-scroll">
-        ${h.fileSelected ? `<div class="diff-view">${rowsToHtml(parseUnifiedDiff(h.filePatch || ''))}</div>` : `<div class="diff-view">${rowsToHtml(parseUnifiedDiff(h.detail.patch || ''))}</div>`}
+        ${diffHtml(parseUnifiedDiff((h.fileSelected ? h.filePatch : h.detail.patch) || ''))}
       </div>
     `;
   } else {
@@ -2544,10 +2618,11 @@ function renderCompareView(root) {
         <h2>Compare · ${escapeHtml(cmp.rel)}</h2>
         <span class="branch-chip">${escapeHtml(cmp.oldLabel)} → ${escapeHtml(cmp.newLabel)}</span>
         <span class="grow"></span>
+        ${diffModeToggle()}
         <button class="btn" data-action="close-view">Close</button>
       </div>
       <div class="git-detail-scroll">
-        ${cmp.empty ? '<div class="empty-hint">No differences.</div>' : `<div class="diff-view">${rowsToHtml(cmp.rows)}</div>`}
+        ${cmp.empty ? '<div class="empty-hint">No differences.</div>' : diffHtml(cmp.rows)}
       </div>
     </div>
   `;
@@ -3176,6 +3251,7 @@ function commandItems() {
     { label: 'Toggle Split Editor', hint: modKey('\\'), action: () => toggleSplit() },
     { label: 'Toggle Word Wrap', action: () => toggleWordWrap() },
     { label: 'Toggle Minimap', action: () => toggleMinimap() },
+    { label: 'Toggle Side-by-Side / Unified Diff', action: () => { state.diffMode = state.diffMode === 'split' ? 'unified' : 'split'; if (state.activeView !== 'editor') renderMainView(); } },
     { label: 'Toggle Auto Save', action: () => toggleAutoSave() },
     { label: 'Toggle Light / Dark Theme', action: () => toggleTheme() },
     { label: 'Increase Font Size', hint: modKey('+'), action: () => adjustFont(1) },
@@ -3444,6 +3520,10 @@ async function handleAction(action, el, ev) {
       break;
     case 'show-changes':
       showChangesView();
+      break;
+    case 'diff-mode':
+      state.diffMode = el.dataset.mode;
+      renderMainView();
       break;
     case 'close-view':
       state.activeView = 'editor';
@@ -3963,9 +4043,10 @@ async function reloadCleanTabs() {
     if (tab.kind === 'image' || isDirty(tab)) continue;
     try {
       const file = await invoke('read_text_file', { root: state.root, rel: tab.rel });
+      tab.mtime = file.mtime;
+      if (isDirty(tab) || file.text === tab.text) continue;
       tab.text = file.text;
       tab.savedText = file.text;
-      tab.mtime = file.mtime;
       tab.cmState = null;
     } catch {}
   }
