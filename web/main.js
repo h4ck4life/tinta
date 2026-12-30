@@ -963,6 +963,7 @@ function applyDomSettings() {
 
 function wireGlobalEvents() {
   document.addEventListener('click', onDocumentClick);
+  keepClicksThroughRedraws();
   document.addEventListener('auxclick', (ev) => {
     if (ev.target.closest('a')) ev.preventDefault();
   });
@@ -1036,6 +1037,22 @@ async function openRenderedLink(href, container, fromRel) {
       scrollToAnchor(groupDom[group].preview, anchor);
     }
   }
+}
+
+/** A panel can be redrawn between press and release. The browser then drops the click, so pass it to the new copy. */
+function keepClicksThroughRedraws() {
+  const control = (el) => el?.closest?.('[data-action], [data-click]');
+  let pressed = null;
+  document.addEventListener('mousedown', (ev) => {
+    pressed = ev.button === 0 ? control(ev.target) : null;
+  }, true);
+  document.addEventListener('mouseup', (ev) => {
+    const old = pressed;
+    pressed = null;
+    if (!old || old.isConnected || ev.button !== 0) return;
+    const now = control(document.elementFromPoint(ev.clientX, ev.clientY));
+    if (now && now.tagName === old.tagName && JSON.stringify(now.dataset) === JSON.stringify(old.dataset)) now.click();
+  }, true);
 }
 
 function onDocumentClick(ev) {
@@ -1773,7 +1790,8 @@ async function renderPreviewForGroup(group) {
   const dom = groupDom[group];
   const el = dom.preview;
   if (tab.kind === 'markdown') {
-    const keepTop = el.dataset.tabId === tab.id ? el.scrollTop : 0;
+    const redraw = el.dataset.tabId === tab.id && el.childElementCount > 0;
+    const top = redraw ? el.scrollTop : tab.previewScroll || 0;
     el.dataset.tabId = tab.id;
     await renderMarkdownTo(el, tab.text, {
       theme: state.theme,
@@ -1793,7 +1811,8 @@ async function renderPreviewForGroup(group) {
       openLink: (href) => openRenderedLink(href, el, tab.rel),
     });
     if (tab.view === 'split' && dom.scrollDriver !== 'preview') syncSplitScroll(group);
-    else if (keepTop || tab.previewScroll) el.scrollTop = keepTop || tab.previewScroll;
+    // Setting it even to the same place would cut off a scroll that is under way.
+    else if (el.scrollTop !== top) el.scrollTop = top;
   } else if (tab.kind === 'svg') {
     const blob = new Blob([tab.text], { type: 'image/svg+xml' });
     const url = URL.createObjectURL(blob);

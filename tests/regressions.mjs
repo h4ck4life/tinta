@@ -246,6 +246,48 @@ const tests = {
     assert.match(await page.evaluate(() => document.activeElement.className), /search-hit/);
   },
 
+  async 'a click still counts when the panel is redrawn under it'(open) {
+    const page = await open(() => {
+      window.__E2E__.files['README.md'] = 'needle\n';
+    });
+    await page.click('[data-action="sidebar-tab"][data-tab="search"]');
+    await page.fill('#search-query', 'needle');
+    await page.waitForSelector('.search-hit[data-rel="README.md"]');
+    const press = async (redraw) => {
+      const box = await page.locator('.search-file[data-rel="README.md"]').boundingBox();
+      await page.mouse.move(box.x + 60, box.y + box.height / 2);
+      await page.mouse.down();
+      if (redraw) await page.evaluate(() => { const list = document.getElementById('search-results'); list.innerHTML = String(list.innerHTML); });
+      await page.mouse.up();
+      return page.locator('.search-hit[data-rel="README.md"]').count();
+    };
+    assert.equal(await press(true), 0, 'folded once');
+    assert.notEqual(await press(true), 0, 'unfolded once');
+    assert.equal(await press(false), 0, 'an ordinary click counts once');
+  },
+
+  async 'a preview redraw does not undo scrolling to the top'(open) {
+    const page = await open(() => {
+      window.__E2E__.files['README.md'] = Array.from({ length: 200 }, (_, i) => `para ${i}\n`).join('\n');
+    });
+    await page.click('.tree-row[data-rel="README.md"]');
+    await page.click('[data-action="tab-view"][data-view="split"]');
+    await page.waitForFunction(() => document.querySelector('.preview-pane').textContent.includes('para 199'));
+    await page.evaluate(() => {
+      const preview = document.querySelector('.preview-pane');
+      preview.dispatchEvent(new WheelEvent('wheel'));
+      preview.scrollTop = 2000;
+    });
+    await page.waitForFunction(() => document.querySelector('.cm-scroller').scrollTop > 500);
+    // The redraw comes before the browser has reported the scroll.
+    await page.evaluate(() => {
+      document.querySelector('.preview-pane').scrollTop = 0;
+      document.querySelector('[data-action="refresh-preview"]').click();
+    });
+    await page.waitForTimeout(300);
+    assert.deepEqual(await page.evaluate(() => ['.preview-pane', '.cm-scroller'].map((el) => document.querySelector(el).scrollTop)), [0, 0]);
+  },
+
   async 'completions say what each entry is'(open) {
     const page = await open(() => {
       window.__E2E__.localCompletions = [{ label: 'total', kind: 'word', detail: '×2' }, { label: 'tpl', kind: 'snippet', template: 'x' }];
