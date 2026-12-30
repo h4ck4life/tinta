@@ -266,6 +266,28 @@ const tests = {
     assert.equal(await press(false), 0, 'an ordinary click counts once');
   },
 
+  async 'a preview redraw does not undo scrolling to the top'(open) {
+    const page = await open(() => {
+      window.__E2E__.files['README.md'] = Array.from({ length: 200 }, (_, i) => `para ${i}\n`).join('\n');
+    });
+    await page.click('.tree-row[data-rel="README.md"]');
+    await page.click('[data-action="tab-view"][data-view="split"]');
+    await page.waitForFunction(() => document.querySelector('.preview-pane').textContent.includes('para 199'));
+    await page.evaluate(() => {
+      const preview = document.querySelector('.preview-pane');
+      preview.dispatchEvent(new WheelEvent('wheel'));
+      preview.scrollTop = 2000;
+    });
+    await page.waitForFunction(() => document.querySelector('.cm-scroller').scrollTop > 500);
+    // The redraw comes before the browser has reported the scroll.
+    await page.evaluate(() => {
+      document.querySelector('.preview-pane').scrollTop = 0;
+      document.querySelector('[data-action="refresh-preview"]').click();
+    });
+    await page.waitForTimeout(300);
+    assert.deepEqual(await page.evaluate(() => ['.preview-pane', '.cm-scroller'].map((el) => document.querySelector(el).scrollTop)), [0, 0]);
+  },
+
   async 'completions say what each entry is'(open) {
     const page = await open(() => {
       window.__E2E__.localCompletions = [{ label: 'total', kind: 'word', detail: '×2' }, { label: 'tpl', kind: 'snippet', template: 'x' }];

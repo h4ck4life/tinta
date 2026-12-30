@@ -1790,7 +1790,8 @@ async function renderPreviewForGroup(group) {
   const dom = groupDom[group];
   const el = dom.preview;
   if (tab.kind === 'markdown') {
-    const keepTop = el.dataset.tabId === tab.id ? el.scrollTop : 0;
+    const redraw = el.dataset.tabId === tab.id && el.childElementCount > 0;
+    const top = redraw ? el.scrollTop : tab.previewScroll || 0;
     el.dataset.tabId = tab.id;
     await renderMarkdownTo(el, tab.text, {
       theme: state.theme,
@@ -1810,7 +1811,8 @@ async function renderPreviewForGroup(group) {
       openLink: (href) => openRenderedLink(href, el, tab.rel),
     });
     if (tab.view === 'split' && dom.scrollDriver !== 'preview') syncSplitScroll(group);
-    else if (keepTop || tab.previewScroll) el.scrollTop = keepTop || tab.previewScroll;
+    // Setting it even to the same place would cut off a scroll that is under way.
+    else if (el.scrollTop !== top) el.scrollTop = top;
   } else if (tab.kind === 'svg') {
     const blob = new Blob([tab.text], { type: 'image/svg+xml' });
     const url = URL.createObjectURL(blob);
