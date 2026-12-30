@@ -615,6 +615,35 @@ async function main() {
     await page.waitForSelector('.cm-editor', { timeout: 10000 });
     await page.waitForSelector('.tree-row');
 
+    // 0. The bundled stylesheet is loaded and lays out the shell: the sidebar sits beside the
+    // editor, and the status bar is pinned to the bottom of the window.
+    const layout = await page.evaluate(() => {
+      const box = (sel) => document.querySelector(sel).getBoundingClientRect().toJSON();
+      return {
+        display: getComputedStyle(document.getElementById('app')).display,
+        sidebar: box('.sidebar'),
+        editor: box('.cm-editor'),
+        status: box('.statusbar'),
+        height: window.innerHeight,
+      };
+    });
+    assert.equal(layout.display, 'flex', 'app.css is loaded');
+    assert.ok(layout.editor.left >= layout.sidebar.right, 'editor sits beside the sidebar');
+    assert.ok(Math.abs(layout.status.bottom - layout.height) <= 1, 'status bar is pinned to the bottom');
+
+    // Theme colors reach both the editor gutter and cards mounted on <body>.
+    const colors = await page.evaluate(() => {
+      const card = document.createElement('div');
+      card.className = 'hover-card';
+      document.body.appendChild(card);
+      const bg = (el) => getComputedStyle(el).backgroundColor;
+      const result = { card: bg(card), gutter: bg(document.querySelector('.cm-gutters')), app: bg(document.getElementById('app')) };
+      card.remove();
+      return result;
+    });
+    assert.notEqual(colors.card, 'rgba(0, 0, 0, 0)', 'hover card has a themed background');
+    assert.equal(colors.gutter, colors.app, 'editor gutter follows the app theme');
+
     // 1. Boot: workspace title, restored file tab, tree, coverage markers, diagnostics.
     assert.match(await page.textContent('#project-title'), /ws/);
     assert.ok((await page.locator('.tab-chip').count()) >= 1, 'note.txt tab opens on launch');
@@ -640,6 +669,9 @@ async function main() {
     // 3. Command palette toggles theme.
     await page.keyboard.press(`${MOD}+Shift+P`);
     await page.waitForSelector('#palette-input');
+    await page.fill('#palette-input', 'Toggle Sidebar');
+    await page.waitForFunction(() => document.querySelector('.palette-row .label')?.textContent.includes('Toggle Sidebar'));
+    assert.equal(await page.textContent('.palette-row .hint'), process.platform === 'darwin' ? '⌘B' : 'Ctrl+B');
     await page.fill('#palette-input', 'Toggle light / dark theme');
     await page.waitForSelector('.palette-row');
     await page.keyboard.press('Enter');
