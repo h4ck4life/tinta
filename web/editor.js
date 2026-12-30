@@ -1,5 +1,5 @@
 // CodeMirror 6 editor integration for Tinta.
-import { EditorState, Compartment, Facet, StateEffect, StateField } from '@codemirror/state';
+import { EditorSelection, EditorState, Compartment, Facet, StateEffect, StateField } from '@codemirror/state';
 import {
   EditorView,
   keymap,
@@ -19,6 +19,7 @@ import {
   hoverTooltip,
   showTooltip,
   tooltips,
+  ViewPlugin,
 } from '@codemirror/view';
 import {
   defaultKeymap,
@@ -304,6 +305,87 @@ export function foldLinesEffects(state, lines) {
   });
 }
 
+// What each kind of completion is called, its badge, and its color group.
+const COMPLETION_KINDS = {
+  method: ['method', 'M', 'call'],
+  fn: ['function', 'ƒ', 'call'],
+  constructor: ['constructor', 'C', 'call'],
+  property: ['property', 'P', 'member'],
+  field: ['field', 'F', 'member'],
+  event: ['event', 'E', 'member'],
+  var: ['variable', 'V', 'value'],
+  value: ['value', 'V', 'value'],
+  const: ['constant', 'K', 'value'],
+  'enum member': ['enum member', 'K', 'value'],
+  class: ['class', 'C', 'type'],
+  struct: ['struct', 'S', 'type'],
+  interface: ['interface', 'I', 'type'],
+  trait: ['trait', 'T', 'type'],
+  enum: ['enum', 'E', 'type'],
+  type: ['type', 'T', 'type'],
+  'type parameter': ['type parameter', 'T', 'type'],
+  module: ['module', '{}', 'type'],
+  mod: ['module', '{}', 'type'],
+  keyword: ['keyword', 'k', 'keyword'],
+  operator: ['operator', '±', 'keyword'],
+  snippet: ['snippet', '⋯', 'keyword'],
+};
+
+function kindElement(className, type, badge) {
+  const [name, letter, group] = COMPLETION_KINDS[type] || [type === 'text' ? 'word' : type || '', 'a', 'other'];
+  const el = document.createElement('span');
+  el.className = `${className} kind-${group}`;
+  el.textContent = badge ? letter : name;
+  if (badge) el.setAttribute('aria-hidden', 'true'); // the name is read out instead
+  return el;
+}
+
+const flashLine = StateEffect.define();
+const flashPlugin = ViewPlugin.fromClass(
+  class {
+    decorations = Decoration.none;
+    odd = false;
+    update(update) {
+      this.decorations = this.decorations.map(update.changes);
+      for (const tr of update.transactions) {
+        for (const effect of tr.effects) {
+          if (!effect.is(flashLine)) continue;
+          clearTimeout(this.timer);
+          if (effect.value == null) {
+            this.decorations = Decoration.none;
+            continue;
+          }
+          // Two names for one animation, so showing the same line again restarts it.
+          this.odd = !this.odd;
+          const mark = Decoration.line({ class: `cm-flash-${this.odd ? 'a' : 'b'}` });
+          this.decorations = Decoration.set(mark.range(update.state.doc.lineAt(effect.value).from));
+          this.timer = setTimeout(() => update.view.dispatch({ effects: flashLine.of(null) }), 1600);
+        }
+      }
+    }
+    destroy() {
+      clearTimeout(this.timer);
+    }
+  },
+  { decorations: (plugin) => plugin.decorations },
+);
+
+/** Selects a range and shows it, centered unless it is already comfortably in view. */
+export function revealRange(view, from, to, center) {
+  const range = EditorSelection.range(from, to);
+  const margin = view.defaultLineHeight * 2;
+  let y = 'center';
+  if (!center) {
+    const at = view.coordsAtPos(from);
+    const box = view.scrollDOM.getBoundingClientRect();
+    if (at && at.top >= box.top + margin && at.bottom <= box.bottom - margin) y = 'nearest';
+  }
+  view.dispatch({
+    selection: range,
+    effects: [EditorView.scrollIntoView(range, { y, xMargin: 60 }), flashLine.of(from)],
+  });
+}
+
 export function createTabState({ text, rel, wordWrap, indentWidth, useTabs, callbacks, coverageComp }) {
   const extensions = [
     lineNumbers({
@@ -350,9 +432,15 @@ export function createTabState({ text, rel, wordWrap, indentWidth, useTabs, call
       activateOnTyping: true,
       defaultKeymap: true,
       icons: false,
+      optionClass: (completion) => (completion.deprecated ? 'completion-deprecated' : ''),
+      addToOptions: [
+        { position: 20, render: ({ type }) => kindElement('completion-icon', type, true) },
+        { position: 90, render: ({ type }) => kindElement('completion-kind', type, false) },
+      ],
       maxRenderedOptions: 80,
     }),
     popovers(callbacks.hover),
+    flashPlugin,
     keymap.of([
       ...(callbacks.keymap || []),
       indentWithTab,

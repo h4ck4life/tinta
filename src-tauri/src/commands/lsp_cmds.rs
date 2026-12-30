@@ -113,7 +113,11 @@ fn event(value: &lsp::Event) -> Value {
             "kind": "diagnostics", "language": language, "rel": rel, "version": version,
             "diagnostics": diagnostics.iter().map(diagnostic).collect::<Vec<_>>(),
         }),
-        lsp::Event::Completion { token, language, rel, entries } => json!({
+        lsp::Event::CompletionResolved { token, entry } => json!({
+            "kind": "completionResolved", "token": token, "entry": entry.as_ref().map(completion),
+        }),
+        lsp::Event::Completion { token, language, rel, entries, incomplete, resolvable } => json!({
+            "incomplete": incomplete, "resolvable": resolvable,
             "kind": "completion", "token": token, "language": language, "rel": rel,
             "entries": entries.iter().map(completion).collect::<Vec<_>>(),
         }),
@@ -205,6 +209,18 @@ pub fn lsp_completion(
 ) -> bool {
     let byte = to_byte(&text, byte);
     with_manager(&state, &root, |m| m.request_completion(&rel, &text, byte, token))
+}
+
+#[tauri::command(async)]
+pub fn lsp_completion_resolve(
+    state: State<'_, LspState>,
+    root: String,
+    rel: String,
+    list: u64,
+    index: usize,
+    token: u64,
+) -> bool {
+    with_manager(&state, &root, |m| m.request_completion_resolve(&rel, list, index, token))
 }
 
 #[tauri::command(async)]

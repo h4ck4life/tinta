@@ -416,7 +416,7 @@ export function mockInitScript(hostPlatform) {
         return { start, end: pos, prefix };
       }
       case 'heuristic_completions':
-        return [{ label: 'println', detail: 'macro', kind: 'snippet', insertText: 'println!()' }];
+        return E2E.localCompletions || [{ label: 'println', detail: 'macro', kind: 'snippet', insertText: 'println!()' }];
       case 'heuristic_symbols':
         return [{ name: 'main', kind: 'fn', line: 0, col: 0, byte: 0 }];
       case 'heuristic_signature':
@@ -463,8 +463,14 @@ export function mockInitScript(hostPlatform) {
       case 'lsp_change':
       case 'lsp_save':
         return true;
+      case 'lsp_completion_resolve':
+        E2E.lspEvents.push({ kind: 'completionResolved', token: args.token, entry: E2E.resolved?.[args.index] || null });
+        return true;
       case 'lsp_completion': {
+        if (E2E.completionDelay) await new Promise((r) => setTimeout(r, E2E.completionDelay));
         E2E.lspEvents.push({
+          resolvable: !!E2E.resolved,
+          incomplete: !!E2E.incomplete,
           kind: 'completion',
           token: args.token,
           language: 'rust',
@@ -473,7 +479,7 @@ export function mockInitScript(hostPlatform) {
             {
               label: 'lsp_macro',
               detail: 'from language server',
-              kindLabel: 'function',
+              kindLabel: 'fn',
               insertText: 'lsp_macro',
               isSnippet: false,
               filterText: null,

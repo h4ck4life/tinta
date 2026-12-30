@@ -162,6 +162,14 @@ pub enum Event {
         language: String,
         rel: String,
         entries: Vec<CompletionEntry>,
+        /// The server left some matches out; ask again as the user types.
+        incomplete: bool,
+        /// Details and documentation can be fetched per entry.
+        resolvable: bool,
+    },
+    CompletionResolved {
+        token: u64,
+        entry: Option<CompletionEntry>,
     },
     CompletionFailed {
         token: u64,
@@ -1201,26 +1209,12 @@ fn parse_diagnostics_notification(
 }
 
 fn completion_kind_label(kind: Option<i64>) -> &'static str {
-    match kind {
-        Some(2) => "method",
-        Some(3) | Some(4) => "fn",
-        Some(5) => "field",
-        Some(6) | Some(12) => "var",
-        Some(7) | Some(8) | Some(13) | Some(22) | Some(25) => "type",
-        Some(9) => "module",
-        Some(10) => "property",
-        Some(11) => "unit",
-        Some(14) => "keyword",
-        Some(15) => "snippet",
-        Some(16) => "color",
-        Some(17) => "file",
-        Some(18) => "reference",
-        Some(19) => "folder",
-        Some(20) | Some(21) => "const",
-        Some(23) => "event",
-        Some(24) => "operator",
-        _ => "text",
-    }
+    const KINDS: [&str; 25] = [
+        "text", "method", "fn", "constructor", "field", "var", "class", "interface", "module",
+        "property", "unit", "value", "enum", "keyword", "snippet", "color", "file", "reference",
+        "folder", "enum member", "const", "struct", "event", "operator", "type parameter",
+    ];
+    kind.and_then(|k| usize::try_from(k - 1).ok()).and_then(|k| KINDS.get(k)).copied().unwrap_or("text")
 }
 
 /// Parse an LSP range that may be either a plain `Range` or an `InsertReplaceEdit`-style
@@ -1332,26 +1326,29 @@ fn parse_completion_item(value: &Json, defaults: CompletionDefaults) -> Option<C
     })
 }
 
-fn parse_completion_result(result: &Json) -> Vec<CompletionEntry> {
+const MAX_COMPLETIONS: usize = 3000;
+
+/// The entries of a completion response, the raw items they came from (for resolving), and
+/// whether the list is partial and must be requested again as the user types.
+fn parse_completion_list(result: &Json) -> (Vec<CompletionEntry>, Vec<Json>, bool) {
     let items: &[Json] = match result {
         Json::Array(items) => items.as_slice(),
-        Json::Object(_) => match result.get("items").and_then(|v| v.as_array()) {
-            Some(items) => items,
-            None => &[],
-        },
+        Json::Object(_) => result.get("items").and_then(|v| v.as_array()).map_or(&[], |v| v),
         _ => &[],
     };
     let defaults = CompletionDefaults::from_list(result);
-    let mut entries = Vec::new();
-    for item in items {
-        if entries.len() >= 400 {
-            break;
-        }
-        if let Some(entry) = parse_completion_item(item, defaults) {
-            entries.push(entry);
-        }
-    }
-    entries
+    let (entries, raw) = items
+        .iter()
+        .filter_map(|item| Some((parse_completion_item(item, defaults)?, item.clone())))
+        .take(MAX_COMPLETIONS)
+        .unzip();
+    let partial = result.get("isIncomplete").and_then(|v| v.as_bool()) == Some(true);
+    (entries, raw, partial || items.len() > MAX_COMPLETIONS)
+}
+
+#[cfg(test)]
+fn parse_completion_result(result: &Json) -> Vec<CompletionEntry> {
+    parse_completion_list(result).0
 }
 
 fn parse_text_edit(value: &Json) -> Option<TextEdit> {
@@ -1911,6 +1908,9 @@ struct Document {
 }
 
 enum Pending {
+    ResolveCompletion {
+        token: u64,
+    },
     Completion {
         token: u64,
         language: String,
@@ -1989,6 +1989,9 @@ struct Server {
     queued: Vec<Json>,
     resolve_groups: HashMap<u64, ResolveGroup>,
     next_group: u64,
+    supports_completion_resolve: bool,
+    /// The latest completion request's token and raw items.
+    completions: (u64, Vec<Json>),
 }
 
 impl Server {
@@ -2357,6 +2360,8 @@ impl LspManager {
             init_failed: false,
             supports_rename: false,
             supports_prepare_rename: false,
+            supports_completion_resolve: false,
+            completions: (0, Vec::new()),
             reader_dead,
             next_id: 2,
             pending: HashMap::new(),
@@ -2560,6 +2565,28 @@ impl LspManager {
                 rel: rel.to_string(),
             },
         );
+        true
+    }
+
+    /// Fetches the details of one entry of the completion list requested with `list`.
+    pub fn request_completion_resolve(&mut self, rel: &str, list: u64, index: usize, token: u64) -> bool {
+        let Some(language) = self.documents.get(rel).map(|doc| doc.language.clone()) else {
+            return false;
+        };
+        let Some(server) = self.servers.get_mut(&language) else {
+            return false;
+        };
+        if server.completions.0 != list {
+            return false;
+        }
+        let Some(item) = server.completions.1.get(index).cloned() else {
+            return false;
+        };
+        let id = server.alloc_id();
+        if !send_json(&server.stdin, &make_request(id, "completionItem/resolve", item)) {
+            return false;
+        }
+        server.pending.insert(id, Pending::ResolveCompletion { token });
         true
     }
 
@@ -3166,6 +3193,13 @@ impl LspManager {
                     continue;
                 }
                 server.initialized = true;
+                server.supports_completion_resolve = message
+                    .get("result")
+                    .and_then(|r| r.get("capabilities"))
+                    .and_then(|c| c.get("completionProvider"))
+                    .and_then(|c| c.get("resolveProvider"))
+                    .and_then(|v| v.as_bool())
+                    == Some(true);
                 let rename_provider = message
                     .get("result")
                     .and_then(|r| r.get("capabilities"))
@@ -3226,14 +3260,26 @@ impl LspManager {
                         });
                     } else {
                         let result = message.get("result").unwrap_or(&Json::Null);
-                        let entries = parse_completion_result(result);
+                        let (entries, raw, incomplete) = parse_completion_list(result);
+                        server.completions = (token, raw);
                         out.push(Event::Completion {
                             token,
                             language: pending_language,
                             rel,
                             entries,
+                            incomplete,
+                            resolvable: server.supports_completion_resolve,
                         });
                     }
+                }
+                Pending::ResolveCompletion { token } => {
+                    let entry = match error {
+                        Some(_) => None,
+                        None => message
+                            .get("result")
+                            .and_then(|item| parse_completion_item(item, CompletionDefaults::default())),
+                    };
+                    out.push(Event::CompletionResolved { token, entry });
                 }
                 Pending::CodeActions {
                     token,
@@ -3958,9 +4004,9 @@ mod tests {
         assert!(parse_completion_result(&parse_json("{}").unwrap()).is_empty());
 
         let expected = [
-            "text", "method", "fn", "fn", "field", "var", "type", "type", "module",
-            "property", "unit", "var", "type", "keyword", "snippet", "color", "file",
-            "reference", "folder", "const", "const", "type", "event", "operator", "type",
+            "text", "method", "fn", "constructor", "field", "var", "class", "interface", "module",
+            "property", "unit", "value", "enum", "keyword", "snippet", "color", "file", "reference",
+            "folder", "enum member", "const", "struct", "event", "operator", "type parameter",
         ];
         for (i, label) in expected.iter().enumerate() {
             assert_eq!(
@@ -3974,12 +4020,13 @@ mod tests {
         assert_eq!(completion_kind_label(Some(0)), "text");
         assert_eq!(completion_kind_label(Some(26)), "text");
 
-        let many: Vec<Json> = (0..450)
+        let many: Vec<Json> = (0..3100)
             .map(|i| jobj(vec![("label", jstr(format!("item{}", i)))]))
             .collect();
-        let entries = parse_completion_result(&Json::Array(many));
-        assert_eq!(entries.len(), 400);
-        assert_eq!(entries[399].label, "item399");
+        let (entries, raw, partial) = parse_completion_list(&Json::Array(many));
+        assert_eq!((entries.len(), raw.len()), (3000, 3000));
+        assert!(partial, "a shortened list must be requested again");
+        assert!(parse_completion_list(&parse_json(r#"{"isIncomplete":true,"items":[]}"#).unwrap()).2);
     }
 
     #[test]
@@ -4470,6 +4517,7 @@ while True:
                     language,
                     rel,
                     entries,
+                    ..
                 } => Some((language, rel, entries)),
                 _ => None,
             })
@@ -5268,10 +5316,12 @@ while True:
         let caret = src.len();
         assert!(manager.request_completion("app.ts", src, caret, 91));
         let mut labels: Vec<String> = Vec::new();
+        let mut kinds: Vec<&str> = Vec::new();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
         while std::time::Instant::now() < deadline && labels.is_empty() {
             for event in manager.poll() {
                 if let Event::Completion { token: 91, entries, .. } = event {
+                    kinds = entries.iter().map(|e| e.kind_label).collect();
                     labels = entries.into_iter().map(|e| e.label).collect();
                 }
             }
@@ -5281,6 +5331,17 @@ while True:
         }
         assert!(labels.iter().any(|l| l == "name"), "member completion includes name: {labels:?}");
         assert!(labels.iter().any(|l| l == "age"), "member completion includes age: {labels:?}");
+        let index = labels.iter().position(|l| l == "name").unwrap();
+        assert!(["field", "property"].contains(&kinds[index]), "a property says so: {}", kinds[index]);
+        assert!(manager.request_completion_resolve("app.ts", 91, index, 92));
+        let events = drive_until(&mut manager, 12000, |events| {
+            events.iter().any(|e| matches!(e, Event::CompletionResolved { token: 92, .. }))
+        });
+        let detail = events.iter().find_map(|e| match e {
+            Event::CompletionResolved { token: 92, entry: Some(entry) } => Some(entry.detail.clone()),
+            _ => None,
+        });
+        assert!(detail.as_deref().is_some_and(|d| d.contains("string")), "resolved detail: {detail:?}");
         manager.shutdown();
         let _ = fs::remove_dir_all(&root);
     }
