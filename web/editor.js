@@ -1,5 +1,5 @@
 // CodeMirror 6 editor integration for Tinta.
-import { EditorState, Compartment } from '@codemirror/state';
+import { EditorState, Compartment, Facet, StateEffect, StateField } from '@codemirror/state';
 import {
   EditorView,
   keymap,
@@ -13,6 +13,12 @@ import {
   Decoration,
   gutter,
   GutterMarker,
+  activateHover,
+  closeHoverTooltips,
+  hasHoverTooltips,
+  hoverTooltip,
+  showTooltip,
+  tooltips,
 } from '@codemirror/view';
 import {
   defaultKeymap,
@@ -346,6 +352,7 @@ export function createTabState({ text, rel, wordWrap, indentWidth, useTabs, call
       icons: false,
       maxRenderedOptions: 80,
     }),
+    popovers(callbacks.hover),
     keymap.of([
       ...(callbacks.keymap || []),
       indentWithTab,
@@ -382,6 +389,79 @@ export function createTabState({ text, rel, wordWrap, indentWidth, useTabs, call
     }),
   ];
   return EditorState.create({ doc: text, extensions });
+}
+
+// ---------------------------------------------------------------------------
+// Popovers: hover documentation and signature help
+// ---------------------------------------------------------------------------
+
+const hoverSource = Facet.define();
+const readyHover = new WeakMap(); // content fetched for a hover opened from the keyboard
+
+function hoverTooltipFor(view, pos, content) {
+  const word = view.state.wordAt(pos);
+  const inside = content.from != null && content.from <= pos && content.to >= pos;
+  const { from, to } = inside ? content : word || { from: pos, to: pos };
+  return { pos: from, end: to, above: true, create: () => ({ dom: content.render() }) };
+}
+
+// CodeMirror hosts this together with diagnostics, so the two never cover each other.
+const docsHover = hoverTooltip(
+  (view, pos) => {
+    const ready = readyHover.get(view);
+    if (ready) return hoverTooltipFor(view, pos, ready);
+    const [source] = view.state.facet(hoverSource);
+    return source ? source(view, pos).then((content) => (content ? hoverTooltipFor(view, pos, content) : null)) : null;
+  },
+  { hideOnChange: true, hoverTime: 450 },
+);
+
+/** Opens hover documentation at a position without the mouse. */
+export function openHover(view, pos, content) {
+  readyHover.set(view, content);
+  activateHover(view, pos, 1, { tooltip: docsHover });
+  readyHover.delete(view);
+}
+
+const setSignature = StateEffect.define();
+const signatureField = StateField.define({
+  create: () => null,
+  update(tooltip, tr) {
+    for (const effect of tr.effects) if (effect.is(setSignature)) return effect.value;
+    return tooltip && tr.docChanged ? { ...tooltip, pos: tr.changes.mapPos(tooltip.pos) } : tooltip;
+  },
+  provide: (field) => showTooltip.from(field),
+});
+
+export function signatureShown(state) {
+  return !!state.field(signatureField, false);
+}
+
+/** Shows signature help above the call at `pos`, or hides it when `dom` is null. */
+export function showSignature(view, pos, dom) {
+  if (!dom && !signatureShown(view.state)) return;
+  view.dispatch({ effects: setSignature.of(dom ? { pos, above: true, create: () => ({ dom }) } : null) });
+}
+
+/** Closes hover and signature popovers. Returns whether there was anything to close. */
+export function closePopovers(view) {
+  const open = hasHoverTooltips(view.state) || signatureShown(view.state);
+  if (open) view.dispatch({ effects: [closeHoverTooltips, setSignature.of(null)] });
+  return open;
+}
+
+function popovers(hover) {
+  return [
+    hover ? hoverSource.of(hover) : [],
+    docsHover,
+    signatureField,
+    EditorView.focusChangeEffect.of((_state, focusing) => (focusing ? null : setSignature.of(null))),
+    // Stay inside the window and clear of the status bar.
+    tooltips({
+      position: 'fixed',
+      tooltipSpace: () => ({ top: 6, left: 6, right: window.innerWidth - 6, bottom: window.innerHeight - 30 }),
+    }),
+  ];
 }
 
 class CoverageMarker extends GutterMarker {

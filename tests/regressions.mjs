@@ -337,6 +337,133 @@ const tests = {
     await page.locator('.toast', { hasText: 'no TypeScript here' }).waitFor();
   },
 
+  async 'hover documentation wraps, stays by its word and closes on time'(open) {
+    const page = await open(() => {
+      const long = 'fn main(' + 'argument_with_a_long_name: SomeVeryLongTypeName, '.repeat(6) + ')';
+      window.__E2E__.hover = `\`\`\`rust\n${long}\n\`\`\`\n\n${'unbroken'.repeat(40)}\n\n| a | b |\n|---|---|\n| ${'x'.repeat(200)} | y |`;
+      window.__E2E__.files['src/main.rs'] = '\n'.repeat(12) + 'fn main() {}\n';
+    });
+    await page.click('.tree-row[data-rel="src/main.rs"]');
+    await page.waitForFunction(() => window.__tinta.state.lspOpen.has('src/main.rs'));
+    const word = page.locator('.cm-line', { hasText: 'fn main' }).locator('span', { hasText: /^main$/ });
+    await word.hover();
+    await page.waitForSelector('.cm-tooltip-hover .hover-card');
+    const fit = await page.evaluate(() => {
+      const tip = document.querySelector('.cm-tooltip-hover');
+      const box = tip.getBoundingClientRect();
+      const line = [...document.querySelectorAll('.cm-line')].find((l) => l.textContent.startsWith('fn main')).getBoundingClientRect();
+      return {
+        inside: box.left >= 0 && box.top >= 0 && box.right <= innerWidth && box.bottom <= innerHeight,
+        covers: box.top < line.bottom - 4 && box.bottom > line.top + 4, // the line box is taller than its text
+      };
+    });
+    assert.deepEqual([fit.inside, fit.covers], [true, false]);
+    assert.ok(await page.evaluate(() => { const t = document.querySelector('.cm-tooltip-hover'); return t.scrollWidth <= t.clientWidth + 1; }), 'nothing scrolls sideways');
+    // The pointer can move onto it to scroll or select, and it closes once the pointer leaves.
+    const box = await page.locator('.cm-tooltip-hover').boundingBox();
+    await page.mouse.move(box.x + 20, box.y + box.height - 10, { steps: 8 });
+    await page.waitForTimeout(200);
+    assert.equal(await page.locator('.cm-tooltip-hover').count(), 1);
+    await page.mouse.move(700, 650, { steps: 4 });
+    await page.waitForFunction(() => !document.querySelector('.cm-tooltip-hover'));
+    // Opened from the keyboard, it closes with Escape, and never outlives its tab.
+    const openHover = async () => {
+      await word.click();
+      await page.keyboard.press(`${MOD}+i`);
+      await page.waitForSelector('.hover-card');
+    };
+    await openHover();
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => !document.querySelector('.hover-card'));
+    await openHover();
+    await page.keyboard.press(`${MOD}+1`);
+    await page.waitForFunction(() => !document.querySelector('.hover-card'));
+    await page.keyboard.press(`${MOD}+2`);
+    await page.waitForTimeout(200);
+    assert.equal(await page.locator('.hover-card').count(), 0);
+  },
+
+  async 'errors and documentation share one popover'(open) {
+    const page = await open(() => {
+      window.__E2E__.lspOpenRels.push('note.txt');
+      window.__E2E__.lspEvents[0].diagnostics[0].message = 'expected '.repeat(5) + 'T'.repeat(300);
+    });
+    await page.evaluate(() => window.__tinta.state.lspOpen.add('note.txt'));
+    await page.locator('.cm-lintRange').first().hover();
+    await page.waitForFunction(() => document.querySelector('.cm-tooltip-hover .cm-diagnostic') && document.querySelector('.cm-tooltip-hover .hover-card'));
+    assert.equal(await page.locator('.cm-tooltip-hover').count(), 1);
+    assert.ok(await page.evaluate(() => { const t = document.querySelector('.cm-tooltip-hover'); return t.scrollWidth <= t.clientWidth + 1; }));
+  },
+
+  async 'signature help sits by the call and closes with Escape or on blur'(open) {
+    const page = await open(() => {
+      window.__E2E__.signature = { name: 'greet', params: Array.from({ length: 14 }, (_, i) => `parameter_number_${i}: SomeLongType`), returnType: 'String', activeParam: 1 };
+      window.__E2E__.files['src/main.rs'] = '\n'.repeat(12);
+    });
+    await page.click('.tree-row[data-rel="src/main.rs"]');
+    await page.waitForFunction(() => window.__tinta.state.groups.left.tabs.length === 2);
+    await typeAtEnd(page, 'greet(');
+    await page.waitForSelector('.signature-card');
+    await page.waitForTimeout(100);
+    const place = await page.evaluate(() => {
+      const card = document.querySelector('.signature-card');
+      const box = card.getBoundingClientRect();
+      const caret = document.querySelector('.cm-cursor-primary').getBoundingClientRect();
+      return { gap: caret.top - box.bottom, wraps: card.scrollWidth <= card.clientWidth + 1, right: box.right <= innerWidth };
+    });
+    assert.ok(place.gap >= -2 && place.gap < 12, `sits just above the caret (gap ${place.gap})`);
+    assert.deepEqual([place.wraps, place.right], [true, true]);
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => !document.querySelector('.signature-card'));
+    await page.keyboard.type('1,');
+    await page.waitForSelector('.signature-card');
+    await page.click('#tree-filter');
+    await page.waitForFunction(() => !document.querySelector('.signature-card'));
+  },
+
+  async 'menus and the coverage popover open by their buttons and wrap'(open) {
+    const page = await open();
+    await page.click('[data-action="toggle-coverage-popover"]');
+    const near = await page.evaluate(() => {
+      const a = document.querySelector('.coverage-popover').getBoundingClientRect();
+      const b = document.querySelector('[data-action="toggle-coverage-popover"]').getBoundingClientRect();
+      return [Math.abs(a.left - b.left) < 2, a.bottom <= b.top];
+    });
+    assert.deepEqual(near, [true, true]);
+    await page.keyboard.press('F1');
+    await page.waitForSelector('.palette-card');
+    assert.equal(await page.locator('.coverage-popover').count(), 0, 'makes way for a dialog');
+    await page.keyboard.press('Escape');
+    await page.click('[data-action="sidebar-tab"][data-tab="scm"]');
+    await page.click('[data-action="git-more"]');
+    await page.waitForSelector('.context-menu');
+    await page.keyboard.press('ArrowUp');
+    assert.match(await page.evaluate(() => document.activeElement.textContent), /Discard All/);
+    await page.click('[data-action="git-more"]');
+    assert.equal(await page.locator('.context-menu').count(), 0, 'the button closes its menu again');
+    await page.setViewportSize({ width: 900, height: 300 });
+    await page.click('[data-action="sidebar-tab"][data-tab="files"]');
+    await page.locator('.tree-row').first().click({ button: 'right' });
+    const box = await page.locator('.context-menu').boundingBox();
+    assert.ok(box.y >= 0 && box.y + box.height <= 300, 'a tall menu stays inside the window');
+  },
+
+  async 'toasts wrap, do not repeat and wait for the reader'(open) {
+    const page = await open(() => { window.__E2E__.files['README.md'] = `[x](../${'deep/'.repeat(5)}../../../../../../../out)`; });
+    await page.evaluate(() => {
+      for (const word of ['one', 'two', 'three', 'four', 'five', 'five']) window.__tinta.toast(`${word} ${'path/'.repeat(60)}`, 'error');
+    });
+    assert.equal(await page.locator('.toast').count(), 4);
+    const sizes = await page.evaluate(() => [...document.querySelectorAll('.toast')].map((t) => [t.scrollWidth <= t.clientWidth + 1, t.getBoundingClientRect().left >= 0]).flat());
+    assert.ok(sizes.every(Boolean));
+    await page.evaluate(() => window.__tinta.toast('short lived', 'info', 300));
+    await page.locator('.toast', { hasText: 'short lived' }).hover();
+    await page.waitForTimeout(1200);
+    assert.equal(await page.locator('.toast', { hasText: 'short lived' }).count(), 1);
+    await page.locator('.toast', { hasText: 'short lived' }).locator('.toast-close').click();
+    assert.equal(await page.locator('.toast', { hasText: 'short lived' }).count(), 0);
+  },
+
   async 'switching folders settles unsaved work first'(open) {
     const page = await open(() => { window.__E2E__.recent = { files: [], folders: ['/other'] }; });
     await page.evaluate(() => { window.__tinta.state.recents = { files: [], folders: ['/other'] }; });

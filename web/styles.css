@@ -614,7 +614,9 @@ button {
   outline: none;
 }
 
+/* Above the editor and sidebar, below dialogs. */
 .cm-tooltip {
+  z-index: 45 !important;
   background: var(--bg-elev) !important;
   color: var(--text) !important;
   border: 1px solid var(--border) !important;
@@ -627,6 +629,46 @@ button {
 .cm-tooltip-autocomplete > ul {
   font-family: var(--font-mono) !important;
   max-height: 260px !important;
+  max-width: min(560px, calc(100vw - 12px)) !important;
+}
+
+.cm-tooltip-autocomplete > ul > li {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  padding: 2px 8px !important;
+  line-height: 1.5 !important;
+}
+
+.cm-tooltip-autocomplete .cm-completionLabel {
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cm-tooltip-autocomplete .cm-completionDetail {
+  flex: 1 1 60px;
+  min-width: 60px;
+  margin-left: 0 !important;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: right;
+  font-style: normal !important;
+  color: var(--text-muted);
+}
+
+.cm-tooltip.cm-completionInfo {
+  max-height: 260px;
+  overflow: auto;
+  padding: 8px 12px !important;
+  line-height: 1.5;
+  white-space: normal !important;
+}
+
+.completion-detail {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  white-space: pre-wrap;
 }
 
 .cm-tooltip-autocomplete > ul > li[aria-selected] {
@@ -1287,7 +1329,8 @@ button.status-item:hover {
 
 .palette-list {
   overflow: auto;
-  max-height: 420px;
+  flex: 1;
+  min-height: 0;
   padding: 4px;
 }
 
@@ -1308,15 +1351,20 @@ button.status-item:hover {
 }
 
 .palette-row .label {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  min-width: 0;
+}
+
+.palette-row .detail {
+  color: var(--text-muted);
+  font-size: 11px;
 }
 
 .palette-row .hint {
   font-size: 11px;
   color: var(--text-muted);
   flex-shrink: 0;
+  max-width: 45%;
+  text-align: right;
 }
 
 .palette-empty {
@@ -1327,6 +1375,8 @@ button.status-item:hover {
 
 .modal-card {
   width: min(460px, 88vw);
+  max-height: calc(100vh - 48px);
+  overflow: auto;
   background: var(--bg-elev);
   border: 1px solid var(--border);
   border-radius: 10px;
@@ -1344,6 +1394,7 @@ button.status-item:hover {
 }
 
 .modal-card p {
+  white-space: pre-line;
   margin: 0;
   color: var(--text-muted);
   line-height: 1.5;
@@ -1373,7 +1424,7 @@ button.status-item:hover {
   overflow: auto;
   padding: 12px 16px 18px;
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));
   gap: 4px 24px;
 }
 
@@ -1402,6 +1453,10 @@ button.status-item:hover {
   position: fixed;
   z-index: 100;
   min-width: 190px;
+  max-width: min(340px, calc(100vw - 12px));
+  max-height: calc(100vh - 12px);
+  overflow: auto;
+  outline: none !important;
   background: var(--bg-elev);
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -1430,7 +1485,13 @@ button.status-item:hover {
   background: var(--bg-hover);
 }
 
+.context-menu button:focus-visible {
+  background: var(--bg-hover);
+}
+
 .context-menu button .shortcut {
+  flex-shrink: 0;
+  white-space: nowrap;
   color: var(--text-faint);
   font-size: 11px;
 }
@@ -1442,42 +1503,106 @@ button.status-item:hover {
 }
 
 /* ---------------- Hover / completion / signature ---------------- */
-.hover-card {
-  position: fixed;
-  z-index: 60;
-  max-width: 520px;
-  max-height: 320px;
+/* Popover content always wraps, breaking long paths and identifiers when it has to. */
+.cm-tooltip,
+.context-menu,
+.coverage-popover,
+.modal-card,
+.palette-card,
+.shortcuts-card,
+.git-error-card,
+.toast {
+  overflow-wrap: anywhere;
+}
+
+.cm-tooltip.cm-tooltip-hover {
+  box-sizing: border-box;
+  width: max-content;
+  max-width: min(520px, calc(100vw - 12px));
+  max-height: min(320px, 50vh);
   overflow: auto;
-  background: var(--bg-elev);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  box-shadow: var(--shadow);
-  padding: 10px 12px;
-  font-size: 12px;
+}
+
+.cm-tooltip-hover .cm-tooltip-section:not(:first-child) {
+  border-top: 1px solid var(--border-soft) !important;
+}
+
+.hover-card {
+  padding: 8px 12px;
   line-height: 1.5;
   user-select: text;
 }
 
-.hover-card code {
-  font-family: var(--font-mono);
-  font-size: 11px;
+.hover-card > :first-child,
+.completion-docs > :first-child {
+  margin-top: 0;
 }
 
-.signature-card {
-  position: fixed;
-  z-index: 60;
-  bottom: 42px;
-  left: 50%;
-  transform: translateX(-50%);
-  background: var(--bg-elev);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  box-shadow: var(--shadow);
-  padding: 8px 12px;
+.hover-card > :last-child,
+.completion-docs > :last-child {
+  margin-bottom: 0;
+}
+
+.hover-card :is(p, ul, ol, pre, blockquote, table),
+.completion-docs :is(p, ul, ol, pre, blockquote, table) {
+  margin: 6px 0;
+}
+
+.hover-card :is(ul, ol),
+.completion-docs :is(ul, ol) {
+  padding-left: 18px;
+}
+
+.hover-card :is(h1, h2, h3, h4),
+.completion-docs :is(h1, h2, h3, h4) {
+  margin: 8px 0 4px;
+  font-size: 13px;
+}
+
+.hover-card :is(pre, code),
+.completion-docs :is(pre, code) {
   font-family: var(--font-mono);
-  font-size: 12px;
-  max-width: 70vw;
+  font-size: 11px;
   white-space: pre-wrap;
+}
+
+.hover-card img,
+.completion-docs img {
+  max-width: 100%;
+}
+
+.hover-card a,
+.completion-docs a {
+  color: var(--accent);
+}
+
+.hover-card hr,
+.completion-docs hr {
+  border: none;
+  border-top: 1px solid var(--border-soft);
+}
+
+.cm-tooltip .cm-diagnostic {
+  padding: 6px 12px 6px 10px;
+  border-left-width: 3px;
+  line-height: 1.5;
+  user-select: text;
+}
+
+.cm-tooltip.signature-card {
+  box-sizing: border-box;
+  width: max-content;
+  max-width: min(620px, calc(100vw - 12px));
+  max-height: 40vh;
+  overflow: auto;
+  padding: 6px 10px;
+  font-family: var(--font-mono);
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+
+.signature-card strong {
+  color: var(--accent);
 }
 
 /* ---------------- Search results ---------------- */
@@ -1583,10 +1708,11 @@ button.status-item:hover {
 /* ---------------- Coverage ---------------- */
 .coverage-popover {
   position: fixed;
-  right: 12px;
-  bottom: 34px;
   z-index: 55;
-  width: 330px;
+  width: min(330px, calc(100vw - 16px));
+  max-height: calc(100vh - 60px);
+  overflow: auto;
+  box-sizing: border-box;
   background: var(--bg-elev);
   border: 1px solid var(--border);
   border-radius: 10px;
@@ -1606,6 +1732,14 @@ button.status-item:hover {
   padding: 4px 0;
   border-bottom: 1px solid var(--border-soft);
   font-size: 12px;
+}
+
+.coverage-row > :first-child {
+  flex-shrink: 0;
+}
+
+.coverage-row > :last-child {
+  text-align: right;
 }
 
 .coverage-bar {
@@ -1647,13 +1781,6 @@ button.status-item:hover {
   align-items: center;
   justify-content: center;
 }
-.toast {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
 /* ---------------- Minimap ---------------- */
 .minimap {
   width: 78px;
@@ -1691,6 +1818,7 @@ button.status-item:hover {
   z-index: 70;
   display: flex;
   flex-direction: column;
+  align-items: flex-end;
   gap: 6px;
   pointer-events: none;
 }
@@ -1702,8 +1830,37 @@ button.status-item:hover {
   box-shadow: var(--shadow);
   padding: 8px 12px;
   font-size: 12px;
-  max-width: 420px;
+  max-width: min(420px, calc(100vw - 28px));
+  box-sizing: border-box;
   pointer-events: auto;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  line-height: 1.5;
+}
+
+.toast-text {
+  flex: 1;
+  min-width: 0;
+  max-height: 40vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  user-select: text;
+}
+
+.toast .btn {
+  flex-shrink: 0;
+  height: 22px;
+}
+
+.toast-close {
+  flex-shrink: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  padding: 0 2px;
+  font-size: 14px;
+  line-height: 18px;
 }
 
 .toast.error {
@@ -1751,12 +1908,6 @@ button.status-item:hover {
 #picked-bar {
   display: inline-flex;
   gap: 4px;
-}
-
-.completion-docs {
-  max-width: 420px;
-  max-height: 260px;
-  overflow: auto;
 }
 
 /* ---------------- Keyboard focus ---------------- */

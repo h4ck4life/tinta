@@ -18,7 +18,7 @@ import {
   redo,
 } from '@codemirror/commands';
 import { openSearchPanel, selectNextOccurrence } from '@codemirror/search';
-import { startCompletion, snippet, insertCompletionText, pickedCompletion } from '@codemirror/autocomplete';
+import { completionStatus, startCompletion, snippet, insertCompletionText, pickedCompletion } from '@codemirror/autocomplete';
 import { foldAll, unfoldAll } from '@codemirror/language';
 
 import {
@@ -35,6 +35,10 @@ import {
   languageEffects,
   foldedLines,
   foldLinesEffects,
+  openHover,
+  showSignature,
+  signatureShown,
+  closePopovers,
 } from './editor.js';
 import { parseUnifiedDiff, buildUnifiedDiff, rowsToHtml, rowsToSplitHtml, escapeHtml } from './diff.js';
 import { initMarkdown, renderMarkdownTo, renderMermaidTo, configureMermaid, markdownToSafeHtml, scrollToAnchor } from './preview.js';
@@ -124,8 +128,6 @@ const state = {
   lspOpen: new Set(),
   lspTokens: 1,
   lspWaiters: new Map(),
-  hover: null,
-  signature: null,
   search: {
     query: '',
     replace: '',
@@ -160,8 +162,6 @@ let lspTimer = null;
 let previewTimer = null;
 let autosaveTimer = null;
 let sessionTimer = null;
-let hoverTimer = null;
-let hoverCoords = { x: 0, y: 0 };
 let draftTimer = null;
 
 function errMessage(err) {
@@ -176,30 +176,45 @@ function errMessage(err) {
   }
 }
 
+const MAX_TOASTS = 4;
+
 function toast(message, kind = 'info', timeout = 2600, action = null) {
-  let stack = document.getElementById('toast-stack');
+  const stack = document.getElementById('toast-stack');
   if (!stack) return;
+  // A repeated message replaces the old one, and old messages make room for new ones.
+  for (const old of [...stack.children]) if (old.dataset.message === String(message)) old.remove();
+  while (stack.children.length >= MAX_TOASTS) stack.firstElementChild.remove();
   const node = document.createElement('div');
   node.className = `toast ${kind === 'error' ? 'error' : ''}`;
+  node.dataset.message = message;
+  node.setAttribute('role', kind === 'error' ? 'alert' : 'status');
   const text = document.createElement('span');
+  text.className = 'toast-text';
   text.textContent = message;
   node.appendChild(text);
-  if (action) {
+  const addButton = (className, label, run) => {
     const btn = document.createElement('button');
-    btn.className = 'btn';
-    btn.style.marginLeft = '10px';
-    btn.style.height = '22px';
-    btn.textContent = action.label;
+    btn.className = className;
+    btn.textContent = label;
     btn.addEventListener('click', () => {
       node.remove();
-      action.fn?.();
+      run?.();
     });
     node.appendChild(btn);
-  }
+    return btn;
+  };
+  if (action) addButton('btn', action.label, action.fn);
+  addButton('toast-close', '×').setAttribute('aria-label', 'Dismiss');
   stack.appendChild(node);
-  if (timeout > 0) {
-    setTimeout(() => node.remove(), timeout);
-  }
+  if (timeout <= 0) return;
+  // Long messages stay longer, and none disappears while the pointer is on it.
+  const shownFor = Math.max(timeout, Math.min(12000, String(message).length * 60));
+  let timer = setTimeout(() => node.remove(), shownFor);
+  node.addEventListener('mouseenter', () => clearTimeout(timer));
+  node.addEventListener('mouseleave', () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => node.remove(), 1500);
+  });
 }
 
 function setStatus(message, kind = 'info') {
@@ -451,6 +466,7 @@ function createStateForTab(tab) {
       (context) => completeFromServer(findTab(tab.id), context),
       (context) => completeFromFile(findTab(tab.id), context),
     ],
+    hover: (view, pos) => hoverContent(findTab(tab.id), pos),
     onChange: (update) => {
       const t = findTab(tab.id);
       if (!t) return;
@@ -546,10 +562,11 @@ async function completeFromServer(tab, context) {
       detail: e.detail || undefined,
       type: e.deprecated ? 'deprecated' : e.kindLabel || 'symbol',
       boost: (e.preselect ? 30 : 0) - (e.deprecated ? 20 : 0) + Math.max(-20, 20 - rank / 4),
-      info: e.documentation ? () => {
+      info: e.documentation || e.detail?.length > 30 ? () => {
         const el = document.createElement('div');
         el.className = 'completion-docs';
-        el.innerHTML = markdownToSafeHtml(e.documentation);
+        // The list cuts long details short, so show them in full here.
+        el.innerHTML = `${e.detail ? `<div class="completion-detail">${escapeHtml(e.detail)}</div>` : ''}${markdownToSafeHtml(e.documentation || '')}`;
         return el;
       } : undefined,
       apply: (view, completion, _from, to) => {
@@ -614,49 +631,42 @@ function scheduleLspChange(tab) {
   }, 260);
 }
 
+let signatureSeq = 0;
 function scheduleSignature(tab, docState) {
+  const mine = ++signatureSeq;
   const caret = docState.selection.main.head;
   const opens = caret > 0 && /[(,]/.test(docState.sliceDoc(caret - 1, caret));
-  if (!lspLanguage(tab.rel) || (!state.signature && !opens)) {
-    hideSignature();
-    return;
-  }
-  invoke('heuristic_signature', { text: docState.doc.toString(), rel: tab.rel, caret })
+  const wanted = lspLanguage(tab.rel) && (signatureShown(docState) || opens);
+  // This runs inside an editor update, so any change to the popover has to wait for it to end.
+  Promise.resolve(wanted ? invoke('heuristic_signature', { text: docState.doc.toString(), rel: tab.rel, caret }) : null)
+    .catch(() => null)
     .then((sig) => {
-      if (tab.cmState !== docState && tab.cmState?.selection.main.head !== caret) return;
-      if (!sig) {
-        hideSignature();
-        return;
-      }
-      state.signature = sig;
-      renderSignature();
-    })
-    .catch(() => {});
+      const view = viewOf(tab);
+      if (!view || mine !== signatureSeq || view.state.selection.main.head !== caret) return;
+      showSignature(view, sig ? signatureAnchor(view.state, sig.name, caret) : 0, sig && signatureDom(sig));
+    });
 }
 
-function hideSignature() {
-  if (!state.signature) return;
-  state.signature = null;
-  document.getElementById('signature-card')?.remove();
+function viewOf(tab) {
+  const dom = groupDom[groupOfTab(tab)];
+  return dom?.view && dom.viewTabId === tab.id ? dom.view : null;
 }
 
-function renderSignature() {
-  let el = document.getElementById('signature-card');
-  if (!state.signature) {
-    el?.remove();
-    return;
-  }
-  if (!el) {
-    el = document.createElement('div');
-    el.id = 'signature-card';
-    el.className = 'signature-card';
-    document.body.appendChild(el);
-  }
-  const sig = state.signature;
+/** The start of the call when it is on the caret's line, so the popover stays put while typing. */
+function signatureAnchor(docState, name, caret) {
+  const line = docState.doc.lineAt(caret);
+  const at = line.text.slice(0, caret - line.from).lastIndexOf(`${name}(`);
+  return at < 0 ? caret : line.from + at;
+}
+
+function signatureDom(sig) {
+  const el = document.createElement('div');
+  el.className = 'signature-card';
   const params = sig.params
     .map((p, i) => (i === sig.activeParam ? `<strong>${escapeHtml(p)}</strong>` : escapeHtml(p)))
     .join(', ');
   el.innerHTML = `${escapeHtml(sig.name)}(${params})${sig.returnType ? ` → ${escapeHtml(sig.returnType)}` : ''}`;
+  return el;
 }
 
 // ---------------------------------------------------------------------------
@@ -820,13 +830,17 @@ function wireGlobalEvents() {
   document.addEventListener('change', onDocumentChange);
   document.addEventListener('keydown', onGlobalKeydown, true);
   document.addEventListener('mousedown', (ev) => {
-    if (state.contextMenu && !ev.target.closest('.context-menu')) closeContextMenu();
+    // The button that opened the menu closes it itself.
+    if (state.contextMenu && !ev.target.closest('.context-menu, [data-action="git-more"]')) closeContextMenu();
     if (state.coverage.popover && !ev.target.closest('.coverage-popover') && !ev.target.closest('[data-action="toggle-coverage-popover"]')) {
       state.coverage.popover = false;
       renderOverlays();
     }
   });
+  window.addEventListener('blur', closeContextMenu);
   window.addEventListener('resize', () => {
+    closeContextMenu();
+    placeCoveragePopover();
     renderImageViewForActive();
     applySplitRatio();
     drawMinimapForGroup('left');
@@ -835,7 +849,9 @@ function wireGlobalEvents() {
   window.addEventListener('beforeunload', () => {
     saveSessionNow().catch(() => {});
   });
-  document.addEventListener('scroll', () => {}, true);
+  document.addEventListener('scroll', (ev) => {
+    if (!ev.target.closest?.('.context-menu')) closeContextMenu();
+  }, true);
 }
 
 /** Follows a link in rendered Markdown. The window itself never navigates. */
@@ -1343,7 +1359,10 @@ function renderGroup(group) {
     // setState rebuilds the whole view and loses its measured scroll geometry, so only swap when
     // the document shown really changes, never as part of a routine re-render.
     const swapped = view.state !== tab.cmState;
-    if (swapped) view.setState(tab.cmState);
+    if (swapped) {
+      closePopovers(view); // they belong to the document being left
+      view.setState(tab.cmState);
+    }
     dom.viewTabId = tab.id;
     if ((swapped || !sourceWasVisible) && tab.scrollSnapshot) {
       view.dispatch({ effects: tab.scrollSnapshot });
@@ -3511,13 +3530,32 @@ function ask({ title, message, buttons }) {
 
 function closeContextMenu() {
   if (!state.contextMenu) return;
+  const { focusBefore } = state.contextMenu;
   state.contextMenu = null;
   const root = document.getElementById('context-menu-root');
-  if (root) root.innerHTML = '';
+  if (!root) return;
+  const hadFocus = root.contains(document.activeElement);
+  root.innerHTML = '';
+  if (hadFocus && focusBefore?.isConnected) focusBefore.focus({ preventScroll: true });
+}
+
+async function submitPrompt() {
+  const p = state.prompt;
+  if (!p) return;
+  const value = p.value;
+  state.prompt = null;
+  renderOverlays();
+  try {
+    await p.onOk?.(value);
+  } catch (err) {
+    logError('Action failed', err);
+  }
 }
 
 function openContextMenu(items, x, y) {
-  state.contextMenu = { items, x, y };
+  closeContextMenu();
+  closeEditorPopovers();
+  state.contextMenu = { items, x, y, focusBefore: document.activeElement };
   renderContextMenu();
 }
 
@@ -3532,6 +3570,7 @@ function renderContextMenu() {
   const menu = document.createElement('div');
   menu.className = 'context-menu';
   menu.setAttribute('role', 'menu');
+  menu.tabIndex = -1;
   menu.innerHTML = items
     .map((item, i) => {
       if (item.separator) return '<hr>';
@@ -3541,8 +3580,10 @@ function renderContextMenu() {
   root.innerHTML = '';
   root.appendChild(menu);
   const rect = menu.getBoundingClientRect();
-  menu.style.left = `${Math.min(x, window.innerWidth - rect.width - 6)}px`;
-  menu.style.top = `${Math.min(y, window.innerHeight - rect.height - 6)}px`;
+  menu.style.left = `${Math.max(6, Math.min(x, window.innerWidth - rect.width - 6))}px`;
+  menu.style.top = `${Math.max(6, Math.min(y, window.innerHeight - rect.height - 6))}px`;
+  menu.focus({ preventScroll: true });
+  menu.addEventListener('contextmenu', (ev) => ev.preventDefault());
   menu.addEventListener('click', (ev) => {
     const btn = ev.target.closest('button[data-menu-index]');
     if (!btn) return;
@@ -3599,15 +3640,19 @@ function renderOverlays() {
   if (state.gitError) {
     html += renderGitErrorOverlay();
   }
-  if (state.coverage.popover) {
-    html += renderCoveragePopover();
+  // A dialog takes over the window, so smaller popovers make way for it.
+  if (html) {
+    state.coverage.popover = false;
+    closeEditorPopovers();
   }
+  if (state.coverage.popover) html += renderCoveragePopover();
   const hadDialog = !!root.querySelector('[role="dialog"]');
   if (!hadDialog && html.includes('role="dialog"')) {
     focusBeforeDialog = document.activeElement;
     focusIdBeforeDialog = focusBeforeDialog?.id || null;
   }
   root.innerHTML = html;
+  placeCoveragePopover();
   if (state.palette) updatePaletteList();
   restoreFocus(focus);
   const dialog = topDialog();
@@ -3696,10 +3741,19 @@ function renderGitErrorOverlay() {
   </div>`;
 }
 
+/** Opens above its status bar button. */
+function placeCoveragePopover() {
+  const popover = document.querySelector('.coverage-popover');
+  const anchor = document.querySelector('[data-action="toggle-coverage-popover"]')?.getBoundingClientRect();
+  if (!popover || !anchor) return;
+  popover.style.left = `${Math.max(8, Math.min(anchor.left, window.innerWidth - popover.offsetWidth - 8))}px`;
+  popover.style.bottom = `${window.innerHeight - anchor.top + 6}px`;
+}
+
 function renderCoveragePopover() {
   const c = state.coverage;
   if (!c.data) {
-    return `<div class="coverage-popover">
+    return `<div class="coverage-popover" role="region" aria-label="Coverage">
       <h3>Coverage</h3>
       <p style="font-size:12px;color:var(--text-muted);margin:0 0 10px">${c.loading ? 'Loading coverage report…' : c.error ? escapeHtml(c.error) : 'No coverage report loaded.'}</p>
       <div class="modal-actions" style="justify-content:flex-start">
@@ -3713,14 +3767,14 @@ function renderCoveragePopover() {
   const branchPct = s.branchesTotal ? Math.round((s.branchesHit / s.branchesTotal) * 100) : null;
   const tab = activeTab();
   const activeCov = tab ? c.data.files.find((f) => f.rel === tab.rel) : null;
-  return `<div class="coverage-popover">
+  return `<div class="coverage-popover" role="region" aria-label="Coverage">
     <h3>Coverage · ${escapeHtml(c.data.label)}</h3>
     <div class="coverage-row"><span>Lines</span><span>${s.linesHit} / ${s.linesTotal} · ${linePct}%</span></div>
     <div class="coverage-bar"><div style="width:${linePct}%"></div></div>
     ${branchPct != null ? `<div class="coverage-row"><span>Branches</span><span>${s.branchesHit} / ${s.branchesTotal} · ${branchPct}%</span></div>` : ''}
     <div class="coverage-row"><span>Files mapped</span><span>${c.data.files.length}</span></div>
-    ${activeCov ? `<div class="coverage-row"><span>Active file</span><span>${activeCov.summary.linesHit}/${activeCov.summary.linesTotal}${c.stale.has(tab.rel) || c.stale.has(tab.rel) ? ' · stale' : ''}</span></div>` : ''}
-    ${state.settings.coverageReport ? `<div class="coverage-row"><span>Report</span><span style="max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(state.settings.coverageReport)}">${escapeHtml(c.data.label)}</span></div>` : ''}
+    ${activeCov ? `<div class="coverage-row"><span>Active file</span><span>${activeCov.summary.linesHit}/${activeCov.summary.linesTotal}${c.stale.has(tab.rel) ? ' · stale' : ''}</span></div>` : ''}
+    ${state.settings.coverageReport ? `<div class="coverage-row"><span>Report</span><span>${escapeHtml(state.settings.coverageReport)}</span></div>` : ''}
     <div class="modal-actions" style="justify-content:flex-start;margin-top:10px">
       <button class="btn" data-action="coverage-load-report">Load Report…</button>
       <button class="btn" data-action="coverage-refresh">Refresh</button>
@@ -3773,7 +3827,7 @@ function updatePaletteList() {
   list.innerHTML = p.rows
     .slice(0, 200)
     .map((row, i) => `<div class="palette-row ${i === p.selected ? 'selected' : ''}" role="option" aria-selected="${i === p.selected}" data-action="palette-pick" data-index="${i}">
-      <span class="label">${escapeHtml(row.label)}${row.detail ? ` <span style="color:var(--text-muted);font-size:11px">${escapeHtml(row.detail)}</span>` : ''}</span>
+      <span class="label">${escapeHtml(row.label)}${row.detail ? ` <span class="detail">${escapeHtml(row.detail)}</span>` : ''}</span>
       ${row.hint ? `<span class="hint">${escapeHtml(row.hint)}</span>` : ''}
     </div>`)
     .join('');
@@ -4291,6 +4345,10 @@ async function handleAction(action, el, ev) {
       resolveConflict(el.dataset.rel, el.dataset.choice);
       break;
     case 'git-more': {
+      if (state.contextMenu) {
+        closeContextMenu();
+        break;
+      }
       const box = el.getBoundingClientRect();
       openContextMenu(gitMenuItems(), box.left, box.bottom + 4);
       break;
@@ -5821,7 +5879,7 @@ async function requestCodeActions(command = 'lsp_code_actions', sourceOnly = fal
   }
 }
 
-function requestHoverAtCursor() {
+async function requestHoverAtCursor() {
   const tab = activeTab();
   const view = activeEditorView();
   if (!tab || !view) return;
@@ -5829,84 +5887,45 @@ function requestHoverAtCursor() {
     toast('No language server for this file');
     return;
   }
-  const pos = view.state.selection.main.head;
-  const coords = view.coordsAtPos(pos);
-  if (coords) hoverCoords = { x: coords.left, y: coords.bottom + 8 };
-  requestHover(tab, pos);
+  const { state: before } = view;
+  const pos = before.selection.main.head;
+  const content = await hoverContent(tab, pos);
+  if (viewOf(tab) !== view || view.state.doc !== before.doc || view.state.selection.main.head !== pos) return;
+  if (content) openHover(view, pos, content);
+  else setStatus('Nothing to show here');
 }
 
-let hoverSeq = 0;
-async function requestHover(tab, byte) {
-  const mine = ++hoverSeq;
-  const hover = await lspRequest('lsp_hover', { rel: tab.rel, text: tab.text, byte }).catch(() => null);
-  if (mine === hoverSeq && hover?.markdown) showHoverCard(hover.markdown, hoverCoords.x, hoverCoords.y);
+async function hoverContent(tab, pos) {
+  if (!tab || tab.kind === 'image' || !state.lspOpen.has(tab.rel)) return null;
+  const { text } = tab;
+  const hover = await lspRequest('lsp_hover', { rel: tab.rel, text, byte: pos }).catch(() => null);
+  if (!hover?.markdown?.trim() || topDialog()) return null;
+  const { range } = hover;
+  return {
+    from: range ? positionToOffset(text, range.start) : null,
+    to: range ? positionToOffset(text, range.end) : null,
+    render: () => hoverDom(hover.markdown),
+  };
 }
 
-function showHoverCard(markdown, x, y) {
-  if (!markdown || !markdown.trim()) return;
-  state.hover = { markdown };
-  let el = document.getElementById('hover-card');
-  if (!el) {
-    el = document.createElement('div');
-    el.id = 'hover-card';
-    el.className = 'hover-card';
-    document.body.appendChild(el);
-  }
+function hoverDom(markdown) {
+  const el = document.createElement('div');
+  el.className = 'hover-card';
   el.innerHTML = markdownToSafeHtml(markdown);
   el.onclick = (ev) => {
     const href = ev.target.closest('a')?.getAttribute('href');
     if (href) openRenderedLink(href, el, null);
   };
-  el.style.left = `${Math.min(x, window.innerWidth - 540)}px`;
-  el.style.top = `${Math.min(y, window.innerHeight - 340)}px`;
+  return el;
 }
 
-function hideHoverCard() {
-  hoverSeq++;
-  state.hover = null;
-  document.getElementById('hover-card')?.remove();
-}
-
-function setupHoverTracking() {
-  document.addEventListener('mousemove', (ev) => {
-    const editor = ev.target.closest?.('.cm-editor');
-    if (!editor) {
-      clearTimeout(hoverTimer);
-      if (state.hover && !ev.target.closest?.('#hover-card')) hideHoverCard();
-      return;
-    }
-    const view = EditorView.findFromDOM(editor);
-    const tab = activeTab();
-    if (!view || !tab || tab.kind === 'image' || !state.lspOpen.has(tab.rel)) return;
-    const pos = view.posAtCoords({ x: ev.clientX, y: ev.clientY });
-    if (pos == null) return;
-    hoverCoords = { x: ev.clientX + 12, y: ev.clientY + 16 };
-    clearTimeout(hoverTimer);
-    hoverTimer = setTimeout(() => requestHover(tab, pos), 450);
-  });
-  document.addEventListener('scroll', (ev) => {
-    if (state.hover && !ev.target.closest?.('#hover-card')) hideHoverCard();
-  }, true);
-  document.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Escape' && state.hover) hideHoverCard();
-  });
-}
-
-// ---------------------------------------------------------------------------
-// Global keyboard shortcuts
-// ---------------------------------------------------------------------------
-
-async function submitPrompt() {
-  const p = state.prompt;
-  if (!p) return;
-  const value = p.value;
-  state.prompt = null;
-  renderOverlays();
-  try {
-    await p.onOk?.(value);
-  } catch (err) {
-    logError('Action failed', err);
+/** Closes popovers in every editor. An open completion list takes Escape first. */
+function closeEditorPopovers() {
+  let closed = false;
+  for (const { view } of Object.values(groupDom)) {
+    if (view && !completionStatus(view.state)) closed = closePopovers(view) || closed;
   }
+  return closed;
 }
 
 function closeTopOverlay() {
@@ -5936,22 +5955,23 @@ function closeTopOverlay() {
     closeGitError();
     return true;
   }
-  if (state.hover) {
-    hideHoverCard();
-    return true;
-  }
   if (state.coverage.popover) {
     state.coverage.popover = false;
     renderOverlays();
     return true;
   }
-  return false;
+  return closeEditorPopovers();
 }
 
 function onGlobalKeydown(ev) {
   const key = ev.key;
   const lower = key.length === 1 ? key.toLowerCase() : key;
   const palette = state.palette;
+  if (key === 'Tab' && state.contextMenu) {
+    ev.preventDefault();
+    closeContextMenu();
+    return;
+  }
   if (key === 'Tab' && !ev.metaKey && !ev.ctrlKey && trapTab(ev)) return;
   if (palette) {
     if (key === 'ArrowDown') {
@@ -5999,7 +6019,8 @@ function onGlobalKeydown(ev) {
   if (state.contextMenu && ['ArrowDown', 'ArrowUp'].includes(key)) {
     const buttons = [...document.querySelectorAll('.context-menu button')];
     const at = buttons.indexOf(document.activeElement);
-    buttons[(at + (key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length]?.focus();
+    const next = key === 'ArrowDown' ? at + 1 : at < 0 ? -1 : at - 1;
+    buttons.at(next % buttons.length)?.focus();
     ev.preventDefault();
     ev.stopPropagation();
     return;
@@ -6225,7 +6246,6 @@ async function boot() {
     scheduleMinimap();
 
     startLspPolling();
-    setupHoverTracking();
 
     setInterval(() => {
       if (!state.root || state.gitBusy || document.hidden) return;
@@ -6270,6 +6290,6 @@ async function boot() {
 }
 
 // The browser tests set this flag to inspect the app; the app itself never does.
-if (window.__TINTA_TEST__) window.__tinta = { state, openFile, saveTab, handleAction, refreshGit, checkDisk };
+if (window.__TINTA_TEST__) window.__tinta = { state, openFile, saveTab, handleAction, refreshGit, checkDisk, toast };
 
 boot();
