@@ -51,7 +51,7 @@ import {
   closeBracketsKeymap,
   completionKeymap,
 } from '@codemirror/autocomplete';
-import { searchKeymap, highlightSelectionMatches } from '@codemirror/search';
+import { getSearchQuery, highlightSelectionMatches, search, searchKeymap, searchPanelOpen } from '@codemirror/search';
 import { setDiagnostics } from '@codemirror/lint';
 
 import { javascript } from '@codemirror/lang-javascript';
@@ -413,6 +413,71 @@ function kindElement(className, type, badge) {
   return el;
 }
 
+const findPhrases = EditorState.phrases.of({
+  next: 'Next', previous: 'Previous', all: 'Select all', 'match case': 'Match case', regexp: 'Regex', 'by word': 'Whole word', replace: 'Replace', 'replace all': 'Replace all',
+});
+
+const MOST_COUNTED = 1000;
+
+/** Shows "3 of 12" in the find bar. Counts once typing pauses, and stops at `MOST_COUNTED`. */
+const findCount = ViewPlugin.fromClass(
+  class {
+    constructor(view) {
+      this.view = view;
+      this.query = null;
+      this.schedule();
+    }
+
+    update(update) {
+      if (!searchPanelOpen(update.state)) {
+        this.query = null;
+        return;
+      }
+      const query = getSearchQuery(update.state);
+      if (this.query && query.eq(this.query) && !update.docChanged && !update.selectionSet) return;
+      this.query = query;
+      this.schedule();
+    }
+
+    schedule() {
+      clearTimeout(this.timer);
+      this.timer = setTimeout(() => this.show(), 60);
+    }
+
+    show() {
+      const { state } = this.view;
+      const field = this.view.dom.querySelector('.cm-search [name="search"]');
+      if (!field) return;
+      let el = this.view.dom.querySelector('.find-count');
+      if (!el) {
+        el = document.createElement('span');
+        el.className = 'find-count';
+        el.setAttribute('role', 'status');
+        field.after(el);
+      }
+      const query = getSearchQuery(state);
+      if (!query.search || !query.valid) {
+        el.textContent = query.search ? 'Not valid' : '';
+        return;
+      }
+      const { from, to } = state.selection.main;
+      let total = 0;
+      let current = 0;
+      const cursor = query.getCursor(state);
+      for (let next = cursor.next(); !next.done && total < MOST_COUNTED; next = cursor.next()) {
+        total++;
+        if (next.value.from === from && next.value.to === to) current = total;
+      }
+      const all = total === MOST_COUNTED ? `${total}+` : total;
+      el.textContent = !total ? 'No results' : current ? `${current} of ${all}` : `${all} found`;
+    }
+
+    destroy() {
+      clearTimeout(this.timer);
+    }
+  },
+);
+
 const flashLine = StateEffect.define();
 const flashPlugin = ViewPlugin.fromClass(
   class {
@@ -500,6 +565,9 @@ export function createTabState({ text, rel, wordWrap, indentWidth, useTabs, call
     rectangularSelection(),
     crosshairCursor(),
     highlightSelectionMatches(),
+    search({ top: true }),
+    findPhrases,
+    findCount,
     autocompletion({
       // Separate sources, so a slow language server never holds back the built-in suggestions.
       override: callbacks.completionSources || [],

@@ -1,3 +1,9 @@
+// Paints the last used theme before the app itself has loaded, so the window never flashes.
+try {
+  const theme = localStorage.getItem('tinta-theme');
+  if (theme) document.documentElement.dataset.theme = theme;
+} catch {}
+
 // Boot diagnostics: surface early frontend errors to stderr/log file in debug and release.
 function report(kind, detail) {
   try {

@@ -32,7 +32,14 @@ fn build_secondary(
         "openRel": open_rel,
     });
     let script = format!("window.__TINTA_BOOT__ = {};", escape_js_json(&boot));
-    WebviewWindowBuilder::new(app, window_id, WebviewUrl::App("index.html".into()))
+    let builder = WebviewWindowBuilder::new(app, window_id, WebviewUrl::App("index.html".into()));
+    // As the main window in tauri.conf.json: the top bar takes the place of the title bar.
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .title_bar_style(tauri::TitleBarStyle::Overlay)
+        .hidden_title(true)
+        .traffic_light_position(tauri::LogicalPosition::new(14.0, 20.0));
+    builder
         .title("Tinta")
         .inner_size(1180.0, 760.0)
         .min_inner_size(900.0, 560.0)
