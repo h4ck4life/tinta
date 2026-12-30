@@ -72,11 +72,14 @@ fn is_app_page(url: &tauri::Url) -> bool {
 /// ends the process straight away.
 #[cfg(target_os = "macos")]
 fn app_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<tauri::menu::Menu<R>> {
-    use tauri::menu::{Menu, MenuItem};
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
     let menu = Menu::default(app)?;
     if let Some(first) = menu.items()?.first().and_then(|item| item.as_submenu().cloned()) {
         let last = first.items()?.len().saturating_sub(1);
         first.remove_at(last)?;
+        // After "About Tinta" and its separator, where macOS apps have it.
+        let settings = MenuItem::with_id(app, "settings", "Settings…", true, Some("Cmd+,"))?;
+        first.insert_items(&[&settings, &PredefinedMenuItem::separator(app)?], 2)?;
         first.append(&MenuItem::with_id(app, "quit", "Quit Tinta", true, Some("Cmd+Q"))?)?;
     }
     Ok(menu)
@@ -250,6 +253,8 @@ pub fn run() {
     let builder = builder.menu(app_menu).on_menu_event(|app, event| {
         if event.id() == "quit" {
             commands::window_cmds::request_quit(app);
+        } else if event.id() == "settings" {
+            let _ = tauri::Emitter::emit(app, "tinta-settings", ());
         }
     });
     builder.build(tauri::generate_context!()).expect("error while running Tinta").run(|_, event| {

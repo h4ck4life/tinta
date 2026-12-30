@@ -56,7 +56,7 @@ async function drawDiagram(code, theme) {
     mermaid.initialize({
       startOnLoad: false,
       securityLevel: 'strict',
-      theme: theme === 'dark' ? 'dark' : 'default',
+      theme: theme === 'dark' ? 'dark' : 'neutral',
       fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
       flowchart: { useMaxWidth: true, htmlLabels: true },
     });
