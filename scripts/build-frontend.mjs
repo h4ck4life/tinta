@@ -3,15 +3,38 @@
 // and embedded into the Rust binary by tauri-build, keeping `cargo build` and the release script
 // flow self-contained.
 import { build, context } from 'esbuild';
-import { copyFileSync, mkdirSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const watch = process.argv.includes('--watch');
 
+// Mermaid and KaTeX are three quarters of the code and few files need them, so each is a file of
+// its own that loads with the first preview that does.
+const lazyLibraries = {
+  name: 'lazy-libraries',
+  setup(b) {
+    b.onResolve({ filter: /^tinta:(mermaid|katex)$/ }, ({ path }) => ({ path: `./${path.slice(6)}.js`, external: true }));
+    // Mermaid uses KaTeX too; one copy is enough.
+    b.onResolve({ filter: /^katex$/ }, ({ importer }) => (importer.startsWith(resolve(root, 'web')) ? null : { path: './katex.js', external: true }));
+    // Every supported webview reads WOFF2.
+    b.onLoad({ filter: /katex\.min\.css$/ }, ({ path }) => ({
+      contents: readFileSync(path, 'utf8').replace(/,url\([^)]*\.(?:woff|ttf)\) format\("[a-z]+"\)/g, ''),
+      loader: 'css',
+      resolveDir: dirname(path),
+    }));
+  },
+};
+
 const options = {
-  entryPoints: { app: resolve(root, 'web/main.js'), guard: resolve(root, 'web/guard.js') },
+  entryPoints: {
+    app: resolve(root, 'web/main.js'),
+    guard: resolve(root, 'web/guard.js'),
+    mermaid: resolve(root, 'web/vendor/mermaid.js'),
+    katex: resolve(root, 'web/vendor/katex.js'),
+  },
+  plugins: [lazyLibraries],
   bundle: true,
   outdir: resolve(root, 'dist'),
   entryNames: '[name]',
@@ -23,8 +46,6 @@ const options = {
   legalComments: 'none',
   loader: {
     '.woff2': 'file',
-    '.woff': 'file',
-    '.ttf': 'file',
     '.svg': 'file',
     '.png': 'file',
   },

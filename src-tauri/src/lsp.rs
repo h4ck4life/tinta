@@ -32,14 +32,6 @@ impl Severity {
         }
     }
 
-    pub fn rank(self) -> u8 {
-        match self {
-            Severity::Error => 0,
-            Severity::Warning => 1,
-            Severity::Information => 2,
-            Severity::Hint => 3,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,15 +114,6 @@ pub struct DocumentSymbolEntry {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WorkspaceSymbolEntry {
-    pub rel: String,
-    pub name: String,
-    pub kind: u32,
-    pub line: u32,
-    pub character: u32,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RenameTarget {
     pub range: Range,
     pub placeholder: String,
@@ -146,7 +129,6 @@ pub struct FormattingOptions {
 }
 
 #[derive(Debug)]
-#[allow(dead_code)] // fields stay part of the public event contract used by tests/UI extensions
 pub enum Event {
     Initialized {
         language: String,
@@ -230,11 +212,6 @@ pub enum Event {
         language: String,
         rel: String,
         result: Result<Vec<DocumentSymbolEntry>, String>,
-    },
-    WorkspaceSymbols {
-        token: u64,
-        language: String,
-        result: Result<Vec<WorkspaceSymbolEntry>, String>,
     },
     ServerUnavailable {
         language: String,
@@ -786,76 +763,6 @@ pub fn byte_to_position(text: &str, byte: usize) -> Position {
         line: line as u32,
         character: utf16_len(&text[span.start..span.content_end]),
     }
-}
-
-pub fn position_to_byte(text: &str, pos: Position) -> usize {
-    let spans = line_spans(text);
-    let Some(span) = spans.get(pos.line as usize) else {
-        return text.len();
-    };
-    let target = pos.character;
-    let mut units: u32 = 0;
-    for (offset, ch) in text[span.start..span.content_end].char_indices() {
-        if units >= target {
-            return span.start + offset;
-        }
-        let len = ch.len_utf16() as u32;
-        if units + len > target {
-            return span.start + offset;
-        }
-        units += len;
-    }
-    span.content_end
-}
-
-pub fn range_to_bytes(text: &str, range: &Range) -> (usize, usize) {
-    (
-        position_to_byte(text, range.start),
-        position_to_byte(text, range.end),
-    )
-}
-
-fn position_is_valid(text: &str, pos: Position) -> bool {
-    let spans = line_spans(text);
-    let Some(span) = spans.get(pos.line as usize) else {
-        return false;
-    };
-    pos.character <= utf16_len(&text[span.start..span.content_end])
-}
-
-pub fn normalize_edits_for_text(
-    edits: &[TextEdit],
-    text: &str,
-) -> Vec<(std::ops::Range<usize>, String)> {
-    let mut normalized: Vec<(usize, std::ops::Range<usize>, String)> = Vec::new();
-    for (index, edit) in edits.iter().enumerate() {
-        if !position_is_valid(text, edit.range.start)
-            || !position_is_valid(text, edit.range.end)
-        {
-            continue;
-        }
-        let start = position_to_byte(text, edit.range.start);
-        let end = position_to_byte(text, edit.range.end);
-        if start > end {
-            continue;
-        }
-        normalized.push((index, start..end, edit.new_text.clone()));
-    }
-    // Apply right-to-left so earlier byte offsets stay valid. Equal-position zero-length
-    // inserts are reversed so applying them in list order preserves the server's input order.
-    normalized.sort_by(|a, b| {
-        b.1.start
-            .cmp(&a.1.start)
-            .then_with(|| b.1.end.cmp(&a.1.end))
-            .then_with(|| b.0.cmp(&a.0))
-    });
-    let normalized: Vec<(std::ops::Range<usize>, String)> =
-        normalized.into_iter().map(|(_, range, text)| (range, text)).collect();
-    // Overlapping edits cannot be applied safely as byte-range replacements; reject the batch.
-    if normalized.windows(2).any(|w| w[1].0.end > w[0].0.start) {
-        return Vec::new();
-    }
-    normalized
 }
 
 // ---------------------------------------------------------------------------
@@ -1731,52 +1638,6 @@ fn parse_document_symbols_result(result: &Json) -> Vec<DocumentSymbolEntry> {
     out
 }
 
-fn parse_workspace_symbols_result(root: &Path, result: &Json) -> Vec<WorkspaceSymbolEntry> {
-    let Some(items) = result.as_array() else {
-        return Vec::new();
-    };
-    let mut out: Vec<WorkspaceSymbolEntry> = Vec::new();
-    for item in items {
-        if out.len() >= 5000 {
-            break;
-        }
-        let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        if name.trim().is_empty() {
-            continue;
-        }
-        let location = item.get("location");
-        let uri = location
-            .and_then(|loc| loc.get("uri"))
-            .and_then(|v| v.as_str())
-            .or_else(|| item.get("uri").and_then(|v| v.as_str()));
-        let Some(rel) = uri.and_then(|uri| rel_from_uri(root, uri)) else {
-            continue;
-        };
-        let range = location
-            .and_then(|loc| loc.get("range"))
-            .or_else(|| item.get("range"));
-        let (line, character) = range
-            .and_then(|r| r.get("start"))
-            .map(json_pos)
-            .unwrap_or((0, 0));
-        let kind = item
-            .get("kind")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0)
-            .clamp(0, 25) as u32;
-        out.push(WorkspaceSymbolEntry {
-            rel,
-            name: name.to_string(),
-            kind,
-            line,
-            character,
-        });
-    }
-    out
-}
-
 fn parse_locations_result(root: &Path, result: &Json) -> Vec<Location> {
     let mut out = Vec::new();
     let mut push = |loc: Location| {
@@ -1901,8 +1762,6 @@ fn did_close_notification(uri: &str) -> Json {
 struct Document {
     language: String,
     version: i64,
-    #[allow(dead_code)]
-    text: String,
     /// Server spawn generation this document was last opened/changed on.
     synced_generation: Option<u64>,
 }
@@ -1959,10 +1818,6 @@ enum Pending {
         token: u64,
         language: String,
         rel: String,
-    },
-    WorkspaceSymbols {
-        token: u64,
-        language: String,
     },
 }
 
@@ -2060,10 +1915,6 @@ impl LspManager {
         *guard = Some(waker);
     }
 
-    pub fn set_enabled(&mut self, enabled: bool) {
-        self.enabled = enabled;
-    }
-
     /// Lets a language whose server crashed or was missing be started again.
     pub fn restart(&mut self, language: &str) {
         self.unavailable.remove(language);
@@ -2071,10 +1922,6 @@ impl LspManager {
             let _ = server.child.kill();
             let _ = server.child.wait();
         }
-    }
-
-    pub fn is_enabled(&self) -> bool {
-        self.enabled
     }
 
     pub fn is_ready(&self, language: &str) -> bool {
@@ -2408,7 +2255,6 @@ impl LspManager {
         let version = if let Some(doc) = self.documents.get_mut(rel) {
             doc.language = language.to_string();
             doc.version = if already_open { doc.version.saturating_add(1) } else { 1 };
-            doc.text = text.to_string();
             doc.version
         } else {
             self.documents.insert(
@@ -2416,7 +2262,6 @@ impl LspManager {
                 Document {
                     language: language.to_string(),
                     version: 1,
-                    text: text.to_string(),
                     synced_generation: None,
                 },
             );
@@ -2461,7 +2306,6 @@ impl LspManager {
             return false;
         };
         doc.version = if already_open { doc.version.saturating_add(1) } else { 1 };
-        doc.text = text.to_string();
         let version = doc.version;
         let uri = rel_to_uri(&self.root, rel);
         let notification = if already_open {
@@ -2488,11 +2332,6 @@ impl LspManager {
         let language = doc.language.clone();
         if !self.servers.contains_key(&language) {
             return false;
-        }
-        if let Some(text) = text {
-            if let Some(doc) = self.documents.get_mut(rel) {
-                doc.text = text.to_string();
-            }
         }
         let uri = rel_to_uri(&self.root, rel);
         let notification = did_save_notification(&uri, text);
@@ -3069,28 +2908,6 @@ impl LspManager {
         true
     }
 
-    /// Requests workspace symbols from the first ready language server, returning the language
-    /// that accepted the request so callers can discard it when that server later fails.
-    pub fn request_workspace_symbols(&mut self, query: &str, token: u64) -> Option<String> {
-        let language = self
-            .servers
-            .iter()
-            .find(|(_, server)| server.initialized && !server.init_failed)
-            .map(|(language, _)| language.clone())?;
-        let params = jobj(vec![("query", jstr(query))]);
-        let server = self.servers.get_mut(&language)?;
-        let id = server.alloc_id();
-        let request = make_request(id, "workspace/symbol", params);
-        if !send_json(&server.stdin, &request) {
-            return None;
-        }
-        server.pending.insert(
-            id,
-            Pending::WorkspaceSymbols { token, language: language.clone() },
-        );
-        Some(language)
-    }
-
     pub fn poll(&mut self) -> Vec<Event> {
         let mut out: Vec<Event> = self.events.drain(..).collect();
         let mut exited: Vec<(String, String, String)> = Vec::new();
@@ -3499,23 +3316,6 @@ impl LspManager {
                         result,
                     });
                 }
-                Pending::WorkspaceSymbols {
-                    token,
-                    language: pending_language,
-                } => {
-                    let result = match error {
-                        Some(error) => Err(json_error_message(error)),
-                        None => Ok(parse_workspace_symbols_result(
-                            &root,
-                            message.get("result").unwrap_or(&Json::Null),
-                        )),
-                    };
-                    out.push(Event::WorkspaceSymbols {
-                        token,
-                        language: pending_language,
-                        result,
-                    });
-                }
             }
         }
         for language in dead_after_error {
@@ -3640,10 +3440,6 @@ mod tests {
         assert_eq!(Severity::Warning.label(), "warning");
         assert_eq!(Severity::Information.label(), "info");
         assert_eq!(Severity::Hint.label(), "hint");
-        assert_eq!(Severity::Error.rank(), 0);
-        assert_eq!(Severity::Warning.rank(), 1);
-        assert_eq!(Severity::Information.rank(), 2);
-        assert_eq!(Severity::Hint.rank(), 3);
         assert!(Severity::Error < Severity::Warning);
     }
 
@@ -3660,14 +3456,6 @@ mod tests {
         assert_eq!(byte_to_position(text, 10), pos(2, 0));
         assert_eq!(byte_to_position(text, 999), pos(2, 0));
 
-        assert_eq!(position_to_byte(text, pos(0, 0)), 0);
-        assert_eq!(position_to_byte(text, pos(0, 1)), 1);
-        assert_eq!(position_to_byte(text, pos(0, 2)), 1);
-        assert_eq!(position_to_byte(text, pos(0, 3)), 5);
-        assert_eq!(position_to_byte(text, pos(0, 99)), 6);
-        assert_eq!(position_to_byte(text, pos(1, 1)), 9);
-        assert_eq!(position_to_byte(text, pos(2, 0)), 10);
-        assert_eq!(position_to_byte(text, pos(9, 0)), text.len());
 
         for (byte, expected) in [
             (0usize, pos(0, 0)),
@@ -3695,106 +3483,11 @@ mod tests {
         assert_eq!(byte_to_position(text, 12), pos(2, 2));
         assert_eq!(byte_to_position(text, 13), pos(2, 3));
 
-        assert_eq!(position_to_byte(text, pos(0, 2)), 2);
-        assert_eq!(position_to_byte(text, pos(0, 3)), 2);
-        assert_eq!(position_to_byte(text, pos(1, 2)), 6);
-        assert_eq!(position_to_byte(text, pos(2, 2)), 12);
-        assert_eq!(position_to_byte(text, pos(2, 3)), 13);
 
         assert_eq!(byte_to_position("", 0), pos(0, 0));
         assert_eq!(byte_to_position("", 42), pos(0, 0));
-        assert_eq!(position_to_byte("", pos(0, 5)), 0);
-        assert_eq!(position_to_byte("", pos(3, 0)), 0);
         assert_eq!(byte_to_position("x\n", 2), pos(1, 0));
-        assert_eq!(position_to_byte("x\n", pos(1, 0)), 2);
         assert_eq!(byte_to_position("x\r\n", 3), pos(1, 0));
-        assert_eq!(position_to_byte("x\r\n", pos(1, 0)), 3);
-    }
-
-    #[test]
-    fn range_and_normalize_edits() {
-        let text = "a😀b\ncd\n";
-        let emoji_range = range(0, 1, 0, 3);
-        assert_eq!(range_to_bytes(text, &emoji_range), (1, 5));
-        assert_eq!(range_to_bytes(text, &range(1, 0, 1, 2)), (7, 9));
-
-        let edits = vec![
-            TextEdit {
-                range: range(0, 0, 0, 1),
-                new_text: "X".into(),
-            },
-            TextEdit {
-                range: emoji_range,
-                new_text: "Y".into(),
-            },
-            TextEdit {
-                range: range(1, 0, 1, 2),
-                new_text: "ZZ".into(),
-            },
-            TextEdit {
-                range: range(9, 0, 9, 1),
-                new_text: "bad".into(),
-            },
-            TextEdit {
-                range: range(0, 3, 0, 1),
-                new_text: "rev".into(),
-            },
-            TextEdit {
-                range: range(0, 0, 0, 99),
-                new_text: "oob".into(),
-            },
-        ];
-        let normalized = normalize_edits_for_text(&edits, text);
-        assert_eq!(normalized.len(), 3);
-        assert_eq!(normalized[0], (7..9, "ZZ".into()));
-        assert_eq!(normalized[1], (1..5, "Y".into()));
-        assert_eq!(normalized[2], (0..1, "X".into()));
-        assert!(normalized
-            .windows(2)
-            .all(|pair| pair[0].0.start >= pair[1].0.start));
-
-        let mut result = text.to_string();
-        for (span, replacement) in &normalized {
-            result.replace_range(span.clone(), replacement);
-        }
-        assert_eq!(result, "XYb\nZZ\n");
-
-        let crlf = "ab\r\ncd";
-        let crlf_edits = vec![
-            TextEdit {
-                range: range(1, 0, 1, 2),
-                new_text: "NEW".into(),
-            },
-            TextEdit {
-                range: range(0, 2, 0, 2),
-                new_text: "X".into(),
-            },
-            TextEdit {
-                range: range(0, 3, 0, 3),
-                new_text: "drop".into(),
-            },
-        ];
-        let normalized = normalize_edits_for_text(&crlf_edits, crlf);
-        assert_eq!(normalized, vec![(4..6, "NEW".into()), (2..2, "X".into())]);
-        let mut result = crlf.to_string();
-        for (span, replacement) in &normalized {
-            result.replace_range(span.clone(), replacement);
-        }
-        assert_eq!(result, "abX\r\nNEW");
-
-        let insertions = vec![
-            TextEdit {
-                range: range(0, 0, 0, 0),
-                new_text: "a".into(),
-            },
-            TextEdit {
-                range: range(0, 0, 0, 0),
-                new_text: "b".into(),
-            },
-        ];
-        let normalized = normalize_edits_for_text(&insertions, "xyz");
-        assert_eq!(normalized.len(), 2);
-        assert!(normalized[0].0.start >= normalized[1].0.start);
     }
 
     #[test]
@@ -4202,7 +3895,6 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         manager.set_server_override("rust", missing.clone(), Vec::new());
-        assert!(manager.is_enabled());
         assert!(!manager.is_ready("rust"));
         assert!(!manager.open_document("src/main.rs", "fn main() {}"));
 
@@ -4229,10 +3921,6 @@ mod tests {
         assert!(!manager.change_document("src/main.rs", ""));
         assert!(!manager.save_document("src/main.rs", None));
 
-        manager.set_enabled(false);
-        assert!(!manager.is_enabled());
-        assert!(!manager.open_document("src/lib.rs", ""));
-        manager.set_enabled(true);
         assert!(!manager.open_document("README.md", "# hi"));
         assert!(!manager.open_document("src/lib.rs", ""));
 
@@ -4836,12 +4524,6 @@ while True:
         let init = json_to_string(&manager.initialize_params());
         assert!(init.contains("\"formatting\""), "client advertises formatting capability");
 
-        manager.set_enabled(false);
-        assert!(!manager.open_document("src/main.rs", "fn main() {}"));
-        assert!(!manager.request_hover("src/main.rs", "fn main() {}", 0, 5));
-        assert!(!manager.request_formatting("src/main.rs", options, 16));
-
-        manager.set_enabled(true);
         let missing = root
             .join("definitely-not-a-real-lsp-binary")
             .to_string_lossy()
@@ -5085,7 +4767,7 @@ while True:
     }
 
     #[test]
-    fn parses_document_and_workspace_symbols_with_fallbacks() {
+    fn parses_document_symbols_with_fallbacks() {
         let doc = parse_json(
             r#"[
               {"name":"Root","kind":12,"range":{"start":{"line":0,"character":0},"end":{"line":2,"character":1}},"selectionRange":{"start":{"line":0,"character":4},"end":{"line":0,"character":8}},"children":[
@@ -5107,25 +4789,6 @@ while True:
         assert_eq!(entries[2].name, "Legacy");
         assert_eq!(entries[2].kind, 23);
         assert_eq!(entries[2].line, 3);
-
-        let root = Path::new("/proj");
-        let ws = parse_json(
-            r#"[
-              {"name":"Full","kind":12,"location":{"uri":"file:///proj/src/a.rs","range":{"start":{"line":2,"character":5},"end":{"line":2,"character":8}}}},
-              {"name":"UriOnly","kind":5,"location":{"uri":"file:///proj/src/b.rs"}},
-              {"name":"Outside","kind":12,"location":{"uri":"file:///other/c.rs","range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}}}},
-              {"kind":12}
-            ]"#,
-        )
-        .unwrap();
-        let ws_entries = parse_workspace_symbols_result(root, &ws);
-        assert_eq!(ws_entries.len(), 2);
-        assert_eq!(ws_entries[0].rel, "src/a.rs");
-        assert_eq!(ws_entries[0].line, 2);
-        assert_eq!(ws_entries[0].character, 5);
-        assert_eq!(ws_entries[1].rel, "src/b.rs");
-        assert_eq!(ws_entries[1].line, 0);
-        assert!(parse_workspace_symbols_result(root, &Json::Null).is_empty());
         assert!(parse_document_symbols_result(&Json::Null).is_empty());
     }
 
@@ -5140,29 +4803,6 @@ while True:
         assert!(parse_position(&missing).is_none());
         let good = parse_json(r#"{"line":1,"character":2}"#).unwrap();
         assert_eq!(parse_position(&good), Some(Position { line: 1, character: 2 }));
-
-        let overlapping = vec![
-            TextEdit { range: range(0, 1, 0, 2), new_text: "x".into() },
-            TextEdit { range: range(0, 0, 0, 2), new_text: "y".into() },
-        ];
-        assert!(normalize_edits_for_text(&overlapping, "aéb").is_empty());
-        let adjacent = vec![
-            TextEdit { range: range(0, 0, 0, 1), new_text: "A".into() },
-            TextEdit { range: range(0, 1, 0, 2), new_text: "E".into() },
-        ];
-        assert_eq!(normalize_edits_for_text(&adjacent, "aéb").len(), 2);
-        // Equal-position zero-length inserts keep server order when applied right-to-left.
-        let same = vec![
-            TextEdit { range: range(0, 0, 0, 0), new_text: "A".into() },
-            TextEdit { range: range(0, 0, 0, 0), new_text: "B".into() },
-        ];
-        let norm = normalize_edits_for_text(&same, "x");
-        assert_eq!(norm.len(), 2);
-        let mut applied = "x".to_string();
-        for (r, t) in &norm {
-            applied.replace_range(r.clone(), t);
-        }
-        assert_eq!(applied, "ABx");
     }
 
     #[test]

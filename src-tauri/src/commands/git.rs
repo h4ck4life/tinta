@@ -508,20 +508,6 @@ pub fn git_diff(root: String, rel: String, staged: bool) -> Result<String, GitFa
 }
 
 #[tauri::command(async)]
-pub fn git_diff_all(root: String, staged: bool) -> Result<String, GitFailure> {
-    let root_path = paths::canonicalize(&root);
-    let mut args = DIFF.to_vec();
-    if staged {
-        args.push("--cached");
-    }
-    let out = run_git(&root_path, &args);
-    if !out.status.success() {
-        return Err(GitFailure::from_output("Diff failed", &out));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-#[tauri::command(async)]
 pub fn git_stage(root: String, rels: Vec<String>) -> Result<GitActionResult, GitFailure> {
     let mut args = vec!["add", "--"];
     let normalized: Vec<String> = rels.iter().map(|r| r.replace('\\', "/")).collect();
@@ -1008,11 +994,6 @@ fn format_unix_date(secs: i64) -> String {
 }
 
 #[tauri::command(async)]
-pub fn git_branches(root: String) -> Vec<GitBranch> {
-    list_branches(&paths::canonicalize(&root))
-}
-
-#[tauri::command(async)]
 pub fn git_checkout(root: String, branch: String) -> Result<GitActionResult, GitFailure> {
     action_result(&root, &["checkout", &branch, "--"], "Checkout failed")
 }
@@ -1424,7 +1405,6 @@ mod tests {
         git_rename_branch(root.clone(), "topic".into(), "renamed".into()).unwrap();
         git_checkout(root.clone(), "main".into()).unwrap();
         git_delete_branch(root.clone(), "renamed".into(), false).unwrap();
-        assert_eq!(git_branches(root).len(), 1);
         let _ = std::fs::remove_dir_all(&repo);
     }
 

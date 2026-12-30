@@ -187,12 +187,6 @@ fn event(value: &lsp::Event) -> Value {
                 "name": s.name, "kind": s.kind, "line": s.line, "character": s.character,
             })).collect::<Vec<_>>()).map_err(|e| e.clone()),
         }),
-        lsp::Event::WorkspaceSymbols { token, language, result } => json!({
-            "kind": "workspaceSymbols", "token": token, "language": language,
-            "result": result.as_ref().map(|syms| syms.iter().map(|s| json!({
-                "rel": s.rel, "name": s.name, "kind": s.kind, "line": s.line, "character": s.character,
-            })).collect::<Vec<_>>()).map_err(|e| e.clone()),
-        }),
         lsp::Event::ServerUnavailable { language, command, message } => json!({
             "kind": "serverUnavailable", "language": language, "command": command, "message": message,
         }),
@@ -307,17 +301,6 @@ pub fn lsp_document_symbols(
     token: u64,
 ) -> bool {
     with_manager(&state, &window, &root, |m| m.request_document_symbols(&rel, &text, token))
-}
-
-#[tauri::command(async)]
-pub fn lsp_workspace_symbols(
-    state: State<'_, LspState>,
-    window: tauri::Window,
-    root: String,
-    query: String,
-    token: u64,
-) -> bool {
-    with_manager(&state, &window, &root, |m| m.request_workspace_symbols(&query, token).is_some())
 }
 
 #[tauri::command(async)]

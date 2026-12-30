@@ -19,11 +19,6 @@ use std::process::Output;
 
 const OVERRIDE_ENV: &str = "TINTA_TRASH_PROGRAM";
 
-/// Returns whether this platform has a built-in Trash backend (macOS, Linux or Windows).
-pub fn platform_supported() -> bool {
-    cfg!(any(target_os = "macos", target_os = "linux", target_os = "windows"))
-}
-
 /// Moves `path` (a file, directory, or a symlink itself) to the system Trash / Recycle Bin.
 ///
 /// The path must exist and have a file name. Filesystem roots, `.` / `..` paths, and the current
@@ -615,13 +610,6 @@ exit 7
         assert!(err.contains("exit status"), "{err}");
     }
 
-    #[test]
-    fn platform_supported_matches_target() {
-        let expected = cfg!(any(target_os = "macos", target_os = "linux", target_os = "windows"));
-        assert_eq!(platform_supported(), expected);
-        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-        assert!(platform_supported());
-    }
     #[test]
     fn strip_verbatim_prefix_handles_windows_drive_and_unc_paths() {
         assert_eq!(

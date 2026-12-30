@@ -45,4 +45,13 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
+# Signs for distribution when TINTA_SIGN_IDENTITY names a "Developer ID Application" certificate.
+# Without one the app still gets a local signature, which Apple Silicon needs to run it.
+if [ -n "${TINTA_SIGN_IDENTITY:-}" ]; then
+  codesign --force --options runtime --timestamp --sign "$TINTA_SIGN_IDENTITY" "$APP"
+else
+  codesign --force --sign - "$APP"
+fi
+codesign --verify --strict "$APP"
+
 printf '%s\n' "$APP"

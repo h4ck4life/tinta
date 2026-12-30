@@ -128,14 +128,6 @@ pub struct CoverageSummary {
 }
 
 impl CoverageSummary {
-    pub fn line_percent(&self) -> Option<f32> {
-        (self.lines_total > 0).then(|| self.lines_hit as f32 * 100.0 / self.lines_total as f32)
-    }
-
-    pub fn branch_percent(&self) -> Option<f32> {
-        (self.branches_total > 0).then(|| self.branches_hit as f32 * 100.0 / self.branches_total as f32)
-    }
-
     fn add(&mut self, other: CoverageSummary) {
         self.lines_total += other.lines_total;
         self.lines_hit += other.lines_hit;
@@ -181,10 +173,6 @@ pub struct CoverageReport {
 }
 
 impl CoverageReport {
-    pub fn file(&self, rel: &str) -> Option<&FileCoverage> {
-        self.files.get(rel)
-    }
-
     pub fn summary(&self) -> CoverageSummary {
         let mut out = CoverageSummary::default();
         for file in self.files.values() {
@@ -738,7 +726,7 @@ mod tests {
             report.files.keys().cloned().collect::<Vec<_>>(),
             vec!["src/app.js", "src/lib.js", "src/util.js"]
         );
-        let app = report.file("src/app.js").unwrap();
+        let app = report.files.get("src/app.js").unwrap();
         assert_eq!(app.lines.get(&0).unwrap().hits, 3);
         assert_eq!(app.lines.get(&1).unwrap().hits, 4, "duplicate DA keeps max hits");
         let line3 = app.lines.get(&2).unwrap();
@@ -779,7 +767,7 @@ mod tests {
         let loaded = load_report(&root, &path).unwrap();
         let report = loaded.report;
         assert_eq!(report.files.keys().cloned().collect::<Vec<_>>(), vec!["src/a&b.py"]);
-        let file = report.file("src/a&b.py").unwrap();
+        let file = report.files.get("src/a&b.py").unwrap();
         assert_eq!(file.lines.len(), 4, "method lines are not double-counted");
         assert!(file.lines.get(&98).is_none());
         assert_eq!(file.lines.get(&0).unwrap().state(), LineState::Covered);

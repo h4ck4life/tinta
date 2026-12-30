@@ -32,14 +32,15 @@ Pre-built downloads are on the [releases page](https://github.com/h4ck4life/tint
 - **Images & SVG**: Native read-only viewer for PNG, JPEG, GIF, WebP, BMP and ICO (first frame), plus SVG preview with editable source and XML formatting. Zoom 10%–1600% with fit/100% shortcuts, Cmd/Ctrl + wheel, trackpad pinch, scroll/drag pan, and status-bar dimensions, format and zoom; per-tab zoom restores with the session.
 - **Code intelligence**: LSP diagnostics, completion, quick fixes, formatting, definitions, references, hover, rename, organize imports, code actions, and symbols. Built-in JSON, YAML, XML and SVG-source formatting works offline; programming languages use LSP formatting or auto-detected external formatters (`prettier`, `rustfmt`, `gofmt`, `ruff`/`black`, `clang-format`, `stylua`, `shfmt`). Heuristic fallback covers diagnostics, completion, symbols and rename.
 - **Coverage**: loads existing LCOV and Cobertura XML reports with covered, partial and uncovered gutter markers plus a subtle line tint. Hover a gutter marker for line hit and branch counts. Click the status summary for active-file and workspace totals, Load Report, Refresh, Toggle overlay and Clear. Standard report paths are detected automatically, the selected report is remembered per workspace, report changes reload automatically, and edited or outdated files are marked stale until refreshed.
-- **Search**: quick open, command palette, find/replace, workspace search with glob filters, live progress, cancel, and undoable Replace All.
+- **Search**: quick open (recent files first, `name:12` for a line), command palette, find/replace, workspace search with glob filters, live progress, cancel, and undoable Replace All.
 - **Git**: staging by file, hunk or line, diffs, history with live full-history commit search (message, author, hash; every word must match and matches are highlighted), blame, branches, fetch/pull/push, conflict resolution (Ours, Theirs or Both), and merge/rebase/cherry-pick/revert. Right-click History rows, the selected commit header, changed-file chips, or Blame rows to copy full or short commit IDs; History also compares a commit against HEAD, the working tree, or one file. Right-click a file in Files to compare with Previous (HEAD) or Compare with Specific… and search that file's commits in the palette. Failures show a persistent summary with a full details card, copyable stderr, and contextual recovery actions such as pull with rebase or merge.
 - **Workspace**: gitignore-aware tree, rename, drag move/copy, Trash delete, recents, system pickers, light/dark themes, and multi-window layouts. Right-click a tab to Show in Files without switching tabs, or reveal the file in Finder / File Explorer.
+- **Safe to look around**: Git, language servers and formatters can run code that is stored in a folder, so none of them start until you say you trust it. Reading, searching and editing work without that.
 - **Lean by design**: no AI features, telemetry, or integrated terminal.
 
 ## Shortcuts
 
-macOS shortcuts shown. Windows/Linux use `Ctrl` instead of `⌘`.
+macOS shortcuts shown. Windows uses `Ctrl` instead of `⌘`.
 
 | Shortcut | Action |
 | --- | --- |
@@ -54,7 +55,7 @@ macOS shortcuts shown. Windows/Linux use `Ctrl` instead of `⌘`.
 | `⌘/` / `⇧⌘K` | Toggle line comment / delete line |
 | `⌘+` / `⌘−` / `⌘0` / `⌘1` | Image zoom in/out / fit / 100% (text tabs: `⌘+`/`⌘−`/`⌘0` font size, `⌘1` switches tab) |
 | `⌘\` / `⌘B` | Split editor / toggle sidebar |
-| `⌘⏎` | Commit staged changes |
+| `⌘⏎` | Commit staged changes, from the commit box |
 
 Open the command palette and run **Help: Keyboard shortcuts** for the full list.
 
@@ -83,9 +84,9 @@ npm test
 cargo check --release
 ```
 
-Releases are cut with `scripts/release.sh <version>`, which runs the checks and pushes a tag. GitHub Actions builds the macOS universal and Windows x64/ARM64 Tauri binaries and updates the Homebrew/Scoop manifests.
+Releases are cut with `scripts/release.sh <version>`, which runs the checks and pushes a tag. GitHub Actions builds the macOS universal and Windows x64/ARM64 Tauri binaries and updates the Homebrew/Scoop manifests. The macOS app is signed and notarized when the Apple secrets listed in `.github/workflows/release.yml` are set.
 
-`npm test` needs a browser: Chrome, Chromium, Edge, or `npx playwright install chromium`. On macOS also run `TINTA_E2E_BROWSER=webkit npm test` (after `npx playwright install webkit`), since the app itself uses WebKit there.
+`npm test` needs a browser: Chrome, Chromium, Edge, or `npx playwright install chromium`. On macOS also run `TINTA_E2E_BROWSER=webkit npm test` (after `npx playwright install webkit`), since the app itself uses WebKit there. `TINTA_E2E_SLOW=6 npm test` imitates a slow machine in Chromium.
 
 ## Limits
 
@@ -108,14 +109,13 @@ Releases are cut with `scripts/release.sh <version>`, which runs the checks and 
   - Reports provide line and branch counts, not the names of tests covering each line.
 - **Size limits**
   - Text files (including SVG source) must be UTF-8 under 8 MB.
-  - Workspace search skips files over 512 KB and caps at 3,000 files / 200 hits, configurable up to 50,000 files / 5,000 hits.
+  - Workspace search covers files up to 8 MB and stops at 100,000 files / 2,000 hits; **Search Limits** in the command palette changes both.
   - Workspace symbols index up to 2,000 files under 128 KB each.
-  - Explorer lists up to 20,000 files / 10,000 folders.
+  - The file tree lists up to 100,000 files / 50,000 folders and says so when there are more.
 - **Platforms**
   - Windows needs the [WebView2 runtime](https://developer.microsoft.com/microsoft-edge/webview2/), which Windows 11 and current Windows 10 already include.
   - macOS arm64 is the primary target. CI also builds Windows x64/ARM64 and Intel macOS.
-  - System pickers use `osascript`, PowerShell, or `zenity`/`kdialog`.
-  - Window placement is native-only and compositor-owned on Wayland.
+  - Linux is not built or tested, although parts of the code allow for it.
   - Up to 8 secondary windows restore.
   - Git push options require server support. Interactive rebase requires Git's merge backend.
 - **Testing gaps**

@@ -1,5 +1,4 @@
 #![forbid(unsafe_code)]
-#![allow(dead_code)]
 //! Tinta — a lean, keyboard-first text editor built on Tauri.
 
 mod commands;
@@ -7,7 +6,6 @@ mod conflict;
 mod coverage;
 mod editor_logic;
 mod format;
-mod image_view;
 mod lsp;
 mod offsets;
 mod paths;
@@ -19,39 +17,39 @@ mod trust;
 use tauri::Manager;
 
 use commands::editor::{
-    coverage_auto_detect, coverage_load, coverage_modified, format_document, heuristic_completions, heuristic_context,
+    coverage_auto_detect, coverage_load, coverage_modified, format_document, heuristic_completions, 
     heuristic_identifier_at, heuristic_rename_occurrences, heuristic_signature, heuristic_symbols,
-    markdown_anchors, workspace_symbols,
+    workspace_symbols,
 };
 use commands::fs::{
-    absolute_path, copy_path, create_file, create_folder, delete_path, file_stat, files_stat, launch_info,
+    copy_path, create_file, create_folder, delete_path, files_stat, launch_info,
     list_tree, move_path, open_external, pick_file, pick_folder, read_media, read_text_file,
     rename_path, reveal_in_file_manager, write_text_file,
 };
 use commands::git::{
     git_discard_all, git_apply_lines, git_head_message, git_resolve_conflict, git_remote_branches, git_checkout_remote, git_rename_branch, git_delete_branch, git_rebase_interactive, git_skip,
-    git_abort, git_blame, git_branches, git_checkout, git_cherry_pick, git_commit,
+    git_abort, git_blame, git_checkout, git_cherry_pick, git_commit,
     git_commit_detail, git_commit_file_diff, git_continue, git_create_branch, git_diff,
-    git_diff_all, git_diff_range, git_discard, git_fetch, git_file_at_rev, git_file_history, git_history,
+    git_diff_range, git_discard, git_fetch, git_file_at_rev, git_file_history, git_history,
     git_merge, git_pull, git_push, git_rebase, git_rebase_todo, git_revert, git_rev_parse,
     git_stage, git_status, git_unstage, git_write_rebase_todo,
 };
 use commands::lsp_cmds::{
     lsp_change, lsp_close, lsp_organize_imports, lsp_restart, lsp_code_actions, lsp_completion, lsp_definition, lsp_document_symbols,
     lsp_completion_resolve, lsp_formatting, lsp_hover, lsp_open, lsp_poll, lsp_prepare_rename, lsp_references, lsp_rename,
-    lsp_rename_support, lsp_save, lsp_shutdown, lsp_workspace_symbols, LspState,
+    lsp_rename_support, lsp_save, lsp_shutdown, LspState,
 };
 use commands::search::{
-    list_files, search_cancel, search_progress, search_expand_replacement, workspace_replace_restore, workspace_replace, workspace_replace_redo, workspace_replace_undo,
+    search_cancel, search_progress, search_expand_replacement, workspace_replace_restore, workspace_replace, workspace_replace_redo, workspace_replace_undo,
     workspace_search, SearchState,
 };
 use commands::settings_cmds::{
-    clear_recents, load_drafts, load_state, save_drafts, record_recent_file, record_recent_folder, save_global_prefs,
+    clear_recents, load_drafts, load_state, save_drafts, record_recent_file, record_recent_folder, 
     save_state,
 };
 use commands::window_cmds::{
-    answer_quit, apply_window_placement, close_window, guard_quit, quit_app, QuitState, focus_window, get_window_placement, open_editor_window,
-    restore_windows, unregister_editor_window,
+    answer_quit, apply_window_placement, close_window, guard_quit, QuitState, get_window_placement, open_editor_window,
+    restore_windows, 
 };
 
 /// The editor is one page. Anything that tries to take a window elsewhere is refused.
@@ -134,10 +132,8 @@ pub fn run() {
             trust::folder_trusted,
             trust::trust_folder,
             list_tree,
-            list_files,
             read_text_file,
             read_media,
-            file_stat,
             files_stat,
             write_text_file,
             create_file,
@@ -146,7 +142,6 @@ pub fn run() {
             move_path,
             copy_path,
             delete_path,
-            absolute_path,
             reveal_in_file_manager,
             pick_folder,
             pick_file,
@@ -161,7 +156,6 @@ pub fn run() {
             search_expand_replacement,
             git_status,
             git_diff,
-            git_diff_all,
             git_diff_range,
             git_stage,
             git_unstage,
@@ -173,7 +167,6 @@ pub fn run() {
             git_file_at_rev,
             git_file_history,
             git_blame,
-            git_branches,
             git_checkout,
             git_create_branch,
             git_fetch,
@@ -200,29 +193,24 @@ pub fn run() {
             git_skip,
             load_state,
             save_state,
-            save_global_prefs,
             save_drafts,
             load_drafts,
             record_recent_file,
             record_recent_folder,
             clear_recents,
             open_editor_window,
-            unregister_editor_window,
             restore_windows,
             close_window,
-            focus_window,
             get_window_placement,
             apply_window_placement,
             guard_quit,
             answer_quit,
-            quit_app,
-            heuristic_context,
+            
             heuristic_completions,
             heuristic_symbols,
             heuristic_signature,
             heuristic_identifier_at,
             heuristic_rename_occurrences,
-            markdown_anchors,
             workspace_symbols,
             format_document,
             coverage_auto_detect,
@@ -238,7 +226,6 @@ pub fn run() {
             lsp_definition,
             lsp_references,
             lsp_document_symbols,
-            lsp_workspace_symbols,
             lsp_rename_support,
             lsp_prepare_rename,
             lsp_rename,
