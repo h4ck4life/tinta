@@ -37,7 +37,7 @@ use commands::git::{
 };
 use commands::lsp_cmds::{
     lsp_change, lsp_close, lsp_organize_imports, lsp_restart, lsp_code_actions, lsp_completion, lsp_definition, lsp_document_symbols,
-    lsp_formatting, lsp_hover, lsp_open, lsp_poll, lsp_prepare_rename, lsp_references, lsp_rename,
+    lsp_completion_resolve, lsp_formatting, lsp_hover, lsp_open, lsp_poll, lsp_prepare_rename, lsp_references, lsp_rename,
     lsp_rename_support, lsp_save, lsp_shutdown, lsp_workspace_symbols, LspState,
 };
 use commands::search::{
@@ -228,6 +228,7 @@ pub fn run() {
             lsp_save,
             lsp_close,
             lsp_completion,
+            lsp_completion_resolve,
             lsp_hover,
             lsp_definition,
             lsp_references,

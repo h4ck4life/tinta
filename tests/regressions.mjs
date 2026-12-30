@@ -1,6 +1,6 @@
 // One browser test per bug that was fixed, each in its own page.
 import assert from 'node:assert/strict';
-import { DOC_END, MOD, openApp } from './harness.mjs';
+import { DOC_END, DOC_START, MOD, openApp } from './harness.mjs';
 
 const tabText = (page, rel) => page.evaluate((r) => {
   const { left, right } = window.__tinta.state.groups;
@@ -181,6 +181,103 @@ const tests = {
     await waitDisk(page, 'b.rs', 'Z\n');
     assert.equal(await disk(page, 'a.rs'), '😀Z\n');
     assert.ok((await tabText(page, 'src/main.rs')).startsWith('Fn main'));
+  },
+
+  async 'search results show the match and open right at it'(open) {
+    const page = await open(() => {
+      const { files } = window.__E2E__;
+      const many = (n, at, text) => Array.from({ length: n }, (_, i) => (i === at ? text : `line ${i + 1}`)).join('\n');
+      files['src/main.rs'] = many(300, 200, 'let needle = 1;');
+      files['README.md'] = many(120, 90, 'a needle here');
+      files['note.txt'] = `${'x'.repeat(600)} needle ${'y'.repeat(600)}`;
+      files['icon.svg'] = '<svg xmlns="http://www.w3.org/2000/svg">\n<!-- needle -->\n</svg>';
+    });
+    await page.click('[data-action="sidebar-tab"][data-tab="search"]');
+    await page.fill('#search-query', 'needle');
+    await page.waitForSelector('.search-hit');
+    assert.deepEqual(new Set(await page.locator('.search-hit mark').allTextContents()), new Set(['needle']));
+    const inView = await page.locator('.search-hit[data-rel="note.txt"]').evaluate((row) => {
+      const mark = row.querySelector('mark').getBoundingClientRect();
+      return mark.right < row.getBoundingClientRect().right;
+    });
+    assert.ok(inView, 'the match in a long line is visible in its row');
+
+    const shown = () => page.evaluate(() => {
+      const { state } = window.__tinta;
+      const tab = state.groups.left.tabs.find((t) => t.id === state.groups.left.activeId);
+      const box = document.querySelector('.cm-scroller').getBoundingClientRect();
+      const line = document.querySelector('[class*="cm-flash-"]')?.getBoundingClientRect();
+      const { from, to } = tab.cmState?.selection.main || {};
+      return { rel: tab.rel, text: tab.cmState?.sliceDoc(from, to), at: line && (line.top - box.top) / box.height };
+    });
+    const openHit = async (rel) => {
+      await page.click(`.search-hit[data-rel="${rel}"]`);
+      await page.waitForFunction((r) => {
+        const { left } = window.__tinta.state.groups;
+        const selected = document.querySelector('.search-hit.selected');
+        return selected?.dataset.rel === r && left.tabs.find((t) => t.id === left.activeId)?.rel === r && document.querySelector('[class*="cm-flash-"]');
+      }, rel);
+      await page.waitForTimeout(100);
+      return shown();
+    };
+    for (const rel of ['src/main.rs', 'README.md']) {
+      const { text, at } = await openHit(rel);
+      assert.equal(text, 'needle');
+      assert.ok(at > 0.25 && at < 0.75, `${rel} is shown in the middle, not at ${at}`);
+    }
+    assert.equal((await openHit('icon.svg')).text, 'needle', 'a file in preview shows its source');
+    await page.evaluate(() => { window.__tinta.state.groups.left.tabs.find((t) => t.rel === 'README.md').view = 'preview'; });
+    assert.equal((await openHit('README.md')).text, 'needle');
+
+    // The match moves when lines are added above it.
+    await openHit('src/main.rs');
+    await page.keyboard.press(DOC_START);
+    await page.keyboard.type('new\nlines\n');
+    assert.equal((await openHit('src/main.rs')).text, 'needle');
+
+    await page.click('.search-file[data-rel="README.md"]');
+    assert.equal(await page.locator('.search-hit[data-rel="README.md"]').count(), 0);
+    await page.focus('#search-query');
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('ArrowDown');
+    assert.match(await page.evaluate(() => document.activeElement.className), /search-hit/);
+  },
+
+  async 'completions say what each entry is'(open) {
+    const page = await open(() => {
+      window.__E2E__.localCompletions = [{ label: 'total', kind: 'word', detail: '×2' }, { label: 'tpl', kind: 'snippet', template: 'x' }];
+      window.__E2E__.completions = [
+        { label: 'total', kindLabel: 'method' }, { label: 'title', kindLabel: 'property' }, { label: 'told', kindLabel: 'fn', deprecated: true },
+      ];
+      window.__E2E__.resolved = [null, { detail: '(property) Cart.title: string', documentation: 'Shown at the **top**.' }];
+    });
+    await page.click('.tree-row[data-rel="src/main.rs"]');
+    await page.waitForFunction(() => window.__tinta.state.lspOpen.has('src/main.rs'));
+    await typeAtEnd(page, 't');
+    const row = (label) => page.locator('.cm-tooltip-autocomplete li').filter({ has: page.getByText(label, { exact: true }) });
+    await row('total').waitFor();
+    assert.equal(await row('total').count(), 1, 'the server entry replaces the guess from the file');
+    assert.deepEqual(await row('total').locator('span:not(.cm-completionLabel *)').allTextContents(), ['M', 'total', 'method']);
+    assert.equal(await row('title').locator('.completion-kind').textContent(), 'property');
+    assert.match(await row('told').getAttribute('class'), /completion-deprecated/);
+    assert.equal(await row('tpl').count(), 1);
+    await page.waitForFunction(() => /Cart\.title: string\s*Shown at the top/.test(document.querySelector('.cm-completionInfo')?.textContent));
+  },
+
+  async 'a slow language server adds to the list when it answers'(open) {
+    const page = await open(() => {
+      window.__E2E__.completionDelay = 900;
+      window.__E2E__.localCompletions = [{ label: 'total', kind: 'word', detail: '×2' }];
+      window.__E2E__.completions = [{ label: 'total', kindLabel: 'method' }];
+    });
+    await page.click('.tree-row[data-rel="src/main.rs"]');
+    await page.waitForFunction(() => window.__tinta.state.lspOpen.has('src/main.rs'));
+    await typeAtEnd(page, 't');
+    const kinds = () => page.locator('.cm-tooltip-autocomplete .completion-kind').allTextContents();
+    await page.waitForSelector('.cm-tooltip-autocomplete');
+    assert.deepEqual(await kinds(), ['word']);
+    await page.waitForFunction(() => document.querySelector('.cm-tooltip-autocomplete .completion-kind')?.textContent === 'method');
+    assert.deepEqual(await kinds(), ['method']);
   },
 
   async 'snippet completions insert placeholders, not raw syntax'(open) {

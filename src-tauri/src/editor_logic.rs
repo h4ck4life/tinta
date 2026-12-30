@@ -14,6 +14,7 @@ use crate::lsp;
 pub enum SymbolKind {
     Function,
     Method,
+    Property,
     Struct,
     Enum,
     Trait,
@@ -32,6 +33,7 @@ impl SymbolKind {
         match self {
             SymbolKind::Function => "fn",
             SymbolKind::Method => "method",
+            SymbolKind::Property => "property",
             SymbolKind::Struct => "struct",
             SymbolKind::Enum => "enum",
             SymbolKind::Trait => "trait",
@@ -62,6 +64,8 @@ pub enum CompletionKind {
     Snippet,
     Keyword,
     Word,
+    /// A word whose use in the file shows what it is, such as `.name(` for a method.
+    Usage(SymbolKind),
     Lsp(&'static str),
 }
 
@@ -72,6 +76,7 @@ impl CompletionKind {
             CompletionKind::Snippet => "snippet",
             CompletionKind::Keyword => "keyword",
             CompletionKind::Word => "word",
+            CompletionKind::Usage(kind) => kind.label(),
             CompletionKind::Lsp(label) => label,
         }
     }
@@ -711,7 +716,7 @@ pub fn document_symbols(text: &str, rel: &str) -> Vec<DocumentSymbol> {
                 }
                 if !matched && col_ws > 0 {
                     let re_m = JS_METHOD.get_or_init(|| {
-                        Regex::new(r"^\s*(?:(?:public|private|protected|static|async|readonly|override|abstract|declare|get|set)\s+)*\*?\s*#?([\p{Alphabetic}_$][\p{Alphabetic}\p{Nd}_$]*)\s*(?:<[^>{}]*>)?\s*\([^)]*\)\s*(?::[^;{]*)?(?:\{|;)").unwrap()
+                        Regex::new(r"^\s*(?:(?:public|private|protected|static|async|readonly|override|abstract|declare|get|set)\s+)*\*?\s*#?([\p{Alphabetic}_$][\p{Alphabetic}\p{Nd}_$]*)\s*(?:<[^>{}]*>)?\s*\([^)]*\)\s*(?:(?::[^;{]*)?\{|:[^;{]*;)").unwrap()
                     });
                     if let Some(c) = re_m.captures(code) {
                         let name = &c[1];
@@ -897,15 +902,69 @@ fn snippet_preview(template: &str) -> String {
     rendered.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Languages where `a.b` reads a member and `f(` calls something.
+fn has_member_access(lang: &str) -> bool {
+    !matches!(
+        lang,
+        "" | "markdown" | "json" | "toml" | "yaml" | "html" | "css" | "scss" | "bash" | "sql" | "xml"
+            | "diff" | "csv" | "dockerfile" | "haskell"
+    )
+}
+
+/// How often a word is used in each way.
+#[derive(Clone, Copy, Default)]
+struct WordUse {
+    total: usize,
+    members: usize,
+    member_calls: usize,
+    calls: usize,
+}
+
+impl WordUse {
+    fn add(&mut self, source: &str, start: usize, end: usize) {
+        self.total += 1;
+        let line = &source[source[..start].rfind('\n').map_or(0, |i| i + 1)..start];
+        if ["import ", "from ", "package ", "use ", "using "].iter().any(|k| line.trim_start().starts_with(k)) {
+            return; // a module path, not member access
+        }
+        // `..` is a range or spread.
+        let member = line.ends_with("->") || (line.ends_with('.') && !line.ends_with(".."));
+        let called = source[end..].starts_with('(');
+        self.members += usize::from(member);
+        self.member_calls += usize::from(member && called);
+        self.calls += usize::from(!member && called);
+    }
+
+    fn kind(&self) -> Option<SymbolKind> {
+        if self.member_calls > 0 {
+            Some(SymbolKind::Method)
+        } else if self.members > 0 {
+            Some(SymbolKind::Property)
+        } else if self.calls > 0 {
+            Some(SymbolKind::Function)
+        } else {
+            None
+        }
+    }
+}
+
 /// Local candidates for the current completion context. After a member-access dot, keywords and
-/// snippets are not member names, so only document symbols and words are offered.
+/// snippets are not member names, so only methods, properties and unclassified words are offered.
 fn local_completion_candidates_in(text: &str, rel: &str, member_context: bool) -> Vec<CompletionItem> {
     let mut all = completion_candidates(text, rel);
     if member_context {
-        all.retain(|item| matches!(item.kind, CompletionKind::Symbol | CompletionKind::Word));
+        all.retain(|item| match item.kind {
+            CompletionKind::Symbol => item.detail == SymbolKind::Method.label(),
+            CompletionKind::Usage(kind) => matches!(kind, SymbolKind::Method | SymbolKind::Property),
+            CompletionKind::Word => true,
+            _ => false,
+        });
     }
     all
 }
+
+/// The editor narrows this list itself as the user types, so a word cut here could never be offered.
+const MAX_LOCAL_COMPLETIONS: usize = 2000;
 
 /// Built-in completion candidates: document symbols, language keywords and frequent code words.
 pub fn completion_candidates(text: &str, rel: &str) -> Vec<CompletionItem> {
@@ -968,24 +1027,25 @@ pub fn completion_candidates(text: &str, rel: &str) -> Vec<CompletionItem> {
         let re = WORD.get_or_init(|| {
             Regex::new(r"[\p{Alphabetic}_$][\p{Alphabetic}\p{Nd}_$]*").unwrap()
         });
-        let mut counts: HashMap<String, usize> = HashMap::new();
+        let mut counts: HashMap<String, WordUse> = HashMap::new();
         for m in re.find_iter(source) {
             let w = m.as_str();
             if w.chars().count() >= 2 {
-                *counts.entry(w.to_string()).or_insert(0) += 1;
+                counts.entry(w.to_string()).or_default().add(source, m.start(), m.end());
             }
         }
-        let mut words: Vec<(String, usize)> = counts.into_iter().collect();
-        words.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        for (w, count) in words {
-            if items.len() >= 220 {
+        let classify = has_member_access(lang);
+        let mut words: Vec<(String, WordUse)> = counts.into_iter().collect();
+        words.sort_by(|a, b| b.1.total.cmp(&a.1.total).then_with(|| a.0.cmp(&b.0)));
+        for (w, uses) in words {
+            if items.len() >= MAX_LOCAL_COMPLETIONS {
                 break;
             }
             if seen.insert(w.clone()) {
                 items.push(CompletionItem {
                     label: w,
-                    detail: format!("×{count}"),
-                    kind: CompletionKind::Word,
+                    detail: format!("×{}", uses.total),
+                    kind: uses.kind().filter(|_| classify).map_or(CompletionKind::Word, CompletionKind::Usage),
                     template: None,
                     insert_text: None,
                     filter_text: None,
@@ -997,7 +1057,7 @@ pub fn completion_candidates(text: &str, rel: &str) -> Vec<CompletionItem> {
             }
         }
     }
-    items.truncate(220);
+    items.truncate(MAX_LOCAL_COMPLETIONS);
     items
 }
 
@@ -1093,14 +1153,14 @@ fn filter_completion_items(all: &[CompletionItem], prefix: &str) -> Vec<Completi
             CompletionKind::Symbol => 0,
             CompletionKind::Snippet => 1,
             CompletionKind::Keyword => 2,
-            CompletionKind::Word => 3,
+            CompletionKind::Word | CompletionKind::Usage(_) => 3,
             CompletionKind::Lsp(_) => 0,
         };
         let kb = match b.2.kind {
             CompletionKind::Symbol => 0,
             CompletionKind::Snippet => 1,
             CompletionKind::Keyword => 2,
-            CompletionKind::Word => 3,
+            CompletionKind::Word | CompletionKind::Usage(_) => 3,
             CompletionKind::Lsp(_) => 0,
         };
         sa.cmp(&sb)
@@ -1110,7 +1170,7 @@ fn filter_completion_items(all: &[CompletionItem], prefix: &str) -> Vec<Completi
             .then(a.2.label.chars().count().cmp(&b.2.label.chars().count()))
             .then(a.3.cmp(&b.3))
     });
-    scored.into_iter().take(50).map(|(_, _, item, _, _)| item.clone()).collect()
+    scored.into_iter().map(|(_, _, item, _, _)| item.clone()).collect()
 }
 
 fn visible_completion_items(all: &[CompletionItem], prefix: &str) -> Vec<CompletionItem> {
@@ -1574,8 +1634,8 @@ pub fn signature_help_at(text: &str, rel: &str, caret: usize) -> Option<Signatur
 
 
 /// Completion items for a prefix, preserving ranking and snippet ordering.
-pub fn completions_for(text: &str, rel: &str, prefix: &str) -> Vec<CompletionItem> {
-    let all = completion_candidates(text, rel);
+pub fn completions_for(text: &str, rel: &str, prefix: &str, member: bool) -> Vec<CompletionItem> {
+    let all = local_completion_candidates_in(text, rel, member);
     visible_completion_items(&all, prefix)
 }
 
@@ -1816,6 +1876,29 @@ mod tests {
         assert!(visible_completion_items(&exact_plain, "print").is_empty(), "plain exact duplicate is hidden");
         let exact_snippet = [item("print", CompletionKind::Snippet, None, Some("print($0)"))];
         assert_eq!(visible_completion_items(&exact_snippet, "print").len(), 1, "snippet trigger stays");
+    }
+
+    #[test]
+    fn local_completions_tell_methods_from_properties() {
+        let ts = "import { join } from \"path\";\nclass Cart {\n  total(): number { return this.items.length; }\n  add(x) {\n    render(x);\n    this.items.push(x);\n    const all = [...extra];\n  }\n}\n";
+        let kinds = |member: bool| -> HashMap<String, String> {
+            completions_for(ts, "a.ts", "", member)
+                .into_iter()
+                .map(|i| (i.label, if i.kind == CompletionKind::Symbol { i.detail } else { i.kind.label().to_string() }))
+                .collect()
+        };
+        let all = kinds(false);
+        for (name, kind) in [
+            ("Cart", "class"), ("total", "method"), ("add", "method"), ("push", "method"),
+            ("items", "property"), ("length", "property"), ("render", "fn"), ("extra", "word"),
+        ] {
+            assert_eq!(all.get(name).map(String::as_str), Some(kind), "{name}");
+        }
+        let members = kinds(true);
+        assert!(members.contains_key("items") && members.contains_key("add"));
+        for name in ["Cart", "render", "return", "forof"] {
+            assert!(!members.contains_key(name), "{name} is not a member");
+        }
     }
 
     #[test]

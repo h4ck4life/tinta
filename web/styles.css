@@ -635,20 +635,21 @@ button {
 .cm-tooltip-autocomplete > ul > li {
   display: flex;
   align-items: baseline;
-  gap: 12px;
+  gap: 8px;
   padding: 2px 8px !important;
   line-height: 1.5 !important;
 }
 
 .cm-tooltip-autocomplete .cm-completionLabel {
-  flex: 0 1 auto;
+  flex: 1 0 auto;
+  max-width: 70%;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
 .cm-tooltip-autocomplete .cm-completionDetail {
   flex: 1 1 60px;
-  min-width: 60px;
+  min-width: 0;
   margin-left: 0 !important;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -656,6 +657,44 @@ button {
   font-style: normal !important;
   color: var(--text-muted);
 }
+
+.completion-icon {
+  flex: none;
+  align-self: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 16px;
+  text-align: center;
+  color: var(--kind);
+  background: color-mix(in srgb, var(--kind) 18%, transparent);
+}
+
+.completion-kind {
+  flex: none;
+  margin-left: auto;
+  font-family: var(--font-ui);
+  font-size: 11px;
+  color: var(--kind);
+}
+
+.kind-call { --kind: var(--syn-keyword); }
+.kind-member { --kind: var(--info); }
+.kind-value { --kind: var(--syn-number); }
+.kind-type { --kind: var(--warning); }
+.kind-keyword,
+.kind-other { --kind: var(--text-muted); }
+
+.completion-deprecated .cm-completionLabel {
+  text-decoration: line-through;
+}
+
+@keyframes flash-a { from { background-color: var(--selection); } }
+@keyframes flash-b { from { background-color: var(--selection); } }
+.cm-flash-a { animation: flash-a 1.5s ease-out; }
+.cm-flash-b { animation: flash-b 1.5s ease-out; }
 
 .cm-tooltip.cm-completionInfo {
   max-height: 260px;
@@ -1644,9 +1683,20 @@ button.status-item:hover {
   background: var(--bg-panel);
   position: sticky;
   top: 0;
+  z-index: 1;
   display: flex;
-  justify-content: space-between;
+  align-items: baseline;
+  gap: 6px;
+  cursor: pointer;
   border-bottom: 1px solid var(--border-soft);
+}
+.search-file .path {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.search-file .chevron {
+  color: var(--text-faint);
 }
 
 .search-hit {
@@ -1658,6 +1708,9 @@ button.status-item:hover {
 
 .search-hit:hover {
   background: var(--bg-hover);
+}
+.search-hit.selected {
+  background: var(--accent-soft);
 }
 
 .search-hit .line-text {
@@ -1691,9 +1744,7 @@ button.status-item:hover {
 }
 
 .problem-row .problem-msg {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .problem-row .problem-loc {

@@ -31,14 +31,16 @@ pub fn heuristic_context(text: String, anchor: usize, focus: usize) -> Completio
 }
 
 #[tauri::command(async)]
-pub fn heuristic_completions(text: String, rel: String, prefix: String) -> Vec<Value> {
-    editor_logic::completions_for(&text, &rel, &prefix)
+pub fn heuristic_completions(text: String, rel: String, prefix: String, member: bool) -> Vec<Value> {
+    editor_logic::completions_for(&text, &rel, &prefix, member)
         .into_iter()
         .map(|item| {
+            // A symbol's detail is what it is.
+            let symbol = item.kind == editor_logic::CompletionKind::Symbol;
             json!({
                 "label": item.label,
-                "detail": item.detail,
-                "kind": item.kind.label(),
+                "detail": if symbol { "" } else { &item.detail },
+                "kind": if symbol { &item.detail } else { item.kind.label() },
                 "template": item.template,
                 "insertText": item.insert_text,
             })
@@ -304,7 +306,7 @@ mod tests {
         let text = "fn greet(name: &str) -> String {\n    let message = \"hi\";\n    String::new()\n}\n";
         let context = heuristic_context(text.into(), text.find("greet").unwrap() + 3, text.find("greet").unwrap() + 3);
         assert_eq!(context.prefix, "gre");
-        let items = heuristic_completions(text.into(), "src/main.rs".into(), "gre".into());
+        let items = heuristic_completions(text.into(), "src/main.rs".into(), "gre".into(), false);
         assert!(items.iter().any(|i| i["label"] == "greet"));
         let symbols = heuristic_symbols(text.into(), "src/main.rs".into());
         assert!(symbols.iter().any(|s| s["name"] == "greet"));

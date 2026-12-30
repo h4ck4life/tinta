@@ -18,10 +18,11 @@ import {
   redo,
 } from '@codemirror/commands';
 import { openSearchPanel, selectNextOccurrence } from '@codemirror/search';
-import { completionStatus, startCompletion, snippet, insertCompletionText, pickedCompletion } from '@codemirror/autocomplete';
+import { completionStatus, selectedCompletionIndex, startCompletion, snippet, insertCompletionText, pickedCompletion } from '@codemirror/autocomplete';
 import { foldAll, unfoldAll } from '@codemirror/language';
 
 import {
+  revealRange,
   createTabState,
   applyDiagnosticsToView,
   coverageDecorationsExtension,
@@ -137,6 +138,8 @@ const state = {
     wholeWord: false,
     regex: false,
     hits: [],
+    selected: null,
+    collapsed: new Set(),
     summary: null,
     pending: false,
     error: null,
@@ -462,10 +465,7 @@ function ensureGroupEditor(group) {
 function createStateForTab(tab) {
   tab._coverageComp = new Compartment();
   const callbacks = {
-    completionSources: [
-      (context) => completeFromServer(findTab(tab.id), context),
-      (context) => completeFromFile(findTab(tab.id), context),
-    ],
+    completionSources: [(context) => completeCode(findTab(tab.id), context)],
     hover: (view, pos) => hoverContent(findTab(tab.id), pos),
     onChange: (update) => {
       const t = findTab(tab.id);
@@ -529,25 +529,65 @@ async function completeFromFile(tab, context) {
   const text = context.state.doc.toString();
   const ctx = await invoke('heuristic_context', { text, anchor: context.pos, focus: context.pos });
   if (context.aborted) return null;
-  const items = await invoke('heuristic_completions', { text, rel: tab.rel, prefix: ctx.prefix });
+  const member = /(^|[^.])\.$|->$/.test(text.slice(Math.max(0, ctx.start - 2), ctx.start));
+  const items = await invoke('heuristic_completions', { text, rel: tab.rel, prefix: ctx.prefix, member });
   const options = items.filter((item) => item.label).map((item) => ({
     label: item.label,
     detail: item.detail || undefined,
-    type: item.kind || 'symbol',
+    type: item.kind,
     apply: completionApply({ snippet: !!item.template, text: item.template || item.insertText || item.label }),
-    boost: item.kind === 'snippet' ? 1 : -10,
+    boost: item.kind === 'snippet' ? 1 : item.kind === 'word' ? -20 : -10,
   }));
   return options.length ? { from: ctx.start, options, validFor: /^[\w$]*$/ } : null;
+}
+
+const SERVER_GRACE = 250;
+let lateCompletion = null; // a server answer that came after the list was shown
+
+/** Suggestions from the language server, or guesses from the file while it has none. */
+async function completeCode(tab, context) {
+  if (!tab || !shouldComplete(context)) return null;
+  const { doc } = context.state;
+  if (lateCompletion?.doc === doc && lateCompletion.pos === context.pos) return lateCompletion.result;
+  lateCompletion = null;
+  const local = completeFromFile(tab, context).catch(() => null);
+  const server = completeFromServer(tab, context);
+  let waiting = false;
+  const found = await Promise.race([
+    server,
+    new Promise((resolve) => setTimeout(() => { waiting = true; resolve(null); }, SERVER_GRACE)),
+  ]);
+  if (found) return mergeCompletions(found, await local);
+  if (waiting) {
+    server.then(async (result) => {
+      const { view } = context;
+      if (!result || !view || view.state.doc !== doc || view.state.selection.main.head !== context.pos) return;
+      const status = completionStatus(view.state);
+      // Leave the list alone once something in it has been picked out or it was dismissed.
+      if (status === 'active' ? selectedCompletionIndex(view.state) > 0 : (await local) && status !== 'pending') return;
+      lateCompletion = { doc, pos: context.pos, result: mergeCompletions(result, await local) };
+      startCompletion(view);
+    });
+  }
+  return local;
+}
+
+/** The server knows the code, so from the file only the snippets it lacks are kept. */
+function mergeCompletions(server, local) {
+  if (!local || local.from !== server.from) return server;
+  const known = new Set(server.options.map((o) => o.displayLabel));
+  const snippets = local.options.filter((o) => o.type === 'snippet' && !known.has(o.label));
+  return { ...server, options: [...server.options, ...snippets] };
 }
 
 async function completeFromServer(tab, context) {
   if (!tab || !state.lspOpen.has(tab.rel) || !shouldComplete(context)) return null;
   const text = context.state.doc.toString();
   const word = context.matchBefore(/[\w$]*/);
-  const entries = await requestLspCompletions(tab, text, context.pos);
-  if (context.aborted || !entries.length) return null;
+  const list = await requestLspCompletions(tab, text, context.pos);
+  if (context.aborted || !list?.entries.length) return null;
   const key = (e) => e.sortText || e.label;
-  const ordered = [...entries].sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0));
+  const ordered = list.entries.map((e, index) => ({ ...e, index })).sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0));
   const options = ordered.map((e, rank) => {
     // The server may replace more than the typed word, such as the dot before it.
     const from = e.editRange ? Math.min(positionToOffset(text, e.editRange.start), word.from) : word.from;
@@ -560,22 +600,29 @@ async function completeFromServer(tab, context) {
       label: filter,
       displayLabel: e.label,
       detail: e.detail || undefined,
-      type: e.deprecated ? 'deprecated' : e.kindLabel || 'symbol',
+      type: e.kindLabel || 'text',
+      deprecated: e.deprecated,
       boost: (e.preselect ? 30 : 0) - (e.deprecated ? 20 : 0) + Math.max(-20, 20 - rank / 4),
-      info: e.documentation || e.detail?.length > 30 ? () => {
+      info: async () => {
+        // Many servers send signatures and documentation only when asked about one entry.
+        const full = (!e.documentation && list.resolvable
+          && (await lspRequest('lsp_completion_resolve', { rel: tab.rel, list: list.token, index: e.index }, 4000).catch(() => null))) || e;
+        const detail = full.detail || e.detail || '';
+        const documentation = full.documentation || e.documentation || '';
+        if (!documentation && (!detail || (detail === e.detail && detail.length <= 30))) return null;
         const el = document.createElement('div');
         el.className = 'completion-docs';
         // The list cuts long details short, so show them in full here.
-        el.innerHTML = `${e.detail ? `<div class="completion-detail">${escapeHtml(e.detail)}</div>` : ''}${markdownToSafeHtml(e.documentation || '')}`;
+        el.innerHTML = `${detail ? `<div class="completion-detail">${escapeHtml(detail)}</div>` : ''}${markdownToSafeHtml(documentation)}`;
         return el;
-      } : undefined,
+      },
       apply: (view, completion, _from, to) => {
         if (typeof insert === 'function') insert(view, completion, from, to + after);
         else view.dispatch({ ...insertCompletionText(view.state, insert, from, to + after), annotations: pickedCompletion.of(completion) });
       },
     };
   });
-  return { from: word.from, options, validFor: /^[\w$]*$/ };
+  return { from: word.from, options, validFor: list.incomplete ? undefined : /^[\w$]*$/ };
 }
 
 let minimapFrame = 0;
@@ -915,7 +962,12 @@ function handleDataClick(el, ev) {
       renderTreeRows();
     }
   } else if (kind === 'search-hit') {
-    openFile(el.dataset.rel).then(() => revealInEditor(el.dataset.rel, Number(el.dataset.line), Number(el.dataset.col || 1), Number(el.dataset.len || 0)));
+    openSearchHit(Number(el.dataset.index));
+  } else if (kind === 'search-file') {
+    const { collapsed } = state.search;
+    if (!collapsed.delete(el.dataset.rel)) collapsed.add(el.dataset.rel);
+    renderSearchResults();
+    document.querySelector(`.search-file[data-rel="${CSS.escape(el.dataset.rel)}"]`)?.focus({ preventScroll: true });
   } else if (kind === 'change-row') {
     const rel = el.dataset.rel;
     const staged = el.dataset.staged === '1';
@@ -2371,15 +2423,53 @@ function renderSearchResults() {
     html += `<div class="empty-hint">No matches found</div>`;
   }
   for (const [rel, hits] of groups) {
-    html += `<div class="search-file"><span>${escapeHtml(rel)}</span><span class="badge">${hits.length}</span></div>`;
+    const open = !s.collapsed.has(rel);
+    html += `<div class="search-file" role="button" tabindex="0" aria-expanded="${open}" data-click="search-file" data-rel="${escapeHtml(rel)}"><span class="chevron">${open ? '▾' : '▸'}</span><span class="path">${escapeHtml(rel)}</span><span class="badge">${hits.length}</span></div>`;
+    if (!open) continue;
     for (const hit of hits) {
-      html += `<div class="search-hit" role="button" tabindex="0" data-click="search-hit" data-rel="${escapeHtml(rel)}" data-line="${hit.line}" data-col="${hit.column}" data-len="${Math.max(1, hit.end - hit.start)}">
-        <div class="line-text"><span class="line-no">${hit.line}:${hit.column}</span>${escapeHtml(hit.preview || hit.lineText)}</div>
+      html += `<div class="search-hit ${hit === s.selected ? 'selected' : ''}" role="button" tabindex="0" data-click="search-hit" data-index="${indexes.get(hit)}" data-rel="${escapeHtml(rel)}" title="${escapeHtml(rel)}:${hit.line}:${hit.column}">
+        <div class="line-text"><span class="line-no">${hit.line}</span>${hitPreview(hit)}</div>
         ${s.replace ? `<button class="hit-replace" data-action="replace-hit" data-index="${indexes.get(hit)}" title="Replace this match">Replace</button>` : ''}
       </div>`;
     }
   }
   results.innerHTML = html;
+}
+
+/** The matched line with the match marked, cut so that the match is always in view. */
+function hitPreview({ lineText, start, end }) {
+  let from = Math.min(start, lineText.search(/\S|$/));
+  const cut = start - from > 28;
+  if (cut) from = start - 20;
+  if (/[\uDC00-\uDFFF]/.test(lineText[from] || '')) from++;
+  return `${cut ? '…' : ''}${escapeHtml(lineText.slice(from, start))}<mark>${escapeHtml(lineText.slice(start, end))}</mark>${escapeHtml(lineText.slice(end, end + 200))}`;
+}
+
+async function openSearchHit(index) {
+  const hit = state.search.hits[index];
+  if (!hit) return;
+  state.search.selected = hit;
+  for (const row of document.querySelectorAll('.search-hit')) row.classList.toggle('selected', Number(row.dataset.index) === index);
+  const tab = await openFile(hit.rel);
+  if (!tab || state.search.selected !== hit) return;
+  // The file may have changed since the search, so look for the matched line where it is now.
+  const lines = tab.text.split('\n');
+  const nearest = (matches) => {
+    let best = -1;
+    lines.forEach((line, i) => {
+      if (matches(line) && (best < 0 || Math.abs(i + 1 - hit.line) < Math.abs(best + 1 - hit.line))) best = i;
+    });
+    return best;
+  };
+  const match = hit.lineText.slice(hit.start, hit.end);
+  let column = hit.start;
+  let line = lines[hit.line - 1] === hit.lineText ? hit.line - 1 : nearest((text) => text === hit.lineText);
+  if (line < 0) {
+    line = nearest((text) => text.includes(match));
+    column = line < 0 ? 0 : lines[line].indexOf(match);
+  }
+  revealInEditor(hit.rel, line < 0 ? hit.line : line + 1, column + 1, line < 0 ? 0 : match.length);
+  if (line < 0) toast('This match is gone: the file changed since the search');
 }
 
 function conflictRowHtml(entry) {
@@ -2631,6 +2721,9 @@ async function revealInEditor(rel, line, col = 1, len = 0) {
   const tab = allTabs().find((t) => t.rel === rel);
   if (!tab) return;
   const group = groupOfTab(tab);
+  // A preview alone has no lines to show, so bring up the source beside it.
+  if (tab.view === 'preview') tab.view = 'split';
+  const wasShown = groupDom[group]?.viewTabId === tab.id && groupDom[group].editorPane.clientHeight > 0;
   if (group) activateTab(group, tab.id);
   const dom = groupDom[group];
   if (!dom?.view || tab.kind === 'image') return;
@@ -2638,8 +2731,8 @@ async function revealInEditor(rel, line, col = 1, len = 0) {
   const lineInfo = doc.line(Math.min(Math.max(1, line), doc.lines));
   const from = Math.min(lineInfo.to, lineInfo.from + Math.max(0, col - 1));
   const to = Math.min(lineInfo.to, from + Math.max(0, len));
-  dom.view.dispatch({ selection: { anchor: from, head: to }, scrollIntoView: true });
   dom.view.focus();
+  revealRange(dom.view, from, to, !wasShown);
   updateCursorStatus(dom.view.state);
 }
 
@@ -4098,14 +4191,27 @@ function goToProblem(step) {
 }
 
 function openLocationsPalette(locations, title = 'Locations') {
-  const items = locations.map((loc) => ({
-    label: `${loc.rel}:${loc.range.start.line + 1}:${loc.range.start.character + 1}`,
-    hint: 'location',
-    action: () => openFile(loc.rel).then((tab) => {
-      if (tab) revealInEditor(loc.rel, loc.range.start.line + 1, loc.range.start.character + 1, 0);
-    }),
+  const items = locations.map(({ rel, range: { start, end } }) => ({
+    rel,
+    line: start.line,
+    label: `${rel}:${start.line + 1}:${start.character + 1}`,
+    action: () => goTo(rel, start.line, start.character, end.line === start.line ? end.character - start.character : 0),
   }));
   openPalette('locations', items, title);
+  showLocationLines(state.palette);
+}
+
+/** Adds the source line to each location in the palette. */
+async function showLocationLines(palette) {
+  const root = state.root;
+  const rels = [...new Set(palette.items.map((item) => item.rel))].slice(0, 100);
+  await Promise.all(rels.map(async (rel) => {
+    const open = allTabs().find((t) => t.rel === rel)?.text;
+    const text = open ?? (await invoke('read_text_file', { root, rel }).then((file) => toEditorText(file.text), () => ''));
+    const lines = text.split('\n');
+    for (const item of palette.items) if (item.rel === rel) item.detail = lines[item.line]?.trim().slice(0, 200);
+  }));
+  if (state.palette === palette) updatePaletteRows();
 }
 
 function showShortcuts() {
@@ -5541,8 +5647,8 @@ function lspRequest(command, args, timeout = 15000) {
   });
 }
 
-async function requestLspCompletions(tab, text, byte) {
-  return (await lspRequest('lsp_completion', { rel: tab.rel, text, byte }, 4000).catch(() => null)) || [];
+function requestLspCompletions(tab, text, byte) {
+  return lspRequest('lsp_completion', { rel: tab.rel, text, byte }, 4000).catch(() => null);
 }
 
 async function openLspDocument(tab) {
@@ -5598,7 +5704,7 @@ function handleLspEvent(ev) {
   if (ev.token != null) {
     const settle = state.lspWaiters.get(ev.token);
     if (!settle) return;
-    const result = ev.entries ?? ev.actions ?? ev.result;
+    const result = ev.kind === 'completion' ? ev : ev.entry ?? ev.actions ?? ev.result;
     if (ev.message || result?.Err) settle(ev.message || result.Err);
     else settle(null, result && 'Ok' in result ? result.Ok : result);
     return;
@@ -6032,6 +6138,17 @@ function onGlobalKeydown(ev) {
     }
   }
   // Rows that act like buttons answer to the keyboard as well.
+  if ((key === 'ArrowDown' || key === 'ArrowUp') && !ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey) {
+    // Move through the rows of a result list; Down from the search box enters it.
+    const rows = [...document.querySelectorAll('#sidebar-panel .panel-scroll > [data-click]')];
+    const at = ev.target.id === 'search-query' && key === 'ArrowDown' ? -1 : rows.indexOf(ev.target);
+    const next = rows[at + (key === 'ArrowDown' ? 1 : -1)];
+    if (next && (at >= 0 || ev.target.id === 'search-query') && state.settings.sidebarTab !== 'files') {
+      ev.preventDefault();
+      next.focus();
+      return;
+    }
+  }
   if ((key === 'Enter' || key === ' ') && !ev.metaKey && !ev.ctrlKey && ev.target.matches?.('[data-click], [data-patch-line]')) {
     ev.preventDefault();
     ev.target.click();
