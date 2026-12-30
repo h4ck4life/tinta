@@ -71,6 +71,8 @@ pub struct CompletionEntry {
     pub documentation: Option<String>,
     pub deprecated: bool,
     pub preselect: bool,
+    /// Changes elsewhere in the file that belong to the entry, such as the import it needs.
+    pub additional_edits: Vec<TextEdit>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1218,6 +1220,11 @@ fn parse_completion_item(value: &Json, defaults: CompletionDefaults) -> Option<C
             .and_then(|v| v.as_array())
             .is_some_and(|tags| tags.iter().any(|tag| tag.as_i64() == Some(1)));
     let preselect = value.get("preselect").and_then(|v| v.as_bool()) == Some(true);
+    let additional_edits = value
+        .get("additionalTextEdits")
+        .and_then(|v| v.as_array())
+        .map(|edits| edits.iter().filter_map(parse_text_edit).collect())
+        .unwrap_or_default();
     Some(CompletionEntry {
         label,
         detail,
@@ -1230,6 +1237,7 @@ fn parse_completion_item(value: &Json, defaults: CompletionDefaults) -> Option<C
         documentation,
         deprecated,
         preselect,
+        additional_edits,
     })
 }
 
@@ -2071,6 +2079,7 @@ impl LspManager {
                                                     Json::Array(vec![
                                                         jstr("documentation"),
                                                         jstr("detail"),
+                                                        jstr("additionalTextEdits"),
                                                     ]),
                                                 )]),
                                             ),
@@ -4946,6 +4955,7 @@ while True:
         .unwrap();
         let src = "interface User { name: string; age: number }\nconst user: User = { name: \"a\", age: 1 };\nuser.\n";
         fs::write(root.join("app.ts"), src).unwrap();
+        fs::write(root.join("sums.ts"), "export function computeTotal(a: number) { return a; }\n").unwrap();
         let mut manager = LspManager::new(root.clone());
         assert!(manager.open_document("app.ts", src), "typescript server starts");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
@@ -4983,6 +4993,36 @@ while True:
             _ => None,
         });
         assert!(detail.as_deref().is_some_and(|d| d.contains("string")), "resolved detail: {detail:?}");
+
+        // Picking something another file exports brings the import with it.
+        let src = "comput";
+        assert!(manager.change_document("app.ts", src));
+        // The server leaves these out until it has gone through the project.
+        let (list, index) = (100..130)
+            .find_map(|token| {
+                assert!(manager.request_completion("app.ts", src, src.len(), token));
+                let events = drive_until(&mut manager, 12000, |events| {
+                    events.iter().any(|e| matches!(e, Event::Completion { token: t, .. } if *t == token))
+                });
+                let index = events.iter().find_map(|e| match e {
+                    Event::Completion { entries, .. } => entries.iter().position(|e| e.label == "computeTotal"),
+                    _ => None,
+                });
+                if index.is_none() {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+                Some((token, index?))
+            })
+            .expect("completion from another file");
+        assert!(manager.request_completion_resolve("app.ts", list, index, 94));
+        let events = drive_until(&mut manager, 12000, |events| {
+            events.iter().any(|e| matches!(e, Event::CompletionResolved { token: 94, .. }))
+        });
+        let edits = events.iter().find_map(|e| match e {
+            Event::CompletionResolved { token: 94, entry: Some(entry) } => Some(entry.additional_edits.clone()),
+            _ => None,
+        });
+        assert!(edits.is_some_and(|e| e.iter().any(|e| e.new_text.contains("import"))), "import edit");
         manager.shutdown();
         let _ = fs::remove_dir_all(&root);
     }

@@ -54,6 +54,9 @@ pub struct Settings {
     pub search_max_files: Option<usize>,
     pub search_max_hits: Option<usize>,
     pub auto_save: Option<bool>,
+    pub format_on_save: Option<bool>,
+    pub trim_on_save: Option<bool>,
+    pub final_newline: Option<bool>,
     /// Git pull strategy: "ff-only", "merge" or "rebase".
     pub pull_mode: Option<String>,
     /// Space-separated Git push options (stored without `-o`).
@@ -97,6 +100,9 @@ impl Settings {
             search_max_files: self.search_max_files,
             search_max_hits: self.search_max_hits,
             auto_save: self.auto_save,
+            format_on_save: self.format_on_save,
+            trim_on_save: self.trim_on_save,
+            final_newline: self.final_newline,
             pull_mode: self.pull_mode.clone(),
             ..Settings::default()
         }
@@ -146,6 +152,15 @@ impl Settings {
         if let Some(v) = from.auto_save {
             self.auto_save = Some(v);
         }
+        if let Some(v) = from.format_on_save {
+            self.format_on_save = Some(v);
+        }
+        if let Some(v) = from.trim_on_save {
+            self.trim_on_save = Some(v);
+        }
+        if let Some(v) = from.final_newline {
+            self.final_newline = Some(v);
+        }
         if let Some(v) = &from.pull_mode {
             self.pull_mode = Some(v.clone());
         }
@@ -183,6 +198,9 @@ impl Settings {
                     s.search_max_hits = val.parse::<usize>().ok().filter(|v| *v > 0)
                 }
                 "auto_save" => s.auto_save = parse_bool(&val),
+                "format_on_save" => s.format_on_save = parse_bool(&val),
+                "trim_on_save" => s.trim_on_save = parse_bool(&val),
+                "final_newline" => s.final_newline = parse_bool(&val),
                 "pull_mode" => s.pull_mode = (!raw_val.is_empty()).then_some(raw_val),
                 "push_options" => s.push_options = (!raw_val.is_empty()).then_some(raw_val),
                 "coverage_report" => s.coverage_report = (!raw_val.is_empty()).then_some(raw_val),
@@ -301,6 +319,15 @@ impl Settings {
         }
         if let Some(v) = self.auto_save {
             out.push_str(&format!("auto_save={v}\n"));
+        }
+        if let Some(v) = self.format_on_save {
+            out.push_str(&format!("format_on_save={v}\n"));
+        }
+        if let Some(v) = self.trim_on_save {
+            out.push_str(&format!("trim_on_save={v}\n"));
+        }
+        if let Some(v) = self.final_newline {
+            out.push_str(&format!("final_newline={v}\n"));
         }
         if let Some(v) = &self.pull_mode {
             out.push_str(&format!("pull_mode={}\n", escape(v)));
@@ -915,6 +942,9 @@ mod tests {
             search_max_files: Some(10000),
             search_max_hits: Some(1000),
             auto_save: Some(true),
+            format_on_save: Some(true),
+            trim_on_save: Some(true),
+            final_newline: Some(true),
             pull_mode: Some("rebase".into()),
             push_options: Some("ci.skip merge_request.create".into()),
             coverage_report: Some("/tmp/ws/coverage/lcov.info".into()),

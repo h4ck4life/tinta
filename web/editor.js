@@ -1,5 +1,5 @@
 // CodeMirror 6 editor integration for Tinta.
-import { EditorSelection, EditorState, Compartment, Facet, StateEffect, StateField } from '@codemirror/state';
+import { EditorSelection, EditorState, Compartment, Facet, RangeSet, StateEffect, StateField } from '@codemirror/state';
 import {
   EditorView,
   keymap,
@@ -464,6 +464,7 @@ export function createTabState({ text, rel, wordWrap, indentWidth, useTabs, call
     lineNumbers({
       formatNumber: (n) => String(n),
     }),
+    changeMarkers(callbacks.onChangeMarker),
     highlightActiveLineGutter(),
     highlightSpecialChars(),
     history(),
@@ -622,6 +623,65 @@ function popovers(hover) {
     tooltips({
       position: 'fixed',
       tooltipSpace: () => ({ top: 6, left: 6, right: window.innerWidth - 6, bottom: window.innerHeight - 30 }),
+    }),
+  ];
+}
+
+class ChangeMarker extends GutterMarker {
+  constructor(kind, title) {
+    super();
+    this.kind = kind;
+    this.title = title;
+  }
+  eq(other) {
+    return other instanceof ChangeMarker && other.kind === this.kind && other.title === this.title;
+  }
+  toDOM() {
+    const bar = document.createElement('span');
+    bar.className = `change-marker ${this.kind}`;
+    bar.title = `${this.title}. Click to see the changes.`;
+    return bar;
+  }
+}
+
+const setChanges = StateEffect.define();
+const changeField = StateField.define({
+  create: () => RangeSet.empty,
+  update(markers, tr) {
+    for (const effect of tr.effects) if (effect.is(setChanges)) return effect.value;
+    return tr.docChanged ? markers.map(tr.changes) : markers;
+  },
+});
+
+/** Marks lines that differ from Git, given the blocks from `lineChanges`. */
+export function changeEffects(doc, blocks) {
+  const ranges = [];
+  for (const { from, to, removed } of blocks) {
+    const gone = `${removed} line${removed === 1 ? '' : 's'} removed`;
+    if (from === to) {
+      const atEnd = from >= doc.lines;
+      ranges.push(new ChangeMarker(atEnd ? 'removed end' : 'removed', gone).range(doc.line(Math.min(from + 1, doc.lines)).from));
+      continue;
+    }
+    const marker = new ChangeMarker(removed ? 'changed' : 'added', removed ? 'Changed' : 'Added');
+    for (let line = from; line < Math.min(to, doc.lines); line++) ranges.push(marker.range(doc.line(line + 1).from));
+  }
+  return setChanges.of(RangeSet.of(ranges, true));
+}
+
+function changeMarkers(onClick) {
+  return [
+    changeField,
+    gutter({
+      class: 'cm-change-gutter',
+      markers: (view) => view.state.field(changeField),
+      domEventHandlers: {
+        mousedown(view, line, event) {
+          if (event.button !== 0 || !event.target.closest('.change-marker')) return false;
+          onClick?.();
+          return true;
+        },
+      },
     }),
   ];
 }

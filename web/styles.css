@@ -1024,8 +1024,7 @@ button {
 }
 
 .git-list {
-  width: 330px;
-  min-width: 300px;
+  width: clamp(200px, 30%, 330px);
   border-right: 1px solid var(--border);
   display: flex;
   flex-direction: column;
@@ -1824,6 +1823,27 @@ button.status-item:hover {
   height: 100%;
   background: var(--success);
 }
+
+.cm-change-gutter {
+  width: 5px;
+}
+.cm-change-gutter .cm-gutterElement {
+  position: relative;
+}
+.change-marker {
+  position: absolute;
+  inset: 0 2px 0 0;
+  cursor: pointer;
+}
+.change-marker.added { background: var(--success); }
+.change-marker.changed { background: var(--accent); }
+.change-marker.removed {
+  inset: -3px 0 auto 0;
+  border: 4px solid transparent;
+  border-left-color: var(--danger);
+  border-right-width: 0;
+}
+.change-marker.removed.end { inset: auto 0 -3px 0; }
 
 .cm-coverage-covered { background: var(--cov-covered); }
 .cm-coverage-partial { background: var(--cov-partial); }

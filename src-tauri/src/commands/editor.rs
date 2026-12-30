@@ -126,6 +126,12 @@ pub fn format_document(
     Err("No formatter available for this file".into())
 }
 
+/// What `.editorconfig` files say about a file of the workspace.
+#[tauri::command(async)]
+pub fn file_style(root: String, rel: String) -> crate::editorconfig::FileStyle {
+    crate::editorconfig::style_for(&paths::canonicalize(&root).join(rel))
+}
+
 // ---------------------------------------------------------------------------
 // Coverage
 // ---------------------------------------------------------------------------

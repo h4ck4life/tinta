@@ -930,6 +930,160 @@ const tests = {
     assert.equal(await page.evaluate(() => document.getElementById('tree-selected').dataset.rel), 'src/main_helpers.rs');
   },
 
+  async 'back and forward return to where the cursor was'(open) {
+    const page = await open(() => {
+      window.__E2E__.files['note.txt'] = Array.from({ length: 80 }, (_, i) => `line ${i + 1}`).join('\n');
+    });
+    const back = process.platform === 'darwin' ? 'Control+-' : 'Alt+ArrowLeft';
+    const forward = process.platform === 'darwin' ? 'Control+Shift+-' : 'Alt+ArrowRight';
+    const at = (rel, line) => page.waitForFunction(([r, n]) => {
+      const { left } = window.__tinta.state.groups;
+      return left.tabs.find((t) => t.id === left.activeId)?.rel === r && document.getElementById('status-cursor').textContent.startsWith(`Ln ${n},`);
+    }, [rel, line]);
+    const goTo = async (line) => {
+      await page.keyboard.press(`${MOD}+g`);
+      await page.fill('#prompt-input', String(line));
+      await page.keyboard.press('Enter');
+      await at('note.txt', line);
+    };
+    await page.click('.cm-content');
+    await goTo(40);
+    await goTo(70);
+    await page.click('.tree-row[data-rel="README.md"]');
+    await at('README.md', 1);
+    await page.keyboard.press(back);
+    await at('note.txt', 70);
+    await page.keyboard.press(back);
+    await at('note.txt', 40);
+    // Text added above moves the places below it.
+    await page.keyboard.press(DOC_START);
+    await page.keyboard.type('new\n');
+    await page.keyboard.press(forward);
+    await at('note.txt', 71);
+    await page.keyboard.press(forward);
+    await at('README.md', 1);
+    // A file closed since then opens again.
+    await page.click('.tree-row[data-rel="note.txt"]');
+    await at('note.txt', 71);
+    await page.locator('.tab-chip', { hasText: 'README.md' }).click({ button: 'middle' });
+    await runCommand(page, 'Go Back');
+    await at('README.md', 1);
+    await runCommand(page, 'Go Forward');
+    await at('note.txt', 71);
+  },
+
+  async 'picking a completion adds the import it needs'(open) {
+    const page = await open(() => {
+      const base = { kindLabel: 'fn', isSnippet: false, filterText: null, sortText: null, editRange: null, documentation: null, deprecated: false, preselect: false };
+      const add = [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } }, newText: 'use sums::total;\n' }];
+      window.__E2E__.completions = [
+        { ...base, label: 'zed_total', insertText: 'zed_total', additionalEdits: add },
+        { ...base, label: 'yak_total', insertText: 'yak_total' },
+      ];
+      window.__E2E__.resolved = [null, { ...base, label: 'yak_total', insertText: 'yak_total', additionalEdits: add }];
+    });
+    await page.click('.tree-row[data-rel="src/main.rs"]');
+    await page.waitForFunction(() => window.__tinta.state.lspOpen.has('src/main.rs'));
+    const before = await disk(page, 'src/main.rs');
+    for (const word of ['zed', 'yak']) {
+      await typeAtEnd(page, word);
+      await page.waitForFunction((w) => document.querySelector('.cm-tooltip-autocomplete [aria-selected]')?.textContent.includes(`${w}_total`), word);
+      await page.waitForTimeout(100); // the list ignores Enter right after it opens
+      await page.keyboard.press('Enter');
+      await page.waitForFunction(([r, t]) => window.__tinta.state.groups.left.tabs.find((x) => x.rel === r).text === t, ['src/main.rs', `use sums::total;\n${before}${word}_total`]);
+      await page.keyboard.press(`${MOD}+z`);
+      
+      while ((await tabText(page, 'src/main.rs')) !== before) await page.keyboard.press(`${MOD}+z`);
+    }
+  },
+
+  async 'saving formats and tidies when asked, but not while typing'(open) {
+    const page = await open(() => {
+      window.__E2E__.session = { trimOnSave: true, finalNewline: true };
+      window.__E2E__.lspOpenRels = [];
+    });
+    await typeAtEnd(page, 'last  ');
+    await page.keyboard.press(`${MOD}+s`);
+    await waitDisk(page, 'note.txt', 'alpha\nneedle here\nthird line\nlast\n');
+    assert.equal((await called(page, 'format_document')).length, 0);
+    await runCommand(page, 'Toggle Format on Save');
+    await page.keyboard.press(`${MOD}+s`);
+    await waitCall(page, 'format_document');
+    await runCommand(page, 'Toggle Auto Save');
+    await typeAtEnd(page, 'auto  ');
+    await waitDisk(page, 'note.txt', 'alpha\nneedle here\nthird line\nlast\nauto  ');
+    assert.equal((await called(page, 'format_document')).length, 1);
+    // A file without a formatter still saves.
+    await page.click('.tree-row[data-rel="src/main.rs"]');
+    await runCommand(page, 'Toggle Auto Save');
+    await typeAtEnd(page, '// x');
+    await page.keyboard.press(`${MOD}+s`);
+    await page.waitForFunction(() => window.__E2E__.files['src/main.rs'].endsWith('// x\n'));
+    await page.waitForFunction(() => window.__E2E__.savedStates.some((s) => s.formatOnSave));
+  },
+
+  async 'editorconfig decides over the settings'(open) {
+    const page = await open(() => {
+      window.__E2E__.files['a.js'] = 'x\n';
+      window.__E2E__.styles = { 'a.js': { useTabs: true, indentWidth: 8, eol: '\r\n', trim: true, finalNewline: true } };
+    });
+    await page.click('.tree-row[data-rel="a.js"]');
+    const indent = () => page.textContent('[data-action="change-indent"]');
+    assert.equal(await indent(), 'Tabs: 8');
+    await typeAtEnd(page, '');
+    await page.keyboard.press('Tab');
+    await page.keyboard.type('y ');
+    await page.keyboard.press(`${MOD}+s`);
+    await waitDisk(page, 'a.js', 'x\r\n\ty\r\n');
+    // Choosing another indentation here leaves the other files alone.
+    await runCommand(page, 'Indentation…');
+    await page.fill('#palette-input', '2 spaces');
+    await page.keyboard.press('Enter');
+    assert.equal(await indent(), 'Spaces: 2');
+    await page.click('.tree-row[data-rel="note.txt"]');
+    assert.equal(await indent(), 'Spaces: 4');
+  },
+
+  async 'lines that differ from Git are marked'(open) {
+    const page = await open(() => { window.__E2E__.gitBase = { 'note.txt': 'alpha\nneedle\nthird line\ngone\n' }; });
+    const marks = () => page.evaluate(() => [...document.querySelectorAll('.change-marker')].map((m) => m.className.replace('change-marker ', '')));
+    const settled = (expected) => page.waitForFunction((e) => [...document.querySelectorAll('.change-marker')].map((m) => m.className.replace('change-marker ', '')).join() === e, expected);
+    await settled('changed,removed');
+    await typeAtEnd(page, 'more');
+    await settled('changed,changed');
+    await page.keyboard.press(DOC_START);
+    await page.keyboard.press('Enter');
+    await settled('added,changed,changed');
+    await runCommand(page, 'Next Change');
+    await page.waitForFunction(() => document.getElementById('status-cursor').textContent.startsWith('Ln 3,'));
+    await page.click('.tree-row[data-rel="README.md"]');
+    await settled('');
+    await page.click('.tree-row[data-rel="note.txt"]');
+    await settled('added,changed,changed');
+    assert.equal((await marks()).length, 3);
+    await page.locator('.change-marker').first().click();
+    await waitCall(page, 'git_diff');
+  },
+
+  async 'changes can be stashed and brought back'(open) {
+    const page = await open();
+    await runCommand(page, 'Stashes…');
+    await page.waitForFunction(() => document.body.textContent.includes('No stashes'));
+    await runCommand(page, 'Stash Changes…');
+    await page.waitForSelector('[data-prompt-field="untracked"]');
+    await page.fill('#prompt-input', 'half done');
+    await page.keyboard.press('Enter');
+    await waitCall(page, 'git_stash');
+    assert.deepEqual((await called(page, 'git_stash'))[0], { root: '/ws', message: 'half done', untracked: true });
+    await page.waitForFunction(() => !window.__tinta.state.gitBusy);
+    await runCommand(page, 'Stashes…');
+    await page.waitForFunction(() => document.querySelector('.palette-row.selected .label')?.textContent.startsWith('On main: half done'));
+    await page.keyboard.press('Enter');
+    await button(page, 'Bring Back').click();
+    await waitCall(page, 'git_stash_restore');
+    assert.equal((await called(page, 'git_stash_restore'))[0].remove, true);
+  },
+
   async 'folds come back with the session'(open) {
     const page = await open();
     await page.click('.tree-row[data-rel="src/main.rs"]');

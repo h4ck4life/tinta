@@ -185,3 +185,91 @@ export function branchNameProblem(name, existing = []) {
   const clash = existing.find((other) => other.startsWith(`${name}/`) || name.startsWith(`${other}/`));
   return clash ? `This name conflicts with the branch ${clash}` : '';
 }
+
+/** Trailing spaces and a missing last line break, as changes for the editor. */
+export function tidyChanges(text, { trim = false, finalNewline = false } = {}) {
+  const changes = [];
+  if (trim) for (const m of text.matchAll(/[ \t]+$/gm)) changes.push({ from: m.index, to: m.index + m[0].length, insert: '' });
+  if (finalNewline && text && !text.endsWith('\n')) changes.push({ from: text.length, to: text.length, insert: '\n' });
+  return changes;
+}
+
+/** Moves changes made for `before` to `after`, or returns null when that part of the text is gone. */
+export function rebaseChanges(changes, before, after) {
+  const edit = minimalChange(before, after);
+  if (!edit) return changes;
+  const shift = edit.insert.length - (edit.to - edit.from);
+  const out = [];
+  for (const change of changes) {
+    if (change.to <= edit.from) out.push(change);
+    else if (change.from >= edit.to) out.push({ ...change, from: change.from + shift, to: change.to + shift });
+    else return null;
+  }
+  return out;
+}
+
+const MAX_LINE_EDITS = 1000; // past this the files have little in common, so one block says enough
+
+/**
+ * What changed between two texts, as blocks of lines: `from` and `to` are zero-based lines of
+ * `after` (equal when lines were only removed), and `removed` counts the lines gone from `before`.
+ */
+export function lineChanges(before, after) {
+  if (before === after) return [];
+  const a = before.split('\n');
+  const b = after.split('\n');
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) start++;
+  let endA = a.length;
+  let endB = b.length;
+  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) {
+    endA--;
+    endB--;
+  }
+  const n = endA - start;
+  const m = endB - start;
+  const whole = [{ from: start, to: endB, removed: n }];
+  if (!n || !m) return whole;
+  // Myers' algorithm: the furthest point reached on each diagonal for a growing number of edits.
+  const max = Math.min(n + m, MAX_LINE_EDITS);
+  const reach = new Int32Array(2 * max + 3);
+  const trace = [];
+  let edits = -1;
+  for (let d = 0; d <= max && edits < 0; d++) {
+    trace.push(reach.slice(max + 1 - d - 1, max + 1 + d + 2));
+    for (let k = -d; k <= d; k += 2) {
+      const at = max + 1 + k;
+      let x = k === -d || (k !== d && reach[at - 1] < reach[at + 1]) ? reach[at + 1] : reach[at - 1] + 1;
+      while (x < n && x - k < m && a[start + x] === b[start + x - k]) x++;
+      reach[at] = x;
+      if (x >= n && x - k >= m) {
+        edits = d;
+        break;
+      }
+    }
+  }
+  if (edits < 0) return whole;
+  const blocks = [];
+  let x = n;
+  let y = m;
+  for (let d = edits; d > 0; d--) {
+    const old = trace[d]; // the reach before step d, for diagonals -d-1 to d+1
+    const get = (k) => old[k + d + 1];
+    const k = x - y;
+    const down = k === -d || (k !== d && get(k - 1) < get(k + 1));
+    const px = down ? get(k + 1) : get(k - 1);
+    const py = px - (down ? k + 1 : k - 1);
+    // One line was added (down) or removed at (px, py).
+    const last = blocks.at(-1);
+    const [toX, toY] = down ? [px, py + 1] : [px + 1, py];
+    if (last && last.x === toX && last.y === toY) {
+      last.x = px;
+      last.y = py;
+    } else {
+      blocks.push({ x: px, y: py, toX, toY });
+    }
+    x = px;
+    y = py;
+  }
+  return blocks.reverse().map((block) => ({ from: start + block.y, to: start + block.toY, removed: block.toX - block.x }));
+}

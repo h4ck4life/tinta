@@ -102,6 +102,7 @@ fn completion(e: &lsp::CompletionEntry) -> Value {
         "documentation": e.documentation,
         "deprecated": e.deprecated,
         "preselect": e.preselect,
+        "additionalEdits": e.additional_edits.iter().map(text_edit).collect::<Vec<_>>(),
     })
 }
 
