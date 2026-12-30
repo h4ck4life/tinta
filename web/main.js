@@ -1239,6 +1239,18 @@ function renderTabStrip(group) {
       activateTab(group, chip.dataset.tabId);
     }
   };
+  // Middle-click closes a tab when pressed and released on the same one.
+  dom.strip.onmousedown = (ev) => {
+    if (ev.button !== 1) return;
+    ev.preventDefault(); // no autoscroll on Windows
+    dom.middlePressedTab = ev.target.closest('.tab-chip')?.dataset.tabId ?? null;
+  };
+  dom.strip.onmouseup = (ev) => {
+    if (ev.button !== 1) return;
+    const id = ev.target.closest('.tab-chip')?.dataset.tabId;
+    if (id && id === dom.middlePressedTab) closeTab(id);
+    dom.middlePressedTab = null;
+  };
   dom.strip.onwheel = (ev) => {
     if (Math.abs(ev.deltaY) > Math.abs(ev.deltaX)) {
       dom.strip.scrollLeft += ev.deltaY;

@@ -671,6 +671,15 @@ async function testScrollStability(browser, url, errors) {
   await page.locator('.tab-chip .tab-name', { hasText: 'main.rs' }).click();
   await page.waitForTimeout(200);
   assert.ok(Math.abs((await editorTop()) - rustTop) <= 25, 'tab switch restores the scroll position');
+
+  // Middle-click closes a clean tab, but asks first when there are unsaved changes.
+  const tabRels = () => page.evaluate(() => window.__tinta.state.groups.left.tabs.map((t) => t.rel));
+  await page.locator('.tab-chip', { hasText: 'note.txt' }).click({ button: 'middle' });
+  await page.waitForFunction(() => window.__tinta.state.groups.left.tabs.length === 2);
+  assert.deepEqual(await tabRels(), ['src/main.rs', 'README.md']);
+  await page.locator('.tab-chip', { hasText: 'README.md' }).click({ button: 'middle' });
+  await page.waitForSelector('.modal-card');
+  assert.deepEqual(await tabRels(), ['src/main.rs', 'README.md'], 'unsaved tab stays open until confirmed');
   await page.close();
 }
 
