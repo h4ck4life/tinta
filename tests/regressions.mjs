@@ -269,7 +269,7 @@ const tests = {
 
   async 'a slow language server adds to the list when it answers'(open) {
     const page = await open(() => {
-      window.__E2E__.completionDelay = 900;
+      window.__E2E__.completionHeld = new Promise((resolve) => { window.__E2E__.answerCompletion = resolve; });
       window.__E2E__.localCompletions = [{ label: 'total', kind: 'word', detail: '×2' }];
       window.__E2E__.completions = [{ label: 'total', kindLabel: 'method' }];
     });
@@ -279,6 +279,7 @@ const tests = {
     const kinds = () => page.locator('.cm-tooltip-autocomplete .completion-kind').allTextContents();
     await page.waitForSelector('.cm-tooltip-autocomplete');
     assert.deepEqual(await kinds(), ['word']);
+    await page.evaluate(() => window.__E2E__.answerCompletion());
     await page.waitForFunction(() => document.querySelector('.cm-tooltip-autocomplete .completion-kind')?.textContent === 'method');
     assert.deepEqual(await kinds(), ['method']);
   },

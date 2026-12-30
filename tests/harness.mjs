@@ -499,7 +499,7 @@ export function mockInitScript(hostPlatform) {
         E2E.lspEvents.push({ kind: 'completionResolved', token: args.token, entry: E2E.resolved?.[args.index] || null });
         return true;
       case 'lsp_completion': {
-        if (E2E.completionDelay) await new Promise((r) => setTimeout(r, E2E.completionDelay));
+        await E2E.completionHeld; // a promise, when a test decides when the server answers
         E2E.lspEvents.push({
           resolvable: !!E2E.resolved,
           incomplete: !!E2E.incomplete,
