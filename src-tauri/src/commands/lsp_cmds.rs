@@ -1,7 +1,7 @@
 //! Language server bridge between the Tauri frontend and the existing std-only LSP manager.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use tauri::State;
@@ -11,16 +11,19 @@ use crate::offsets::to_byte;
 
 #[derive(Default)]
 pub struct LspState {
-    managers: Mutex<HashMap<String, LspManager>>,
+    /// One per window and workspace. Windows hold different unsaved text, and a shared server
+    /// would answer one window with the other's.
+    managers: Mutex<HashMap<(String, String), Arc<Mutex<LspManager>>>>,
     /// Told whenever a server has sent something, so windows need not poll quickly.
     pub waker: std::sync::OnceLock<lsp::Waker>,
 }
 
-fn with_manager<T>(state: &State<'_, LspState>, root: &str, f: impl FnOnce(&mut LspManager) -> T) -> T {
-    let key = crate::paths::canonicalize(root).to_string_lossy().into_owned();
+fn with_manager<T>(state: &State<'_, LspState>, window: &tauri::Window, root: &str, f: impl FnOnce(&mut LspManager) -> T) -> T {
+    let folder = crate::paths::canonicalize(root).to_string_lossy().into_owned();
+    let key = (window.label().to_string(), folder.clone());
     let mut guard = state.managers.lock().unwrap_or_else(|p| p.into_inner());
-    let manager = guard.entry(key.clone()).or_insert_with(|| {
-        let mut m = LspManager::new(std::path::PathBuf::from(&key));
+    let manager = guard.entry(key).or_insert_with(|| {
+        let mut m = LspManager::new(std::path::PathBuf::from(&folder));
         if let Some(waker) = state.waker.get() {
             m.set_waker(waker.clone());
         }
@@ -42,9 +45,30 @@ fn with_manager<T>(state: &State<'_, LspState>, root: &str, f: impl FnOnce(&mut 
                 }
             }
         }
-        m
+        Arc::new(Mutex::new(m))
     });
-    f(manager)
+    // Let go of the list first, so a stuck server holds up only its own window.
+    let manager = Arc::clone(manager);
+    drop(guard);
+    f(&mut manager.lock().unwrap_or_else(|p| p.into_inner()))
+}
+
+impl LspState {
+    /// Stops a window's servers: those of one workspace, or all of them.
+    pub fn stop(&self, label: &str, root: Option<&str>) {
+        let root = root.map(|root| crate::paths::canonicalize(root).to_string_lossy().into_owned());
+        let mut stopped = Vec::new();
+        self.managers.lock().unwrap_or_else(|p| p.into_inner()).retain(|(window, folder), manager| {
+            let stop = window == label && root.as_ref().is_none_or(|root| root == folder);
+            if stop {
+                stopped.push(Arc::clone(manager));
+            }
+            !stop
+        });
+        for manager in stopped {
+            manager.lock().unwrap_or_else(|p| p.into_inner()).shutdown();
+        }
+    }
 }
 
 fn pos(p: &lsp::Position) -> Value {
@@ -179,28 +203,29 @@ fn event(value: &lsp::Event) -> Value {
 }
 
 #[tauri::command(async)]
-pub fn lsp_open(state: State<'_, LspState>, root: String, rel: String, text: String) -> bool {
-    with_manager(&state, &root, |m| m.open_document(&rel, &text))
+pub fn lsp_open(state: State<'_, LspState>, window: tauri::Window, root: String, rel: String, text: String) -> bool {
+    with_manager(&state, &window, &root, |m| m.open_document(&rel, &text))
 }
 
 #[tauri::command(async)]
-pub fn lsp_change(state: State<'_, LspState>, root: String, rel: String, text: String) -> bool {
-    with_manager(&state, &root, |m| m.change_document(&rel, &text))
+pub fn lsp_change(state: State<'_, LspState>, window: tauri::Window, root: String, rel: String, text: String) -> bool {
+    with_manager(&state, &window, &root, |m| m.change_document(&rel, &text))
 }
 
 #[tauri::command(async)]
-pub fn lsp_save(state: State<'_, LspState>, root: String, rel: String, text: Option<String>) -> bool {
-    with_manager(&state, &root, |m| m.save_document(&rel, text.as_deref()))
+pub fn lsp_save(state: State<'_, LspState>, window: tauri::Window, root: String, rel: String, text: Option<String>) -> bool {
+    with_manager(&state, &window, &root, |m| m.save_document(&rel, text.as_deref()))
 }
 
 #[tauri::command(async)]
-pub fn lsp_close(state: State<'_, LspState>, root: String, rel: String) {
-    with_manager(&state, &root, |m| m.close_document(&rel))
+pub fn lsp_close(state: State<'_, LspState>, window: tauri::Window, root: String, rel: String) {
+    with_manager(&state, &window, &root, |m| m.close_document(&rel))
 }
 
 #[tauri::command(async)]
 pub fn lsp_completion(
     state: State<'_, LspState>,
+    window: tauri::Window,
     root: String,
     rel: String,
     text: String,
@@ -208,24 +233,26 @@ pub fn lsp_completion(
     token: u64,
 ) -> bool {
     let byte = to_byte(&text, byte);
-    with_manager(&state, &root, |m| m.request_completion(&rel, &text, byte, token))
+    with_manager(&state, &window, &root, |m| m.request_completion(&rel, &text, byte, token))
 }
 
 #[tauri::command(async)]
 pub fn lsp_completion_resolve(
     state: State<'_, LspState>,
+    window: tauri::Window,
     root: String,
     rel: String,
     list: u64,
     index: usize,
     token: u64,
 ) -> bool {
-    with_manager(&state, &root, |m| m.request_completion_resolve(&rel, list, index, token))
+    with_manager(&state, &window, &root, |m| m.request_completion_resolve(&rel, list, index, token))
 }
 
 #[tauri::command(async)]
 pub fn lsp_hover(
     state: State<'_, LspState>,
+    window: tauri::Window,
     root: String,
     rel: String,
     text: String,
@@ -233,12 +260,13 @@ pub fn lsp_hover(
     token: u64,
 ) -> bool {
     let byte = to_byte(&text, byte);
-    with_manager(&state, &root, |m| m.request_hover(&rel, &text, byte, token))
+    with_manager(&state, &window, &root, |m| m.request_hover(&rel, &text, byte, token))
 }
 
 #[tauri::command(async)]
 pub fn lsp_definition(
     state: State<'_, LspState>,
+    window: tauri::Window,
     root: String,
     rel: String,
     text: String,
@@ -247,7 +275,7 @@ pub fn lsp_definition(
     token: u64,
 ) -> bool {
     let byte = to_byte(&text, byte);
-    with_manager(&state, &root, |m| match kind.as_deref() {
+    with_manager(&state, &window, &root, |m| match kind.as_deref() {
         Some("type") => m.request_type_definition(&rel, &text, byte, token),
         Some("implementation") => m.request_implementation(&rel, &text, byte, token),
         Some("declaration") => m.request_declaration(&rel, &text, byte, token),
@@ -258,6 +286,7 @@ pub fn lsp_definition(
 #[tauri::command(async)]
 pub fn lsp_references(
     state: State<'_, LspState>,
+    window: tauri::Window,
     root: String,
     rel: String,
     text: String,
@@ -265,38 +294,41 @@ pub fn lsp_references(
     token: u64,
 ) -> bool {
     let byte = to_byte(&text, byte);
-    with_manager(&state, &root, |m| m.request_references(&rel, &text, byte, token))
+    with_manager(&state, &window, &root, |m| m.request_references(&rel, &text, byte, token))
 }
 
 #[tauri::command(async)]
 pub fn lsp_document_symbols(
     state: State<'_, LspState>,
+    window: tauri::Window,
     root: String,
     rel: String,
     text: String,
     token: u64,
 ) -> bool {
-    with_manager(&state, &root, |m| m.request_document_symbols(&rel, &text, token))
+    with_manager(&state, &window, &root, |m| m.request_document_symbols(&rel, &text, token))
 }
 
 #[tauri::command(async)]
 pub fn lsp_workspace_symbols(
     state: State<'_, LspState>,
+    window: tauri::Window,
     root: String,
     query: String,
     token: u64,
 ) -> bool {
-    with_manager(&state, &root, |m| m.request_workspace_symbols(&query, token).is_some())
+    with_manager(&state, &window, &root, |m| m.request_workspace_symbols(&query, token).is_some())
 }
 
 #[tauri::command(async)]
-pub fn lsp_rename_support(state: State<'_, LspState>, root: String, rel: String) -> (bool, bool) {
-    with_manager(&state, &root, |m| m.rename_support(&rel))
+pub fn lsp_rename_support(state: State<'_, LspState>, window: tauri::Window, root: String, rel: String) -> (bool, bool) {
+    with_manager(&state, &window, &root, |m| m.rename_support(&rel))
 }
 
 #[tauri::command(async)]
 pub fn lsp_prepare_rename(
     state: State<'_, LspState>,
+    window: tauri::Window,
     root: String,
     rel: String,
     text: String,
@@ -304,12 +336,13 @@ pub fn lsp_prepare_rename(
     token: u64,
 ) -> bool {
     let byte = to_byte(&text, byte);
-    with_manager(&state, &root, |m| m.request_prepare_rename(&rel, &text, byte, token))
+    with_manager(&state, &window, &root, |m| m.request_prepare_rename(&rel, &text, byte, token))
 }
 
 #[tauri::command(async)]
 pub fn lsp_rename(
     state: State<'_, LspState>,
+    window: tauri::Window,
     root: String,
     rel: String,
     text: String,
@@ -318,12 +351,13 @@ pub fn lsp_rename(
     token: u64,
 ) -> bool {
     let byte = to_byte(&text, byte);
-    with_manager(&state, &root, |m| m.request_rename(&rel, &text, byte, &new_name, token))
+    with_manager(&state, &window, &root, |m| m.request_rename(&rel, &text, byte, &new_name, token))
 }
 
 #[tauri::command(async)]
 pub fn lsp_formatting(
     state: State<'_, LspState>,
+    window: tauri::Window,
     root: String,
     rel: String,
     text: String,
@@ -333,12 +367,13 @@ pub fn lsp_formatting(
 ) -> bool {
     let opts = lsp::FormattingOptions { tab_size, insert_spaces };
     let _ = text;
-    with_manager(&state, &root, |m| m.request_formatting(&rel, opts, token))
+    with_manager(&state, &window, &root, |m| m.request_formatting(&rel, opts, token))
 }
 
 #[tauri::command(async)]
 pub fn lsp_code_actions(
     state: State<'_, LspState>,
+    window: tauri::Window,
     root: String,
     rel: String,
     text: String,
@@ -350,7 +385,7 @@ pub fn lsp_code_actions(
 ) -> bool {
     let byte_range = (to_byte(&text, start.min(end)), to_byte(&text, start.max(end)));
     let diagnostics: Vec<lsp::Diagnostic> = diagnostics.into_iter().map(DiagnosticInput::into_lsp).collect();
-    with_manager(&state, &root, |m| {
+    with_manager(&state, &window, &root, |m| {
         if source_only.unwrap_or(false) {
             m.request_source_actions(&rel, &text, token, &["source"])
         } else {
@@ -360,8 +395,8 @@ pub fn lsp_code_actions(
 }
 
 #[tauri::command(async)]
-pub fn lsp_organize_imports(state: State<'_, LspState>, root: String, rel: String, text: String, token: u64) -> bool {
-    with_manager(&state, &root, |m| m.request_organize_imports(&rel, &text, token))
+pub fn lsp_organize_imports(state: State<'_, LspState>, window: tauri::Window, root: String, rel: String, text: String, token: u64) -> bool {
+    with_manager(&state, &window, &root, |m| m.request_organize_imports(&rel, &text, token))
 }
 
 #[derive(serde::Deserialize)]
@@ -406,30 +441,18 @@ impl DiagnosticInput {
 }
 
 #[tauri::command(async)]
-pub fn lsp_restart(state: State<'_, LspState>, root: String, language: String) {
-    with_manager(&state, &root, |m| m.restart(&language))
+pub fn lsp_restart(state: State<'_, LspState>, window: tauri::Window, root: String, language: String) {
+    with_manager(&state, &window, &root, |m| m.restart(&language))
 }
 
 #[tauri::command(async)]
-pub fn lsp_poll(state: State<'_, LspState>, root: String) -> Vec<Value> {
-    with_manager(&state, &root, |m| m.poll().iter().map(event).collect())
+pub fn lsp_poll(state: State<'_, LspState>, window: tauri::Window, root: String) -> Vec<Value> {
+    with_manager(&state, &window, &root, |m| m.poll().iter().map(event).collect())
 }
 
 #[tauri::command(async)]
-pub fn lsp_shutdown(state: State<'_, LspState>, root: Option<String>) {
-    let mut guard = state.managers.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(root) = root {
-        let key = crate::paths::canonicalize(root).to_string_lossy().into_owned();
-        if let Some(manager) = guard.get_mut(&key) {
-            manager.shutdown();
-        }
-        guard.remove(&key);
-    } else {
-        for manager in guard.values_mut() {
-            manager.shutdown();
-        }
-        guard.clear();
-    }
+pub fn lsp_shutdown(state: State<'_, LspState>, window: tauri::Window, root: Option<String>) {
+    state.stop(window.label(), root.as_deref());
 }
 
 

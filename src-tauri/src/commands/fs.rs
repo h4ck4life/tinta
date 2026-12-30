@@ -11,8 +11,8 @@ use crate::trash;
 
 pub const MAX_OPEN_BYTES: u64 = 8 * 1024 * 1024;
 pub const MAX_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_TREE_FILES: usize = 20_000;
-const MAX_TREE_FOLDERS: usize = 10_000;
+const MAX_TREE_FILES: usize = 100_000;
+const MAX_TREE_FOLDERS: usize = 50_000;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -138,8 +138,29 @@ fn readable_path(root: &str, rel: &str) -> Result<(PathBuf, String), String> {
     Ok((paths::canonicalize(root).join(&rel), rel))
 }
 
+/// Resolves a file for saving. A link is followed, so saving changes the file it points to; one
+/// that leaves the workspace needs `allow_outside`.
+fn save_path(root: &str, rel: &str, allow_outside: bool) -> Result<(PathBuf, String), String> {
+    let root_path = paths::canonicalize(root);
+    let rel = normalize_rel(rel, true)?;
+    if ensure_no_symlink_path(&root_path, &rel).is_ok() {
+        return Ok((root_path.join(&rel), rel));
+    }
+    let target = std::fs::canonicalize(root_path.join(&rel))
+        .map(paths::canonicalize)
+        .map_err(|e| format!("Could not follow the link {rel}: {e}"))?;
+    if target.components().any(|part| part.as_os_str().eq_ignore_ascii_case(".git")) {
+        return Err("Cannot modify .git".into());
+    }
+    if !target.starts_with(&root_path) && !allow_outside {
+        return Err(format!("outside-link:{}", target.display()));
+    }
+    Ok((target, rel))
+}
+
 /// Replaces a file in one step, so a crash or full disk cannot leave it truncated.
 pub fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
     static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -148,22 +169,40 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     if existing.as_ref().is_some_and(|m| m.permissions().readonly()) {
         return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "file is read-only"));
     }
-    let staged = (|| {
-        use std::io::Write;
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        file.write_all(contents)?;
-        file.sync_all()?;
-        if let Some(meta) = &existing {
-            std::fs::set_permissions(&tmp, meta.permissions())?;
-        }
-        std::fs::rename(&tmp, path)
-    })();
-    if staged.is_err() {
+    // The folder may forbid new files.
+    let Ok(mut file) = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) else {
+        return overwrite(path, contents);
+    };
+    let written = file.write_all(contents).and_then(|()| file.sync_all()).and_then(|()| match &existing {
+        Some(meta) => std::fs::set_permissions(&tmp, meta.permissions()),
+        None => Ok(()),
+    });
+    drop(file);
+    if let Err(err) = written {
+        // Most likely a full disk. The file itself has not been touched.
         let _ = std::fs::remove_file(&tmp);
-        // The folder may forbid new files, or another program may hold the target open.
-        return std::fs::write(path, contents);
+        return Err(err);
+    }
+    if std::fs::rename(&tmp, path).is_err() {
+        // Another program may hold the file open.
+        let _ = std::fs::remove_file(&tmp);
+        return overwrite(path, contents);
     }
     Ok(())
+}
+
+/// Writes over a file that cannot be replaced, putting its contents back if that fails.
+fn overwrite(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let before = match std::fs::read(path) {
+        Ok(before) => Some(before),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+    std::fs::write(path, contents).inspect_err(|_| {
+        if let Some(before) = &before {
+            let _ = std::fs::write(path, before);
+        }
+    })
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -171,6 +210,9 @@ fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 pub fn is_git_repo(root: &Path) -> bool {
+    if !crate::trust::is_trusted(root) {
+        return false;
+    }
     root.join(".git").exists()
         || crate::proc::command("git")
             .args(["-C", &root.to_string_lossy(), "rev-parse", "--is-inside-work-tree"])
@@ -204,24 +246,32 @@ fn walk_dir(
             .to_string_lossy()
             .replace('\\', "/");
         if is_dir {
-            if *folders >= MAX_TREE_FOLDERS {
-                continue;
-            }
             *folders += 1;
             out.push(TreeEntry { rel, name, is_dir: true, depth });
-            walk_dir(root, &path, depth + 1, files, folders, out);
-        } else {
-            if *files >= MAX_TREE_FILES {
-                continue;
+            // Past the limit, what is beside the open folders is still listed but not entered.
+            if *folders < MAX_TREE_FOLDERS && *files < MAX_TREE_FILES {
+                walk_dir(root, &path, depth + 1, files, folders, out);
             }
+        } else {
             *files += 1;
             out.push(TreeEntry { rel, name, is_dir: false, depth });
         }
     }
 }
 
-/// Lists a workspace tree, using Git's ignore rules for repositories.
+#[derive(Clone, Debug, Serialize)]
+pub struct TreeListing {
+    pub entries: Vec<TreeEntry>,
+    /// The workspace has more files or folders than are listed.
+    pub truncated: bool,
+}
+
 pub fn build_tree(root: &Path) -> Vec<TreeEntry> {
+    list_workspace(root).entries
+}
+
+/// Lists a workspace tree, using Git's ignore rules for repositories.
+pub fn list_workspace(root: &Path) -> TreeListing {
     if is_git_repo(root) {
         let output = crate::proc::command("git")
             .arg("-C")
@@ -230,7 +280,9 @@ pub fn build_tree(root: &Path) -> Vec<TreeEntry> {
             .output();
         if let Ok(out) = output {
             if out.status.success() {
-                let mut file_rels: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                let listed = String::from_utf8_lossy(&out.stdout);
+                let mut truncated = listed.split('\0').filter(|s| !s.is_empty()).count() > MAX_TREE_FILES;
+                let mut file_rels: Vec<String> = listed
                     .split('\0')
                     .filter(|s| !s.is_empty())
                     .map(|s| s.replace('\\', "/"))
@@ -245,7 +297,11 @@ pub fn build_tree(root: &Path) -> Vec<TreeEntry> {
                     let parts: Vec<&str> = rel.split('/').collect();
                     for i in 1..parts.len() {
                         let dir = parts[..i].join("/");
-                        if folders.insert(dir) && folders.len() <= MAX_TREE_FOLDERS {
+                        if !folders.insert(dir) {
+                            continue;
+                        }
+                        truncated |= folders.len() > MAX_TREE_FOLDERS;
+                        if folders.len() <= MAX_TREE_FOLDERS {
                             let name = parts[i - 1].to_string();
                             out.push(TreeEntry { rel: parts[..i].join("/"), name, is_dir: true, depth: i - 1 });
                         }
@@ -274,7 +330,7 @@ pub fn build_tree(root: &Path) -> Vec<TreeEntry> {
                     a.rel.len().cmp(&b.rel.len())
                 });
                 out.dedup_by(|a, b| a.rel == b.rel);
-                return out;
+                return TreeListing { entries: out, truncated };
             }
         }
     }
@@ -282,7 +338,7 @@ pub fn build_tree(root: &Path) -> Vec<TreeEntry> {
     let mut files = 0;
     let mut folders = 0;
     walk_dir(root, root, 0, &mut files, &mut folders, &mut out);
-    out
+    TreeListing { entries: out, truncated: files >= MAX_TREE_FILES || folders >= MAX_TREE_FOLDERS }
 }
 
 /// Resolves the folder/file argument passed to the app at launch.
@@ -320,9 +376,21 @@ pub fn resolve_launch() -> LaunchInfo {
         }
     }
     let path = picked.unwrap_or_else(|| {
-        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+        let here = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        if here.parent().is_some() { here } else { last_folder().unwrap_or(here) }
     });
     finish_launch(path, None)
+}
+
+/// The folder to show when the app was opened from Finder or a launcher, which start it at `/`.
+fn last_folder() -> Option<PathBuf> {
+    let state = crate::settings::default_path()?;
+    crate::settings::RecentLists::load(&crate::settings::recent_path(&state))
+        .folders
+        .into_iter()
+        .map(PathBuf::from)
+        .chain(crate::settings::Settings::load(&state).root.map(PathBuf::from))
+        .find(|folder| folder.is_dir() && folder.parent().is_some())
 }
 
 fn finish_launch(path: PathBuf, explicit_open: Option<String>) -> LaunchInfo {
@@ -356,12 +424,12 @@ pub fn launch_info() -> LaunchInfo {
 }
 
 #[tauri::command(async)]
-pub fn list_tree(root: String) -> Result<Vec<TreeEntry>, String> {
+pub fn list_tree(root: String) -> Result<TreeListing, String> {
     let root_path = PathBuf::from(&root);
     if !root_path.is_dir() {
         return Err(format!("Workspace not found: {root}"));
     }
-    Ok(build_tree(&paths::canonicalize(&root_path)))
+    Ok(list_workspace(&paths::canonicalize(&root_path)))
 }
 
 #[tauri::command(async)]
@@ -461,8 +529,9 @@ pub fn write_text_file(
     text: String,
     expected_mtime: Option<u64>,
     create_new: Option<bool>,
+    allow_outside: Option<bool>,
 ) -> Result<FileStat, String> {
-    let (abs, rel) = workspace_path(&root, &rel)?;
+    let (abs, rel) = save_path(&root, &rel, allow_outside.unwrap_or(false))?;
     if create_new.unwrap_or(false) && abs.exists() {
         return Err("already-exists".into());
     }
@@ -625,11 +694,8 @@ fn reveal_command(abs: &Path, is_dir: bool) -> (String, Vec<String>, String) {
     let path = paths::strip_verbatim_prefix(abs);
     let p = path.to_string_lossy().into_owned();
     if cfg!(target_os = "macos") {
-        if is_dir {
-            ("open".into(), vec![p.clone()], p)
-        } else {
-            ("open".into(), vec!["-R".into(), p.clone()], p)
-        }
+        // Plain `open` would start an app, which is a folder on a Mac.
+        ("open".into(), vec!["-R".into(), p.clone()], p)
     } else if cfg!(target_os = "windows") {
         ("explorer".into(), vec![format!("/select,{p}")], p)
     } else {
@@ -741,7 +807,7 @@ mod tests {
         std::fs::write(root.join("dir/a.txt"), "keep").unwrap();
         assert!(move_path(r.clone(), "a.txt".into(), "dir/a.txt".into()).is_err());
         assert_eq!(std::fs::read_to_string(root.join("dir/a.txt")).unwrap(), "keep");
-        let write = |rel: &str, mtime, new| write_text_file(r.clone(), rel.into(), "x".into(), mtime, new);
+        let write = |rel: &str, mtime, new| write_text_file(r.clone(), rel.into(), "x".into(), mtime, new, None);
         assert_eq!(write("a.txt", None, Some(true)).unwrap_err(), "already-exists");
         assert_eq!(write("gone.txt", Some(1), None).unwrap_err(), "disk-missing");
         assert!(write("a.txt", Some(1), None).unwrap_err().starts_with("disk-conflict:"));
@@ -755,14 +821,58 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn symlinked_files_can_be_read_but_not_written() {
+    fn saving_through_a_link_changes_its_target_and_keeps_the_link() {
+        use std::os::unix::fs::symlink;
         let root = temp_root("links");
+        let outside = temp_root("links-outside");
         let r = root.to_string_lossy().into_owned();
         std::fs::write(root.join("real.md"), "hi").unwrap();
-        std::os::unix::fs::symlink("real.md", root.join("link.md")).unwrap();
+        std::fs::write(outside.join("far.md"), "far").unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".git/config"), "safe").unwrap();
+        symlink("real.md", root.join("link.md")).unwrap();
+        symlink(outside.join("far.md"), root.join("far.md")).unwrap();
+        symlink(".git/config", root.join("sneaky")).unwrap();
+        let write = |rel: &str, outside| write_text_file(r.clone(), rel.into(), "x".into(), None, None, outside);
         assert_eq!(read_text_file(r.clone(), "link.md".into()).unwrap().text, "hi");
-        assert!(write_text_file(r, "link.md".into(), "x".into(), None, None).is_err());
+        write("link.md", None).unwrap();
+        assert!(std::fs::symlink_metadata(root.join("link.md")).unwrap().is_symlink());
+        assert_eq!(std::fs::read_to_string(root.join("real.md")).unwrap(), "x");
+        assert!(write("far.md", None).unwrap_err().starts_with("outside-link:"));
+        assert_eq!(std::fs::read_to_string(outside.join("far.md")).unwrap(), "far");
+        write("far.md", Some(true)).unwrap();
+        assert_eq!(std::fs::read_to_string(outside.join("far.md")).unwrap(), "x");
+        assert!(write("sneaky", Some(true)).is_err());
+        assert_eq!(std::fs::read_to_string(root.join(".git/config")).unwrap(), "safe");
+        for dir in [root, outside] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_in_folders_that_refuse_new_files_can_still_be_saved() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root("locked");
+        let file = root.join("a.txt");
+        std::fs::write(&file, "before").unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let saved = write_atomic(&file, b"after");
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        saved.unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Point `TINTA_TEST_SMALL_DISK` at a disk with less than 4 MB free.
+    #[test]
+    fn a_full_disk_leaves_the_file_as_it_was() {
+        let Some(disk) = std::env::var_os("TINTA_TEST_SMALL_DISK") else { return };
+        let file = PathBuf::from(disk).join("a.txt");
+        std::fs::write(&file, "before").unwrap();
+        assert!(write_atomic(&file, &vec![b'x'; 4 * 1024 * 1024]).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "before");
+        assert_eq!(std::fs::read_dir(file.parent().unwrap()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains("tinta-")).count(), 0);
     }
 
     #[test]
@@ -806,7 +916,7 @@ mod tests {
         let root_s = root.to_string_lossy().into_owned();
         create_folder(root_s.clone(), "src".into()).unwrap();
         create_file(root_s.clone(), "src/main.rs".into()).unwrap();
-        let saved = write_text_file(root_s.clone(), "src/main.rs".into(), "fn main() {}\n".into(), None, None).unwrap();
+        let saved = write_text_file(root_s.clone(), "src/main.rs".into(), "fn main() {}\n".into(), None, None, None).unwrap();
         assert_eq!(saved.size, 13);
         let read = read_text_file(root_s.clone(), "src/main.rs".into()).unwrap();
         assert_eq!(read.text, "fn main() {}\n");

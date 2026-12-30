@@ -1014,8 +1014,7 @@ fn executable_name(name: &str) -> Vec<String> {
 }
 
 fn find_on_path(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
+    for dir in std::env::split_paths(crate::proc::search_path()) {
         for candidate in executable_name(name) {
             let p = dir.join(&candidate);
             if p.is_file() {

@@ -217,13 +217,16 @@ const tests = {
         const selected = document.querySelector('.search-hit.selected');
         return selected?.dataset.rel === r && left.tabs.find((t) => t.id === left.activeId)?.rel === r && document.querySelector('[class*="cm-flash-"]');
       }, rel);
-      await page.waitForTimeout(100);
       return shown();
     };
     for (const rel of ['src/main.rs', 'README.md']) {
-      const { text, at } = await openHit(rel);
-      assert.equal(text, 'needle');
-      assert.ok(at > 0.25 && at < 0.75, `${rel} is shown in the middle, not at ${at}`);
+      assert.equal((await openHit(rel)).text, 'needle');
+      await page.waitForFunction(() => {
+        const box = document.querySelector('.cm-scroller').getBoundingClientRect();
+        const line = document.querySelector('[class*="cm-flash-"]').getBoundingClientRect();
+        const at = (line.top - box.top) / box.height;
+        return at > 0.25 && at < 0.75;
+      });
     }
     assert.equal((await openHit('icon.svg')).text, 'needle', 'a file in preview shows its source');
     await page.evaluate(() => { window.__tinta.state.groups.left.tabs.find((t) => t.rel === 'README.md').view = 'preview'; });
@@ -501,7 +504,7 @@ const tests = {
     await page.waitForFunction(() => window.__tinta.state.groups.left.tabs.length === 2);
     await typeAtEnd(page, 'greet(');
     await page.waitForSelector('.signature-card');
-    await page.waitForTimeout(100);
+    await page.waitForFunction(() => document.querySelector('.signature-card').getBoundingClientRect().top > 0); // placed
     const place = await page.evaluate(() => {
       const card = document.querySelector('.signature-card');
       const box = card.getBoundingClientRect();
@@ -660,6 +663,217 @@ const tests = {
     await page.waitForFunction(() => window.__E2E__.calls.some((c) => c.cmd === 'workspace_symbols' && c.args.query === 'mai'));
     await page.locator('.palette-row', { hasText: 'main' }).first().click();
     await page.waitForFunction(() => document.getElementById('status-cursor').textContent.includes('Ln 1'));
+  },
+
+  async 'nothing in a folder runs until it is trusted'(open) {
+    const page = await open(() => { window.__E2E__.untrusted = true; });
+    await button(page, 'Browse Safely').waitFor();
+    await page.keyboard.press('Enter'); // a stray Enter must not trust anything
+    await page.waitForFunction(() => !document.querySelector('.modal-card'));
+    await page.click('.tree-row[data-rel="README.md"]');
+    await page.click('.side-tab[data-tab="scm"]');
+    await page.locator('#sidebar-panel').getByText('not trusted').waitFor();
+    await page.click('[data-action="trust-folder"]');
+    await button(page, 'Trust Folder').click();
+    await page.waitForSelector('#branch-select');
+    assert.equal((await called(page, 'trust_folder'))[0].root, '/ws');
+  },
+
+  async 'the trust question never blocks closing the window'(open) {
+    const page = await open(() => { window.__E2E__.untrusted = true; });
+    await button(page, 'Browse Safely').waitFor();
+    await page.evaluate(() => window.__E2E__.emit('tinta-quit'));
+    await waitCall(page, 'answer_quit');
+    assert.equal((await called(page, 'answer_quit'))[0].ready, true);
+  },
+
+  async 'steady typing still writes drafts'(open) {
+    const page = await open();
+    await page.click('.cm-content');
+    let written = false;
+    for (let i = 0; i < 40 && !written; i++) {
+      await page.keyboard.type('x');
+      await page.waitForTimeout(150);
+      written = await page.evaluate(() => window.__E2E__.drafts.length > 0);
+    }
+    assert.ok(written);
+  },
+
+  async 'a reopened tab shows the file as it is now, or the unsaved text and a conflict'(open) {
+    const page = await open();
+    const reopen = async () => {
+      await page.keyboard.press(`${MOD}+Shift+t`);
+      await page.waitForFunction(() => window.__tinta.state.groups.left.tabs.some((t) => t.rel === 'note.txt' && t.text != null));
+    };
+    await page.click('.cm-content');
+    await page.keyboard.press(`${MOD}+w`);
+    await page.evaluate(() => { window.__E2E__.files['note.txt'] = 'newer\n'; });
+    await reopen();
+    assert.equal(await tabText(page, 'note.txt'), 'newer\n');
+    await typeAtEnd(page, 'mine');
+    await page.keyboard.press(`${MOD}+w`);
+    await button(page, "Don't Save").or(button(page, 'Discard')).or(button(page, 'Don’t Save')).click();
+    await page.waitForFunction(() => !window.__tinta.state.groups.left.tabs.length);
+    await page.evaluate(() => { window.__E2E__.files['note.txt'] = 'theirs\n'; });
+    await reopen();
+    await page.waitForFunction(() => window.__tinta.state.groups.left.tabs[0].dirty);
+    assert.equal(await tabText(page, 'note.txt'), 'newer\nmine');
+    await page.click('.cm-content');
+    await page.keyboard.press(`${MOD}+s`);
+    await button(page, 'Overwrite').waitFor();
+    assert.equal(await disk(page, 'note.txt'), 'theirs\n');
+  },
+
+  async 'only the commit box commits with the keyboard'(open) {
+    const page = await open();
+    await page.click('.side-tab[data-tab="scm"]');
+    await page.fill('#commit-message', 'half a message');
+    await page.click('.cm-content');
+    await page.keyboard.press(`${MOD}+Enter`);
+    assert.equal((await called(page, 'git_commit')).length, 0);
+    await page.click('#commit-message');
+    await page.keyboard.press(`${MOD}+Enter`);
+    await waitCall(page, 'git_commit');
+  },
+
+  async 'dialogs keep the keyboard to themselves'(open) {
+    const page = await open();
+    await page.click('.cm-content');
+    const before = await tabText(page, 'note.txt');
+    await runCommand(page, 'Help: Keyboard Shortcuts');
+    await page.waitForSelector('.shortcuts-card');
+    await page.keyboard.type('abc');
+    await page.keyboard.press(`${MOD}+w`);
+    assert.equal(await tabText(page, 'note.txt'), before);
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => !document.querySelector('.shortcuts-card') && document.activeElement.closest('.cm-content'));
+  },
+
+  async 'typing during a rename across files keeps every edit in place'(open) {
+    const setup = (fail) => {
+      window.__E2E__.writeDelay = 400;
+      window.__E2E__.failWrites = fail ? ['note.txt'] : [];
+      const at = (line, from, to, newText) => ({ range: { start: { line, character: from }, end: { line, character: to } }, newText });
+      window.__E2E__.lspEdits = [
+        { rel: 'src/main.rs', edits: [at(0, 3, 7, 'renamed'), at(1, 4, 11, 'renamed')] },
+        { rel: 'note.txt', edits: [at(0, 0, 5, 'renamed')] },
+      ];
+    };
+    const rename = async (fail) => {
+      const page = await open(setup, fail);
+      await page.click('.tree-row[data-rel="src/main.rs"]');
+      await page.waitForFunction(() => window.__tinta.state.groups.left.tabs.length === 2 && window.__tinta.state.lspOpen.has('src/main.rs'));
+      await page.locator('.tab-chip', { hasText: 'note.txt' }).click({ button: 'middle' });
+      await page.waitForFunction(() => window.__tinta.state.groups.left.tabs.length === 1);
+      await page.click('.cm-content');
+      await page.keyboard.press(DOC_START);
+      await page.keyboard.press('F2');
+      await page.waitForSelector('#prompt-input');
+      await page.fill('#prompt-input', 'renamed');
+      await page.keyboard.press('Enter');
+      return page;
+    };
+    const page = await rename(false);
+    await waitCall(page, 'write_text_file');
+    await page.click('.cm-content');
+    await page.keyboard.press(DOC_START);
+    await page.keyboard.type('// typed\n');
+    await page.waitForFunction(() => window.__E2E__.files['note.txt'].startsWith('renamed\n'));
+    assert.equal(await tabText(page, 'src/main.rs'), '// typed\nfn renamed() {\n    renamed!("needle");\n}\n');
+    const failed = await rename(true);
+    await failed.locator('.toast.error', { hasText: 'no files were changed' }).waitFor();
+    assert.equal(await tabText(failed, 'src/main.rs'), 'fn main() {\n    println!("needle");\n}\n');
+  },
+
+  async 'closing a split gives the space back'(open) {
+    const page = await open();
+    const width = () => page.evaluate(() => document.querySelector('[data-group="left"]').getBoundingClientRect().width);
+    const full = await width();
+    await page.click('.cm-content');
+    await page.waitForTimeout(50); // the editor reports its focus a moment later
+    await page.keyboard.press(`${MOD}+Backslash`);
+    await page.click('.tree-row[data-rel="README.md"]');
+    await page.waitForFunction(() => window.__tinta.state.groups.right.tabs.length === 1);
+    assert.ok((await width()) < full * 0.7);
+    await page.keyboard.press(`${MOD}+w`);
+    await page.waitForFunction(() => !window.__tinta.state.splitOpen);
+    assert.equal(await width(), full);
+    assert.equal(await page.isVisible('#split-grip'), false);
+  },
+
+  async 'the Git panel fits its sidebar and keeps focus'(open) {
+    const page = await open(() => {
+      const change = (rel, staged) => ({ rel, oldRel: null, status: 'M', staged, unstaged: !staged, conflicted: false });
+      const name = 'feature/a-really-long-branch-name-that-goes-on-and-on-and-on';
+      window.__E2E__.status = {
+        isRepo: true, branch: name, detached: false, ahead: 0, behind: 0, changes: [], conflicts: [], operation: '', rebaseTodo: [], root: '/ws',
+        staged: [], unstaged: [change('.gitignore', false), change('b.txt', false)], branches: [{ name, current: true, shortHash: 'a', subject: 's' }],
+      };
+    });
+    await page.click('.side-tab[data-tab="scm"]');
+    await page.waitForSelector('#branch-select');
+    assert.ok(await page.evaluate(() => {
+      const right = document.getElementById('sidebar').getBoundingClientRect().right;
+      return [...document.querySelectorAll('#sidebar-panel button, #sidebar-panel select')].every((el) => el.getBoundingClientRect().right <= right);
+    }));
+    assert.ok(await page.evaluate(() => {
+      const text = document.querySelector('.change-row .rel bdi').firstChild;
+      const at = (i) => { const r = document.createRange(); r.setStart(text, i); r.setEnd(text, i + 1); return r.getBoundingClientRect().left; };
+      return at(0) < at(1);
+    }), 'the dot of .gitignore comes first');
+    await page.focus('.change-row[data-rel=".gitignore"] [data-action="stage-file"]');
+    await page.evaluate(() => { const s = window.__E2E__.status; window.__E2E__.status = { ...s, staged: [s.unstaged[0]], unstaged: [s.unstaged[1]] }; });
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => document.activeElement?.dataset.action === 'stage-file' && document.activeElement.dataset.rel === 'b.txt');
+  },
+
+  async 'history works from the keyboard'(open) {
+    const page = await open();
+    await page.click('.topbar [data-action="show-history"]');
+    await page.focus('.commit-row');
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => document.querySelector('.commit-row.selected .subject')?.textContent.includes('Second'));
+    assert.ok(await page.evaluate(() => document.activeElement.classList.contains('commit-row')));
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => window.__tinta.state.activeView === 'editor');
+  },
+
+  async 'the shown tab is always in view'(open) {
+    const page = await open(() => { for (let i = 0; i < 20; i++) window.__E2E__.files[`file-${i}.txt`] = 'x'; });
+    for (let i = 0; i < 20; i++) await page.evaluate((n) => window.__tinta.openFile(`file-${n}.txt`), i);
+    const inView = () => page.evaluate(() => {
+      const strip = document.querySelector('.tab-strip').getBoundingClientRect();
+      const tab = document.querySelector('.tab-chip.active').getBoundingClientRect();
+      return tab.left >= strip.left - 1 && tab.right <= strip.right + 1;
+    });
+    assert.ok(await inView());
+    await page.keyboard.press(`${MOD}+1`);
+    assert.ok(await inView());
+  },
+
+  async 'find next works from the editor while the find bar is open'(open) {
+    const page = await open(() => { window.__E2E__.files['note.txt'] = 'aa\nbb\naa\nbb\naa\n'; });
+    await page.click('.cm-content');
+    await page.keyboard.press(`${MOD}+f`);
+    await page.keyboard.type('bb');
+    await page.keyboard.press(`${MOD}+g`);
+    await page.keyboard.press(`${MOD}+g`);
+    await page.waitForFunction(() => document.getElementById('status-cursor').textContent.startsWith('Ln 4'));
+    await page.keyboard.press(`${MOD}+Shift+g`);
+    await page.waitForFunction(() => document.getElementById('status-cursor').textContent.startsWith('Ln 2'));
+    await page.keyboard.press('Escape');
+    await page.keyboard.press(`${MOD}+g`);
+    await page.waitForSelector('#prompt-input');
+  },
+
+  async 'a link out of the folder is only saved after asking, and long lists say so'(open) {
+    const page = await open(() => { window.__E2E__.outsideLinks = ['note.txt']; window.__E2E__.treeTruncated = true; });
+    assert.match(await page.textContent('.tree-truncated'), /First \d+ files only/);
+    await typeAtEnd(page, 'x');
+    await page.keyboard.press(`${MOD}+s`);
+    await button(page, 'Save').click();
+    await page.waitForFunction(() => window.__E2E__.files['note.txt'].endsWith('x'));
   },
 
   async 'folds come back with the session'(open) {
