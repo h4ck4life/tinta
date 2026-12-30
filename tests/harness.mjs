@@ -301,6 +301,7 @@ export function mockInitScript(hostPlatform) {
       case 'git_rebase_interactive':
       case 'git_rename_branch':
       case 'git_checkout_remote':
+      case 'git_create_branch':
       case 'git_delete_branch':
       case 'git_stage':
       case 'git_unstage':

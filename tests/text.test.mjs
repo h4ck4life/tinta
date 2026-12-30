@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { EditorState } from '@codemirror/state';
 import { snippet } from '@codemirror/autocomplete';
 import {
-  applyChanges, detectEol, editsToChanges, hasConflictMarkers, minimalChange, resolveRel, slugify, toCodeMirrorSnippet, toDiskText, toEditorText,
+  applyChanges, branchName, branchNameProblem, detectEol, editsToChanges, hasConflictMarkers, minimalChange, resolveRel, slugify, toCodeMirrorSnippet, toDiskText, toEditorText,
 } from '../web/text.js';
 
 test('line endings survive a round trip', () => {
@@ -59,4 +59,21 @@ test('snippets expand like a language server intends', () => {
   assert.deepEqual(expand('f(${1:x: ${2:T}})')[0], 'f(x: T)');
   assert.deepEqual(expand('${TM_SELECTED_TEXT:body}')[0], 'body');
   assert.deepEqual(expand('if x { $1 }')[0], 'if x {  }');
+});
+
+test('branch names are checked the way Git checks them', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const names = [
+    'main', 'feature/x', 'fix-1.2', 'é', 'a@b', '@', 'HEAD', '-x', 'a b', 'a..b', 'a~1', 'a^', 'a:b', 'a?', 'a*', 'a[b', 'a\\b',
+    'a@{b', '/a', 'a/', 'a//b', '.a', 'a/.b', 'a.', 'a./b', 'a.lock', 'a.lock/b', 'a.locked',
+  ];
+  for (const name of names) {
+    // Git lets a branch be called @, but it also means HEAD, so it is refused here.
+    const allowed = !['@', 'HEAD'].includes(name) && spawnSync('git', ['check-ref-format', '--branch', name]).status === 0;
+    assert.equal(branchNameProblem(name) === '', allowed, name);
+  }
+  assert.equal(branchName('  my new  branch '), 'my-new-branch');
+  assert.match(branchNameProblem('main', ['main']), /already exists/);
+  assert.match(branchNameProblem('main/x', ['main']), /conflicts/);
+  assert.match(branchNameProblem('feature', ['feature/x']), /conflicts/);
 });

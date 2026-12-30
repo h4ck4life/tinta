@@ -1006,8 +1006,27 @@ pub fn git_checkout(root: String, branch: String) -> Result<GitActionResult, Git
 }
 
 #[tauri::command(async)]
-pub fn git_create_branch(root: String, name: String) -> Result<GitActionResult, GitFailure> {
-    action_result(&root, &["checkout", "-b", &name], "Create branch failed")
+pub fn git_create_branch(
+    root: String,
+    name: String,
+    from: Option<String>,
+    switch: Option<bool>,
+) -> Result<GitActionResult, GitFailure> {
+    let from = from.filter(|f| !f.is_empty());
+    if name.starts_with('-') || from.as_deref().is_some_and(|f| f.starts_with('-')) {
+        return Err(failure("Branch names cannot start with a dash".to_string(), ""));
+    }
+    let mut args = if switch.unwrap_or(true) { vec!["checkout"] } else { vec!["branch"] };
+    // A branch started from a remote one is still its own branch, so its first push publishes it.
+    if from.is_some() {
+        args.push("--no-track");
+    }
+    if args[0] == "checkout" {
+        args.push("-b");
+    }
+    args.push(&name);
+    args.extend(from.as_deref());
+    action_result(&root, &args, "Create branch failed")
 }
 
 #[tauri::command(async)]
@@ -1340,7 +1359,7 @@ mod tests {
         git_continue(root.clone()).unwrap();
         let subjects: Vec<_> = git_history(root.clone(), None, None, None).commits.into_iter().map(|c| c.subject).collect();
         assert_eq!(subjects, ["two", "base"]);
-        git_create_branch(root.clone(), "topic".into()).unwrap();
+        git_create_branch(root.clone(), "topic".into(), None, None).unwrap();
         git_rename_branch(root.clone(), "topic".into(), "renamed".into()).unwrap();
         git_checkout(root.clone(), "main".into()).unwrap();
         git_delete_branch(root.clone(), "renamed".into(), false).unwrap();
@@ -1390,11 +1409,36 @@ mod tests {
     }
 
     #[test]
+    fn branches_start_anywhere_with_or_without_switching() {
+        let repo = temp_repo("new-branch");
+        let root = repo.to_string_lossy().into_owned();
+        write_commit(&repo, &root, "a.txt", "1\n", "First");
+        let first = git_stdout(&repo, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        write_commit(&repo, &root, "a.txt", "2\n", "Second");
+        git_stdout(&repo, &["update-ref", "refs/remotes/origin/topic", &first]).unwrap();
+        let at = |name: &str| git_stdout(&repo, &["rev-parse", name]).unwrap().trim().to_string();
+
+        git_create_branch(root.clone(), "stay".into(), Some(first.clone()), Some(false)).unwrap();
+        assert_eq!(git_status(root.clone()).branch, "main");
+        assert_eq!(at("stay"), first);
+
+        git_create_branch(root.clone(), "mine".into(), Some("origin/topic".into()), Some(true)).unwrap();
+        assert_eq!(git_status(root.clone()).branch, "mine");
+        assert_eq!(at("HEAD"), first);
+        assert!(git_stdout(&repo, &["rev-parse", "mine@{u}"]).is_none(), "it does not track the branch it started from");
+
+        assert!(git_create_branch(root.clone(), "stay".into(), None, None).is_err());
+        assert!(git_create_branch(root.clone(), "--detach".into(), None, None).is_err());
+        assert!(git_create_branch(root.clone(), "x".into(), Some("--force".into()), None).is_err());
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
     fn branch_create_checkout_merge_conflict_continue_and_abort() {
         let repo = temp_repo("conflict");
         let root = repo.to_string_lossy().into_owned();
         write_commit(&repo, &root, "shared.txt", "base\n", "Base");
-        git_create_branch(root.clone(), "feature".into()).unwrap();
+        git_create_branch(root.clone(), "feature".into(), None, None).unwrap();
         assert_eq!(git_status(root.clone()).branch, "feature");
         write_commit(&repo, &root, "feature.txt", "feature\n", "Feature file");
         git_checkout(root.clone(), "main".into()).unwrap();
@@ -1402,7 +1446,7 @@ mod tests {
         git_merge(root.clone(), "feature".into()).unwrap();
         assert!(repo.join("feature.txt").is_file());
 
-        git_create_branch(root.clone(), "conflict-a".into()).unwrap();
+        git_create_branch(root.clone(), "conflict-a".into(), None, None).unwrap();
         write_commit(&repo, &root, "shared.txt", "left\n", "Left side");
         git_checkout(root.clone(), "main".into()).unwrap();
         write_commit(&repo, &root, "shared.txt", "right\n", "Right side");
@@ -1420,7 +1464,7 @@ mod tests {
         assert!(status.conflicts.is_empty());
         assert_eq!(std::fs::read_to_string(repo.join("shared.txt")).unwrap(), "resolved\n");
 
-        git_create_branch(root.clone(), "conflict-b".into()).unwrap();
+        git_create_branch(root.clone(), "conflict-b".into(), None, None).unwrap();
         write_commit(&repo, &root, "shared.txt", "b-side\n", "B side");
         git_checkout(root.clone(), "main".into()).unwrap();
         write_commit(&repo, &root, "shared.txt", "main-side\n", "Main side");
@@ -1437,7 +1481,7 @@ mod tests {
         let repo = temp_repo("rebase");
         let root = repo.to_string_lossy().into_owned();
         write_commit(&repo, &root, "shared.txt", "base\n", "Base");
-        git_create_branch(root.clone(), "work".into()).unwrap();
+        git_create_branch(root.clone(), "work".into(), None, None).unwrap();
         write_commit(&repo, &root, "shared.txt", "work\n", "Work change");
         git_checkout(root.clone(), "main".into()).unwrap();
         write_commit(&repo, &root, "shared.txt", "main\n", "Main change");
@@ -1458,7 +1502,7 @@ mod tests {
         let repo = temp_repo("pick");
         let root = repo.to_string_lossy().into_owned();
         write_commit(&repo, &root, "base.txt", "base\n", "Base");
-        git_create_branch(root.clone(), "feature".into()).unwrap();
+        git_create_branch(root.clone(), "feature".into(), None, None).unwrap();
         write_commit(&repo, &root, "picked.txt", "picked\n", "Add picked file");
         let feature_hash = git_history(root.clone(), None, None, Some(1)).commits[0].hash.clone();
         git_checkout(root.clone(), "main".into()).unwrap();
