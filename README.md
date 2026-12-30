@@ -27,13 +27,13 @@ Pre-built downloads are on the [releases page](https://github.com/h4ck4life/tint
 
 ## Features
 
-- **Editor**: tabs, split groups, multi-cursor, undo/redo, folds, word wrap, minimap, auto-save, indentation and LF/CRLF conversion, session restore.
+- **Editor**: tabs, split groups, multi-cursor, undo/redo, folds, word wrap, minimap, auto-save, indentation and LF/CRLF conversion, session restore. Unsaved text is kept as drafts and comes back after a crash. Files changed by other programs reload on their own, and saving never overwrites such a change without asking.
 - **Markdown**: GFM tables and task lists, Mermaid, local images, LaTeX math, split preview with two-way scroll sync. External links in previews, hover cards, and completion documentation open in the default browser.
 - **Images & SVG**: Native read-only viewer for PNG, JPEG, GIF, WebP, BMP and ICO (first frame), plus SVG preview with editable source and XML formatting. Zoom 10%–1600% with fit/100% shortcuts, Cmd/Ctrl + wheel, trackpad pinch, scroll/drag pan, and status-bar dimensions, format and zoom; per-tab zoom restores with the session.
 - **Code intelligence**: LSP diagnostics, completion, quick fixes, formatting, definitions, references, hover, rename, organize imports, code actions, and symbols. Built-in JSON, YAML, XML and SVG-source formatting works offline; programming languages use LSP formatting or auto-detected external formatters (`prettier`, `rustfmt`, `gofmt`, `ruff`/`black`, `clang-format`, `stylua`, `shfmt`). Heuristic fallback covers diagnostics, completion, symbols and rename.
 - **Coverage**: loads existing LCOV and Cobertura XML reports with covered, partial and uncovered gutter markers plus a subtle line tint. Hover a gutter marker for line hit and branch counts. Click the status summary for active-file and workspace totals, Load Report, Refresh, Toggle overlay and Clear. Standard report paths are detected automatically, the selected report is remembered per workspace, report changes reload automatically, and edited or outdated files are marked stale until refreshed.
 - **Search**: quick open, command palette, find/replace, workspace search with glob filters, live progress, cancel, and undoable Replace All.
-- **Git**: staging, diffs, history with live full-history commit search (message, author, hash; every word must match and matches are highlighted), blame, branches, fetch/pull/push, conflict resolution, and merge/rebase/cherry-pick/revert. Right-click History rows, the selected commit header, changed-file chips, or Blame rows to copy full or short commit IDs; History also compares a commit against HEAD, the working tree, or one file. Right-click a file in Files to compare with Previous (HEAD) or Compare with Specific… and search that file's commits in the palette. Failures show a persistent summary with a full details card, copyable stderr, and contextual recovery actions such as pull with rebase or merge.
+- **Git**: staging by file, hunk or line, diffs, history with live full-history commit search (message, author, hash; every word must match and matches are highlighted), blame, branches, fetch/pull/push, conflict resolution (Ours, Theirs or Both), and merge/rebase/cherry-pick/revert. Right-click History rows, the selected commit header, changed-file chips, or Blame rows to copy full or short commit IDs; History also compares a commit against HEAD, the working tree, or one file. Right-click a file in Files to compare with Previous (HEAD) or Compare with Specific… and search that file's commits in the palette. Failures show a persistent summary with a full details card, copyable stderr, and contextual recovery actions such as pull with rebase or merge.
 - **Workspace**: gitignore-aware tree, rename, drag move/copy, Trash delete, recents, system pickers, light/dark themes, and multi-window layouts. Right-click a tab to Show in Files without switching tabs, or reveal the file in Finder / File Explorer.
 - **Lean by design**: no AI features, telemetry, or integrated terminal.
 
@@ -45,8 +45,11 @@ macOS shortcuts shown. Windows/Linux use `Ctrl` instead of `⌘`.
 | --- | --- |
 | `⌘P` / `⇧⌘P` | Quick open / command palette |
 | `⌘F` / `⌥⌘F` / `⇧⌘F` | Find / replace / workspace search |
-| `⌘S` / `⇧⌘S` | Save / save as |
-| `⌘T` / `F12` / `F2` | Workspace symbols / go to definition / rename |
+| `⌘O` / `⌘N` / `⇧⌘N` | Open file / new file / new window |
+| `⌘S` / `⇧⌘S` / `⌥⌘S` | Save / save as / save all |
+| `⌘T` / `⇧⌘O` | Symbols in workspace / in file |
+| `F12` / `⇧F12` / `F2` | Go to definition / find references / rename |
+| `F8` / `⌘.` / `⇧⌥F` | Next problem / code actions / format |
 | `Ctrl+Space` | Trigger completion |
 | `⌘/` / `⇧⌘K` | Toggle line comment / delete line |
 | `⌘+` / `⌘−` / `⌘0` / `⌘1` | Image zoom in/out / fit / 100% (text tabs: `⌘+`/`⌘−`/`⌘0` font size, `⌘1` switches tab) |
@@ -82,6 +85,8 @@ cargo check --release
 
 Releases are cut with `scripts/release.sh <version>`, which runs the checks and pushes a tag. GitHub Actions builds the macOS universal and Windows x64/ARM64 Tauri binaries and updates the Homebrew/Scoop manifests.
 
+`npm test` needs a browser: Chrome, Chromium, Edge, or `npx playwright install chromium`. On macOS also run `TINTA_E2E_BROWSER=webkit npm test` (after `npx playwright install webkit`), since the app itself uses WebKit there.
+
 ## Limits
 
 - **Language servers**
@@ -107,6 +112,7 @@ Releases are cut with `scripts/release.sh <version>`, which runs the checks and 
   - Workspace symbols index up to 2,000 files under 128 KB each.
   - Explorer lists up to 20,000 files / 10,000 folders.
 - **Platforms**
+  - Windows needs the [WebView2 runtime](https://developer.microsoft.com/microsoft-edge/webview2/), which Windows 11 and current Windows 10 already include.
   - macOS arm64 is the primary target. CI also builds Windows x64/ARM64 and Intel macOS.
   - System pickers use `osascript`, PowerShell, or `zenity`/`kdialog`.
   - Window placement is native-only and compositor-owned on Wayland.

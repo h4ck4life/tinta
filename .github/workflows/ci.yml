@@ -28,10 +28,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build frontend
         run: npm ci && npm run build
+      - name: Check that dist/ matches web/
+        if: runner.os == 'macOS'
+        run: git diff --exit-code --stat -- dist
       - name: Install Playwright browser
-        run: npx playwright install chromium
+        run: npx playwright install chromium ${{ runner.os == 'macOS' && 'webkit' || '' }}
       - name: Test frontend
         run: npm test
+      # The macOS app runs in WebKit.
+      - name: Test frontend in WebKit
+        if: runner.os == 'macOS'
+        run: node tests/e2e.mjs
+        env:
+          TINTA_E2E_BROWSER: webkit
       - name: Test
         run: cargo test --locked
       - name: Check release build
