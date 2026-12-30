@@ -41,6 +41,7 @@ import {
   showSignature,
   signatureShown,
   closePopovers,
+  setReplaceOpen,
 } from './editor.js';
 import { parseUnifiedDiff, buildUnifiedDiff, rowsToHtml, rowsToSplitHtml, escapeHtml } from './diff.js';
 import { renderMarkdownTo, renderMermaidTo, markdownToSafeHtml, scrollToAnchor } from './preview.js';
@@ -163,6 +164,7 @@ const state = {
   prompt: null,
   modal: null,
   contextMenu: null,
+  settingsOpen: false,
   commitMessage: '',
   commitAmend: false,
   closedTabs: [],
@@ -823,7 +825,7 @@ function createShell() {
         <button class="icon-btn" data-action="open-file" title="Open file (${modKey('O')})" aria-label="Open file">${icon('file')}</button>
         <button class="icon-btn" data-action="open-folder" title="Open folder" aria-label="Open folder">${icon('folder')}</button>
         <button class="icon-btn" data-action="show-history" title="Git history" aria-label="Git history">${icon('history')}</button>
-        <button class="icon-btn" data-action="toggle-theme" title="Switch between light and dark" aria-label="Switch between light and dark">${icon('theme')}</button>
+        <button class="icon-btn" data-action="show-settings" title="Settings (${modKey(',')})" aria-label="Settings">${icon('config')}</button>
         <button class="icon-btn" data-action="command-palette" title="All commands (${modKey('Shift+P')})" aria-label="All commands">${icon('commands')}</button>
       </span>
     </div>
@@ -831,8 +833,8 @@ function createShell() {
       <aside class="sidebar" id="sidebar"></aside>
       <div class="sidebar-grip" id="sidebar-grip"></div>
       <main class="main-pane" id="main-pane">
-        <div id="editor-groups" style="display:flex;flex:1;min-width:0;min-height:0"></div>
-        <div id="view-root" style="display:none;flex:1;min-width:0;min-height:0"></div>
+        <div id="editor-groups"></div>
+        <div id="view-root" style="display:none"></div>
       </main>
     </div>
     <div class="statusbar" id="statusbar"></div>
@@ -979,7 +981,7 @@ function wireGlobalEvents() {
   document.addEventListener('keydown', onGlobalKeydown, true);
   document.addEventListener('mousedown', (ev) => {
     // The button that opened the menu closes it itself.
-    if (state.contextMenu && !ev.target.closest('.context-menu, [data-action="git-more"]')) closeContextMenu();
+    if (state.contextMenu && !ev.target.closest('.context-menu, [data-menu]')) closeContextMenu();
     if (state.coverage.popover && !ev.target.closest('.coverage-popover') && !ev.target.closest('[data-action="toggle-coverage-popover"]')) {
       state.coverage.popover = false;
       renderOverlays();
@@ -1172,20 +1174,7 @@ function onDocumentContextMenu(ev) {
     const hash = historyRow.dataset.hash;
     const commit = state.history.commits.find((c) => c.hash === hash);
     if (!commit) return;
-    openContextMenu(
-      [
-        { label: 'Copy Full Commit ID', action: () => copyText(commit.hash) },
-        { label: 'Copy Short Commit ID', action: () => copyText(commit.short) },
-        { separator: true },
-        { label: 'Compare with Working Tree', action: () => compareHistoryCommit('working') },
-        { label: 'Compare with HEAD', action: () => compareHistoryCommit('head') },
-        { separator: true },
-        { label: 'Cherry-pick Commit', action: () => runGitAction('Cherry-pick failed', () => invoke('git_cherry_pick', { root: state.root, hash: commit.hash })) },
-        { label: 'Revert Commit', action: () => runGitAction('Revert failed', () => invoke('git_revert', { root: state.root, hash: commit.hash })) },
-      ],
-      ev.clientX,
-      ev.clientY,
-    );
+    openContextMenu(commitMenuItems(commit), ev.clientX, ev.clientY);
     return;
   }
   const blameRow = ev.target.closest('.blame-row');
@@ -1226,6 +1215,14 @@ function onDocumentChange(ev) {
 }
 
 function onDocumentInput(ev) {
+  if (ev.target.dataset?.setting) {
+    changeSetting(ev.target);
+    return;
+  }
+  if (ev.target.id === 'shortcut-filter') {
+    filterShortcuts(ev.target.value);
+    return;
+  }
   const t = ev.target;
   if (!t || !t.id) return;
   switch (t.id) {
@@ -1531,16 +1528,18 @@ const goForward = () => returnTo(places.forward, places.back);
 function activateTab(group, id) {
   if (activeTab()?.id !== id) rememberPlace();
   const g = state.groups[group];
+  const fromView = state.activeView !== 'editor';
+  state.activeView = 'editor';
+  const show = () => (fromView ? renderMainView() : renderGroup(group));
   if (g.activeId === id && g.tabs.some((t) => t.id === id)) {
     state.activeGroup = group;
-    renderGroup(group);
+    show();
     return;
   }
   g.activeId = id;
   state.activeGroup = group;
-  state.activeView = 'editor';
   noteOpened(findTab(id)?.rel);
-  renderGroup(group);
+  show();
   loadGitBase(findTab(id));
   renderTabStrips();
   renderStatusBar();
@@ -1833,7 +1832,8 @@ function syncSplitScroll(group) {
   const [from, to] = dom.scrollDriver === 'preview' ? [dom.preview, editor] : [editor, dom.preview];
   const maxFrom = from.scrollHeight - from.clientHeight;
   const maxTo = to.scrollHeight - to.clientHeight;
-  if (maxFrom > 0 && maxTo > 0) to.scrollTop = (from.scrollTop / maxFrom) * maxTo;
+  // Text that overflows by a few pixels would throw the other side from one end to the other.
+  if (maxFrom > 40 && maxTo > 0) to.scrollTop = (from.scrollTop / maxFrom) * maxTo;
 }
 
 function onEditorScroll(group) {
@@ -2782,6 +2782,20 @@ function syncLineHtml(g) {
   return `<span class="grow" title="Counts are as of the last fetch">${escapeHtml(g.upstream)}${fetched}</span>`;
 }
 
+function changeRowHtml(entry, staged) {
+  const shown = state.activeView === 'changes' && state.diff?.rel === entry.rel && state.diffStaged === staged;
+  return `
+  <div class="change-row ${shown ? 'selected' : ''}" role="button" tabindex="0" data-click="change-row" data-rel="${escapeHtml(entry.rel)}" data-staged="${staged ? '1' : '0'}" title="${escapeHtml(entry.rel)}">
+    <span class="status status-${escapeHtml((entry.status || 'M')[0])}">${escapeHtml((entry.status || 'M')[0])}</span>
+    <span class="rel">${pathHtml(entry.rel)}</span>
+    <span class="row-actions">
+      ${staged
+        ? `<button class="icon-btn" data-action="unstage-file" data-rel="${escapeHtml(entry.rel)}" title="Unstage" aria-label="Unstage ${escapeHtml(entry.rel)}">${icon('minus')}</button>`
+        : `<button class="icon-btn" data-action="discard-file" data-rel="${escapeHtml(entry.rel)}" title="Discard" aria-label="Discard ${escapeHtml(entry.rel)}">${icon('discard')}</button><button class="icon-btn" data-action="stage-file" data-rel="${escapeHtml(entry.rel)}" title="Stage" aria-label="Stage ${escapeHtml(entry.rel)}">${icon('plus')}</button>`}
+    </span>
+  </div>`;
+}
+
 function renderScmPanel(panel) {
   const index = state.git;
   if (!state.trusted) {
@@ -2807,24 +2821,14 @@ function renderScmPanel(panel) {
       ${op.startsWith('rebase') ? `<button class="btn" data-action="show-rebase-todo">Edit todo</button>` : ''}
     </div>`;
   }
-  const rowHtml = (entry, staged) => `
-    <div class="change-row" role="button" tabindex="0" data-click="change-row" data-rel="${escapeHtml(entry.rel)}" data-staged="${staged ? '1' : '0'}" title="${escapeHtml(entry.rel)}">
-      <span class="status status-${escapeHtml((entry.status || 'M')[0])}">${escapeHtml((entry.status || 'M')[0])}</span>
-      <span class="rel">${pathHtml(entry.rel)}</span>
-      <span class="row-actions">
-        ${staged
-          ? `<button class="icon-btn" data-action="unstage-file" data-rel="${escapeHtml(entry.rel)}" title="Unstage" aria-label="Unstage ${escapeHtml(entry.rel)}">${icon('minus')}</button>`
-          : `<button class="icon-btn" data-action="discard-file" data-rel="${escapeHtml(entry.rel)}" title="Discard" aria-label="Discard ${escapeHtml(entry.rel)}">${icon('discard')}</button><button class="icon-btn" data-action="stage-file" data-rel="${escapeHtml(entry.rel)}" title="Stage" aria-label="Stage ${escapeHtml(entry.rel)}">${icon('plus')}</button>`}
-      </span>
-    </div>`;
   const conflicts = g.conflicts.length
     ? `<div class="section-title">Conflicts <span class="badge">${g.conflicts.length}</span></div>${g.conflicts.map(conflictRowHtml).join('')}`
     : '';
   const staged = g.staged.length
-    ? `<div class="section-title">Staged <span class="badge">${g.staged.length}</span><span class="grow"></span><button class="icon-btn" data-action="unstage-all" title="Unstage all" aria-label="Unstage all">${icon('minus')}</button></div>${g.staged.map((e) => rowHtml(e, true)).join('')}`
+    ? `<div class="section-title">Staged <span class="badge">${g.staged.length}</span><span class="grow"></span><button class="icon-btn" data-action="unstage-all" title="Unstage all" aria-label="Unstage all">${icon('minus')}</button></div>${g.staged.map((e) => changeRowHtml(e, true)).join('')}`
     : '';
   const unstaged = g.unstaged.length
-    ? `<div class="section-title">Changes <span class="badge">${g.unstaged.length}</span><span class="grow"></span><button class="icon-btn" data-action="discard-all" title="Discard all" aria-label="Discard all">${icon('discard')}</button><button class="icon-btn" data-action="stage-all" title="Stage all" aria-label="Stage all">${icon('plus')}</button></div>${g.unstaged.map((e) => rowHtml(e, false)).join('')}`
+    ? `<div class="section-title">Changes <span class="badge">${g.unstaged.length}</span><span class="grow"></span><button class="icon-btn" data-action="discard-all" title="Discard all" aria-label="Discard all">${icon('discard')}</button><button class="icon-btn" data-action="stage-all" title="Stage all" aria-label="Stage all">${icon('plus')}</button></div>${g.unstaged.map((e) => changeRowHtml(e, false)).join('')}`
     : '';
   const clean = !g.staged.length && !g.unstaged.length && !g.conflicts.length;
   const unpublished = g.hasRemote && !g.detached && (!g.upstream || g.upstreamGone);
@@ -2835,7 +2839,7 @@ function renderScmPanel(panel) {
       <div class="scm-row">
         <select id="branch-select" class="input grow" title="Current branch" aria-label="Current branch" ${state.gitBusy ? 'disabled' : ''}>${g.branch && (g.branches || []).some((b) => b.name === g.branch) ? '' : `<option value="" selected>${escapeHtml(g.branch || 'detached HEAD')}</option>`}${branchOptions}</select>
         <button class="icon-btn" data-action="new-branch" title="New branch" aria-label="New branch" ${state.gitBusy ? 'disabled' : ''}>${icon('plus')}</button>
-        <button class="icon-btn" data-action="git-more" title="More Git actions" aria-label="More Git actions">${icon('more')}</button>
+        <button class="icon-btn" data-action="git-more" data-menu title="More Git actions" aria-label="More Git actions">${icon('more')}</button>
       </div>
       <div class="scm-row">
         <span class="button-group">
@@ -2909,6 +2913,7 @@ function renderWelcome(el) {
       ${start('open-file', 'file', 'Open file', modKey('O'))}
       ${start('new-file', 'file-plus', 'New file', modKey('N'))}
       ${start('command-palette', 'commands', 'All commands', modKey('Shift+P'))}
+      ${start('show-settings', 'config', 'Settings', modKey(','))}
       ${start('show-shortcuts', 'keyboard', 'Keyboard shortcuts', '')}
     </div>
     <div class="welcome-grid">
@@ -3041,18 +3046,29 @@ async function revealInEditor(rel, line, col = 1, len = 0, remember = true) {
 // Main view (editor / changes / history / blame / compare)
 // ---------------------------------------------------------------------------
 
+/** Marks the file in the Git panel whose changes are on screen. */
+function markShownChange() {
+  for (const row of document.querySelectorAll('.change-row')) {
+    const { rel, staged } = row.dataset;
+    row.classList.toggle('selected', state.activeView === 'changes' && state.diff?.rel === rel && state.diffStaged === (staged === '1'));
+  }
+}
+
 function renderMainView() {
   const editorRoot = document.getElementById('editor-groups');
   const viewRoot = document.getElementById('view-root');
   if (state.activeView === 'editor') {
-    editorRoot.style.display = 'flex';
+    editorRoot.classList.remove('strip-only');
     viewRoot.style.display = 'none';
     viewRoot.innerHTML = '';
     renderEditorGroups();
     renderStatusBar();
+    markShownChange();
     return;
   }
-  editorRoot.style.display = 'none';
+  // The open files stay in reach above the view.
+  editorRoot.classList.add('strip-only');
+  renderTabStrips();
   viewRoot.style.display = 'flex';
   const focus = captureFocus(viewRoot);
   if (state.activeView === 'changes') renderChangesView(viewRoot);
@@ -3061,6 +3077,7 @@ function renderMainView() {
   else if (state.activeView === 'compare' && state.compare) renderCompareView(viewRoot);
   restoreFocus(focus);
   renderStatusBar();
+  markShownChange();
 }
 
 function showChangesView() {
@@ -3086,16 +3103,10 @@ function pathHtml(rel) {
 }
 
 function changesListHtml(g) {
-  const row = (entry, staged) => `
-    <div class="change-row" role="button" tabindex="0" data-click="change-row" data-rel="${escapeHtml(entry.rel)}" data-staged="${staged ? '1' : '0'}" title="${escapeHtml(entry.rel)}">
-      <span class="status status-${escapeHtml((entry.status || 'M')[0])}">${escapeHtml((entry.status || 'M')[0])}</span>
-      <span class="rel">${pathHtml(entry.rel)}</span>
-      ${state.diff && state.diff.rel === entry.rel && state.diffStaged === staged ? '<span class="badge">viewing</span>' : ''}
-    </div>`;
   let html = '';
   if (g.conflicts.length) html += `<div class="section-title">Conflicts</div>${g.conflicts.map(conflictRowHtml).join('')}`;
-  if (g.staged.length) html += `<div class="section-title">Staged <button class="icon-btn" data-action="unstage-all">Unstage all</button></div>${g.staged.map((e) => row(e, true)).join('')}`;
-  if (g.unstaged.length) html += `<div class="section-title">Changes <button class="icon-btn" data-action="stage-all">Stage all</button></div>${g.unstaged.map((e) => row(e, false)).join('')}`;
+  if (g.staged.length) html += `<div class="section-title">Staged <button class="icon-btn" data-action="unstage-all">Unstage all</button></div>${g.staged.map((e) => changeRowHtml(e, true)).join('')}`;
+  if (g.unstaged.length) html += `<div class="section-title">Changes <button class="icon-btn" data-action="stage-all">Stage all</button></div>${g.unstaged.map((e) => changeRowHtml(e, false)).join('')}`;
   if (!g.staged.length && !g.unstaged.length && !g.conflicts.length) html = '<div class="empty-hint">Working tree clean.</div>';
   return html;
 }
@@ -3126,7 +3137,6 @@ function renderChangesView(root) {
     root.innerHTML = `<div class="git-workspace"><div class="git-header"><h2>Changes</h2></div><div class="empty-hint">This workspace is not a Git repository.</div></div>`;
     return;
   }
-  const total = g.staged.length + g.unstaged.length + g.conflicts.length;
   let detail = '';
   if (state.diff) {
     if (state.diff.loading) {
@@ -3142,26 +3152,16 @@ function renderChangesView(root) {
   root.innerHTML = `
     <div class="git-workspace">
       <div class="git-header">
-        <h2>Changes</h2>
-        <span class="branch-chip">${escapeHtml(g.branch || 'detached')}</span>
-        <span class="badge">${total}</span>
+        <h2>${state.diff ? pathHtml(state.diff.rel) : 'Changes'}</h2>
+        ${state.diff ? `<span class="note">${state.diffStaged ? 'Staged' : 'Not staged'}</span>` : ''}
+        <span id="picked-bar"></span>
         <span class="grow"></span>
-        <button class="icon-btn" data-action="refresh-git" title="Refresh" aria-label="Refresh">${icon('refresh')}</button>
-        <button class="btn" data-action="stage-all" ${!g.unstaged.length ? 'disabled' : ''}>Stage all</button>
-        <button class="btn" data-action="unstage-all" ${!g.staged.length ? 'disabled' : ''}>Unstage all</button>
-        <button class="btn" data-action="show-history">History</button>
+        ${diffModeToggle()}
         <button class="icon-btn" data-action="close-view" title="Close" aria-label="Close">${icon('close')}</button>
       </div>
       <div class="git-body">
         <div class="git-list changes-list"><div class="panel-scroll">${changesListHtml(g)}</div></div>
-        <div class="git-detail" style="flex:1">
-          <div class="git-header">
-            ${state.diff ? `<strong>${escapeHtml(state.diff.rel)}</strong><span class="badge">${state.diffStaged ? 'staged' : 'working'}</span>
-              ${state.diffStaged ? `<button class="btn" data-action="unstage-file" data-rel="${escapeHtml(state.diff.rel)}">Unstage</button>` : `<button class="btn" data-action="stage-file" data-rel="${escapeHtml(state.diff.rel)}">Stage</button>`}` : '<span>Diff</span>'}
-            <span id="picked-bar"></span>
-            <span class="grow"></span>
-            ${diffModeToggle()}
-          </div>
+        <div class="git-detail">
           <div class="git-detail-scroll">${detail}</div>
         </div>
       </div>
@@ -3219,6 +3219,22 @@ function formatDate(iso) {
   return d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
 }
 
+function commitMenuItems(commit) {
+  const { root } = state;
+  return [
+    { label: 'New Branch Here…', action: () => createBranch(commit.hash) },
+    { separator: true },
+    { label: 'Compare with Working Tree', action: () => compareHistoryCommit('working') },
+    { label: 'Compare with HEAD', action: () => compareHistoryCommit('head') },
+    { separator: true },
+    { label: 'Cherry-pick Commit', action: () => runGitAction('Cherry-pick failed', () => invoke('git_cherry_pick', { root, hash: commit.hash })) },
+    { label: 'Revert Commit', action: () => runGitAction('Revert failed', () => invoke('git_revert', { root, hash: commit.hash })) },
+    { separator: true },
+    { label: 'Copy Full Commit ID', action: () => copyText(commit.hash) },
+    { label: 'Copy Short Commit ID', action: () => copyText(commit.short) },
+  ];
+}
+
 function renderHistoryView(root) {
   const h = state.history;
   const query = h.query || '';
@@ -3248,17 +3264,11 @@ function renderHistoryView(root) {
         <div class="scm-row">
           <strong class="subject">${escapeHtml(c.subject)}</strong>
           ${diffModeToggle()}
+          <button class="btn" data-action="compare-history-working" title="Compare with the files as they are now">Compare</button>
+          <button class="btn" data-action="copy-commit-full" data-hash="${escapeHtml(c.hash)}" title="Copy the full commit ID">Copy ID</button>
+          <button class="icon-btn" data-action="commit-more" data-hash="${escapeHtml(c.hash)}" data-menu title="More actions" aria-label="More actions for this commit">${icon('more')}</button>
         </div>
         <div class="meta">${escapeHtml(c.author)} &lt;${escapeHtml(c.email)}&gt; · ${escapeHtml(formatDate(c.date))} · ${escapeHtml(c.short)}${c.refs ? ` · ${escapeHtml(c.refs)}` : ''}</div>
-        <div class="scm-row">
-          <button class="btn small" data-action="compare-history-working">Compare with working tree</button>
-          <button class="btn small" data-action="compare-history-head">Compare with HEAD</button>
-          <button class="btn small" data-action="branch-from-commit" data-hash="${escapeHtml(c.hash)}" title="Create a branch that starts at this commit">New branch here</button>
-          <button class="btn small" data-action="cherry-pick-commit" data-hash="${escapeHtml(c.hash)}">Cherry-pick</button>
-          <button class="btn small" data-action="revert-commit" data-hash="${escapeHtml(c.hash)}">Revert</button>
-          <button class="btn small" data-action="copy-commit-full" data-hash="${escapeHtml(c.hash)}">Copy ID</button>
-          <button class="btn small" data-action="copy-commit-short" data-hash="${escapeHtml(c.short)}">Copy short ID</button>
-        </div>
         ${files.length ? `<div class="scm-row">${fileChips}</div>` : ''}
       </div>
       <div class="git-detail-scroll">
@@ -3272,10 +3282,9 @@ function renderHistoryView(root) {
     <div class="git-workspace">
       <div class="git-header">
         <h2>History</h2>
-        <span class="branch-chip">${escapeHtml(state.git?.branch || '')}</span>
+        <span class="note">${escapeHtml(state.git?.branch || '')}</span>
         <span class="grow"></span>
         <button class="icon-btn" data-action="refresh-history" title="Refresh" aria-label="Refresh">${icon('refresh')}</button>
-        <button class="btn" data-action="show-blame">Blame</button>
         <button class="icon-btn" data-action="close-view" title="Close" aria-label="Close">${icon('close')}</button>
       </div>
       <div class="git-body">
@@ -3342,7 +3351,7 @@ function renderCompareView(root) {
     <div class="git-workspace">
       <div class="git-header">
         <h2>Compare · ${escapeHtml(cmp.rel)}</h2>
-        <span class="branch-chip">${escapeHtml(cmp.oldLabel)} → ${escapeHtml(cmp.newLabel)}</span>
+        <span class="note">${escapeHtml(cmp.oldLabel)} → ${escapeHtml(cmp.newLabel)}</span>
         <span class="grow"></span>
         ${diffModeToggle()}
         <button class="icon-btn" data-action="close-view" title="Close" aria-label="Close">${icon('close')}</button>
@@ -3443,7 +3452,6 @@ function runGitAction(context, fn, options = {}) {
     toast('Another Git operation is running', 'error');
     return Promise.resolve(null);
   }
-  const { root } = state;
   state.gitBusy = GIT_PROGRESS[context] || 'Working';
   state.gitRemote = options.remote || null;
   state.gitCancelling = false;
@@ -4341,6 +4349,7 @@ function renderOverlays() {
   if (state.shortcutsOpen) {
     html += renderShortcutsOverlay();
   }
+  if (state.settingsOpen) html += renderSettingsOverlay();
   if (state.gitError) {
     html += renderGitErrorOverlay();
   }
@@ -4399,33 +4408,159 @@ function trapTab(ev) {
   return true;
 }
 
-function renderShortcutsOverlay() {
-  const isMac = state.isMac;
-  const m = (k) => (isMac ? k : k.replaceAll('⌘', 'Ctrl+').replaceAll('⌥', 'Alt+').replaceAll('⇧', 'Shift+'));
-  const rows = [
-    ['Open file', m('⌘O')], ['New file / window', m('⌘N') + ' / ' + m('⇧⌘N')], ['Save all', m('⌥⌘S')],
-    ['Symbols in file', m('⇧⌘O')], ['Next / previous problem', 'F8 / ' + m('⇧F8')], ['Find references', m('⇧F12')],
-    ['Code actions', m('⌘.')], ['Files / Problems panel', m('⇧⌘E') + ' / ' + m('⇧⌘M')], ['Go to tab 1–9', m('⌘1') + ' – ' + m('⌘9')],
-    ['Quick open', m('⌘P')], ['Command palette', m('⇧⌘P') + ' / F1'], ['Workspace symbols', m('⌘T')],
-    ['Find / Replace', m('⌘F') + ' / ' + m('⌥⌘F')], ['Next / previous match', m('⌘G') + ' / ' + m('⇧⌘G')], ['Workspace search', m('⇧⌘F')],
-    ['Save / Save as', m('⌘S') + ' / ' + m('⇧⌘S')], ['Go to line', m('⌘G')],
-    ['Go to definition', 'F12'], ['Go back / forward', isMac ? '⌃− / ⌃⇧−' : 'Alt+← / Alt+→'], ['Next / previous change', m('⌥F3') + ' / ' + m('⇧⌥F3')], ['Rename symbol', 'F2'], ['Trigger completion', 'Ctrl+Space'],
-    ['Toggle line comment', m('⌘/')], ['Delete line', m('⇧⌘K')], ['Move line up / down', m('⌥↑') + ' / ' + m('⌥↓')],
-    ['Copy line up / down', m('⇧⌥↑') + ' / ' + m('⇧⌥↓')], ['Add cursor above / below', m('⌥⌘↑') + ' / ' + m('⌥⌘↓')],
-    ['Add next occurrence', m('⌘D')], ['Split editor', m('⌘\\')], ['Toggle sidebar', m('⌘B')],
-    ['Format document', m('⇧⌥F')], ['Commit staged changes', m('⌘⏎')],
-    ['Show hover', m('⌘I')], ['Zoom in / out', m('⌘+') + ' / ' + m('⌘−')],
-    ['Fit image / 100%', m('⌘0') + ' / ' + m('⌘1')], ['Close tab', m('⌘W')],
-    ['Reopen closed tab', m('⇧⌘T')], ['Switch tab', m('⌃Tab')],
+function shortcutGroups() {
+  const { isMac } = state;
+  const m = (k) => (isMac ? k : k.replaceAll('⌃', 'Ctrl+').replaceAll('⌘', 'Ctrl+').replaceAll('⌥', 'Alt+').replaceAll('⇧', 'Shift+'));
+  return [
+    ['Files', [
+      ['Go to file', m('⌘P')], ['Open file', m('⌘O')], ['New file', m('⌘N')], ['New window', m('⇧⌘N')],
+      ['Save', m('⌘S')], ['Save as', m('⇧⌘S')], ['Save all', m('⌥⌘S')],
+    ]],
+    ['Tabs and layout', [
+      ['Close tab', m('⌘W')], ['Reopen closed tab', m('⇧⌘T')], ['Next tab', m('⌃Tab')], ['Tab 1–9', `${m('⌘1')} – ${m('⌘9')}`],
+      ['Split editor', m('⌘\\')], ['Sidebar', m('⌘B')], ['Files panel', m('⇧⌘E')], ['Problems panel', m('⇧⌘M')],
+      ['Zoom in / out', `${m('⌘+')} / ${m('⌘−')}`], ['Fit image / 100%', `${m('⌘0')} / ${m('⌘1')}`],
+    ]],
+    ['Find', [
+      ['Find', m('⌘F')], ['Replace', m('⌥⌘F')], ['Next / previous match', isMac ? '⌘G / ⇧⌘G' : 'F3 / Shift+F3'], ['Search in all files', m('⇧⌘F')],
+    ]],
+    ['Move around', [
+      ['Go to line', m('⌃G')], ['Symbol in file', m('⇧⌘O')], ['Symbol in workspace', m('⌘T')],
+      ['Back / forward', isMac ? '⌃− / ⌃⇧−' : 'Alt+← / Alt+→'], ['Next / previous problem', `F8 / ${m('⇧F8')}`], ['Next / previous change', `${m('⌥F3')} / ${m('⇧⌥F3')}`],
+    ]],
+    ['Edit', [
+      ['Comment line', m('⌘/')], ['Delete line', m('⇧⌘K')], ['Move line up / down', `${m('⌥↑')} / ${m('⌥↓')}`], ['Copy line up / down', `${m('⇧⌥↑')} / ${m('⇧⌥↓')}`],
+      ['Select next occurrence', m('⌘D')], ['Add cursor above / below', `${m('⌥⌘↑')} / ${m('⌥⌘↓')}`], ['Format document', m('⇧⌥F')],
+    ]],
+    ['Code', [
+      ['Go to definition', 'F12'], ['Find references', m('⇧F12')], ['Rename symbol', 'F2'], ['Code actions', m('⌘.')],
+      ['Suggestions', 'Ctrl+Space'], ['Show hover', m('⌘I')],
+    ]],
+    ['App', [
+      ['All commands', `${m('⇧⌘P')} / F1`], ['Settings', m('⌘,')], ['Commit staged changes', m('⌘⏎')],
+    ]],
   ];
+}
+
+function renderShortcutsOverlay() {
   return `<div class="overlay-backdrop center" data-overlay-backdrop="shortcuts">
-    <div class="shortcuts-card" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts">
-      <div class="panel-header" style="justify-content:space-between"><strong>Keyboard shortcuts</strong><button class="icon-btn" data-action="close-shortcuts" aria-label="Close">${icon('close')}</button></div>
+    <div class="sheet-card shortcuts-card" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts">
+      <div class="sheet-head">
+        <h3 class="grow">Keyboard shortcuts</h3>
+        <input class="input" id="shortcut-filter" type="search" placeholder="Filter" aria-label="Filter shortcuts" autocomplete="off" spellcheck="false" />
+        <button class="icon-btn" data-action="close-shortcuts" title="Close" aria-label="Close">${icon('close')}</button>
+      </div>
       <div class="shortcuts-scroll">
-        ${rows.map(([a, k]) => `<div class="shortcut-row"><span>${escapeHtml(a)}</span><kbd>${escapeHtml(k)}</kbd></div>`).join('')}
+        ${shortcutGroups().map(([name, rows]) => `<section><h4>${name}</h4>${rows.map(([label, keys]) => `<div class="shortcut-row"><span>${escapeHtml(label)}</span><kbd>${escapeHtml(keys)}</kbd></div>`).join('')}</section>`).join('')}
+        <div class="empty-hint" hidden>No shortcut matches.</div>
       </div>
     </div>
   </div>`;
+}
+
+function filterShortcuts(query) {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  const card = document.querySelector('.shortcuts-scroll');
+  let any = false;
+  for (const section of card.querySelectorAll('section')) {
+    const group = section.querySelector('h4').textContent;
+    let shown = false;
+    for (const row of section.querySelectorAll('.shortcut-row')) {
+      row.hidden = !words.every((word) => `${group} ${row.textContent}`.toLowerCase().includes(word));
+      shown ||= !row.hidden;
+    }
+    section.hidden = !shown;
+    any ||= shown;
+  }
+  card.querySelector('.empty-hint').hidden = any;
+}
+
+/** Each setting: how it is shown, and what has to happen when it changes. */
+const SETTINGS = {
+  theme: { get: () => state.theme, set: (value) => { if (value !== state.theme) toggleTheme(); } },
+  fontSize: { min: 8, max: 32, done: () => applyDomSettings() },
+  minimap: { done: () => renderEditorGroups() },
+  wordWrap: { done: () => applyEditorSettings() },
+  indent: {
+    get: () => `${state.settings.useTabs ? 'tabs' : 'spaces'}-${state.settings.indentWidth}`,
+    set: (value) => {
+      const [kind, width] = value.split('-');
+      Object.assign(state.settings, { useTabs: kind === 'tabs', indentWidth: Number(width) });
+      applyEditorSettings();
+    },
+  },
+  pullMode: { done: () => renderSidebar() },
+  pushOptions: { set: (value) => { state.settings.pushOptions = value.trim(); renderSidebar(); } },
+  autoFetch: { done: () => fetchQuietly() },
+  searchMaxFiles: { min: 1, max: 100000 },
+  searchMaxHits: { min: 1, max: 5000 },
+};
+
+const settingValue = (key) => (SETTINGS[key]?.get ? SETTINGS[key].get() : state.settings[key]);
+
+function changeSetting(el) {
+  const key = el.dataset.setting;
+  const { min, max, set, done } = SETTINGS[key] || {};
+  let value = el.type === 'checkbox' ? el.checked : el.value;
+  if (min != null) {
+    value = Number(value);
+    // Half-typed numbers wait until they make sense.
+    if (!Number.isInteger(value) || value < min || value > max) return;
+  }
+  if (set) set(value);
+  else state.settings[key] = value;
+  done?.();
+  renderStatusBar();
+  scheduleSessionSave();
+}
+
+function renderSettingsOverlay() {
+  const row = (label, note, control) => `<label class="setting-row"><span class="grow">${label}${note ? `<small>${note}</small>` : ''}</span>${control}</label>`;
+  const check = (key, label, note = '') => row(label, note, `<input type="checkbox" role="switch" data-setting="${key}" ${settingValue(key) ? 'checked' : ''} />`);
+  const number = (key, label, note = '') => row(label, note, `<input class="input" type="number" min="${SETTINGS[key].min}" max="${SETTINGS[key].max}" data-setting="${key}" value="${settingValue(key)}" />`);
+  const choice = (key, label, options, note = '') => {
+    const value = settingValue(key);
+    const known = options.some(([v]) => v === value) ? options : [...options, [value, value.replace('-', ', ')]];
+    return row(label, note, `<select class="input" data-setting="${key}">${known.map(([v, name]) => `<option value="${v}" ${v === value ? 'selected' : ''}>${name}</option>`).join('')}</select>`);
+  };
+  const group = (name, rows) => `<section><h4>${name}</h4>${rows.join('')}</section>`;
+  return `<div class="overlay-backdrop center" data-overlay-backdrop="settings">
+    <div class="sheet-card settings-card" role="dialog" aria-modal="true" aria-label="Settings">
+      <div class="sheet-head">
+        <h3 class="grow">Settings</h3>
+        <button class="icon-btn" data-action="close-settings" title="Close" aria-label="Close">${icon('close')}</button>
+      </div>
+      <div class="settings-scroll">
+        ${group('Appearance', [
+          choice('theme', 'Theme', [['light', 'Light'], ['dark', 'Dark']]),
+          number('fontSize', 'Text size'),
+          check('minimap', 'Minimap', 'A small overview of the file beside the text'),
+        ])}
+        ${group('Editing', [
+          choice('indent', 'Indent with', [2, 3, 4, 8].flatMap((n) => [[`spaces-${n}`, `${n} spaces`], [`tabs-${n}`, `Tabs, ${n} wide`]]), 'A project’s .editorconfig comes first'),
+          check('wordWrap', 'Wrap long lines'),
+          check('scrollSync', 'Scroll the preview with the text'),
+        ])}
+        ${group('Saving', [
+          check('autoSave', 'Save automatically', 'Shortly after you stop typing'),
+          check('formatOnSave', 'Format when saving'),
+          check('trimOnSave', 'Remove spaces at the ends of lines'),
+          check('finalNewline', 'End files with a new line'),
+        ])}
+        ${group('Git', [
+          choice('pullMode', 'Pull by', [['ff-only', 'Fast-forward only'], ['merge', 'Merging'], ['rebase', 'Rebasing']]),
+          check('autoFetch', 'Look for new commits every 5 minutes'),
+          row('Push options', 'Sent with every push, for servers that support them', `<input class="input" data-setting="pushOptions" value="${escapeHtml(state.settings.pushOptions)}" placeholder="None" autocomplete="off" spellcheck="false" />`),
+        ])}
+        ${group('Search in all files', [number('searchMaxFiles', 'Most files to look in'), number('searchMaxHits', 'Most results to show')])}
+      </div>
+    </div>
+  </div>`;
+}
+
+function showSettings() {
+  state.settingsOpen = true;
+  renderOverlays();
 }
 
 const RECOVERY_LABELS = {
@@ -4631,7 +4766,7 @@ function commandItems() {
     { label: 'Search Limits…', action: () => promptSearchLimits() },
     { label: 'Workspace Symbols', hint: modKey('T'), action: () => openWorkspaceSymbols() },
     { label: 'Go to Symbol in File…', hint: modKey('Shift+O'), action: () => openFileSymbols() },
-    { label: 'Go to Line…', hint: modKey('G'), action: () => promptGotoLine() },
+    { label: 'Go to Line…', hint: state.isMac ? '⌃G' : 'Ctrl+G', action: () => promptGotoLine() },
     { label: 'Go Back', hint: state.isMac ? '⌃−' : 'Alt+←', action: () => goBack() },
     { label: 'Go Forward', hint: state.isMac ? '⌃⇧−' : 'Alt+→', action: () => goForward() },
     { label: 'Next Change', hint: state.isMac ? '⌥F3' : 'Alt+F3', action: () => goToChange(1) },
@@ -4683,6 +4818,7 @@ function commandItems() {
     { label: 'Toggle Coverage Overlay', action: () => toggleCoverageOverlay() },
     { label: 'Clear Coverage', action: () => clearCoverage() },
     { label: 'Clear Recent Files and Folders', action: () => clearRecents() },
+    { label: 'Settings…', hint: modKey(','), action: () => showSettings() },
     { label: 'Help: Keyboard Shortcuts', action: () => { state.shortcutsOpen = true; renderOverlays(); } },
     { label: 'About Tinta', action: () => showAbout() },
   ];
@@ -5168,6 +5304,16 @@ async function handleAction(action, el, ev) {
       ev.stopPropagation();
       resolveConflict(el.dataset.rel, el.dataset.choice);
       break;
+    case 'commit-more': {
+      if (state.contextMenu) {
+        closeContextMenu();
+        break;
+      }
+      const commit = state.history.commits.find((c) => c.hash === el.dataset.hash) || state.history.detail?.commit;
+      const box = el.getBoundingClientRect();
+      if (commit) openContextMenu(commitMenuItems(commit), box.left, box.bottom + 4);
+      break;
+    }
     case 'git-more': {
       if (state.contextMenu) {
         closeContextMenu();
@@ -5269,6 +5415,13 @@ async function handleAction(action, el, ev) {
       break;
     case 'revert-commit':
       runGitAction('Revert failed', () => invoke('git_revert', { root: state.root, hash: el.dataset.hash }));
+      break;
+    case 'show-settings':
+      showSettings();
+      break;
+    case 'close-settings':
+      state.settingsOpen = false;
+      renderOverlays();
       break;
     case 'close-shortcuts':
       state.shortcutsOpen = false;
@@ -5989,7 +6142,6 @@ function toggleTheme() {
   if (state.settings.sidebarTab === 'scm') renderSidebar();
   renderEditorGroups();
   scheduleSessionSave();
-  setStatus(`Theme: ${state.theme}`);
 }
 
 function toggleSplit() {
@@ -6086,6 +6238,7 @@ function findInActive(replace = false) {
   if (!view) return;
   openSearchPanel(view);
   if (!replace) return;
+  setReplaceOpen(view, true);
   const field = view.dom.querySelector('.cm-search [name="replace"]');
   field?.focus();
   field?.select();
@@ -6522,6 +6675,7 @@ function scheduleLspPoll(delay = 15) {
 function startLspPolling() {
   if (lspTimer) return;
   listen('tinta-lsp', () => scheduleLspPoll()).catch(() => {});
+  listen('tinta-settings', () => document.hasFocus() && showSettings()).catch(() => {});
   scheduleLspPoll();
   lspTimer = setInterval(() => {
     if (state.lspOpen.size) scheduleLspPoll();
@@ -6891,8 +7045,9 @@ function closeTopOverlay() {
     closeContextMenu();
     return true;
   }
-  if (state.shortcutsOpen) {
+  if (state.shortcutsOpen || state.settingsOpen) {
     state.shortcutsOpen = false;
+    state.settingsOpen = false;
     renderOverlays();
     return true;
   }
@@ -6981,7 +7136,7 @@ function onGlobalKeydown(ev) {
       return;
     }
   }
-  if (state.shortcutsOpen || state.gitError) return; // these cover the editor
+  if (state.shortcutsOpen || state.settingsOpen || state.gitError) return; // these cover the editor
   // Rows that act like buttons answer to the keyboard as well.
   if ((key === 'ArrowDown' || key === 'ArrowUp') && !ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey) {
     // Move through the rows of a result list; Down from the search box enters it.
@@ -7084,8 +7239,13 @@ const SHORTCUTS = {
   'Mod+w': withTab((tab) => closeTab(tab.id)),
   'Mod+b': () => toggleSidebar(),
   'Mod+Backslash': () => toggleSplit(),
-  'Mod+g': () => findAgain(findNext) || promptGotoLine(),
+  // Ctrl+G goes to a line everywhere; on macOS ⌘G is free to repeat the search, as in other apps.
+  'Ctrl+g': () => promptGotoLine(),
+  'Mod+g': () => (state.isMac ? findAgain(findNext) || findInActive() : promptGotoLine()),
   'Mod+Shift+g': () => findAgain(findPrevious),
+  F3: () => findAgain(findNext) || findInActive(),
+  'Shift+F3': () => findAgain(findPrevious),
+  'Mod+,': () => showSettings(),
   'Mod+i': [() => requestHoverAtCursor(), true],
   'Mod+.': () => requestCodeActions(),
   'Mod+Enter': () => commitChanges(),

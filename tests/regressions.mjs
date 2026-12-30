@@ -667,7 +667,8 @@ const tests = {
 
     await page.click('[data-action="show-history"]');
     await page.locator('.commit-row').first().click();
-    await page.click('[data-action="branch-from-commit"]');
+    await page.click('[data-action="commit-more"]');
+    await page.locator('.context-menu button', { hasText: 'New Branch Here' }).click();
     const hash = await page.locator('.commit-row.selected').getAttribute('data-hash');
     await page.fill('#prompt-input', 'from-commit');
     await page.keyboard.press('Enter');
@@ -901,17 +902,18 @@ const tests = {
   },
 
   async 'find next works from the editor while the find bar is open'(open) {
+    const NEXT = process.platform === 'darwin' ? 'Meta+g' : 'F3';
     const page = await open(() => { window.__E2E__.files['note.txt'] = 'aa\nbb\naa\nbb\naa\n'; });
     await page.click('.cm-content');
     await page.keyboard.press(`${MOD}+f`);
     await page.keyboard.type('bb');
-    await page.keyboard.press(`${MOD}+g`);
-    await page.keyboard.press(`${MOD}+g`);
+    await page.keyboard.press(`${NEXT}`);
+    await page.keyboard.press(`${NEXT}`);
     await page.waitForFunction(() => document.getElementById('status-cursor').textContent.startsWith('Ln 4'));
-    await page.keyboard.press(`${MOD}+Shift+g`);
+    await page.keyboard.press(`Shift+F3`);
     await page.waitForFunction(() => document.getElementById('status-cursor').textContent.startsWith('Ln 2'));
     await page.keyboard.press('Escape');
-    await page.keyboard.press(`${MOD}+g`);
+    await page.keyboard.press('Control+g');
     await page.waitForSelector('#prompt-input');
   },
 
@@ -989,7 +991,7 @@ const tests = {
       return left.tabs.find((t) => t.id === left.activeId)?.rel === r && document.getElementById('status-cursor').textContent.startsWith(`Ln ${n},`);
     }, [rel, line]);
     const goTo = async (line) => {
-      await page.keyboard.press(`${MOD}+g`);
+      await page.keyboard.press('Control+g');
       await page.fill('#prompt-input', String(line));
       await page.keyboard.press('Enter');
       await at('note.txt', line);
@@ -1196,6 +1198,62 @@ const tests = {
     await page.click('[data-action="git-push"]');
     await waitCall(page, 'git_push');
     assert.equal((await called(page, 'git_cancel')).length, 1);
+  },
+
+  async 'open files stay in reach while a Git view is shown'(open) {
+    const page = await open();
+    await page.click('[data-action="sidebar-tab"][data-tab="scm"]');
+    await page.click('.change-row[data-rel="note.txt"]');
+    await page.waitForSelector('#view-root .diff-view');
+    const chip = page.locator('.tab-chip[title="note.txt"]');
+    assert.equal(await page.locator('.editor-pane:visible').count(), 0);
+    assert.equal(await page.locator('#sidebar .change-row.selected').getAttribute('data-rel'), 'note.txt');
+    // The tab that was active before is as clickable as any other.
+    await chip.click();
+    await page.waitForFunction(() => window.__tinta.state.activeView === 'editor');
+    assert.equal(await page.locator('.editor-pane:visible').count(), 1);
+    assert.equal(await page.locator('#view-root:visible').count(), 0);
+    assert.equal(await page.locator('#sidebar .change-row.selected').count(), 0);
+  },
+
+  async 'settings are on one page and apply at once'(open) {
+    const page = await open();
+    await page.click('.cm-content');
+    await page.keyboard.press(`${MOD}+,`);
+    const card = page.locator('.settings-card');
+    await card.locator('[data-setting="wordWrap"]').check();
+    await card.locator('[data-setting="autoSave"]').check();
+    await card.locator('[data-setting="indent"]').selectOption('tabs-8');
+    await card.locator('[data-setting="theme"]').selectOption('light');
+    await card.locator('[data-setting="fontSize"]').fill('1'); // half of "16"
+    await page.waitForFunction(() => document.documentElement.dataset.theme === 'light' && document.querySelector('.cm-lineWrapping'));
+    assert.equal(await page.evaluate(() => window.__tinta.state.settings.fontSize), 13);
+    await card.locator('[data-setting="fontSize"]').fill('16');
+    await page.waitForFunction(() => window.__E2E__.savedStates.some((s) => s.wordWrap && s.autoSave && s.useTabs && s.indentWidth === 8 && s.fontSize === 16 && s.darkOverride === false));
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => !document.querySelector('.settings-card') && document.activeElement.closest('.cm-content'));
+  },
+
+  async 'shortcuts can be filtered, and replacing is folded away'(open) {
+    const page = await open();
+    await runCommand(page, 'Help: Keyboard Shortcuts');
+    await page.fill('#shortcut-filter', 'save all');
+    assert.equal(await page.locator('.shortcut-row:visible').count(), 1);
+    await page.fill('#shortcut-filter', 'nothing like this');
+    await page.getByText('No shortcut matches.').waitFor();
+    await page.keyboard.press('Escape');
+    await page.click('.cm-content');
+    await page.keyboard.press(`${MOD}+f`);
+    const field = page.locator('.cm-search .cm-textfield[name="replace"]');
+    assert.equal(await field.isVisible(), false);
+    await page.click('.replace-toggle');
+    assert.equal(await field.isVisible(), true);
+    await page.click('.replace-toggle');
+    assert.equal(await field.isVisible(), false);
+    await page.keyboard.press('Escape');
+    await page.click('.cm-content');
+    await page.keyboard.press(`${MOD}+Alt+f`);
+    assert.equal(await field.evaluate((el) => el === document.activeElement), true);
   },
 
   async 'lines that differ from Git are marked'(open) {
