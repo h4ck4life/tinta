@@ -3,6 +3,30 @@ import { marked } from 'marked';
 import DOMPurify from 'dompurify';
 import mermaid from 'mermaid';
 import katex from 'katex';
+import { slugify } from './text.js';
+
+/**
+ * Rendered Markdown comes from files and language servers, so it is untrusted. It must not be able
+ * to look like, submit to, or trigger the app's own controls, which are found by `data-*`
+ * attributes, class names and ids.
+ */
+const purifier = DOMPurify(window);
+purifier.addHook('uponSanitizeAttribute', (_node, data) => {
+  if (data.attrName === 'class') {
+    data.attrValue = data.attrValue.split(/\s+/).filter((c) => c.startsWith('language-')).join(' ');
+    if (!data.attrValue) data.keepAttr = false;
+  }
+});
+
+function sanitize(html) {
+  return purifier.sanitize(html, {
+    USE_PROFILES: { html: true },
+    ALLOW_DATA_ATTR: false,
+    SANITIZE_NAMED_PROPS: true, // ids become `user-content-*`, so they cannot shadow the app's
+    FORBID_TAGS: ['style', 'form', 'button', 'textarea', 'select', 'option', 'dialog', 'audio', 'video'],
+    FORBID_ATTR: ['style', 'tabindex', 'accesskey', 'autofocus', 'contenteditable', 'popover', 'popovertarget'],
+  });
+}
 
 let mermaidSeq = 0;
 let mermaidTheme = null;
@@ -89,10 +113,10 @@ export async function renderMarkdownTo(container, text, options = {}) {
   const placeholderText = text.replace(/```mermaid[^\ \n]*\n([\s\S]*?)```/g, (_, code) => {
     const id = `tinta-mmd-${++mermaidSeq}`;
     mermaidBlocks.push({ id, code });
-    return `\n<div data-tinta-mermaid="${id}"></div>\n`;
+    return `\n<div id="${id}"></div>\n`;
   });
   let html = marked.parse(placeholderText);
-  html = DOMPurify.sanitize(html, { USE_PROFILES: { html: true } });
+  html = sanitize(html);
   container.innerHTML = html;
 
   // Math rendering in prose text nodes.
@@ -103,7 +127,7 @@ export async function renderMarkdownTo(container, text, options = {}) {
 
   // Mermaid blocks.
   for (const block of mermaidBlocks) {
-    const host = container.querySelector(`[data-tinta-mermaid="${block.id}"]`);
+    const host = container.querySelector(`#user-content-${block.id}`);
     if (!host) continue;
     const card = document.createElement('div');
     card.className = 'mermaid-card';
@@ -134,21 +158,21 @@ export async function renderMarkdownTo(container, text, options = {}) {
     }
   }
 
-  const links = Array.from(container.querySelectorAll('a'));
-  for (const a of links) {
-    a.addEventListener('click', (ev) => {
-      const href = a.getAttribute('href') || '';
-      if (href.startsWith('#')) {
-        ev.preventDefault();
-        const id = decodeURIComponent(href.slice(1));
-        const target = container.querySelector(`#${CSS.escape(id)}`) || container.querySelector(`[id="${id}"]`);
-        target?.scrollIntoView({ block: 'start', behavior: 'auto' });
-      } else if (/^(https?:|mailto:)/.test(href)) {
-        ev.preventDefault();
-        openLink?.(href);
-      }
-    });
-  }
+  container.onclick = (ev) => {
+    const href = ev.target.closest('a')?.getAttribute('href');
+    if (href) openLink?.(href);
+  };
+}
+
+/** Scrolls a rendered document to `#anchor`: an explicit id, or a heading's text. */
+export function scrollToAnchor(container, anchor) {
+  let id = anchor;
+  try {
+    id = decodeURIComponent(anchor);
+  } catch {}
+  const target = container.querySelector(`#user-content-${CSS.escape(id)}`)
+    || [...container.querySelectorAll('h1,h2,h3,h4,h5,h6')].find((h) => slugify(h.textContent) === id.toLowerCase());
+  target?.scrollIntoView({ block: 'start', behavior: 'auto' });
 }
 
 export async function renderMermaidTo(container, code, theme = 'dark', stylePreset = 0) {
@@ -172,12 +196,6 @@ export async function renderMermaidTo(container, code, theme = 'dark', stylePres
   }
 }
 
-export function markdownAnchorLine(text, lineNumber) {
-  // Approximate line offset for scroll sync by element boundaries in rendered DOM.
-  return lineNumber;
-}
-
 export function markdownToSafeHtml(text) {
-  const html = marked.parse(text || '', { gfm: true, breaks: false });
-  return DOMPurify.sanitize(html, { USE_PROFILES: { html: true } });
+  return sanitize(marked.parse(text || '', { gfm: true, breaks: false }));
 }

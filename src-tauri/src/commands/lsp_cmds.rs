@@ -7,10 +7,13 @@ use serde_json::{Value, json};
 use tauri::State;
 
 use crate::lsp::{self, LspManager};
+use crate::offsets::to_byte;
 
 #[derive(Default)]
 pub struct LspState {
     managers: Mutex<HashMap<String, LspManager>>,
+    /// Told whenever a server has sent something, so windows need not poll quickly.
+    pub waker: std::sync::OnceLock<lsp::Waker>,
 }
 
 fn with_manager<T>(state: &State<'_, LspState>, root: &str, f: impl FnOnce(&mut LspManager) -> T) -> T {
@@ -18,6 +21,9 @@ fn with_manager<T>(state: &State<'_, LspState>, root: &str, f: impl FnOnce(&mut 
     let mut guard = state.managers.lock().unwrap_or_else(|p| p.into_inner());
     let manager = guard.entry(key.clone()).or_insert_with(|| {
         let mut m = LspManager::new(std::path::PathBuf::from(&key));
+        if let Some(waker) = state.waker.get() {
+            m.set_waker(waker.clone());
+        }
         for lang in ["rust", "cpp", "python", "typescript", "go", "java", "kotlin"] {
             let env_key = match lang {
                 "rust" => "TINTA_LSP_RUST",
@@ -168,27 +174,27 @@ fn event(value: &lsp::Event) -> Value {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn lsp_open(state: State<'_, LspState>, root: String, rel: String, text: String) -> bool {
     with_manager(&state, &root, |m| m.open_document(&rel, &text))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn lsp_change(state: State<'_, LspState>, root: String, rel: String, text: String) -> bool {
     with_manager(&state, &root, |m| m.change_document(&rel, &text))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn lsp_save(state: State<'_, LspState>, root: String, rel: String, text: Option<String>) -> bool {
     with_manager(&state, &root, |m| m.save_document(&rel, text.as_deref()))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn lsp_close(state: State<'_, LspState>, root: String, rel: String) {
     with_manager(&state, &root, |m| m.close_document(&rel))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn lsp_completion(
     state: State<'_, LspState>,
     root: String,
@@ -197,10 +203,11 @@ pub fn lsp_completion(
     byte: usize,
     token: u64,
 ) -> bool {
+    let byte = to_byte(&text, byte);
     with_manager(&state, &root, |m| m.request_completion(&rel, &text, byte, token))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn lsp_hover(
     state: State<'_, LspState>,
     root: String,
@@ -209,22 +216,30 @@ pub fn lsp_hover(
     byte: usize,
     token: u64,
 ) -> bool {
+    let byte = to_byte(&text, byte);
     with_manager(&state, &root, |m| m.request_hover(&rel, &text, byte, token))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn lsp_definition(
     state: State<'_, LspState>,
     root: String,
     rel: String,
     text: String,
     byte: usize,
+    kind: Option<String>,
     token: u64,
 ) -> bool {
-    with_manager(&state, &root, |m| m.request_definition(&rel, &text, byte, token))
+    let byte = to_byte(&text, byte);
+    with_manager(&state, &root, |m| match kind.as_deref() {
+        Some("type") => m.request_type_definition(&rel, &text, byte, token),
+        Some("implementation") => m.request_implementation(&rel, &text, byte, token),
+        Some("declaration") => m.request_declaration(&rel, &text, byte, token),
+        _ => m.request_definition(&rel, &text, byte, token),
+    })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn lsp_references(
     state: State<'_, LspState>,
     root: String,
@@ -233,10 +248,11 @@ pub fn lsp_references(
     byte: usize,
     token: u64,
 ) -> bool {
+    let byte = to_byte(&text, byte);
     with_manager(&state, &root, |m| m.request_references(&rel, &text, byte, token))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn lsp_document_symbols(
     state: State<'_, LspState>,
     root: String,
@@ -247,7 +263,7 @@ pub fn lsp_document_symbols(
     with_manager(&state, &root, |m| m.request_document_symbols(&rel, &text, token))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn lsp_workspace_symbols(
     state: State<'_, LspState>,
     root: String,
@@ -257,12 +273,12 @@ pub fn lsp_workspace_symbols(
     with_manager(&state, &root, |m| m.request_workspace_symbols(&query, token).is_some())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn lsp_rename_support(state: State<'_, LspState>, root: String, rel: String) -> (bool, bool) {
     with_manager(&state, &root, |m| m.rename_support(&rel))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn lsp_prepare_rename(
     state: State<'_, LspState>,
     root: String,
@@ -271,10 +287,11 @@ pub fn lsp_prepare_rename(
     byte: usize,
     token: u64,
 ) -> bool {
+    let byte = to_byte(&text, byte);
     with_manager(&state, &root, |m| m.request_prepare_rename(&rel, &text, byte, token))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn lsp_rename(
     state: State<'_, LspState>,
     root: String,
@@ -284,10 +301,11 @@ pub fn lsp_rename(
     new_name: String,
     token: u64,
 ) -> bool {
+    let byte = to_byte(&text, byte);
     with_manager(&state, &root, |m| m.request_rename(&rel, &text, byte, &new_name, token))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn lsp_formatting(
     state: State<'_, LspState>,
     root: String,
@@ -302,7 +320,7 @@ pub fn lsp_formatting(
     with_manager(&state, &root, |m| m.request_formatting(&rel, opts, token))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn lsp_code_actions(
     state: State<'_, LspState>,
     root: String,
@@ -310,21 +328,78 @@ pub fn lsp_code_actions(
     text: String,
     start: usize,
     end: usize,
+    diagnostics: Vec<DiagnosticInput>,
+    source_only: Option<bool>,
     token: u64,
 ) -> bool {
-    let byte_range = (start.min(end), start.max(end));
+    let byte_range = (to_byte(&text, start.min(end)), to_byte(&text, start.max(end)));
+    let diagnostics: Vec<lsp::Diagnostic> = diagnostics.into_iter().map(DiagnosticInput::into_lsp).collect();
     with_manager(&state, &root, |m| {
-        let diagnostics = Vec::new();
-        m.request_code_actions(&rel, &text, byte_range, &diagnostics, token)
+        if source_only.unwrap_or(false) {
+            m.request_source_actions(&rel, &text, token, &["source"])
+        } else {
+            m.request_code_actions(&rel, &text, byte_range, &diagnostics, token)
+        }
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
+pub fn lsp_organize_imports(state: State<'_, LspState>, root: String, rel: String, text: String, token: u64) -> bool {
+    with_manager(&state, &root, |m| m.request_organize_imports(&rel, &text, token))
+}
+
+#[derive(serde::Deserialize)]
+pub struct PositionInput {
+    line: u32,
+    character: u32,
+}
+
+#[derive(serde::Deserialize)]
+pub struct RangeInput {
+    start: PositionInput,
+    end: PositionInput,
+}
+
+/// A diagnostic previously sent to the frontend, returned so servers can match fixes to it.
+#[derive(serde::Deserialize)]
+pub struct DiagnosticInput {
+    range: RangeInput,
+    severity: String,
+    message: String,
+    #[serde(default)]
+    source: String,
+    code: Option<String>,
+}
+
+impl DiagnosticInput {
+    fn into_lsp(self) -> lsp::Diagnostic {
+        let at = |p: &PositionInput| lsp::Position { line: p.line, character: p.character };
+        lsp::Diagnostic {
+            range: lsp::Range { start: at(&self.range.start), end: at(&self.range.end) },
+            severity: match self.severity.as_str() {
+                "error" => lsp::Severity::Error,
+                "warning" => lsp::Severity::Warning,
+                "hint" => lsp::Severity::Hint,
+                _ => lsp::Severity::Information,
+            },
+            message: self.message,
+            source: self.source,
+            code: self.code,
+        }
+    }
+}
+
+#[tauri::command(async)]
+pub fn lsp_restart(state: State<'_, LspState>, root: String, language: String) {
+    with_manager(&state, &root, |m| m.restart(&language))
+}
+
+#[tauri::command(async)]
 pub fn lsp_poll(state: State<'_, LspState>, root: String) -> Vec<Value> {
     with_manager(&state, &root, |m| m.poll().iter().map(event).collect())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn lsp_shutdown(state: State<'_, LspState>, root: Option<String>) {
     let mut guard = state.managers.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(root) = root {

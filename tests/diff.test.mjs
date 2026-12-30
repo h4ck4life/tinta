@@ -41,3 +41,19 @@ test('side-by-side rows pair deletions with additions and pad the shorter side',
   const pairs = pairRows(rows).map((p) => (p.full ? 'hunk' : [p.left?.text ?? null, p.right?.text ?? null]));
   assert.deepEqual(pairs, ['hunk', ['same', 'same'], ['a', 'c'], ['b', null], ['tail', 'tail']]);
 });
+
+test('changed lines that look like file headers stay changes', () => {
+  const patch = 'diff --git a/q.sql b/q.sql\n--- a/q.sql\n+++ b/q.sql\n@@ -1,2 +1,2 @@\n--- old comment\n+++ counter\n keep\n';
+  const rows = parseUnifiedDiff(patch);
+  assert.deepEqual(rows.filter((r) => r.type === 'del').map((r) => r.text), ['-- old comment']);
+  assert.deepEqual(rows.filter((r) => r.type === 'add').map((r) => r.text), ['++ counter']);
+  const lines = patch.split('\n');
+  for (const row of rows.filter((r) => r.type === 'del' || r.type === 'add')) {
+    assert.equal(lines[row.line].slice(1), row.text, 'rows point at their patch line');
+  }
+});
+
+test('binary patches have no changed lines', () => {
+  const rows = parseUnifiedDiff('diff --git a/x.png b/x.png\nindex 1..2 100644\nBinary files a/x.png and b/x.png differ\n');
+  assert.ok(!rows.some((r) => r.type === 'add' || r.type === 'del'));
+});

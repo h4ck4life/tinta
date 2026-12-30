@@ -1,6 +1,6 @@
 {
   "name": "tinta",
-  "version": "0.1.0",
+  "version": "0.1.11",
   "private": true,
   "type": "module",
   "scripts": {
@@ -33,12 +33,15 @@
     "@lezer/highlight": "^1.2.1",
     "@tauri-apps/api": "^2.13.0",
     "dompurify": "^3.2.6",
-    "katex": "^0.16.22",
+    "katex": "^0.19.5",
     "marked": "^15.0.12",
     "mermaid": "^11.6.0"
   },
   "devDependencies": {
     "esbuild": "^0.25.5",
     "playwright": "^1.66.1"
+  },
+  "overrides": {
+    "katex": "$katex"
   }
 }

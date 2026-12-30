@@ -6,10 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use regex::{Regex, RegexBuilder};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::paths;
-use crate::commands::fs::{build_tree, ensure_no_symlink_path};
+use crate::commands::fs::{build_tree, ensure_no_symlink_path, write_atomic};
 
 const SEARCH_MAX_FILE_BYTES: u64 = 512 * 1024;
 const DEFAULT_MAX_FILES: usize = 3_000;
@@ -60,16 +60,20 @@ pub struct ReplaceResult {
     pub error: Option<String>,
     pub undo_id: Option<String>,
     pub redo_id: Option<String>,
+    /// Files left alone because they changed since the replace.
+    pub skipped: usize,
+    /// More files matched the filters than the configured limit allows.
+    pub files_truncated: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct ReplaceFile {
     rel: String,
     before: String,
     after: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct ReplaceEntry {
     root: String,
     files: Vec<ReplaceFile>,
@@ -106,6 +110,8 @@ impl ReplaceJournal {
 #[derive(Default)]
 pub struct SearchState {
     searches: Mutex<HashMap<u64, Arc<AtomicBool>>>,
+    /// Files scanned, files to scan and hits so far for each running search.
+    progress: Mutex<HashMap<u64, [usize; 3]>>,
     replaces: Mutex<ReplaceJournal>,
 }
 
@@ -118,6 +124,7 @@ impl SearchState {
 
     fn end(&self, id: u64) {
         self.searches.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
+        self.progress.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
     }
 
     fn cancel(&self, id: u64) -> bool {
@@ -137,47 +144,49 @@ impl SearchState {
     }
 }
 
-fn glob_to_regex(glob: &str) -> String {
-    let mut out = String::new();
-    for ch in glob.chars() {
-        match ch {
-            '*' => out.push_str(".*"),
-            '?' => out.push('.'),
-            c => {
-                if "\\.+()|[]{}^$".contains(c) {
-                    out.push('\\');
-                }
-                out.push(c);
-            }
+/// One comma-separated filter. Without a slash it matches any file or folder name on the path;
+/// with one it is anchored at the workspace root. Either way a matching folder covers its contents.
+fn compile_filter(pattern: &str) -> Option<Regex> {
+    let pattern = pattern.trim_start_matches("./").trim_matches('/');
+    let mut out = String::from(if pattern.contains('/') { "^" } else { "(?:^|/)" });
+    let mut rest = pattern;
+    while let Some(ch) = rest.chars().next() {
+        if let Some(tail) = rest.strip_prefix("**/") {
+            out.push_str("(?:.*/)?");
+            rest = tail;
+            continue;
         }
+        if let Some(tail) = rest.strip_prefix("**") {
+            out.push_str(".*");
+            rest = tail;
+            continue;
+        }
+        match ch {
+            '*' => out.push_str("[^/]*"),
+            '?' => out.push_str("[^/]"),
+            c => out.push_str(&regex::escape(&c.to_string())),
+        }
+        rest = &rest[ch.len_utf8()..];
     }
-    out
+    out.push_str("(?:/|$)");
+    Regex::new(&out).ok()
 }
 
-fn matches_filters(rel: &str, include: &[String], exclude: &[String]) -> bool {
-    let name = rel.rsplit('/').next().unwrap_or(rel);
-    if !include.is_empty() {
-        let ok = include.iter().any(|pattern| {
-            if pattern.contains('/') {
-                Regex::new(&format!("^{}$", glob_to_regex(pattern))).is_ok_and(|r| r.is_match(rel))
-            } else {
-                Regex::new(&format!("^{}$", glob_to_regex(pattern))).is_ok_and(|r| r.is_match(name))
-            }
-        });
-        if !ok {
-            return false;
-        }
+struct Filters {
+    include: Vec<Regex>,
+    exclude: Vec<Regex>,
+}
+
+impl Filters {
+    fn new(opts: &SearchOptions) -> Self {
+        let compile = |raw: &str| split_patterns(raw).iter().filter_map(|p| compile_filter(p)).collect();
+        Filters { include: compile(&opts.include), exclude: compile(&opts.exclude) }
     }
-    if exclude.iter().any(|pattern| {
-        if pattern.contains('/') {
-            Regex::new(&glob_to_regex(pattern)).is_ok_and(|r| r.is_match(rel))
-        } else {
-            Regex::new(&glob_to_regex(pattern)).is_ok_and(|r| r.is_match(name))
-        }
-    }) {
-        return false;
+
+    fn matches(&self, rel: &str) -> bool {
+        (self.include.is_empty() || self.include.iter().any(|r| r.is_match(rel)))
+            && !self.exclude.iter().any(|r| r.is_match(rel))
     }
-    true
 }
 
 fn split_patterns(raw: &str) -> Vec<String> {
@@ -214,25 +223,24 @@ fn workspace_files(root: &std::path::Path) -> Vec<String> {
 }
 
 pub fn search_impl(root: &str, query: &str, opts: SearchOptions) -> SearchResult {
-    search_impl_with(root, query, opts, &mut || false)
+    search_impl_with(root, query, opts, &mut |_| false)
 }
 
 pub fn search_impl_with(
     root: &str,
     query: &str,
     opts: SearchOptions,
-    should_cancel: &mut dyn FnMut() -> bool,
+    should_cancel: &mut dyn FnMut([usize; 3]) -> bool,
 ) -> SearchResult {
     let root_path = paths::canonicalize(root);
     let files: Vec<String> = workspace_files(&root_path);
     let max_files = opts.max_files.unwrap_or(DEFAULT_MAX_FILES).max(1);
     let max_hits = opts.max_hits.unwrap_or(DEFAULT_MAX_HITS).max(1);
-    let include = split_patterns(&opts.include);
-    let exclude = split_patterns(&opts.exclude);
+    let filters = Filters::new(&opts);
     let mut files_truncated = false;
     let mut selected = Vec::new();
     for rel in files {
-        if !matches_filters(&rel, &include, &exclude) {
+        if !filters.matches(&rel) {
             continue;
         }
         if selected.len() >= max_files {
@@ -261,11 +269,11 @@ pub fn search_impl_with(
         }
     };
     'files: for rel in selected {
-        if should_cancel() {
+        if should_cancel([result.files_scanned, result.files_total, result.hits.len()]) {
             result.cancelled = true;
             break;
         }
-        let Ok(abs) = std::path::Path::new(&root_path).join(&rel).canonicalize() else { continue };
+        let Some(abs) = paths::canonicalize_existing(root_path.join(&rel)) else { continue };
         if !abs.starts_with(&root_path) {
             continue;
         }
@@ -280,7 +288,7 @@ pub fn search_impl_with(
         let Ok(text) = String::from_utf8(bytes) else { continue };
         result.files_scanned += 1;
         for (line_idx, line) in text.split('\n').enumerate() {
-            if line_idx % 128 == 0 && should_cancel() {
+            if line_idx % 128 == 0 && should_cancel([result.files_scanned, result.files_total, result.hits.len()]) {
                 result.cancelled = true;
                 break 'files;
             }
@@ -289,7 +297,7 @@ pub fn search_impl_with(
                 if m.start() == m.end() {
                     continue;
                 }
-                let column = line_text[..m.start()].chars().count() + 1;
+                let column = crate::offsets::to_utf16(line_text, m.start()) + 1;
                 let mut preview = line_text.trim().to_string();
                 let max_len = 240usize;
                 if preview.chars().count() > max_len {
@@ -301,8 +309,8 @@ pub fn search_impl_with(
                     rel: rel.clone(),
                     line: line_idx + 1,
                     column,
-                    start: m.start(),
-                    end: m.end(),
+                    start: column - 1,
+                    end: column - 1 + m.as_str().encode_utf16().count(),
                     preview,
                     line_text: line_text.to_string(),
                 });
@@ -316,13 +324,11 @@ pub fn search_impl_with(
     result
 }
 
-fn search_impl_cancellable(root: &str, query: &str, opts: SearchOptions, cancel: Arc<AtomicBool>) -> SearchResult {
-    search_impl_with(root, query, opts, &mut || cancel.load(Ordering::SeqCst))
-}
 
 /// Runs workspace search off the main thread. Pass the same `id` to `search_cancel` to stop it.
 #[tauri::command]
 pub async fn workspace_search(
+    app: tauri::AppHandle,
     state: tauri::State<'_, SearchState>,
     id: Option<u64>,
     root: String,
@@ -335,7 +341,11 @@ pub async fn workspace_search(
     let query_c = query.clone();
     let opts = options.unwrap_or_default();
     let result = tauri::async_runtime::spawn_blocking(move || {
-        search_impl_cancellable(&root_c, &query_c, opts, cancel)
+        let state = tauri::Manager::state::<SearchState>(&app);
+        search_impl_with(&root_c, &query_c, opts, &mut |progress| {
+            state.progress.lock().unwrap_or_else(|p| p.into_inner()).insert(id, progress);
+            cancel.load(Ordering::SeqCst)
+        })
     })
     .await;
     state.end(id);
@@ -348,6 +358,12 @@ pub async fn workspace_search(
         cancelled: true,
         error: Some(format!("Search worker failed: {err}")),
     }))
+}
+
+/// `[files scanned, files to scan, hits]` for a running search.
+#[tauri::command]
+pub fn search_progress(state: tauri::State<'_, SearchState>, id: u64) -> Option<[usize; 3]> {
+    state.progress.lock().unwrap_or_else(|p| p.into_inner()).get(&id).copied()
 }
 
 /// Requests cancellation of an in-flight workspace search by id.
@@ -364,8 +380,7 @@ fn replace_impl_tracked(
 ) -> (ReplaceResult, Vec<ReplaceFile>) {
     let root_path = paths::canonicalize(root);
     let files = workspace_files(&root_path);
-    let include = split_patterns(&opts.include);
-    let exclude = split_patterns(&opts.exclude);
+    let filters = Filters::new(&opts);
     let max_files = opts.max_files.unwrap_or(DEFAULT_MAX_FILES).max(1);
     let mut out = ReplaceResult {
         files_changed: 0,
@@ -374,6 +389,8 @@ fn replace_impl_tracked(
         error: None,
         undo_id: None,
         redo_id: None,
+        skipped: 0,
+        files_truncated: false,
     };
     let mut journal = Vec::new();
     if query.is_empty() {
@@ -394,14 +411,15 @@ fn replace_impl_tracked(
     };
     let mut scanned = 0;
     for rel in files {
-        if !matches_filters(&rel, &include, &exclude) {
+        if !filters.matches(&rel) {
             continue;
         }
         if scanned >= max_files {
+            out.files_truncated = true;
             break;
         }
         scanned += 1;
-        let Ok(abs) = root_path.join(&rel).canonicalize() else { continue };
+        let Some(abs) = paths::canonicalize_existing(root_path.join(&rel)) else { continue };
         if !abs.starts_with(&root_path) {
             continue;
         }
@@ -422,7 +440,7 @@ fn replace_impl_tracked(
             continue;
         }
         let next = re.replace_all(&text, replacement.as_str()).into_owned();
-        if next != text && std::fs::write(&abs, next.as_bytes()).is_ok() {
+        if next != text && write_atomic(&abs, next.as_bytes()).is_ok() {
             out.files_changed += 1;
             out.replacements += count;
             out.rels.push(rel.clone());
@@ -436,7 +454,7 @@ pub fn replace_impl(root: &str, query: &str, replacement: &str, opts: SearchOpti
     replace_impl_tracked(root, query, replacement, opts).0
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn workspace_replace(
     state: tauri::State<'_, SearchState>,
     root: String,
@@ -449,12 +467,14 @@ pub fn workspace_replace(
     if !journal.is_empty() {
         let undo_id = state.store_replace(&root_canon, journal);
         result.undo_id = undo_id;
+        persist_undo(&state, &root_canon, result.undo_id.as_deref());
     }
     result
 }
 
-fn apply_replace_entry(root: &str, files: &[ReplaceFile], use_after: bool) -> ReplaceResult {
-    let root_path = paths::canonicalize(root);
+/// Writes `before` back to each file that still holds `after`; files edited since are skipped.
+fn apply_replace_entry(entry: &ReplaceEntry) -> (ReplaceResult, Vec<ReplaceFile>) {
+    let root_path = paths::canonicalize(&entry.root);
     let mut out = ReplaceResult {
         files_changed: 0,
         replacements: 0,
@@ -462,79 +482,135 @@ fn apply_replace_entry(root: &str, files: &[ReplaceFile], use_after: bool) -> Re
         error: None,
         undo_id: None,
         redo_id: None,
+        skipped: 0,
+        files_truncated: false,
     };
-    for file in files {
-        if ensure_no_symlink_path(&root_path, &file.rel).is_err() {
+    let mut swapped = Vec::new();
+    for file in &entry.files {
+        let abs = root_path.join(&file.rel);
+        let unchanged = ensure_no_symlink_path(&root_path, &file.rel).is_ok()
+            && std::fs::read_to_string(&abs).is_ok_and(|text| text == file.after);
+        if !unchanged || write_atomic(&abs, file.before.as_bytes()).is_err() {
+            out.skipped += 1;
             continue;
         }
-        let abs = root_path.join(&file.rel);
-        let target = if use_after { &file.after } else { &file.before };
-        if std::fs::write(&abs, target.as_bytes()).is_ok() {
-            out.files_changed += 1;
-            out.replacements += 1;
-            out.rels.push(file.rel.clone());
-        }
+        out.files_changed += 1;
+        out.replacements += 1;
+        out.rels.push(file.rel.clone());
+        swapped.push(ReplaceFile { rel: file.rel.clone(), before: file.after.clone(), after: file.before.clone() });
     }
-    out
+    (out, swapped)
+}
+
+fn swap_impl(state: &SearchState, id: &str, action: &str) -> (ReplaceResult, Option<String>) {
+    let Some(entry) = state.take_replace(id) else {
+        return (
+            ReplaceResult {
+                files_changed: 0,
+                replacements: 0,
+                rels: Vec::new(),
+                error: Some(format!("Replace {action} history is no longer available")),
+                undo_id: None,
+                redo_id: None,
+                skipped: 0,
+                files_truncated: false,
+            },
+            None,
+        );
+    };
+    let (result, swapped) = apply_replace_entry(&entry);
+    let next = state.store_replace(&entry.root, swapped);
+    (result, next)
 }
 
 fn undo_impl(state: &SearchState, undo_id: String) -> ReplaceResult {
-    let Some(entry) = state.take_replace(&undo_id) else {
-        return ReplaceResult {
-            files_changed: 0,
-            replacements: 0,
-            rels: Vec::new(),
-            error: Some("Replace undo history is no longer available".into()),
-            undo_id: None,
-            redo_id: None,
-        };
-    };
-    let mut result = apply_replace_entry(&entry.root, &entry.files, false);
-    let swapped: Vec<ReplaceFile> = entry
-        .files
-        .iter()
-        .map(|f| ReplaceFile { rel: f.rel.clone(), before: f.after.clone(), after: f.before.clone() })
-        .collect();
-    result.redo_id = state.store_replace(&entry.root, swapped);
+    let (mut result, next) = swap_impl(state, &undo_id, "undo");
+    result.redo_id = next;
     result
 }
 
 fn redo_impl(state: &SearchState, redo_id: String) -> ReplaceResult {
-    let Some(entry) = state.take_replace(&redo_id) else {
-        return ReplaceResult {
-            files_changed: 0,
-            replacements: 0,
-            rels: Vec::new(),
-            error: Some("Replace redo history is no longer available".into()),
-            undo_id: None,
-            redo_id: None,
-        };
-    };
-    // The swap entry stores `before` = redo target (replacement text) and `after` = original text.
-    let mut result = apply_replace_entry(&entry.root, &entry.files, false);
-    let swapped: Vec<ReplaceFile> = entry
-        .files
-        .iter()
-        .map(|f| ReplaceFile { rel: f.rel.clone(), before: f.after.clone(), after: f.before.clone() })
-        .collect();
-    result.undo_id = state.store_replace(&entry.root, swapped);
+    let (mut result, next) = swap_impl(state, &redo_id, "redo");
+    result.undo_id = next;
     result
 }
 
+/// The latest undoable replace is also kept on disk, so it survives a restart.
+fn journal_path(root: &str) -> Option<PathBuf> {
+    let state = crate::settings::default_path()?;
+    Some(crate::settings::session_path(&state, "replace", root).with_extension("replace.json"))
+}
+
+fn persist_undo(state: &SearchState, root: &str, undo_id: Option<&str>) {
+    let Some(path) = journal_path(root) else { return };
+    let entry = undo_id.and_then(|id| {
+        state.replaces.lock().unwrap_or_else(|p| p.into_inner()).entries.get(id).cloned()
+    });
+    match entry.and_then(|e| serde_json::to_vec(&e).ok()) {
+        Some(json) => {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = write_atomic(&path, &json);
+        }
+        None => {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Reloads the replace that can still be undone after a restart. Returns its undo token.
+#[tauri::command(async)]
+pub fn workspace_replace_restore(state: tauri::State<'_, SearchState>, root: String) -> Option<String> {
+    let root = paths::canonicalize(&root).to_string_lossy().into_owned();
+    let entry: ReplaceEntry = serde_json::from_slice(&std::fs::read(journal_path(&root)?).ok()?).ok()?;
+    if entry.root != root || entry.files.iter().any(|f| crate::commands::fs::workspace_path(&root, &f.rel).is_err()) {
+        return None;
+    }
+    state.store_replace(&root, entry.files)
+}
+
 /// Restores the original file contents from a previous Replace All. Returns a redo token.
-#[tauri::command]
-pub fn workspace_replace_undo(state: tauri::State<'_, SearchState>, undo_id: String) -> ReplaceResult {
-    undo_impl(&state, undo_id)
+#[tauri::command(async)]
+pub fn workspace_replace_undo(state: tauri::State<'_, SearchState>, root: String, undo_id: String) -> ReplaceResult {
+    let result = undo_impl(&state, undo_id);
+    persist_undo(&state, &paths::canonicalize(&root).to_string_lossy(), None);
+    result
 }
 
 /// Reapplies a Replace All that was undone. Returns a fresh undo token.
-#[tauri::command]
-pub fn workspace_replace_redo(state: tauri::State<'_, SearchState>, redo_id: String) -> ReplaceResult {
-    redo_impl(&state, redo_id)
+#[tauri::command(async)]
+pub fn workspace_replace_redo(state: tauri::State<'_, SearchState>, root: String, redo_id: String) -> ReplaceResult {
+    let result = redo_impl(&state, redo_id);
+    persist_undo(&state, &paths::canonicalize(&root).to_string_lossy(), result.undo_id.as_deref());
+    result
+}
+
+/// Expands the replacement for the single match starting at UTF-16 offset `start` of `line`.
+#[tauri::command(async)]
+pub fn search_expand_replacement(
+    line: String,
+    start: usize,
+    query: String,
+    replacement: String,
+    options: SearchOptions,
+) -> Result<String, String> {
+    if !options.regex {
+        return Ok(replacement);
+    }
+    let re = build_regex(&query, &options)?;
+    let at = crate::offsets::to_byte(&line, start);
+    let caps = re
+        .captures_iter(&line)
+        .find(|c| c.get(0).is_some_and(|m| m.start() == at))
+        .ok_or("The match changed; search again")?;
+    let mut out = String::new();
+    caps.expand(&replacement, &mut out);
+    Ok(out)
 }
 
 /// Lists workspace files for quick open.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_files(root: String) -> Result<Vec<String>, String> {
     let root_path = PathBuf::from(&root);
     if !root_path.is_dir() {
@@ -605,7 +681,7 @@ mod tests {
             std::fs::write(root.join(format!("f{i}.txt")), "needle\n").unwrap();
         }
         let mut seen = 0;
-        let res = search_impl_with(&root.to_string_lossy(), "needle", SearchOptions::default(), &mut || {
+        let res = search_impl_with(&root.to_string_lossy(), "needle", SearchOptions::default(), &mut |_| {
             seen += 1;
             seen > 3
         });
@@ -638,6 +714,34 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&a).unwrap(), "beta one\nbeta two\n");
         assert!(redo.undo_id.is_some());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn undo_skips_files_edited_since_the_replace() {
+        let root = temp_root("undo-skip");
+        std::fs::write(root.join("a.txt"), "alpha\n").unwrap();
+        std::fs::write(root.join("b.txt"), "alpha\n").unwrap();
+        let root_s = root.to_string_lossy().into_owned();
+        let state = SearchState::default();
+        let (_, journal) = replace_impl_tracked(&root_s, "alpha", "beta", SearchOptions::default());
+        let id = state.store_replace(&root_s, journal).unwrap();
+        std::fs::write(root.join("a.txt"), "beta and later work\n").unwrap();
+        let undo = undo_impl(&state, id);
+        assert_eq!((undo.files_changed, undo.skipped), (1, 1));
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "beta and later work\n");
+        assert_eq!(std::fs::read_to_string(root.join("b.txt")).unwrap(), "alpha\n");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn filters_behave_like_globs() {
+        let ok = |include: &str, exclude: &str, rel: &str| {
+            Filters::new(&SearchOptions { include: include.into(), exclude: exclude.into(), ..Default::default() }).matches(rel)
+        };
+        assert!(ok("src/**/*.rs", "", "src/main.rs") && ok("src/**/*.rs", "", "src/a/b.rs"));
+        assert!(ok("src/", "", "src/a/b.rs") && ok("src", "", "src/a.rs") && !ok("src/", "", "lib/a.rs"));
+        assert!(ok("*.js", "", "a/b.js") && !ok("*.js", "", "a/b.json"));
+        assert!(!ok("", "node_modules", "web/node_modules/x.js") && ok("", "*.js", "a.json"));
     }
 
     #[test]

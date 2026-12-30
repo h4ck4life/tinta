@@ -1,36 +1,44 @@
 // Unified diff parsing and a small line diff for "compare with previous" views.
 
+/** Rows keep `line`, their index in the patch, so single lines can be staged. */
 export function parseUnifiedDiff(patch) {
   const rows = [];
   let oldLine = 0;
   let newLine = 0;
-  for (const raw of (patch || '').replace(/\n$/, '').split('\n')) {
-    if (raw.startsWith('diff --git ') || raw.startsWith('index ') || raw.startsWith('--- ') || raw.startsWith('+++ ')) {
-      if (raw.startsWith('diff --git ') || raw.startsWith('+++ ')) {
-        rows.push({ type: 'file', text: raw });
+  // Lines still owed to the current hunk. Only they are content, even when they look like headers.
+  let oldLeft = 0;
+  let newLeft = 0;
+  (patch || '').replace(/\n$/, '').split('\n').forEach((raw, line) => {
+    if (raw.startsWith('\\')) return;
+    if (oldLeft > 0 || newLeft > 0) {
+      const text = raw.slice(1);
+      if (raw[0] === '+') {
+        newLeft--;
+        rows.push({ type: 'add', text, newNo: newLine++, line });
+      } else if (raw[0] === '-') {
+        oldLeft--;
+        rows.push({ type: 'del', text, oldNo: oldLine++, line });
+      } else {
+        oldLeft--;
+        newLeft--;
+        rows.push({ type: 'ctx', text, oldNo: oldLine++, newNo: newLine++, line });
       }
-      continue;
+      return;
     }
-    if (raw.startsWith('new file mode') || raw.startsWith('deleted file mode') || raw.startsWith('old mode') || raw.startsWith('new mode') || raw.startsWith('similarity index') || raw.startsWith('rename from') || raw.startsWith('rename to')) {
-      rows.push({ type: 'meta', text: raw });
-      continue;
-    }
-    const hunk = raw.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$/);
+    const hunk = raw.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
     if (hunk) {
       oldLine = Number(hunk[1]);
-      newLine = Number(hunk[2]);
-      rows.push({ type: 'hunk', text: raw });
-      continue;
+      oldLeft = Number(hunk[2] ?? 1);
+      newLine = Number(hunk[3]);
+      newLeft = Number(hunk[4] ?? 1);
+      rows.push({ type: 'hunk', text: raw, line });
+    } else if (raw.startsWith('diff --git ') || raw.startsWith('+++ ')) {
+      rows.push({ type: 'file', text: raw });
+    } else if (raw && !raw.startsWith('index ') && !raw.startsWith('--- ')) {
+      // Mode changes, renames and "Binary files differ".
+      rows.push({ type: 'meta', text: raw });
     }
-    if (raw.startsWith('\\ No newline')) continue;
-    if (raw.startsWith('+')) {
-      rows.push({ type: 'add', text: raw.slice(1), newNo: newLine++ });
-    } else if (raw.startsWith('-')) {
-      rows.push({ type: 'del', text: raw.slice(1), oldNo: oldLine++ });
-    } else {
-      rows.push({ type: 'ctx', text: raw.startsWith(' ') ? raw.slice(1) : raw, oldNo: oldLine++, newNo: newLine++ });
-    }
-  }
+  });
   return rows;
 }
 
@@ -108,20 +116,32 @@ export function buildUnifiedDiff(oldText, newText, oldLabel, newLabel) {
   return { empty: false, patch: patchLines.join('\n') + '\n', rows };
 }
 
-export function rowsToHtml(rows) {
+/**
+ * `pick` makes changed lines selectable: `{ selected: Set<line>, actions: [[action, label]] }`.
+ * The actions appear on every hunk header.
+ */
+function lineAttrs(row, pick) {
+  if (!pick || (row.type !== 'add' && row.type !== 'del')) return ['', ''];
+  const on = pick.selected.has(row.line);
+  return [on ? ' picked' : '', ` data-patch-line="${row.line}" role="checkbox" aria-checked="${on}" tabindex="0"`];
+}
+
+export function rowsToHtml(rows, pick = null) {
   const out = [];
   for (const row of rows) {
-    if (row.type === 'file') {
-      out.push(`<div class="diff-line file-header"><span class="marker"></span><span class="code">${escapeHtml(row.text)}</span></div>`);
-    } else if (row.type === 'hunk') {
-      out.push(`<div class="diff-line hunk"><span class="marker"></span><span class="code">${escapeHtml(row.text)}</span></div>`);
-    } else if (row.type === 'meta') {
+    if (row.type === 'hunk') {
+      const actions = (pick?.actions || [])
+        .map(([action, label]) => `<button class="hunk-action" data-action="${action}" data-hunk="${row.line}">${escapeHtml(label)}</button>`)
+        .join('');
+      out.push(`<div class="diff-line hunk"><span class="marker"></span><span class="code">${escapeHtml(row.text)}</span>${actions}</div>`);
+    } else if (row.type === 'file' || row.type === 'meta') {
       out.push(`<div class="diff-line file-header"><span class="marker"></span><span class="code">${escapeHtml(row.text)}</span></div>`);
     } else {
-      const cls = row.type === 'add' ? ' add' : row.type === 'del' ? ' del' : '';
+      const [picked, attrs] = lineAttrs(row, pick);
+      const cls = row.type === 'ctx' ? '' : ` ${row.type}`;
       const marker = row.type === 'add' ? '+' : row.type === 'del' ? '-' : ' ';
       const no = row.newNo ?? row.oldNo ?? '';
-      out.push(`<div class="diff-line${cls}"><span class="ln">${no}</span><span class="marker">${marker}</span><span class="code">${escapeHtml(row.text)}</span></div>`);
+      out.push(`<div class="diff-line${cls}${picked}"${attrs}><span class="ln">${no}</span><span class="marker">${marker}</span><span class="code">${escapeHtml(row.text)}</span></div>`);
     }
   }
   return out.join('');
@@ -154,16 +174,17 @@ export function pairRows(rows) {
   return out;
 }
 
-export function rowsToSplitHtml(rows) {
+export function rowsToSplitHtml(rows, pick = null) {
   const cell = (row, no) => {
     if (!row) return '<div class="diff-cell empty"></div>';
+    const [picked, attrs] = lineAttrs(row, pick);
     const cls = row.type === 'ctx' ? '' : ` ${row.type}`;
     const marker = row.type === 'add' ? '+' : row.type === 'del' ? '-' : ' ';
-    return `<div class="diff-cell diff-line${cls}"><span class="ln">${no ?? ''}</span><span class="marker">${marker}</span><span class="code">${escapeHtml(row.text)}</span></div>`;
+    return `<div class="diff-cell diff-line${cls}${picked}"${attrs}><span class="ln">${no ?? ''}</span><span class="marker">${marker}</span><span class="code">${escapeHtml(row.text)}</span></div>`;
   };
   return pairRows(rows)
     .map((pair) => (pair.full
-      ? rowsToHtml([pair.full])
+      ? rowsToHtml([pair.full], pick)
       : `<div class="diff-pair">${cell(pair.left, pair.left?.oldNo)}${cell(pair.right, pair.right?.newNo)}</div>`))
     .join('');
 }

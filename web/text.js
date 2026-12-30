@@ -1,0 +1,161 @@
+// Text helpers shared by the editor, saving and language-server edits. No DOM access, so they can
+// be unit tested in Node.
+
+/** The editor always works with `\n`; the file's own line ending is put back when saving. */
+export function detectEol(text) {
+  const crlf = (text.match(/\r\n/g) || []).length;
+  const lf = (text.match(/\n/g) || []).length - crlf;
+  return crlf > lf ? '\r\n' : '\n';
+}
+
+export function toEditorText(text) {
+  return text.includes('\r') ? text.replace(/\r\n?/g, '\n') : text;
+}
+
+export function toDiskText(text, eol) {
+  return eol === '\r\n' ? text.replaceAll('\n', '\r\n') : text;
+}
+
+/** The smallest single replacement that turns `before` into `after`, so cursors elsewhere stay put. */
+export function minimalChange(before, after) {
+  if (before === after) return null;
+  let from = 0;
+  const max = Math.min(before.length, after.length);
+  while (from < max && before.charCodeAt(from) === after.charCodeAt(from)) from++;
+  let endA = before.length;
+  let endB = after.length;
+  while (endA > from && endB > from && before.charCodeAt(endA - 1) === after.charCodeAt(endB - 1)) {
+    endA--;
+    endB--;
+  }
+  return { from, to: endA, insert: after.slice(from, endB) };
+}
+
+export function positionToOffset(text, pos) {
+  let start = 0;
+  for (let line = 0; line < pos.line; line++) {
+    const next = text.indexOf('\n', start);
+    if (next < 0) return text.length;
+    start = next + 1;
+  }
+  const end = text.indexOf('\n', start);
+  return Math.min(start + pos.character, end < 0 ? text.length : end);
+}
+
+/** Converts language-server edits, all relative to `text`, to ordered editor changes. */
+export function editsToChanges(text, edits) {
+  const changes = (edits || [])
+    .map((edit) => ({
+      from: positionToOffset(text, edit.range.start),
+      to: positionToOffset(text, edit.range.end),
+      insert: toEditorText(edit.newText),
+    }))
+    .sort((a, b) => a.from - b.from || a.to - b.to); // stable: inserts at one spot keep their order
+  const out = [];
+  for (const change of changes) {
+    const last = out.at(-1);
+    if (change.to < change.from || (last && change.from < last.to)) throw new Error('The edits overlap');
+    if (last && last.from === last.to && last.from === change.from) {
+      last.insert += change.insert;
+      last.to = change.to;
+    } else {
+      out.push(change);
+    }
+  }
+  return out;
+}
+
+export function applyChanges(text, changes) {
+  let out = '';
+  let at = 0;
+  for (const change of changes) {
+    out += text.slice(at, change.from) + change.insert;
+    at = change.to;
+  }
+  return out + text.slice(at);
+}
+
+/** Resolves a relative link from a file in `dir`. Returns null when it points outside the workspace. */
+export function resolveRel(dir, href) {
+  let path = href.split('#')[0].split('?')[0];
+  try {
+    path = decodeURIComponent(path);
+  } catch {}
+  path = path.replaceAll('\\', '/');
+  const parts = path.startsWith('/') || !dir ? [] : dir.split('/');
+  for (const part of path.split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      if (!parts.length) return null;
+      parts.pop();
+    } else {
+      parts.push(part);
+    }
+  }
+  return parts.length ? parts.join('/') : null;
+}
+
+export function hasConflictMarkers(text) {
+  return /^<{7}( |$)/m.test(text) && /^>{7}( |$)/m.test(text);
+}
+
+/** Heading anchors in the style of GitHub: "Hello, World!" is `hello-world`. */
+export function slugify(text) {
+  return text.trim().toLowerCase().replace(/[^\p{L}\p{N}\s_-]/gu, '').replace(/\s/g, '-');
+}
+
+/**
+ * Converts a language-server snippet (`$1`, `${1:name}`, `${1|a,b|}`, `$0`, `$VAR`, `\$`) to the
+ * CodeMirror form. Nested placeholders keep only their text.
+ */
+export function toCodeMirrorSnippet(source) {
+  let i = 0;
+  const literal = (s) => s.replace(/[{}]/g, '\\$&');
+  // Parses up to an unescaped `stop`; returns plain text when `flat`.
+  const parse = (stop, flat) => {
+    let out = '';
+    while (i < source.length) {
+      const ch = source[i];
+      if (ch === stop) return out;
+      if (ch === '\\' && i + 1 < source.length) {
+        out += flat ? source[i + 1] : literal(source[i + 1]);
+        i += 2;
+        continue;
+      }
+      const simple = ch === '$' && /^\$(\d+|[A-Za-z_]\w*)/.exec(source.slice(i, i + 64));
+      if (simple) {
+        i += simple[0].length;
+        if (!flat && /\d/.test(simple[1])) out += field(simple[1], '');
+        continue;
+      }
+      const open = ch === '$' && /^\$\{(\d+|[A-Za-z_]\w*)/.exec(source.slice(i, i + 64));
+      if (open) {
+        i += open[0].length;
+        let text = '';
+        if (source[i] === ':') {
+          i++;
+          text = parse('}', true);
+        } else if (source[i] === '|') {
+          const end = source.indexOf('|}', i);
+          text = source.slice(i + 1, end < 0 ? undefined : end).split(',')[0];
+          i = end < 0 ? source.length : end + 1;
+        } else {
+          parse('}', true); // a transform, which is not supported
+        }
+        i++;
+        if (flat) out += text;
+        else out += /\d/.test(open[1]) ? field(open[1], text) : literal(text);
+        continue;
+      }
+      out += flat ? ch : literal(ch);
+      i++;
+    }
+    return out;
+  };
+  const field = (number, text) => {
+    if (/[{}]/.test(text)) return literal(text);
+    if (number === '0') return text ? `\${${text}}` : '${}';
+    return text ? `\${${number}:${text}}` : `\${${number}}`;
+  };
+  return parse(null, false);
+}

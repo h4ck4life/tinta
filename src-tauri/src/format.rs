@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -1161,11 +1161,11 @@ fn format_stdin_with_plan(
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
     let mut cmd = if is_batch {
-        let mut c = Command::new("cmd");
+        let mut c = crate::proc::command("cmd");
         c.arg("/C").arg(&plan.program);
         c
     } else {
-        Command::new(&plan.program)
+        crate::proc::command(&plan.program)
     };
     if is_batch {
         let mut all: Vec<OsString> = Vec::new();

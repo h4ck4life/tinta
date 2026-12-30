@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 use crate::coverage::{self, CoverageReport};
 use crate::editor_logic;
+use crate::offsets::{to_byte, to_utf16};
 use crate::format;
 use crate::paths;
 
@@ -22,13 +23,14 @@ pub struct CompletionContext {
     pub prefix: String,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn heuristic_context(text: String, anchor: usize, focus: usize) -> CompletionContext {
-    let (start, end, prefix) = editor_logic::completion_context(&text, anchor, focus);
-    CompletionContext { start, end, prefix }
+    let (start, end, prefix) =
+        editor_logic::completion_context(&text, to_byte(&text, anchor), to_byte(&text, focus));
+    CompletionContext { start: to_utf16(&text, start), end: to_utf16(&text, end), prefix }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn heuristic_completions(text: String, rel: String, prefix: String) -> Vec<Value> {
     editor_logic::completions_for(&text, &rel, &prefix)
         .into_iter()
@@ -44,7 +46,7 @@ pub fn heuristic_completions(text: String, rel: String, prefix: String) -> Vec<V
         .collect()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn heuristic_symbols(text: String, rel: String) -> Vec<Value> {
     editor_logic::document_symbols(&text, &rel)
         .into_iter()
@@ -53,16 +55,15 @@ pub fn heuristic_symbols(text: String, rel: String) -> Vec<Value> {
                 "name": sym.name,
                 "kind": sym.kind.label(),
                 "line": sym.line,
-                "col": sym.col,
-                "byte": sym.byte,
+                "offset": to_utf16(&text, sym.byte),
             })
         })
         .collect()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn heuristic_signature(text: String, rel: String, caret: usize) -> Option<Value> {
-    editor_logic::signature_help_at(&text, &rel, caret).map(|sig| {
+    editor_logic::signature_help_at(&text, &rel, to_byte(&text, caret)).map(|sig| {
         json!({
             "name": sig.name,
             "params": sig.params,
@@ -72,22 +73,28 @@ pub fn heuristic_signature(text: String, rel: String, caret: usize) -> Option<Va
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn heuristic_identifier_at(text: String, caret: usize) -> Option<Value> {
-    editor_logic::identifier_at_caret(&text, caret).map(|(start, end, name)| {
-        json!({ "start": start, "end": end, "name": name })
+    editor_logic::identifier_at_caret(&text, to_byte(&text, caret)).map(|(start, end, name)| {
+        json!({ "start": to_utf16(&text, start), "end": to_utf16(&text, end), "name": name })
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn heuristic_rename_occurrences(text: String, rel: String, name: String) -> Vec<Value> {
+    // Occurrences are ascending, so convert incrementally instead of rescanning from the start.
+    let (mut byte, mut units) = (0, 0);
     editor_logic::find_code_occurrences(&text, &rel, &name)
         .into_iter()
-        .map(|(start, end)| json!({ "start": start, "end": end }))
+        .map(|(start, end)| {
+            units += to_utf16(&text[byte..], start - byte);
+            byte = start;
+            json!({ "start": units, "end": units + to_utf16(&text[start..], end - start) })
+        })
         .collect()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn markdown_anchors(text: String) -> Vec<Value> {
     editor_logic::markdown_line_anchors(&text)
         .into_iter()
@@ -110,7 +117,7 @@ pub struct FormatOutcome {
     pub formatter: Option<String>,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn format_document(
     root: String,
     rel: String,
@@ -192,13 +199,13 @@ fn summary_dto(report: &CoverageReport) -> CoverageSummaryDto {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn coverage_auto_detect(root: String) -> Option<String> {
     let root_path = paths::canonicalize(&root);
     coverage::auto_detect_report(&root_path).map(|p| p.to_string_lossy().into_owned())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn coverage_load(root: String, path: Option<String>) -> Result<CoverageData, String> {
     let root_path = paths::canonicalize(&root);
     let report_path = match path {
@@ -247,6 +254,47 @@ fn summary_dto_file(file: &coverage::FileCoverage) -> CoverageSummaryDto {
     }
 }
 
+/// Heuristic workspace symbol search across up to 2000 code files under 128 KB each.
+#[tauri::command(async)]
+pub fn workspace_symbols(root: String, query: String) -> Vec<Value> {
+    let root_path = paths::canonicalize(&root);
+    let terms: Vec<String> = query.split_whitespace().map(|t| t.to_lowercase()).collect();
+    let mut hits = Vec::new();
+    let entries = crate::commands::fs::build_tree(&root_path);
+    let mut scanned = 0usize;
+    for entry in entries {
+        if entry.is_dir || scanned >= 2000 || hits.len() >= 300 {
+            continue;
+        }
+        let Some(_lang) = crate::editor_logic::language_for(&entry.rel) else { continue };
+        let abs = root_path.join(&entry.rel);
+        let Ok(meta) = std::fs::metadata(&abs) else { continue };
+        if !meta.is_file() || meta.len() > 128 * 1024 {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&abs) else { continue };
+        scanned += 1;
+        for sym in crate::editor_logic::document_symbols(&text, &entry.rel) {
+            let hay = sym.name.to_lowercase();
+            if !terms.is_empty() && !terms.iter().all(|t| hay.contains(t)) {
+                continue;
+            }
+            hits.push(json!({
+                "rel": entry.rel,
+                "name": sym.name,
+                "kind": sym.kind.label(),
+                "line": sym.line,
+                "col": to_utf16(&text, sym.byte)
+                    - to_utf16(&text, text[..sym.byte.min(text.len())].rfind('\n').map_or(0, |i| i + 1)),
+            }));
+            if hits.len() >= 300 {
+                break;
+            }
+        }
+    }
+    hits
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,6 +308,26 @@ mod tests {
         assert!(items.iter().any(|i| i["label"] == "greet"));
         let symbols = heuristic_symbols(text.into(), "src/main.rs".into());
         assert!(symbols.iter().any(|s| s["name"] == "greet"));
+    }
+
+    #[test]
+    fn offsets_are_utf16_on_both_sides_of_the_command_boundary() {
+        let text = "日本語 abc".to_string();
+        for caret in 0..=7 {
+            heuristic_context(text.clone(), caret, caret);
+            heuristic_identifier_at(text.clone(), caret);
+            heuristic_signature(text.clone(), "a.rs".into(), caret);
+        }
+        let ctx = heuristic_context(text, 7, 7);
+        assert_eq!((ctx.start, ctx.end, ctx.prefix.as_str()), (4, 7, "abc"));
+        let code = "// é 😀\nlet foo = 1;\nfoo + foo;\n";
+        let utf16: Vec<u16> = code.encode_utf16().collect();
+        let found = heuristic_rename_occurrences(code.into(), "a.rs".into(), "foo".into());
+        assert_eq!(found.len(), 3);
+        for hit in found {
+            let (a, b) = (hit["start"].as_u64().unwrap() as usize, hit["end"].as_u64().unwrap() as usize);
+            assert_eq!(String::from_utf16(&utf16[a..b]).unwrap(), "foo");
+        }
     }
 
     #[test]
@@ -307,44 +375,4 @@ mod tests {
         assert_eq!(data.files[0].lines.len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
-}
-
-/// Heuristic workspace symbol search across up to 2000 code files under 128 KB each.
-#[tauri::command]
-pub fn workspace_symbols(root: String, query: String) -> Vec<Value> {
-    let root_path = paths::canonicalize(&root);
-    let terms: Vec<String> = query.split_whitespace().map(|t| t.to_lowercase()).collect();
-    let mut hits = Vec::new();
-    let entries = crate::commands::fs::build_tree(&root_path);
-    let mut scanned = 0usize;
-    for entry in entries {
-        if entry.is_dir || scanned >= 2000 || hits.len() >= 300 {
-            continue;
-        }
-        let Some(_lang) = crate::editor_logic::language_for(&entry.rel) else { continue };
-        let abs = root_path.join(&entry.rel);
-        let Ok(meta) = std::fs::metadata(&abs) else { continue };
-        if !meta.is_file() || meta.len() > 128 * 1024 {
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(&abs) else { continue };
-        scanned += 1;
-        for sym in crate::editor_logic::document_symbols(&text, &entry.rel) {
-            let hay = sym.name.to_lowercase();
-            if !terms.is_empty() && !terms.iter().all(|t| hay.contains(t)) {
-                continue;
-            }
-            hits.push(json!({
-                "rel": entry.rel,
-                "name": sym.name,
-                "kind": sym.kind.label(),
-                "line": sym.line,
-                "col": sym.col,
-            }));
-            if hits.len() >= 300 {
-                break;
-            }
-        }
-    }
-    hits
 }

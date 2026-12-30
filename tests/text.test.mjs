@@ -1,0 +1,62 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { EditorState } from '@codemirror/state';
+import { snippet } from '@codemirror/autocomplete';
+import {
+  applyChanges, detectEol, editsToChanges, hasConflictMarkers, minimalChange, resolveRel, slugify, toCodeMirrorSnippet, toDiskText, toEditorText,
+} from '../web/text.js';
+
+test('line endings survive a round trip', () => {
+  const file = 'a\r\nb\r\n';
+  assert.equal(detectEol(file), '\r\n');
+  assert.equal(toEditorText(file), 'a\nb\n');
+  assert.equal(toDiskText(toEditorText(file), detectEol(file)), file);
+  assert.equal(detectEol('a\nb'), '\n');
+});
+
+test('minimal changes rebuild the new text', () => {
+  for (const [a, b] of [['abc', 'abXc'], ['aaa', 'aa'], ['', 'x'], ['x', ''], ['one two', 'one 2 two']]) {
+    assert.equal(applyChanges(a, [minimalChange(a, b)]), b);
+  }
+  assert.equal(minimalChange('a', 'a'), null);
+});
+
+const edit = (l1, c1, l2, c2, newText) => ({ range: { start: { line: l1, character: c1 }, end: { line: l2, character: c2 } }, newText });
+
+test('language-server edits apply in order and reject overlaps', () => {
+  const text = 'fn é😀 foo\nfoo\n';
+  const apply = (edits) => applyChanges(text, editsToChanges(text, edits));
+  assert.equal(apply([edit(1, 0, 1, 3, 'bar'), edit(0, 7, 0, 10, 'bar')]), 'fn é😀 bar\nbar\n');
+  assert.equal(apply([edit(1, 0, 1, 0, 'A'), edit(1, 0, 1, 0, 'B')]), 'fn é😀 foo\nABfoo\n');
+  assert.equal(apply([edit(0, 0, 999, 0, 'x')]), 'x');
+  assert.throws(() => apply([edit(1, 0, 1, 2, 'x'), edit(1, 1, 1, 3, 'y')]));
+});
+
+test('relative links resolve inside the workspace only', () => {
+  assert.equal(resolveRel('docs/guide', '../a%20b.md#top'), 'docs/a b.md');
+  assert.equal(resolveRel('docs', '/README.md?x'), 'README.md');
+  assert.equal(resolveRel('', './x.md'), 'x.md');
+  assert.equal(resolveRel('docs', '../../etc/passwd'), null);
+});
+
+test('conflict markers and heading slugs', () => {
+  assert.ok(hasConflictMarkers('<<<<<<< a\n=======\n>>>>>>> b'));
+  assert.ok(!hasConflictMarkers('Title\n=======\n'));
+  assert.equal(slugify('Hello, World! 2'), 'hello-world-2');
+});
+
+test('snippets expand like a language server intends', () => {
+  const expand = (source) => {
+    let state = EditorState.create({ doc: '' });
+    snippet(toCodeMirrorSnippet(source))({ state, dispatch: (tr) => (state = tr.state) }, null, 0, 0);
+    const { from, to } = state.selection.main;
+    return [state.doc.toString(), state.sliceDoc(from, to), from];
+  };
+  assert.deepEqual(expand('fn ${1:name}(${2}) {}$0'), ['fn name() {}', 'name', 3]);
+  assert.deepEqual(expand('println!("$1")$0'), ['println!("")', '', 10]);
+  assert.deepEqual(expand('a${0}b'), ['ab', '', 1]);
+  assert.deepEqual(expand('cost \\$5 ${1|one,two|}'), ['cost $5 one', 'one', 8]);
+  assert.deepEqual(expand('f(${1:x: ${2:T}})')[0], 'f(x: T)');
+  assert.deepEqual(expand('${TM_SELECTED_TEXT:body}')[0], 'body');
+  assert.deepEqual(expand('if x { $1 }')[0], 'if x {  }');
+});
