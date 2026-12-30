@@ -15,7 +15,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 const OVERRIDE_ENV: &str = "TINTA_TRASH_PROGRAM";
 
@@ -232,7 +232,7 @@ fn run_override(program: &Path, target: &Path) -> Result<(), String> {
             program.display()
         ));
     }
-    let output = Command::new(program).arg(target).output().map_err(|err| {
+    let output = crate::proc::command(program).arg(target).output().map_err(|err| {
         format!(
             "failed to run trash override program {}: {err}",
             program.display()
@@ -288,7 +288,7 @@ function run(argv) {
 "#;
 
 fn trash_macos(path: &Path) -> Result<(), String> {
-    let output = Command::new("/usr/bin/osascript")
+    let output = crate::proc::command("/usr/bin/osascript")
         .args(["-l", "JavaScript", "-e", MACOS_TRASH_SCRIPT, "--"])
         .arg(path)
         .output()
@@ -308,7 +308,7 @@ fn trash_linux(path: &Path) -> Result<(), String> {
     let candidates: [(&str, &[&str]); 2] = [("gio", &["trash", "--"]), ("trash-put", &["--"])];
     let mut attempts = Vec::new();
     for (program, args) in candidates {
-        match Command::new(program).args(args).arg(path).output() {
+        match crate::proc::command(program).args(args).arg(path).output() {
             Ok(output) if output.status.success() => return Ok(()),
             Ok(output) => attempts.push(format!("{program}: {}", describe_failure(&output))),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -349,7 +349,7 @@ fn trash_windows(path: &Path) -> Result<(), String> {
     let target = crate::paths::strip_verbatim_prefix(path);
     let mut attempts = Vec::new();
     for shell in ["powershell", "pwsh"] {
-        let output = Command::new(shell)
+        let output = crate::proc::command(shell)
             .args([
                 "-NoLogo",
                 "-NoProfile",

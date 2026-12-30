@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -2031,6 +2031,15 @@ impl LspManager {
         self.enabled = enabled;
     }
 
+    /// Lets a language whose server crashed or was missing be started again.
+    pub fn restart(&mut self, language: &str) {
+        self.unavailable.remove(language);
+        if let Some(mut server) = self.servers.remove(language) {
+            let _ = server.child.kill();
+            let _ = server.child.wait();
+        }
+    }
+
     pub fn is_enabled(&self) -> bool {
         self.enabled
     }
@@ -2248,7 +2257,7 @@ impl LspManager {
             return false;
         }
         let (program, args) = self.command_for(language);
-        let mut command = Command::new(&program);
+        let mut command = crate::proc::command(&program);
         command
             .args(&args)
             .current_dir(&self.root)
@@ -3115,7 +3124,7 @@ impl LspManager {
                     out.push(Event::ServerUnavailable {
                         language: language.clone(),
                         command: server.command.clone(),
-                        message: "initialize failed".to_string(),
+                        message: format!("initialize failed: {}", json_error_message(error)),
                     });
                     continue;
                 }
@@ -4153,7 +4162,7 @@ mod tests {
             &["python3", "python"]
         };
         for candidate in candidates {
-            let probe = Command::new(candidate)
+            let probe = std::process::Command::new(candidate)
                 .args([
                     "-c",
                     "import sys; raise SystemExit(0 if sys.version_info[0] == 3 else 1)",
@@ -5188,7 +5197,7 @@ while True:
         if !workspace.join("node_modules/typescript/lib/tsserver.js").is_file() {
             return;
         }
-        if Command::new("typescript-language-server").arg("--version").output().is_err() {
+        if std::process::Command::new("typescript-language-server").arg("--version").output().is_err() {
             return;
         }
         let root = std::env::temp_dir().join(format!("tinta-real-tsls-{}", std::process::id()));

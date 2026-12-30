@@ -1,11 +1,12 @@
 //! Git integration commands. All operations shell out to the user's `git` binary.
 
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use serde::Serialize;
 
 use crate::commands::fs::is_git_repo;
+use crate::conflict;
 use crate::paths;
 
 #[derive(Clone, Debug, Serialize)]
@@ -177,32 +178,86 @@ pub struct GitActionResult {
     pub output: String,
 }
 
+/// A git invocation that can never stop to ask for input: there is no terminal to answer in.
+fn git_command(root: &Path) -> Command {
+    let mut command = crate::proc::command("git");
+    command.arg("-C").arg(root).args(["-c", "credential.interactive=false", "-c", "core.quotePath=false"]);
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_PREFIX",
+    ] {
+        command.env_remove(key);
+    }
+    command
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
+        .env("GIT_EDITOR", "true")
+        .env("GIT_SEQUENCE_EDITOR", "true")
+        .stdin(Stdio::null());
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() && std::env::var_os("GIT_SSH").is_none() {
+        command.env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes");
+    }
+    command
+}
+
 fn run_git(root: &Path, args: &[&str]) -> std::process::Output {
-    match Command::new("git").arg("-C").arg(root).args(args).output() {
-        Ok(out) => out,
-        Err(e) => {
-            let mut fail = Command::new("git").arg("--definitely-invalid-flag").output();
-            if fail.is_err() {
-                #[cfg(unix)]
-                {
-                    fail = Command::new("false").output();
-                }
-                #[cfg(windows)]
-                {
-                    fail = Command::new("cmd").args(["/C", "exit", "1"]).output();
-                }
-            }
-            match fail {
-                Ok(mut out) => {
-                    out.stdout.clear();
-                    out.stderr = format!("Could not run git: {e}").into_bytes();
-                    out
-                }
-                Err(err) => panic!("unable to create failed process status: {err}"),
-            }
-        }
+    git_command(root).args(args).output().unwrap_or_else(could_not_run)
+}
+
+fn could_not_run(error: std::io::Error) -> std::process::Output {
+    #[cfg(unix)]
+    use std::os::unix::process::ExitStatusExt;
+    #[cfg(windows)]
+    use std::os::windows::process::ExitStatusExt;
+    std::process::Output {
+        status: std::process::ExitStatus::from_raw(1),
+        stdout: Vec::new(),
+        stderr: format!("Could not run git: {error}").into_bytes(),
     }
 }
+
+fn failure(message: impl Into<String>, guidance: &str) -> GitFailure {
+    let message = message.into();
+    GitFailure { stderr: message.clone(), message, guidance: guidance.into(), recovery: Vec::new() }
+}
+
+/// The open folder's path inside its repository, `""` at the top or `"sub/dir/"` below it.
+fn repo_prefix(root: &Path) -> String {
+    git_stdout(root, &["rev-parse", "--show-prefix"]).unwrap_or_default().trim_end_matches(['\n', '\r']).to_string()
+}
+
+/// Rewrites a repository-relative path so it is relative to the open folder.
+fn relative_to_prefix(path: &str, prefix: &str) -> String {
+    if prefix.is_empty() {
+        return path.to_string();
+    }
+    let mut base = prefix;
+    let mut up = String::new();
+    loop {
+        if let Some(rest) = path.strip_prefix(base) {
+            return up + rest;
+        }
+        up.push_str("../");
+        base = match base.trim_end_matches('/').rfind('/') {
+            Some(cut) => &base[..=cut],
+            None => "",
+        };
+    }
+}
+
+/// This checkout's own git directory, which is not `<root>/.git` in worktrees and submodules.
+fn git_dir(root: &Path) -> std::path::PathBuf {
+    git_stdout(root, &["rev-parse", "--absolute-git-dir"])
+        .map(|out| std::path::PathBuf::from(out.trim_end_matches(['\n', '\r'])))
+        .unwrap_or_else(|| root.join(".git"))
+}
+
+const DIFF: [&str; 6] = ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/"];
 
 fn git_stdout(root: &Path, args: &[&str]) -> Option<String> {
     let out = run_git(root, args);
@@ -227,7 +282,10 @@ fn action_result(root: &str, args: &[&str], context: &str) -> Result<GitActionRe
 }
 
 fn parse_status(root: &Path) -> (String, bool, u32, u32, Vec<GitChange>) {
-    let out = run_git(root, &["status", "--porcelain=v1", "-b", "-z"]);
+    let out = run_git(
+        root,
+        &["--no-optional-locks", "status", "--porcelain=v1", "-b", "-z", "--untracked-files=all"],
+    );
     if !out.status.success() {
         return (String::new(), false, 0, 0, Vec::new());
     }
@@ -239,6 +297,7 @@ fn parse_status(root: &Path) -> (String, bool, u32, u32, Vec<GitChange>) {
     let mut behind = 0u32;
     let mut changes: Vec<GitChange> = Vec::new();
     let mut first = true;
+    let prefix = repo_prefix(root);
     while let Some(item) = parts.next() {
         if item.is_empty() {
             continue;
@@ -248,6 +307,8 @@ fn parse_status(root: &Path) -> (String, bool, u32, u32, Vec<GitChange>) {
             let header = &item[3..];
             if header.starts_with("HEAD (no branch)") {
                 detached = true;
+            } else if let Some(unborn) = header.strip_prefix("No commits yet on ") {
+                branch = unborn.split("...").next().unwrap_or(unborn).to_string();
             } else if let Some((left, right)) = header.split_once("...") {
                 branch = left.to_string();
                 if let Some(rest) = right.split_once(' ') {
@@ -285,17 +346,17 @@ fn parse_status(root: &Path) -> (String, bool, u32, u32, Vec<GitChange>) {
             continue;
         }
         let xy = &item[..2];
-        let rel = item[3..].replace('\\', "/");
+        let rel = relative_to_prefix(&item[3..], &prefix);
         let mut old_rel = None;
         let mut change_rel = rel.clone();
         if xy.starts_with('R') || xy.starts_with('C') {
             if let Some(old) = parts.next() {
-                old_rel = Some(old.replace('\\', "/"));
+                old_rel = Some(relative_to_prefix(old, &prefix));
                 // In porcelain -z, the order is "XY new\0old\0": item holds new, next holds old.
             }
         } else if xy.ends_with('R') || xy.ends_with('C') {
             if let Some(new_rel) = parts.next() {
-                change_rel = new_rel.replace('\\', "/");
+                change_rel = relative_to_prefix(new_rel, &prefix);
                 old_rel = Some(rel.clone());
             } else {
                 old_rel = Some(rel.clone());
@@ -310,7 +371,7 @@ fn parse_status(root: &Path) -> (String, bool, u32, u32, Vec<GitChange>) {
             rel: change_rel,
             old_rel,
             status: xy.trim().to_string(),
-            staged: staged || (x == '?' && false),
+            staged,
             unstaged,
             conflicted,
         });
@@ -338,7 +399,7 @@ fn list_branches(root: &Path) -> Vec<GitBranch> {
 }
 
 fn detect_operation(root: &Path) -> (String, Vec<String>) {
-    let git_dir = root.join(".git");
+    let git_dir = git_dir(root);
     let mut operation = String::new();
     if git_dir.join("rebase-merge").is_dir() || git_dir.join("rebase-apply").is_dir() {
         let dir = if git_dir.join("rebase-merge").is_dir() { "rebase-merge" } else { "rebase-apply" };
@@ -369,7 +430,7 @@ fn detect_operation(root: &Path) -> (String, Vec<String>) {
     (operation, todo)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn git_status(root: String) -> GitStatus {
     let root_path = paths::canonicalize(&root);
     let mut status = GitStatus { root: root_path.to_string_lossy().into_owned(), ..Default::default() };
@@ -402,15 +463,15 @@ pub fn git_status(root: String) -> GitStatus {
     status
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn git_diff(root: String, rel: String, staged: bool) -> Result<String, GitFailure> {
     let root_path = paths::canonicalize(&root);
     let rel_norm = rel.replace('\\', "/");
-    let args: Vec<&str> = if staged {
-        vec!["diff", "--cached", "--no-color", "--", &rel_norm]
-    } else {
-        vec!["diff", "--no-color", "--", &rel_norm]
-    };
+    let mut args = DIFF.to_vec();
+    if staged {
+        args.push("--cached");
+    }
+    args.extend(["--", &rel_norm]);
     let out = run_git(&root_path, &args);
     if !out.status.success() {
         return Err(GitFailure::from_output("Diff failed", &out));
@@ -420,7 +481,7 @@ pub fn git_diff(root: String, rel: String, staged: bool) -> Result<String, GitFa
         // Untracked file: synthesize a unified diff against /dev/null.
         let path = root_path.join(&rel_norm);
         if path.is_file() {
-            if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(text) = std::fs::read_to_string(&path).map(|t| if t.contains('\0') { String::new() } else { t }) {
                 let lines: Vec<&str> = text.lines().collect();
                 patch.push_str(&format!("diff --git a/{rel_norm} b/{rel_norm}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel_norm}\n@@ -0,0 +1,{} @@\n", lines.len()));
                 for line in lines {
@@ -434,14 +495,13 @@ pub fn git_diff(root: String, rel: String, staged: bool) -> Result<String, GitFa
     Ok(patch)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn git_diff_all(root: String, staged: bool) -> Result<String, GitFailure> {
     let root_path = paths::canonicalize(&root);
-    let args: Vec<&str> = if staged {
-        vec!["diff", "--cached", "--no-color"]
-    } else {
-        vec!["diff", "--no-color"]
-    };
+    let mut args = DIFF.to_vec();
+    if staged {
+        args.push("--cached");
+    }
     let out = run_git(&root_path, &args);
     if !out.status.success() {
         return Err(GitFailure::from_output("Diff failed", &out));
@@ -449,7 +509,7 @@ pub fn git_diff_all(root: String, staged: bool) -> Result<String, GitFailure> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn git_stage(root: String, rels: Vec<String>) -> Result<GitActionResult, GitFailure> {
     let mut args = vec!["add", "--"];
     let normalized: Vec<String> = rels.iter().map(|r| r.replace('\\', "/")).collect();
@@ -459,48 +519,255 @@ pub fn git_stage(root: String, rels: Vec<String>) -> Result<GitActionResult, Git
     action_result(&root, &args, "Stage failed")
 }
 
-#[tauri::command]
-pub fn git_unstage(root: String, rels: Vec<String>) -> Result<GitActionResult, GitFailure> {
-    let normalized: Vec<String> = rels.iter().map(|r| r.replace('\\', "/")).collect();
-    let mut args = vec!["restore", "--staged", "--"];
-    for rel in &normalized {
-        args.push(rel);
+/// Adds the old name of any staged rename, so both halves move together.
+fn with_rename_sources(root: &Path, rels: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = rels.iter().map(|r| r.replace('\\', "/")).collect();
+    for change in parse_status(root).4 {
+        if let Some(old) = change.old_rel {
+            if change.staged && change.status.starts_with('R') && out.contains(&change.rel) && !out.contains(&old) {
+                out.push(old);
+            }
+        }
     }
-    let root_path = paths::canonicalize(&root);
-    let out = run_git(&root_path, &args);
-    if out.status.success() {
-        return Ok(GitActionResult { ok: true, output: String::from_utf8_lossy(&out.stdout).trim().to_string() });
-    }
-    // Unborn HEAD has nothing to restore from; fall back to `git rm --cached`.
-    let mut rm_args = vec!["rm", "--cached", "--"];
-    for rel in &normalized {
-        rm_args.push(rel);
-    }
-    action_result(&root, &rm_args, "Unstage failed")
+    out
 }
 
-#[tauri::command]
+#[tauri::command(async)]
+pub fn git_unstage(root: String, rels: Vec<String>) -> Result<GitActionResult, GitFailure> {
+    let root_path = paths::canonicalize(&root);
+    let normalized = with_rename_sources(&root_path, &rels);
+    let unborn = git_stdout(&root_path, &["rev-parse", "--verify", "-q", "HEAD"]).is_none();
+    // Unborn HEAD has nothing to restore from.
+    let mut args = if unborn { vec!["rm", "--cached", "-r", "-q", "--"] } else { vec!["restore", "--staged", "--"] };
+    args.extend(normalized.iter().map(String::as_str));
+    action_result(&root, &args, "Unstage failed")
+}
+
+/// Drops the unstaged changes to a file. Untracked files go to the system trash instead.
+#[tauri::command(async)]
 pub fn git_discard(root: String, rel: String) -> Result<GitActionResult, GitFailure> {
     let rel_norm = rel.replace('\\', "/");
     let root_path = paths::canonicalize(&root);
-    let out = run_git(&root_path, &["restore", "--worktree", "--", &rel_norm]);
-    if out.status.success() {
-        return Ok(GitActionResult { ok: true, output: String::from_utf8_lossy(&out.stdout).into_owned() });
+    if git_stdout(&root_path, &["ls-files", "--error-unmatch", "--", &rel_norm]).is_none() {
+        let path = root_path.join(&rel_norm);
+        if !path.exists() {
+            return Err(failure(format!("{rel_norm} does not exist"), ""));
+        }
+        crate::trash::move_to_trash(&path).map_err(|e| failure(format!("Discard failed: {e}"), ""))?;
+        return Ok(GitActionResult { ok: true, output: String::new() });
     }
-    action_result(&root, &["checkout", "--", &rel_norm], "Discard failed")
+    action_result(&root, &["restore", "--worktree", "--", &rel_norm], "Discard failed")
 }
 
-#[tauri::command]
+/// Drops every unstaged change, moving untracked files to the trash. Conflicts are left alone.
+#[tauri::command(async)]
+pub fn git_discard_all(root: String) -> Result<GitActionResult, GitFailure> {
+    let root_path = paths::canonicalize(&root);
+    let (tracked, untracked): (Vec<_>, Vec<_>) = parse_status(&root_path)
+        .4
+        .into_iter()
+        .filter(|c| c.unstaged && !c.conflicted)
+        .partition(|c| c.status != "??");
+    for chunk in tracked.chunks(200) {
+        let mut args = vec!["restore", "--worktree", "--"];
+        args.extend(chunk.iter().map(|c| c.rel.as_str()));
+        action_result(&root, &args, "Discard failed")?;
+    }
+    for change in untracked {
+        crate::trash::move_to_trash(&root_path.join(&change.rel))
+            .map_err(|e| failure(format!("Could not discard {}: {e}", change.rel), ""))?;
+    }
+    Ok(GitActionResult { ok: true, output: String::new() })
+}
+
+/// Builds a patch holding only the chosen lines (indexes into `patch`'s lines). With `reverse` the
+/// patch will be un-applied, so lines left out must match the new side rather than the old one.
+fn select_patch_lines(patch: &str, chosen: &std::collections::HashSet<usize>, reverse: bool) -> Option<String> {
+    let lines: Vec<&str> = patch.split_inclusive('\n').collect();
+    let first = lines.iter().position(|l| l.starts_with("@@ "))?;
+    // Part of a new or deleted file is an ordinary edit of a file that exists on both sides.
+    let all_chosen = lines[first..]
+        .iter()
+        .enumerate()
+        .all(|(i, l)| !l.starts_with(['+', '-']) || chosen.contains(&(first + i)));
+    let mut out = String::new();
+    for line in &lines[..first] {
+        if !all_chosen && (line.starts_with("new file mode") || line.starts_with("deleted file mode")) {
+            continue;
+        }
+        let name = |prefix: &str| {
+            let other = lines[..first].iter().find(|l| l.starts_with(prefix) && !l.contains("/dev/null"))?;
+            Some(other[prefix.len()..].to_string())
+        };
+        match line.trim_end() {
+            "--- /dev/null" if !all_chosen => out.push_str(&format!("--- {}", name("+++ ")?.replacen("b/", "a/", 1))),
+            "+++ /dev/null" if !all_chosen => out.push_str(&format!("+++ {}", name("--- ")?.replacen("a/", "b/", 1))),
+            _ if !all_chosen && line.starts_with("index ") => {}
+            _ => out.push_str(line),
+        }
+    }
+    let (keep_unchosen, drop_unchosen) = if reverse { ('+', '-') } else { ('-', '+') };
+    let (mut index, mut shift, mut any) = (first, 0i64, false);
+    while index < lines.len() {
+        let mut ranges = lines[index].split(' ').skip(1);
+        let start = |part: Option<&str>| part?[1..].split(',').next()?.parse::<i64>().ok();
+        let (old_start, new_start) = (start(ranges.next())?, start(ranges.next())?);
+        index += 1;
+        let (mut body, mut old, mut new, mut picked, mut kept) = (String::new(), 0i64, 0i64, false, true);
+        while index < lines.len() && !lines[index].starts_with("@@ ") {
+            let line = lines[index];
+            let sign = line.chars().next().unwrap_or(' ');
+            match sign {
+                '\\' => {
+                    if kept {
+                        body.push_str(line);
+                    }
+                }
+                '+' | '-' if chosen.contains(&index) => {
+                    picked = true;
+                    kept = true;
+                    if sign == '+' { new += 1 } else { old += 1 }
+                    body.push_str(line);
+                }
+                sign if sign == drop_unchosen => kept = false,
+                sign => {
+                    debug_assert!(sign == ' ' || sign == keep_unchosen);
+                    kept = true;
+                    old += 1;
+                    new += 1;
+                    body.push(' ');
+                    body.push_str(&line[1..]);
+                }
+            }
+            index += 1;
+        }
+        if picked {
+            any = true;
+            // The side being patched keeps its line numbers; the other follows from the counts.
+            let (from, to) = if reverse { (new_start - shift, new_start) } else { (old_start, old_start + shift) };
+            let line = |start: i64, count: i64| start.max(i64::from(count > 0));
+            out.push_str(&format!("@@ -{},{old} +{},{new} @@\n", line(from, old), line(to, new)));
+            shift += new - old;
+            out.push_str(&body);
+        }
+    }
+    any.then_some(out)
+}
+
+/// Stages, unstages or discards individual lines of a file's diff. `patch` is the diff the user was
+/// looking at: if the file changed since, nothing is applied.
+#[tauri::command(async)]
+pub fn git_apply_lines(
+    root: String,
+    rel: String,
+    staged: bool,
+    discard: bool,
+    lines: Vec<usize>,
+    patch: String,
+) -> Result<GitActionResult, GitFailure> {
+    use std::io::Write;
+    let root_path = paths::canonicalize(&root);
+    let mut args = DIFF.to_vec();
+    if staged {
+        args.push("--cached");
+    }
+    args.extend(["--", &rel]);
+    let current = run_git(&root_path, &args);
+    let current = String::from_utf8(current.stdout)
+        .map_err(|_| failure("This file is not UTF-8, so its lines cannot be staged one by one", "Stage the whole file."))?;
+    if current != patch {
+        return Err(failure("The file changed since this diff was loaded", "Refresh the diff, then try again."));
+    }
+    let reverse = staged || discard;
+    let selected = select_patch_lines(&current, &lines.into_iter().collect(), reverse)
+        .ok_or_else(|| failure("No changed lines are selected", ""))?;
+    let top = git_stdout(&root_path, &["rev-parse", "--show-toplevel"])
+        .map(|t| std::path::PathBuf::from(t.trim_end_matches(['\n', '\r'])))
+        .unwrap_or(root_path);
+    let mut command = git_command(&top);
+    command.args(["apply", "--whitespace=nowarn", "--unidiff-zero"]);
+    if !discard {
+        command.arg("--cached");
+    }
+    if reverse {
+        command.arg("--reverse");
+    }
+    let run = command
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(selected.as_bytes())?;
+            }
+            child.wait_with_output()
+        });
+    let out = run.unwrap_or_else(could_not_run);
+    if out.status.success() {
+        Ok(GitActionResult { ok: true, output: String::new() })
+    } else {
+        Err(GitFailure::from_output("Could not apply the selected lines", &out))
+    }
+}
+
+#[tauri::command(async)]
 pub fn git_commit(root: String, message: String, amend: bool) -> Result<GitActionResult, GitFailure> {
     let mut args = vec!["commit"];
     if amend {
         args.push("--amend");
     }
     if !message.trim().is_empty() {
-        args.push("-m");
-        args.push(message.trim());
+        args.extend(["-m", message.trim()]);
+    } else if amend {
+        args.push("--no-edit");
+    } else {
+        return Err(failure("Enter a commit message", ""));
     }
     action_result(&root, &args, "Commit failed")
+}
+
+/// Full message of the latest commit, used to prefill an amend.
+#[tauri::command(async)]
+pub fn git_head_message(root: String) -> Option<String> {
+    git_stdout(&paths::canonicalize(&root), &["log", "-1", "--format=%B"]).map(|m| m.trim_end().to_string())
+}
+
+/// Settles a conflicted file with one side, or both sides of every conflict block, and stages it.
+#[tauri::command(async)]
+pub fn git_resolve_conflict(root: String, rel: String, choice: String) -> Result<GitActionResult, GitFailure> {
+    let root_path = paths::canonicalize(&root);
+    let stages = git_stdout(&root_path, &["ls-files", "-u", "--", &rel]).unwrap_or_default();
+    let has = |stage: &str| {
+        stages.lines().any(|l| l.split('\t').next().is_some_and(|m| m.split_whitespace().nth(2) == Some(stage)))
+    };
+    if stages.trim().is_empty() {
+        return Err(failure(format!("No unresolved conflict for {rel}"), ""));
+    }
+    let (abs, rel) = crate::commands::fs::workspace_path(&root, &rel).map_err(|e| failure(e, ""))?;
+    let original = std::fs::read_to_string(&abs).ok();
+    if let Some(resolved) = original
+        .as_deref()
+        .map(|text| conflict::resolve(text, &choice))
+        .transpose()
+        .map_err(|e| failure(format!("Could not parse conflict markers in {rel}: {e}"), "Resolve this file by hand."))?
+        .flatten()
+    {
+        crate::commands::fs::write_atomic(&abs, resolved.as_bytes())
+            .map_err(|e| failure(format!("Could not write {rel}: {e}"), ""))?;
+        return action_result(&root, &["add", "--", &rel], "Could not stage the resolved file");
+    }
+    let side = match (choice.as_str(), has("2"), has("3")) {
+        ("both", true, true) => {
+            return Err(failure(format!("No conflict markers found in {rel}"), "Resolve it by hand, or keep one side."));
+        }
+        ("ours" | "both", true, _) => "--ours",
+        ("theirs", _, true) | ("both", _, true) => "--theirs",
+        _ => return action_result(&root, &["rm", "-f", "-q", "--", &rel], "Could not delete the file"),
+    };
+    action_result(&root, &["checkout", side, "--", &rel], "Could not take that version")?;
+    action_result(&root, &["add", "--", &rel], "Could not stage the resolved file")
 }
 
 fn parse_commit_record(line: &str) -> Option<GitCommit> {
@@ -539,7 +806,7 @@ fn all_history(root: &Path, limit: usize) -> Vec<GitCommit> {
         .collect()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn git_history(root: String, query: Option<String>, skip: Option<usize>, limit: Option<usize>) -> GitHistory {
     let root_path = paths::canonicalize(&root);
     let limit = limit.unwrap_or(60).clamp(1, 500);
@@ -572,7 +839,7 @@ pub fn git_history(root: String, query: Option<String>, skip: Option<usize>, lim
     GitHistory { commits: page, has_more, query }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn git_commit_detail(root: String, hash: String) -> Result<GitCommitDetail, GitFailure> {
     let root_path = paths::canonicalize(&root);
     let out = run_git(&root_path, &["show", "-s", LOG_FORMAT, &hash]);
@@ -586,9 +853,10 @@ pub fn git_commit_detail(root: String, hash: String) -> Result<GitCommitDetail, 
         .unwrap_or_default();
     let patch = git_stdout(&root_path, &["show", "--no-color", "--format=", &hash]).unwrap_or_default();
     let mut files = Vec::new();
+    let prefix = repo_prefix(&root_path);
     if let Some(names) = git_stdout(
         &root_path,
-        &["diff-tree", "--no-commit-id", "--name-status", "-r", "-z", "--root", &hash],
+        &["diff-tree", "--no-commit-id", "--name-status", "-M", "-r", "-z", "--root", &hash],
     ) {
         let parts: Vec<&str> = names.split('\0').filter(|s| !s.is_empty()).collect();
         let mut i = 0;
@@ -597,8 +865,8 @@ pub fn git_commit_detail(root: String, hash: String) -> Result<GitCommitDetail, 
             if status.starts_with('R') || status.starts_with('C') {
                 if i + 2 < parts.len() {
                     files.push(GitChange {
-                        rel: parts[i + 2].to_string(),
-                        old_rel: Some(parts[i + 1].to_string()),
+                        rel: relative_to_prefix(parts[i + 2], &prefix),
+                        old_rel: Some(relative_to_prefix(parts[i + 1], &prefix)),
                         status: status.chars().next().unwrap_or('M').to_string(),
                         staged: true,
                         unstaged: false,
@@ -609,7 +877,7 @@ pub fn git_commit_detail(root: String, hash: String) -> Result<GitCommitDetail, 
             } else {
                 if i + 1 < parts.len() {
                     files.push(GitChange {
-                        rel: parts[i + 1].to_string(),
+                        rel: relative_to_prefix(parts[i + 1], &prefix),
                         old_rel: None,
                         status: status.chars().next().unwrap_or('M').to_string(),
                         staged: true,
@@ -624,7 +892,7 @@ pub fn git_commit_detail(root: String, hash: String) -> Result<GitCommitDetail, 
     Ok(GitCommitDetail { commit, patch, files })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn git_commit_file_diff(root: String, hash: String, rel: String) -> Result<String, GitFailure> {
     let root_path = paths::canonicalize(&root);
     let out = run_git(&root_path, &["show", "--no-color", "--format=", &hash, "--", &rel]);
@@ -634,10 +902,10 @@ pub fn git_commit_file_diff(root: String, hash: String, rel: String) -> Result<S
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn git_file_at_rev(root: String, rev: String, rel: String) -> Result<Option<String>, GitFailure> {
     let root_path = paths::canonicalize(&root);
-    let spec = format!("{rev}:{rel}");
+    let spec = format!("{rev}:./{rel}");
     let out = run_git(&root_path, &["show", &spec]);
     if out.status.success() {
         Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()))
@@ -651,7 +919,7 @@ pub fn git_file_at_rev(root: String, rev: String, rel: String) -> Result<Option<
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn git_file_history(root: String, rel: String, limit: Option<usize>) -> Vec<GitCommit> {
     let root_path = paths::canonicalize(&root);
     let n = format!("-n{}", limit.unwrap_or(100));
@@ -662,7 +930,7 @@ pub fn git_file_history(root: String, rel: String, limit: Option<usize>) -> Vec<
     String::from_utf8_lossy(&out.stdout).lines().filter_map(parse_commit_record).collect()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn git_blame(root: String, rel: String) -> Result<Vec<BlameLine>, GitFailure> {
     let root_path = paths::canonicalize(&root);
     let out = run_git(&root_path, &["blame", "--porcelain", "--", &rel]);
@@ -727,27 +995,27 @@ fn format_unix_date(secs: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn git_branches(root: String) -> Vec<GitBranch> {
     list_branches(&paths::canonicalize(&root))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn git_checkout(root: String, branch: String) -> Result<GitActionResult, GitFailure> {
-    action_result(&root, &["checkout", &branch], "Checkout failed")
+    action_result(&root, &["checkout", &branch, "--"], "Checkout failed")
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn git_create_branch(root: String, name: String) -> Result<GitActionResult, GitFailure> {
     action_result(&root, &["checkout", "-b", &name], "Create branch failed")
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn git_fetch(root: String) -> Result<GitActionResult, GitFailure> {
     action_result(&root, &["fetch", "--prune"], "Fetch failed")
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn git_pull(root: String, mode: Option<String>) -> Result<GitActionResult, GitFailure> {
     match mode.as_deref().unwrap_or("ff-only") {
         "rebase" => action_result(&root, &["pull", "--rebase"], "Pull failed"),
@@ -756,39 +1024,119 @@ pub fn git_pull(root: String, mode: Option<String>) -> Result<GitActionResult, G
     }
 }
 
-#[tauri::command]
-pub fn git_push(root: String, options: Option<String>) -> Result<GitActionResult, GitFailure> {
-    let mut args: Vec<String> = vec!["push".into()];
-    if let Some(opts) = options {
-        for opt in opts.split_whitespace() {
-            args.push(format!("-o{opt}"));
+#[tauri::command(async)]
+pub fn git_push(root: String, options: Option<Vec<String>>) -> Result<GitActionResult, GitFailure> {
+    let root_path = paths::canonicalize(&root);
+    let mut args: Vec<String> = vec!["push".into(), "--no-follow-tags".into()];
+    args.extend(options.unwrap_or_default().iter().map(|option| format!("--push-option={option}")));
+    // First push of a branch: publish it under the same name and track it.
+    if git_stdout(&root_path, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]).is_none() {
+        let remotes = git_stdout(&root_path, &["remote"]).unwrap_or_default();
+        let remote = remotes.lines().find(|r| *r == "origin").or_else(|| remotes.lines().next());
+        let branch = git_stdout(&root_path, &["symbolic-ref", "--short", "-q", "HEAD"]);
+        if let (Some(remote), Some(branch)) = (remote, branch) {
+            args.extend(["--set-upstream".into(), remote.into(), branch.trim().into()]);
         }
     }
-    let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    action_result(&root, &arg_refs, "Push failed")
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    action_result(&root, &refs, "Push failed")
 }
 
-#[tauri::command]
+/// Remote branches as `remote/name`, newest first.
+#[tauri::command(async)]
+pub fn git_remote_branches(root: String) -> Vec<String> {
+    git_stdout(
+        &paths::canonicalize(&root),
+        &["for-each-ref", "--sort=-committerdate", "--format=%(refname:lstrip=2)%09%(symref)", "refs/remotes"],
+    )
+    .unwrap_or_default()
+    .lines()
+    .filter_map(|line| line.split_once('\t').filter(|(_, symref)| symref.is_empty()).map(|(name, _)| name.to_string()))
+    .collect()
+}
+
+/// Checks out the local branch for a remote one, creating it with tracking when needed.
+#[tauri::command(async)]
+pub fn git_checkout_remote(root: String, branch: String) -> Result<GitActionResult, GitFailure> {
+    let local = branch.split_once('/').map_or(branch.as_str(), |(_, name)| name);
+    let exists = git_stdout(
+        &paths::canonicalize(&root),
+        &["rev-parse", "--verify", "-q", &format!("refs/heads/{local}")],
+    );
+    if exists.is_some() {
+        return action_result(&root, &["checkout", local, "--"], "Checkout failed");
+    }
+    action_result(&root, &["checkout", "-b", local, "--track", &branch], "Checkout failed")
+}
+
+#[tauri::command(async)]
+pub fn git_rename_branch(root: String, from: String, to: String) -> Result<GitActionResult, GitFailure> {
+    action_result(&root, &["branch", "-m", "--", &from, &to], "Rename branch failed")
+}
+
+#[tauri::command(async)]
+pub fn git_delete_branch(root: String, name: String, force: bool) -> Result<GitActionResult, GitFailure> {
+    let flag = if force { "-D" } else { "-d" };
+    action_result(&root, &["branch", flag, "--", &name], "Delete branch failed")
+}
+
+/// Starts an interactive rebase that pauses before its first step, so the todo can be edited here.
+#[tauri::command(async)]
+pub fn git_rebase_interactive(root: String, onto: String) -> Result<GitActionResult, GitFailure> {
+    let root_path = paths::canonicalize(&root);
+    if !detect_operation(&root_path).0.is_empty() {
+        return Err(failure("Finish or abort the current Git operation first", ""));
+    }
+    if onto.starts_with('-') || git_stdout(&root_path, &["rev-parse", "--verify", "-q", &format!("{onto}^{{commit}}")]).is_none() {
+        return Err(failure(format!("Unknown branch or commit {onto}"), ""));
+    }
+    if git_stdout(&root_path, &["rev-list", "--count", &format!("{onto}..HEAD")]).is_none_or(|n| n.trim() == "0") {
+        return Err(failure(format!("No commits to rebase onto {onto}"), ""));
+    }
+    let out = git_command(&root_path)
+        .args(["rebase", "-i", &onto])
+        .env("GIT_SEQUENCE_EDITOR", r#"f() { { echo break; cat "$1"; } > "$1.tinta" && mv "$1.tinta" "$1"; }; f"#)
+        .output()
+        .unwrap_or_else(could_not_run);
+    if out.status.success() {
+        Ok(GitActionResult { ok: true, output: String::new() })
+    } else {
+        Err(GitFailure::from_output("Interactive rebase failed", &out))
+    }
+}
+
+/// Skips the current commit of a rebase, cherry-pick or revert.
+#[tauri::command(async)]
+pub fn git_skip(root: String) -> Result<GitActionResult, GitFailure> {
+    let command = match detect_operation(&paths::canonicalize(&root)).0.as_str() {
+        "cherry-pick" => "cherry-pick",
+        "revert" => "revert",
+        _ => "rebase",
+    };
+    action_result(&root, &[command, "--skip"], "Skip failed")
+}
+
+#[tauri::command(async)]
 pub fn git_merge(root: String, branch: String) -> Result<GitActionResult, GitFailure> {
     action_result(&root, &["merge", &branch], "Merge failed")
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn git_rebase(root: String, onto: String) -> Result<GitActionResult, GitFailure> {
     action_result(&root, &["rebase", &onto], "Rebase failed")
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn git_cherry_pick(root: String, hash: String) -> Result<GitActionResult, GitFailure> {
     action_result(&root, &["cherry-pick", &hash], "Cherry-pick failed")
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn git_revert(root: String, hash: String) -> Result<GitActionResult, GitFailure> {
     action_result(&root, &["revert", "--no-edit", &hash], "Revert failed")
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn git_continue(root: String) -> Result<GitActionResult, GitFailure> {
     let root_path = paths::canonicalize(&root);
     let (operation, _) = detect_operation(&root_path);
@@ -798,21 +1146,10 @@ pub fn git_continue(root: String) -> Result<GitActionResult, GitFailure> {
         "revert" => vec!["revert", "--continue"],
         _ => vec!["rebase", "--continue"],
     };
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(&root_path)
-        .args(&env_args)
-        .env("GIT_EDITOR", "true")
-        .output()
-        .map_err(|e| GitFailure { message: format!("Could not run git: {e}"), stderr: String::new(), guidance: String::new(), recovery: Vec::new() })?;
-    if out.status.success() {
-        Ok(GitActionResult { ok: true, output: String::from_utf8_lossy(&out.stdout).trim().to_string() })
-    } else {
-        Err(GitFailure::from_output("Continue failed", &out))
-    }
+    action_result(&root, &env_args, "Continue failed")
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn git_abort(root: String) -> Result<GitActionResult, GitFailure> {
     let root_path = paths::canonicalize(&root);
     let (operation, _) = detect_operation(&root_path);
@@ -825,16 +1162,16 @@ pub fn git_abort(root: String) -> Result<GitActionResult, GitFailure> {
     action_result(&root, &args, "Abort failed")
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn git_rebase_todo(root: String) -> Vec<String> {
     let root_path = paths::canonicalize(&root);
     detect_operation(&root_path).1
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn git_write_rebase_todo(root: String, lines: Vec<String>) -> Result<(), GitFailure> {
     let root_path = paths::canonicalize(&root);
-    let git_dir = root_path.join(".git");
+    let git_dir = git_dir(&root_path);
     let todo = if git_dir.join("rebase-merge/git-rebase-todo").exists() {
         git_dir.join("rebase-merge/git-rebase-todo")
     } else {
@@ -856,9 +1193,38 @@ pub fn git_write_rebase_todo(root: String, lines: Vec<String>) -> Result<(), Git
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn git_rev_parse(root: String, rev: String) -> Option<String> {
-    git_stdout(&paths::canonicalize(&root), &["rev-parse", "--verify", &rev]).map(|s| s.trim().to_string())
+    git_stdout(&paths::canonicalize(&root), &["rev-parse", "--verify", "--end-of-options", &rev]).map(|s| s.trim().to_string())
+}
+
+/// Diffs two revisions (or a revision against the working tree when `to` is omitted).
+#[tauri::command(async)]
+pub fn git_diff_range(
+    root: String,
+    from: String,
+    to: Option<String>,
+    rel: Option<String>,
+) -> Result<String, GitFailure> {
+    let root_path = paths::canonicalize(&root);
+    let mut args = DIFF.to_vec();
+    args.push(&from);
+    if let Some(to) = to.as_deref() {
+        if !to.is_empty() {
+            args.push(to);
+        }
+    }
+    if let Some(rel) = rel.as_deref() {
+        if !rel.is_empty() {
+            args.push("--");
+            args.push(rel);
+        }
+    }
+    let out = run_git(&root_path, &args);
+    if !out.status.success() {
+        return Err(GitFailure::from_output("Diff failed", &out));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 #[cfg(test)]
@@ -884,10 +1250,102 @@ mod tests {
             let _ = Command::new("git").arg("-C").arg(&dir).args(["init", "-q"]).status();
             let _ = Command::new("git").arg("-C").arg(&dir).args(["checkout", "-q", "-b", "main"]).status();
         }
-        for (k, v) in [("user.name", "Tinta Test"), ("user.email", "tinta@example.com")] {
+        for (k, v) in [("user.name", "Tinta Test"), ("user.email", "tinta@example.com"), ("core.autocrlf", "false")] {
             let _ = Command::new("git").arg("-C").arg(&dir).args(["config", k, v]).status();
         }
         dir
+    }
+
+    #[test]
+    fn single_lines_can_be_staged_unstaged_and_discarded() {
+        let repo = temp_repo("lines");
+        let root = repo.to_string_lossy().into_owned();
+        write_commit(&repo, &root, "a.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\n", "base");
+        std::fs::write(repo.join("a.txt"), "one\n2\n3\n4\n5\n6\n7\n8\nnine\nten\n").unwrap();
+        let pick = |patch: &str, wanted: &[&str]| -> Vec<usize> {
+            patch.lines().enumerate().filter(|(_, l)| wanted.contains(l)).map(|(i, _)| i).collect()
+        };
+        let apply = |staged, discard, wanted: &[&str]| {
+            let patch = git_diff(root.clone(), "a.txt".into(), staged).unwrap();
+            git_apply_lines(root.clone(), "a.txt".into(), staged, discard, pick(&patch, wanted), patch)
+        };
+        let index = || git_file_at_rev(root.clone(), "".into(), "a.txt".into()).unwrap().unwrap();
+        apply(false, false, &["-9", "+nine", "+ten"]).unwrap();
+        assert_eq!(index(), "1\n2\n3\n4\n5\n6\n7\n8\nnine\nten\n");
+        apply(true, false, &["+ten"]).unwrap();
+        assert_eq!(index(), "1\n2\n3\n4\n5\n6\n7\n8\nnine\n");
+        apply(false, true, &["-1", "+one"]).unwrap();
+        assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "1\n2\n3\n4\n5\n6\n7\n8\nnine\nten\n");
+        assert!(git_apply_lines(root.clone(), "a.txt".into(), false, false, vec![5], "stale".into()).is_err());
+        // Taking one line back out of a file that was staged as new.
+        std::fs::write(repo.join("new.txt"), "x\ny\n").unwrap();
+        git_stage(root.clone(), vec!["new.txt".into()]).unwrap();
+        let patch = git_diff(root.clone(), "new.txt".into(), true).unwrap();
+        git_apply_lines(root.clone(), "new.txt".into(), true, false, pick(&patch, &["+y"]), patch).unwrap();
+        assert_eq!(git_file_at_rev(root.clone(), "".into(), "new.txt".into()).unwrap().unwrap(), "x\n");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn subfolders_worktrees_and_renames_report_usable_paths() {
+        let repo = temp_repo("paths");
+        let root = repo.to_string_lossy().into_owned();
+        std::fs::create_dir_all(repo.join("sub/deep")).unwrap();
+        write_commit(&repo, &root, "sub/a.txt", "alpha\nbeta\ngamma\n", "base");
+        write_commit(&repo, &root, "top.txt", "top\n", "top");
+        std::fs::write(repo.join("sub/a.txt"), "changed\n").unwrap();
+        std::fs::write(repo.join("top.txt"), "changed\n").unwrap();
+        std::fs::write(repo.join("sub/deep/new.txt"), "new\n").unwrap();
+        let sub = repo.join("sub").to_string_lossy().into_owned();
+        let status = git_status(sub.clone());
+        let rels: Vec<_> = status.unstaged.iter().map(|c| c.rel.as_str()).collect();
+        assert_eq!(rels, ["a.txt", "../top.txt", "deep/new.txt"]);
+        git_stage(sub.clone(), vec!["a.txt".into(), "../top.txt".into()]).unwrap();
+        git_commit(sub.clone(), "both".into(), false).unwrap();
+        assert_eq!(git_file_at_rev(sub, "HEAD".into(), "a.txt".into()).unwrap().unwrap(), "changed\n");
+
+        assert!(run_git(&repo, &["mv", "sub/a.txt", "sub/b.txt"]).status.success());
+        git_unstage(root.clone(), vec!["sub/b.txt".into()]).unwrap();
+        assert!(git_status(root.clone()).staged.is_empty(), "both halves of the rename are unstaged");
+
+        git_commit(root.clone(), "".into(), true).unwrap();
+        assert_eq!(git_head_message(root.clone()).unwrap(), "both");
+        assert!(run_git(&repo, &["checkout", "-q", "-f", "main"]).status.success());
+        let tree = repo.join("wt");
+        assert!(run_git(&repo, &["worktree", "add", "-q", "-b", "other", &tree.to_string_lossy(), "HEAD~1"]).status.success());
+        let wt = tree.to_string_lossy().into_owned();
+        write_commit(&tree, &wt, "top.txt", "conflict\n", "other");
+        assert!(git_merge(wt.clone(), "main".into()).is_err());
+        assert_eq!(git_status(wt.clone()).operation, "merge");
+        git_resolve_conflict(wt.clone(), "top.txt".into(), "both".into()).unwrap();
+        assert_eq!(std::fs::read_to_string(tree.join("top.txt")).unwrap(), "conflict\nchanged\n");
+        git_continue(wt.clone()).unwrap();
+        assert_eq!(git_status(wt).operation, "");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn interactive_rebase_pauses_for_the_todo_to_be_edited() {
+        let repo = temp_repo("irebase");
+        let root = repo.to_string_lossy().into_owned();
+        for name in ["base", "one", "two"] {
+            write_commit(&repo, &root, &format!("{name}.txt"), "x\n", name);
+        }
+        git_rebase_interactive(root.clone(), "HEAD~2".into()).unwrap();
+        let status = git_status(root.clone());
+        assert_eq!(status.operation, "rebase-interactive");
+        let todo: Vec<String> = status.rebase_todo.into_iter().filter(|l| !l.contains("one")).collect();
+        assert!(todo.iter().any(|l| l.contains("two")));
+        git_write_rebase_todo(root.clone(), todo).unwrap();
+        git_continue(root.clone()).unwrap();
+        let subjects: Vec<_> = git_history(root.clone(), None, None, None).commits.into_iter().map(|c| c.subject).collect();
+        assert_eq!(subjects, ["two", "base"]);
+        git_create_branch(root.clone(), "topic".into()).unwrap();
+        git_rename_branch(root.clone(), "topic".into(), "renamed".into()).unwrap();
+        git_checkout(root.clone(), "main".into()).unwrap();
+        git_delete_branch(root.clone(), "renamed".into(), false).unwrap();
+        assert_eq!(git_branches(root).len(), 1);
+        let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[test]
@@ -1038,12 +1496,14 @@ mod tests {
         let _ = Command::new("git").args(["init", "--bare", "-q", "-b", "main"]).arg(&origin).status();
         git_ok(&base, &["clone", origin.to_str().unwrap(), a.to_str().unwrap()]);
         let _ = Command::new("git").arg("-C").arg(&a).args(["config", "user.name", "A"]).status();
+        let _ = Command::new("git").arg("-C").arg(&a).args(["config", "core.autocrlf", "false"]).status();
         let _ = Command::new("git").arg("-C").arg(&a).args(["config", "user.email", "a@example.com"]).status();
         let root_a = a.to_string_lossy().into_owned();
         write_commit(&a, &root_a, "file.txt", "one\n", "Initial");
         git_ok(&a, &["push", "-u", "origin", "main"]);
         git_ok(&base, &["clone", origin.to_str().unwrap(), b.to_str().unwrap()]);
         let _ = Command::new("git").arg("-C").arg(&b).args(["config", "user.name", "B"]).status();
+        let _ = Command::new("git").arg("-C").arg(&b).args(["config", "core.autocrlf", "false"]).status();
         let _ = Command::new("git").arg("-C").arg(&b).args(["config", "user.email", "b@example.com"]).status();
         let root_b = b.to_string_lossy().into_owned();
         write_commit(&b, &root_b, "file.txt", "two\n", "From B");
@@ -1080,32 +1540,4 @@ mod tests {
         let (g, _) = classify_git_failure("fatal: Authentication failed for 'https://example.com'", "Push failed");
         assert!(g.contains("authenticate"));
     }
-}
-
-/// Diffs two revisions (or a revision against the working tree when `to` is omitted).
-#[tauri::command]
-pub fn git_diff_range(
-    root: String,
-    from: String,
-    to: Option<String>,
-    rel: Option<String>,
-) -> Result<String, GitFailure> {
-    let root_path = paths::canonicalize(&root);
-    let mut args: Vec<&str> = vec!["diff", "--no-color", &from];
-    if let Some(to) = to.as_deref() {
-        if !to.is_empty() {
-            args.push(to);
-        }
-    }
-    if let Some(rel) = rel.as_deref() {
-        if !rel.is_empty() {
-            args.push("--");
-            args.push(rel);
-        }
-    }
-    let out = run_git(&root_path, &args);
-    if !out.status.success() {
-        return Err(GitFailure::from_output("Diff failed", &out));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }

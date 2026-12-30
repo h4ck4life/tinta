@@ -1,8 +1,10 @@
 //! Secondary editor windows and window lifecycle.
 
+use std::collections::HashSet;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
 use crate::settings;
 
@@ -34,6 +36,8 @@ fn build_secondary(
         .title("Tinta")
         .inner_size(1180.0, 760.0)
         .min_inner_size(900.0, 560.0)
+        // Tauri's own file-drop handling would swallow drags inside the file tree.
+        .disable_drag_drop_handler()
         .initialization_script(&script)
         .build()
         .map_err(|e| format!("Could not open window: {e}"))?;
@@ -176,7 +180,7 @@ pub fn apply_window_placement(window: tauri::Window, placement: String) -> bool 
         return false;
     }
     let nums: Vec<f64> = parts.iter().take(7).filter_map(|p| p.parse().ok()).collect();
-    if nums.len() < 4 || nums[4] <= 0.0 {
+    if nums.len() < 5 || nums[4] <= 0.0 {
         return false;
     }
     let scale = nums[4];
@@ -193,4 +197,67 @@ pub fn apply_window_placement(window: tauri::Window, placement: String) -> bool 
     }
     let _ = scale;
     true
+}
+
+/// Quitting asks every window first. Nothing closes until all of them have agreed, so cancelling
+/// in one window leaves the others open, and the set of open windows is kept for the next launch.
+#[derive(Default)]
+pub struct QuitState {
+    guarded: Mutex<HashSet<String>>,
+    waiting: Mutex<Option<HashSet<String>>>,
+}
+
+impl QuitState {
+    pub fn is_quitting(&self) -> bool {
+        self.waiting.lock().unwrap_or_else(|p| p.into_inner()).is_some()
+    }
+
+    pub fn window_closed(&self, label: &str) {
+        self.guarded.lock().unwrap_or_else(|p| p.into_inner()).remove(label);
+    }
+}
+
+/// Marks a window as able to answer `tinta-quit`; one that never got this far cannot block quitting.
+#[tauri::command]
+pub fn guard_quit(window: tauri::Window, state: tauri::State<'_, QuitState>) {
+    state.guarded.lock().unwrap_or_else(|p| p.into_inner()).insert(window.label().to_string());
+}
+
+pub fn request_quit(app: &tauri::AppHandle) {
+    let state = app.state::<QuitState>();
+    let guarded = state.guarded.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let waiting: HashSet<String> =
+        app.webview_windows().into_keys().filter(|label| guarded.contains(label)).collect();
+    if waiting.is_empty() {
+        app.exit(0);
+        return;
+    }
+    *state.waiting.lock().unwrap_or_else(|p| p.into_inner()) = Some(waiting);
+    if app.emit("tinta-quit", ()).is_err() {
+        *state.waiting.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+}
+
+#[tauri::command]
+pub fn quit_app(app: tauri::AppHandle) {
+    request_quit(&app);
+}
+
+/// A window's answer: its work is safe (`ready`), or the user cancelled.
+#[tauri::command]
+pub fn answer_quit(window: tauri::Window, state: tauri::State<'_, QuitState>, ready: bool) {
+    let mut waiting = state.waiting.lock().unwrap_or_else(|p| p.into_inner());
+    if !ready {
+        *waiting = None;
+        let _ = window.app_handle().emit("tinta-quit-cancelled", ());
+        return;
+    }
+    let done = waiting.as_mut().is_some_and(|labels| {
+        labels.remove(window.label());
+        labels.is_empty()
+    });
+    drop(waiting);
+    if done {
+        window.app_handle().exit(0);
+    }
 }

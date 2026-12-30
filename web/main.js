@@ -1,6 +1,7 @@
 import './styles.css';
 import 'katex/dist/katex.min.css';
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { Compartment, EditorState } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
@@ -15,11 +16,10 @@ import {
   addCursorBelow,
   undo,
   redo,
-  indentWithTab,
 } from '@codemirror/commands';
-import { openSearchPanel, search, selectNextOccurrence } from '@codemirror/search';
-import { startCompletion } from '@codemirror/autocomplete';
-import { setDiagnostics } from '@codemirror/lint';
+import { openSearchPanel, selectNextOccurrence } from '@codemirror/search';
+import { startCompletion, snippet, insertCompletionText, pickedCompletion } from '@codemirror/autocomplete';
+import { foldAll, unfoldAll } from '@codemirror/language';
 
 import {
   createTabState,
@@ -31,9 +31,16 @@ import {
   isMarkdown,
   isDiagram,
   isTextTab,
+  settingsEffects,
+  languageEffects,
+  foldedLines,
+  foldLinesEffects,
 } from './editor.js';
 import { parseUnifiedDiff, buildUnifiedDiff, rowsToHtml, rowsToSplitHtml, escapeHtml } from './diff.js';
-import { initMarkdown, renderMarkdownTo, renderMermaidTo, configureMermaid, markdownToSafeHtml } from './preview.js';
+import { initMarkdown, renderMarkdownTo, renderMermaidTo, configureMermaid, markdownToSafeHtml, scrollToAnchor } from './preview.js';
+import {
+  applyChanges, detectEol, editsToChanges, hasConflictMarkers, minimalChange, positionToOffset, resolveRel, toCodeMirrorSnippet, toDiskText, toEditorText,
+} from './text.js';
 
 // ---------------------------------------------------------------------------
 // State
@@ -86,6 +93,8 @@ const state = {
   gitError: null,
   diff: null,
   diffStaged: false,
+  diffPicked: new Set(), // patch line numbers chosen in the Changes view
+  diffAnchor: null,
   diffMode: 'split',
   diffAllText: null,
   history: {
@@ -114,7 +123,7 @@ const state = {
   lspUnavailable: new Map(),
   lspOpen: new Set(),
   lspTokens: 1,
-  lspCompletionWaiters: new Map(),
+  lspWaiters: new Map(),
   hover: null,
   signature: null,
   search: {
@@ -148,22 +157,12 @@ const state = {
 
 let groupDom = {};
 let lspTimer = null;
-let gitPollTimer = null;
 let previewTimer = null;
-let lspChangeTimer = null;
 let autosaveTimer = null;
 let sessionTimer = null;
 let hoverTimer = null;
 let hoverCoords = { x: 0, y: 0 };
-let pendingHoverToken = null;
-
-const invokeSafe = async (cmd, args) => {
-  try {
-    return await invoke(cmd, args || {});
-  } catch (err) {
-    throw err;
-  }
-};
+let draftTimer = null;
 
 function errMessage(err) {
   if (!err) return 'Unknown error';
@@ -322,34 +321,110 @@ function languageLabel(rel) {
   return names[ext] || ext.toUpperCase();
 }
 
-function lineEndingLabel(text) {
-  return String(text || '').includes('\r\n') ? 'CRLF' : 'LF';
-}
-
 function isDirty(tab) {
   if (!tab || tab.kind === 'image') return false;
-  return tab.text !== tab.savedText;
+  return tab.text !== tab.savedText || tab.eol !== tab.savedEol;
 }
 
 function markDirty(tab) {
-  if (!tab) return;
-  if (tab.kind === 'image') {
-    tab.dirty = false;
-    return;
-  }
-  const dirty = tab.text !== tab.savedText;
+  if (!tab || tab.kind === 'image') return;
+  const dirty = isDirty(tab);
   if (tab.dirty !== dirty) {
     tab.dirty = dirty;
     renderTabStrips();
   }
-  if (dirty && state.settings.autoSave && tab.kind !== 'image') {
+  if (dirty && state.settings.autoSave) {
     clearTimeout(autosaveTimer);
-    autosaveTimer = setTimeout(() => {
-      const active = activeTab();
-      if (active && active.kind !== 'image' && active.dirty) saveTab(active, { quiet: true });
-    }, 1000);
+    autosaveTimer = setTimeout(autoSaveAll, 1000);
   }
+  scheduleDraftSave();
   scheduleSessionSave();
+}
+
+/** Tabs that hit a conflict wait for an answer instead of failing again every second. */
+function autoSaveAll() {
+  for (const tab of allTabs()) {
+    if (isDirty(tab) && !tab.conflict) saveTab(tab, { auto: true });
+  }
+}
+
+// Unsaved text is also kept outside the workspace, so a crash, a forced quit or a logout cannot
+// lose it. It is offered again the next time this workspace opens.
+let discardDrafts = false;
+let draftsLoaded = false; // until then, saving would replace drafts that were not restored yet
+
+function scheduleDraftSave() {
+  clearTimeout(draftTimer);
+  draftTimer = setTimeout(() => saveDraftsNow(), 1000);
+}
+
+function saveDraftsNow() {
+  clearTimeout(draftTimer);
+  if (!state.root || !draftsLoaded) return Promise.resolve();
+  const drafts = discardDrafts ? [] : allTabs().filter(isDirty).map((tab) => ({
+    rel: tab.rel, text: tab.text, eol: tab.eol, mtime: tab.mtime, group: groupOfTab(tab),
+  }));
+  const args = { windowId: state.windowId, root: state.root, drafts };
+  return invoke('save_drafts', args).catch((err) => console.warn('draft save failed', err));
+}
+
+async function restoreDrafts() {
+  const { root } = state;
+  const drafts = (await invoke('load_drafts', { windowId: state.windowId, root: state.root }).catch(() => null)) || [];
+  let restored = 0;
+  const before = activeTab();
+  for (const draft of drafts) {
+    if (root !== state.root) return;
+    const tab = await openFile(draft.rel, { group: draft.group, allowMissing: true });
+    if (!tab || tab.kind === 'image') continue;
+    tab.eol = draft.eol || tab.eol;
+    // Saving compares with the version that was being edited, so changes made since are noticed.
+    if (draft.mtime != null) tab.mtime = draft.mtime;
+    setTabText(tab, draft.text);
+    markDirty(tab);
+    if (isDirty(tab)) restored++;
+  }
+  if (before) activateTab(groupOfTab(before), before.id);
+  draftsLoaded = true;
+  if (restored) toast(`Restored unsaved changes in ${restored} file${restored === 1 ? '' : 's'}`, 'info', 7000);
+}
+
+/** Changes a tab's document whether or not it is on screen, as one step that can be undone. */
+function updateTab(tab, spec) {
+  if (!tab || tab.kind === 'image') return;
+  const dom = groupDom[groupOfTab(tab)];
+  if (dom?.view && dom.viewTabId === tab.id) {
+    dom.view.dispatch(spec);
+    return;
+  }
+  if (!tab.cmState) createStateForTab(tab);
+  const { state: next, docChanged } = tab.cmState.update(spec);
+  tab.cmState = next;
+  if (docChanged) onTabDocChanged(tab);
+}
+
+function setTabText(tab, text) {
+  const change = minimalChange(tab.text, text);
+  if (change) updateTab(tab, { changes: change });
+}
+
+function onTabDocChanged(tab) {
+  tab.text = tab.cmState.doc.toString();
+  markDirty(tab);
+  schedulePreview(tab.id);
+  scheduleLspChange(tab);
+  state.coverage.stale.add(tab.rel);
+}
+
+/** Loads a file's contents into its tab. Undo still reaches the text from before. */
+function adoptDiskText(tab, file) {
+  const text = toEditorText(file.text);
+  tab.savedText = text;
+  tab.savedEol = tab.eol = detectEol(file.text);
+  tab.mtime = file.mtime;
+  tab.conflict = false;
+  setTabText(tab, text);
+  tab.dirty = false;
 }
 
 function groupOfTab(tab) {
@@ -372,54 +447,15 @@ function ensureGroupEditor(group) {
 function createStateForTab(tab) {
   tab._coverageComp = new Compartment();
   const callbacks = {
-    complete: async (context) => {
-      const t = findTab(tab.id);
-      if (!t || t.kind === 'image') return null;
-      const text = context.state.doc.toString();
-      const pos = context.pos;
-      const prefixMatch = context.matchBefore(/[\w$]*/);
-      if (!context.explicit && (!prefixMatch || prefixMatch.from === prefixMatch.to)) {
-        // Member access auto-trigger after a dot.
-        const before = text.slice(0, pos);
-        if (!before.endsWith('.') && !before.endsWith('::')) return null;
-      }
-      const ctx = await invoke('heuristic_context', { text, anchor: pos, focus: pos });
-      if (!ctx.prefix && !context.explicit) {
-        const before = text.slice(0, pos);
-        if (!before.endsWith('.') && !before.endsWith('::')) return null;
-      }
-      const items = await invoke('heuristic_completions', { text, rel: t.rel, prefix: ctx.prefix });
-      let lspItems = [];
-      if (state.lspOpen.has(t.rel)) {
-        lspItems = await requestLspCompletions(t, text, pos);
-      }
-      const options = [];
-      const seen = new Set();
-      for (const item of [...lspItems, ...items]) {
-        const label = item.label;
-        if (!label || seen.has(label + '|' + (item.detail || ''))) continue;
-        seen.add(label + '|' + (item.detail || ''));
-        options.push({
-          label,
-          detail: item.detail || undefined,
-          type: item.kind || 'symbol',
-          apply: item.insertText || item.label,
-          boost: item.kind === 'snippet' ? 1 : 0,
-        });
-      }
-      if (!options.length) return null;
-      return { from: ctx.start, options, validFor: /^[\w$]*$/ };
-    },
+    completionSources: [
+      (context) => completeFromServer(findTab(tab.id), context),
+      (context) => completeFromFile(findTab(tab.id), context),
+    ],
     onChange: (update) => {
       const t = findTab(tab.id);
       if (!t) return;
       t.cmState = update.state;
-      t.text = update.state.doc.toString();
-      markDirty(t);
-      schedulePreview(tab.id);
-      scheduleLspChange(t);
-      state.coverage.stale.add(t.rel);
-      updateCoverageForTab(t);
+      onTabDocChanged(t);
       scheduleMinimap();
     },
     onCursor: (update) => {
@@ -437,6 +473,8 @@ function createStateForTab(tab) {
       const g = groupOfTab(t);
       if (g && state.activeGroup !== g) {
         state.activeGroup = g;
+        renderTabStrips();
+        renderStatusBar();
       }
     },
     onState: (update) => {
@@ -447,10 +485,6 @@ function createStateForTab(tab) {
       t.lastSelection = { anchor, head };
       if (update.geometryChanged && !update.docChanged) scheduleMinimap();
     },
-    keymap: [
-      { key: 'Mod-s', run: () => { const t = activeTab(); if (t) saveTab(t); return true; } },
-      { key: 'Mod-Shift-s', run: () => { const t = activeTab(); if (t) saveTabAs(t); return true; } },
-    ],
   };
   tab.cmState = createTabState({
     text: tab.text,
@@ -462,6 +496,69 @@ function createStateForTab(tab) {
     coverageComp: tab._coverageComp,
   });
   tab._callbacks = callbacks;
+}
+
+function shouldComplete(context) {
+  if (context.explicit || context.matchBefore(/[\w$]+/)) return true;
+  return !!context.matchBefore(/(\.|::)$/); // member access
+}
+
+function completionApply(entry) {
+  if (entry.snippet) return snippet(toCodeMirrorSnippet(entry.text));
+  return entry.text;
+}
+
+async function completeFromFile(tab, context) {
+  if (!tab || tab.kind === 'image' || !shouldComplete(context)) return null;
+  const text = context.state.doc.toString();
+  const ctx = await invoke('heuristic_context', { text, anchor: context.pos, focus: context.pos });
+  if (context.aborted) return null;
+  const items = await invoke('heuristic_completions', { text, rel: tab.rel, prefix: ctx.prefix });
+  const options = items.filter((item) => item.label).map((item) => ({
+    label: item.label,
+    detail: item.detail || undefined,
+    type: item.kind || 'symbol',
+    apply: completionApply({ snippet: !!item.template, text: item.template || item.insertText || item.label }),
+    boost: item.kind === 'snippet' ? 1 : -10,
+  }));
+  return options.length ? { from: ctx.start, options, validFor: /^[\w$]*$/ } : null;
+}
+
+async function completeFromServer(tab, context) {
+  if (!tab || !state.lspOpen.has(tab.rel) || !shouldComplete(context)) return null;
+  const text = context.state.doc.toString();
+  const word = context.matchBefore(/[\w$]*/);
+  const entries = await requestLspCompletions(tab, text, context.pos);
+  if (context.aborted || !entries.length) return null;
+  const key = (e) => e.sortText || e.label;
+  const ordered = [...entries].sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0));
+  const options = ordered.map((e, rank) => {
+    // The server may replace more than the typed word, such as the dot before it.
+    const from = e.editRange ? Math.min(positionToOffset(text, e.editRange.start), word.from) : word.from;
+    const after = e.editRange ? Math.max(0, positionToOffset(text, e.editRange.end) - context.pos) : 0;
+    let filter = e.filterText || e.label;
+    const lead = text.slice(from, word.from);
+    if (lead && filter.startsWith(lead)) filter = filter.slice(lead.length);
+    const insert = completionApply({ snippet: e.isSnippet, text: toEditorText(e.insertText || e.label) });
+    return {
+      label: filter,
+      displayLabel: e.label,
+      detail: e.detail || undefined,
+      type: e.deprecated ? 'deprecated' : e.kindLabel || 'symbol',
+      boost: (e.preselect ? 30 : 0) - (e.deprecated ? 20 : 0) + Math.max(-20, 20 - rank / 4),
+      info: e.documentation ? () => {
+        const el = document.createElement('div');
+        el.className = 'completion-docs';
+        el.innerHTML = markdownToSafeHtml(e.documentation);
+        return el;
+      } : undefined,
+      apply: (view, completion, _from, to) => {
+        if (typeof insert === 'function') insert(view, completion, from, to + after);
+        else view.dispatch({ ...insertCompletionText(view.state, insert, from, to + after), annotations: pickedCompletion.of(completion) });
+      },
+    };
+  });
+  return { from: word.from, options, validFor: /^[\w$]*$/ };
 }
 
 let minimapFrame = 0;
@@ -499,33 +596,34 @@ function schedulePreview(tabId) {
   }, 220);
 }
 
+/** Document updates reach the server in the order they were made. */
+let lspQueue = Promise.resolve();
+function lspSend(command, args) {
+  const run = lspQueue.then(() => invoke(command, args));
+  lspQueue = run.catch(() => {});
+  run.finally(() => scheduleLspPoll()).catch(() => {});
+  return run;
+}
+
 function scheduleLspChange(tab) {
   if (!tab || !isTextTab(tab.rel)) return;
-  if (!state.lspOpen.has(tab.rel)) {
-    openLspDocument(tab);
-  }
-  clearTimeout(lspChangeTimer);
-  lspChangeTimer = setTimeout(() => {
-    if (!state.lspOpen.has(tab.rel)) return;
-    invoke('lsp_change', { root: state.root, rel: tab.rel, text: tab.text }).catch(() => {});
+  if (!state.lspOpen.has(tab.rel)) openLspDocument(tab);
+  clearTimeout(tab.lspTimer);
+  tab.lspTimer = setTimeout(() => {
+    if (findTab(tab.id)) syncLspText(tab.rel, tab.text);
   }, 260);
 }
 
 function scheduleSignature(tab, docState) {
-  if (!tab || !['rust', 'python', 'javascript', 'typescript', 'java', 'go', 'cpp'].includes(extensionOf(tab.rel))) {
+  const caret = docState.selection.main.head;
+  const opens = caret > 0 && /[(,]/.test(docState.sliceDoc(caret - 1, caret));
+  if (!lspLanguage(tab.rel) || (!state.signature && !opens)) {
     hideSignature();
     return;
   }
-  const sel = docState.selection.main;
-  const text = docState.doc.toString();
-  const caret = sel.head;
-  if (caret > 0 && !['(', ','].includes(text[caret - 1] || '')) {
-    if (!state.signature) return;
-    hideSignature();
-    return;
-  }
-  invoke('heuristic_signature', { text, rel: tab.rel, caret })
+  invoke('heuristic_signature', { text: docState.doc.toString(), rel: tab.rel, caret })
     .then((sig) => {
+      if (tab.cmState !== docState && tab.cmState?.selection.main.head !== caret) return;
       if (!sig) {
         hideSignature();
         return;
@@ -605,7 +703,7 @@ function buildEditorGroups() {
     section.className = 'editor-group';
     section.dataset.group = group;
     section.innerHTML = `
-      <div class="tab-strip" data-tabstrip="${group}"></div>
+      <div class="tab-strip" role="tablist" aria-label="Open files" data-tabstrip="${group}"></div>
       <div class="tab-toolbar" data-toolbar="${group}" style="display:none"></div>
       <div class="editor-host">
         <div class="editor-pane" data-editor="${group}" style="display:none"></div>
@@ -633,6 +731,12 @@ function buildEditorGroups() {
     };
     wireScrollDriver(group);
     wireMinimap(group);
+    section.addEventListener('mousedown', () => {
+      if (state.activeGroup === group) return;
+      state.activeGroup = group;
+      renderTabStrips();
+      renderStatusBar();
+    });
   }
   const splitGrip = document.createElement('div');
   splitGrip.className = 'split-grip';
@@ -700,6 +804,17 @@ function applyDomSettings() {
 
 function wireGlobalEvents() {
   document.addEventListener('click', onDocumentClick);
+  document.addEventListener('auxclick', (ev) => {
+    if (ev.target.closest('a')) ev.preventDefault();
+  });
+  // A field with nothing left to undo must not make the browser undo the editor instead.
+  document.addEventListener('beforeinput', (ev) => {
+    if (/^history/.test(ev.inputType) && !ev.target.contains(document.activeElement)) {
+      ev.preventDefault();
+      ev.stopPropagation();
+    }
+  }, true);
+  document.addEventListener('submit', (ev) => ev.preventDefault());
   document.addEventListener('contextmenu', onDocumentContextMenu);
   document.addEventListener('input', onDocumentInput);
   document.addEventListener('change', onDocumentChange);
@@ -723,8 +838,43 @@ function wireGlobalEvents() {
   document.addEventListener('scroll', () => {}, true);
 }
 
+/** Follows a link in rendered Markdown. The window itself never navigates. */
+async function openRenderedLink(href, container, fromRel) {
+  if (/^(https?:|mailto:)/i.test(href)) {
+    invoke('open_external', { url: href }).catch((e) => logError('Could not open link', e));
+  } else if (href.startsWith('#')) {
+    scrollToAnchor(container, href.slice(1));
+  } else if (fromRel != null && !/^[a-z][a-z\d+.-]*:/i.test(href)) {
+    const rel = resolveRel(dirname(fromRel), href);
+    if (!rel) {
+      toast('That link points outside this workspace', 'error');
+      return;
+    }
+    if (state.tree.some((e) => e.isDir && e.rel === rel)) {
+      showInFiles(rel);
+      return;
+    }
+    const tab = await openFile(rel);
+    const anchor = href.split('#')[1];
+    if (tab && anchor && tab.kind === 'markdown') {
+      const group = groupOfTab(tab);
+      if (groupDom[group].preview.style.display === 'none') return;
+      await renderPreviewForGroup(group);
+      scrollToAnchor(groupDom[group].preview, anchor);
+    }
+  }
+}
+
 function onDocumentClick(ev) {
+  if (ev.target.closest('a')) ev.preventDefault();
+  // Rendered files and server messages are untrusted; nothing in them is an app control.
+  if (ev.target.closest('.preview-pane, .hover-card, .completion-docs')) return;
   const target = ev.target.closest('[data-action]');
+  const picked = !target && ev.target.closest('[data-patch-line]');
+  if (picked) {
+    if (!window.getSelection()?.toString()) toggleDiffLine(picked, ev.shiftKey);
+    return;
+  }
   if (!target) {
     const hit = ev.target.closest('[data-click]');
     if (hit) handleDataClick(hit, ev);
@@ -739,12 +889,14 @@ function handleDataClick(el, ev) {
   if (kind === 'tree-row') {
     const rel = el.dataset.rel;
     const isDir = el.dataset.dir === '1';
+    state.treeSelected = rel;
     if (isDir) {
       if (state.treeCollapsed.has(rel)) state.treeCollapsed.delete(rel);
       else state.treeCollapsed.add(rel);
       renderSidebar();
     } else {
       openFile(rel);
+      renderTreeRows();
     }
   } else if (kind === 'search-hit') {
     openFile(el.dataset.rel).then(() => revealInEditor(el.dataset.rel, Number(el.dataset.line), Number(el.dataset.col || 1), Number(el.dataset.len || 0)));
@@ -752,6 +904,11 @@ function handleDataClick(el, ev) {
     const rel = el.dataset.rel;
     const staged = el.dataset.staged === '1';
     openChangeDiff(rel, staged);
+  } else if (kind === 'conflict-row') {
+    openFile(el.dataset.rel).then((tab) => {
+      const at = tab?.text?.search(/^<{7}/m) ?? -1;
+      if (at >= 0) revealInEditor(tab.rel, tab.text.slice(0, at).split('\n').length, 1, 0);
+    });
   } else if (kind === 'history-row') {
     selectHistoryCommit(el.dataset.hash);
   } else if (kind === 'history-file') {
@@ -783,18 +940,20 @@ function onDocumentContextMenu(ev) {
       { label: 'New File…', action: () => promptNewFile(dir) },
       { label: 'New Folder…', action: () => promptNewFolder(dir) },
       { separator: true },
-      { label: 'Rename…', action: () => promptRename(rel) },
+      { label: 'Rename…', shortcut: 'F2', action: () => promptRename(rel) },
+      ...(isDir ? [] : [{ label: 'Duplicate…', action: () => duplicateFile(rel) }]),
       { label: 'Delete (Trash)', danger: true, action: () => confirmDelete(rel) },
       { separator: true },
       { label: 'Copy Path', action: () => copyText(`${state.root}/${rel}`) },
       { label: 'Copy Relative Path', action: () => copyText(rel) },
-      { label: isDir ? 'Reveal in File Manager' : 'Reveal in Finder', action: () => invoke('reveal_in_file_manager', { root: state.root, rel }).catch((e) => logError('Reveal failed', e)) },
+      { label: state.isMac ? 'Reveal in Finder' : 'Reveal in File Manager', action: () => invoke('reveal_in_file_manager', { root: state.root, rel }).catch((e) => logError('Reveal failed', e)) },
       { label: 'Open in New Window', action: () => openInNewWindow(rel) },
     ];
     if (!isDir) {
       items.push(
         { separator: true },
         { label: 'Compare with Previous (HEAD)', action: () => compareFileWithHead(rel) },
+        { label: 'Compare with Specific Revision…', action: () => promptCompareWith(rel) },
         { label: 'Search Commits for File…', action: () => openFileHistory(rel) },
         { label: 'Blame File', action: () => loadBlame(rel) },
       );
@@ -818,10 +977,12 @@ function onDocumentContextMenu(ev) {
         { label: 'Save', shortcut: modKey('S'), action: () => saveTab(tab) },
         { label: 'Save As…', shortcut: modKey('Shift+S'), action: () => saveTabAs(tab) },
         { separator: true },
+        { label: 'Move to Other Pane', action: () => { activateTab(group, tab.id); moveTabToOtherGroup(); } },
+        { separator: true },
         { label: 'Copy Path', action: () => copyText(`${state.root}/${tab.rel}`) },
         { label: 'Copy Relative Path', action: () => copyText(tab.rel) },
         { label: 'Show in Files', action: () => showInFiles(tab.rel) },
-        { label: 'Reveal in Finder', action: () => invoke('reveal_in_file_manager', { root: state.root, rel: tab.rel }).catch((e) => logError('Reveal failed', e)) },
+        { label: state.isMac ? 'Reveal in Finder' : 'Reveal in File Manager', action: () => invoke('reveal_in_file_manager', { root: state.root, rel: tab.rel }).catch((e) => logError('Reveal failed', e)) },
         { label: 'Open in New Window', action: () => openInNewWindow(tab.rel) },
       ],
       ev.clientX,
@@ -877,7 +1038,7 @@ function onDocumentChange(ev) {
     scheduleSessionSave();
   } else if (t.id === 'indent-width-select') {
     state.settings.indentWidth = Number(t.value) || 4;
-    recreateEditorStates();
+    applyEditorSettings();
     scheduleSessionSave();
   } else if (t.id === 'pull-mode-select') {
     state.settings.pullMode = t.value;
@@ -885,7 +1046,7 @@ function onDocumentChange(ev) {
   } else if (t.id === 'branch-select') {
     checkoutBranch(t.value);
   } else if (t.id === 'commit-amend') {
-    state.commitAmend = t.checked;
+    setAmend(t.checked);
   }
 }
 
@@ -894,15 +1055,19 @@ function onDocumentInput(ev) {
   if (!t || !t.id) return;
   switch (t.id) {
     case 'tree-filter':
+      // Redraw the rows only: replacing the input would lose its undo history.
       state.treeFilter = t.value;
-      renderSidebar();
+      refreshTreeRows();
       break;
     case 'search-query':
       state.search.query = t.value;
-      renderSidebar();
       scheduleWorkspaceSearch();
       break;
     case 'search-replace':
+      if (!state.search.replace !== !t.value) {
+        state.search.replace = t.value;
+        renderSearchResults();
+      }
       state.search.replace = t.value;
       break;
     case 'search-include':
@@ -926,7 +1091,8 @@ function onDocumentInput(ev) {
       break;
     case 'palette-input':
       state.palette.query = t.value;
-      updatePaletteRows();
+      state.palette.onQuery?.(t.value);
+      updatePaletteRows(true);
       break;
     case 'prompt-input':
       state.prompt.value = t.value;
@@ -960,27 +1126,12 @@ function wireSidebarGrip() {
 // Workspace and files
 // ---------------------------------------------------------------------------
 
-async function loadWorkspace(root, options = {}) {
-  state.root = root;
-  state.projectName = basename(root.replace(/\/+$/, '')) || root;
-  state.tree = await invoke('list_tree', { root });
-  if (options.openRel) {
-    await openFile(options.openRel);
-  }
-  renderSidebar();
-  applyDomSettings();
-  await refreshGit();
-  await startCoverage();
-  if (state.windowId === 'main') {
-    setTimeout(() => {
-      invoke('restore_windows').catch(() => {});
-    }, 400);
-  }
-}
-
 async function refreshTree() {
+  const { root } = state;
   try {
-    state.tree = await invoke('list_tree', { root: state.root });
+    const tree = await invoke('list_tree', { root });
+    if (root !== state.root || JSON.stringify(tree) === JSON.stringify(state.tree)) return;
+    state.tree = tree;
   } catch (err) {
     logError('Could not list workspace', err);
   }
@@ -1009,7 +1160,10 @@ async function openFile(rel, options = {}) {
     kind,
     text: null,
     savedText: '',
+    eol: '\n',
+    savedEol: '\n',
     mtime: null,
+    conflict: false, // the file changed on disk while this tab had unsaved text
     dirty: false,
     view: kind === 'markdown' ? options.view || 'source' : kind === 'svg' || kind === 'diagram' ? options.view || 'preview' : 'source',
     diagramStyle: options.diagramStyle || 0,
@@ -1027,7 +1181,9 @@ async function openFile(rel, options = {}) {
     caret: options.caret ?? null,
     scrollLine: options.scrollLine ?? null,
     previewScroll: options.previewScroll ?? null,
+    pendingFolds: options.collapsedFolds || null,
   };
+  const root = state.root;
   try {
     if (kind === 'image') {
       // Metadata loads asynchronously; the tab appears immediately with a loading state.
@@ -1038,13 +1194,22 @@ async function openFile(rel, options = {}) {
       loadImageTab(tab);
       return tab;
     }
-    const file = await invoke('read_text_file', { root: state.root, rel });
-    tab.text = file.text;
-    tab.savedText = file.text;
+    const file = await invoke('read_text_file', { root, rel });
+    tab.text = tab.savedText = toEditorText(file.text);
+    tab.eol = tab.savedEol = detectEol(file.text);
     tab.mtime = file.mtime;
   } catch (err) {
-    logError(`Could not open ${rel}`, err);
-    return null;
+    if (!options.allowMissing) {
+      logError(`Could not open ${rel}`, err);
+      return null;
+    }
+    tab.text = '';
+  }
+  if (root !== state.root) return null; // the workspace changed while reading
+  const raced = allTabs().find((t) => t.rel === rel);
+  if (raced) {
+    activateTab(groupOfTab(raced), raced.id);
+    return raced;
   }
   // Set before activating so it applies on open, not on some later render while typing.
   if (options.caret != null) {
@@ -1125,7 +1290,6 @@ function renderEditorGroups() {
 function renderGroup(group) {
   const dom = groupDom[group];
   if (!dom) return;
-  const g = state.groups[group];
   // Remember where the shown document is scrolled; tab.cmState is kept current by onState.
   const sourceWasVisible = !!dom.view && dom.editorPane.clientHeight > 0;
   const shownTab = dom.viewTabId ? findTab(dom.viewTabId) : null;
@@ -1188,6 +1352,10 @@ function renderGroup(group) {
       const lines = coverageLinesForTab(tab);
       dom.view.dispatch({ effects: tab._coverageComp.reconfigure(coverageDecorationsExtension(lines)) });
     }
+    if (tab.pendingFolds) {
+      dom.view.dispatch({ effects: foldLinesEffects(dom.view.state, tab.pendingFolds) });
+      tab.pendingFolds = null;
+    }
     if (tab.pendingCaret != null) {
       const pos = Math.min(tab.cmState.doc.length, tab.pendingCaret);
       dom.view.dispatch({ selection: { anchor: pos }, scrollIntoView: true });
@@ -1216,17 +1384,36 @@ function renderTabStrip(group) {
   const dom = groupDom[group];
   if (!dom) return;
   const g = state.groups[group];
+  const focusedTab = dom.strip.contains(document.activeElement);
   dom.strip.innerHTML = g.tabs
     .map((tab) => {
       const active = tab.id === g.activeId && state.activeGroup === group && state.activeView === 'editor';
       const icon = tab.kind === 'image' ? '🖼' : tab.kind === 'markdown' ? 'M↓' : tab.kind === 'svg' ? '◈' : tab.kind === 'diagram' ? '◇' : '';
-      return `<div class="tab-chip ${active ? 'active' : ''}" data-tab-id="${tab.id}">
+      return `<div class="tab-chip ${active ? 'active' : ''}" role="tab" aria-selected="${tab.id === g.activeId}" tabindex="${tab.id === g.activeId ? 0 : -1}" title="${escapeHtml(tab.rel)}" data-tab-id="${tab.id}">
         <span class="tab-name">${icon ? icon + ' ' : ''}${escapeHtml(tab.name)}</span>
         ${isDirty(tab) ? '<span class="dirty-dot" title="Unsaved changes"></span>' : ''}
-        <button class="tab-close" data-action="close-tab" data-tab-id="${tab.id}" title="Close">×</button>
+        <button class="tab-close" data-action="close-tab" data-tab-id="${tab.id}" title="Close" aria-label="Close ${escapeHtml(tab.name)}" tabindex="-1">×</button>
       </div>`;
     })
     .join('');
+  if (focusedTab) dom.strip.querySelector('[aria-selected="true"]')?.focus();
+  dom.strip.onkeydown = (ev) => {
+    const step = { ArrowLeft: -1, ArrowRight: 1 }[ev.key];
+    const id = ev.target.closest('.tab-chip')?.dataset.tabId;
+    if (!id || ev.metaKey || ev.ctrlKey || ev.altKey) return;
+    if (step) {
+      ev.preventDefault();
+      const index = g.tabs.findIndex((t) => t.id === id);
+      activateTab(group, g.tabs[(index + step + g.tabs.length) % g.tabs.length].id);
+    } else if (ev.key === 'Enter' || ev.key === ' ') {
+      ev.preventDefault();
+      activateTab(group, id);
+      focusActiveEditor();
+    } else if (ev.key === 'Delete') {
+      ev.preventDefault();
+      closeTab(id);
+    }
+  };
   dom.strip.onclick = (ev) => {
     const close = ev.target.closest('[data-action="close-tab"]');
     if (close) {
@@ -1300,20 +1487,18 @@ async function renderPreviewForGroup(group) {
       theme: state.theme,
       resolveImage: async (src) => {
         try {
-          let cleaned = decodeURIComponent(src).split('#')[0].split('?')[0];
-          if (cleaned.startsWith('./')) cleaned = cleaned.slice(2);
-          const dir = dirname(tab.rel);
-          const rel = cleaned.startsWith('/') ? cleaned.slice(1) : joinRel(dir, cleaned);
+          const rel = resolveRel(dirname(tab.rel), src);
+          if (!rel) return null;
           const media = await invoke('read_media', { root: state.root, rel });
           return `data:${media.mime};base64,${media.base64}`;
         } catch {
           return null;
         }
       },
-      openLink: (url) => invoke('open_external', { url }).catch((e) => logError('Could not open link', e)),
+      openLink: (href) => openRenderedLink(href, el, tab.rel),
     });
     if (tab.view === 'split' && dom.scrollDriver !== 'preview') syncSplitScroll(group);
-    else if (keepTop) el.scrollTop = keepTop;
+    else if (keepTop || tab.previewScroll) el.scrollTop = keepTop || tab.previewScroll;
   } else if (tab.kind === 'svg') {
     const blob = new Blob([tab.text], { type: 'image/svg+xml' });
     const url = URL.createObjectURL(blob);
@@ -1338,6 +1523,8 @@ function wireScrollDriver(group) {
   track(dom.editorPane, 'editor');
   track(dom.preview, 'preview');
   dom.preview.addEventListener('scroll', () => {
+    const tab = activeTab(group);
+    if (tab?.kind === 'markdown' && dom.preview.dataset.tabId === tab.id && dom.preview.childElementCount) tab.previewScroll = dom.preview.scrollTop;
     if (dom.scrollDriver === 'preview') syncSplitScroll(group);
   }, { passive: true });
 }
@@ -1429,7 +1616,6 @@ function renderImageView(group, tab) {
     el.onwheel = (ev) => {
       ev.preventDefault();
       const rect = el.getBoundingClientRect();
-      const natural = tab.image.natural || [1, 1];
       const resolved = resolveImageView(tab, [rect.width, rect.height]);
       if (ev.ctrlKey || ev.metaKey) {
         const factor = Math.exp(-ev.deltaY * 0.0025);
@@ -1643,7 +1829,7 @@ function serializeSettings() {
       diagramStyle: tab.diagramStyle || 0,
       caret,
       scrollLine: tab.scrollLine ?? null,
-      collapsedFolds: [],
+      collapsedFolds: tab.pendingFolds || (tab.cmState ? foldedLines(tab.cmState) : []),
       previewScroll: tab.previewScroll ?? null,
       zoom: tab.kind === 'image' ? tab.image.zoom : null,
     };
@@ -1709,6 +1895,7 @@ async function restoreSession(saved) {
       caret: layout?.caret,
       scrollLine: layout?.scrollLine,
       previewScroll: layout?.previewScroll,
+      collapsedFolds: layout?.collapsedFolds,
     });
     if (tab && layout?.caret != null && tab.kind !== 'image') tab.pendingCaret = layout.caret;
   };
@@ -1803,6 +1990,10 @@ function renderSidebar() {
   const sidebar = document.getElementById('sidebar');
   if (!sidebar) return;
   const focus = captureFocus(sidebar);
+  const oldScroll = sidebar.querySelector('.panel-scroll');
+  const keep = sidebar.dataset.tab === state.settings.sidebarTab ? oldScroll?.scrollTop || 0 : 0;
+  sidebar.dataset.tab = state.settings.sidebarTab;
+  const treeFocused = document.activeElement?.id === 'tree-list';
   const scmCount = state.git ? state.git.staged.length + state.git.unstaged.length + state.git.conflicts.length : 0;
   const diag = totalDiagnostics();
   const tab = state.settings.sidebarTab;
@@ -1820,7 +2011,19 @@ function renderSidebar() {
   else if (tab === 'search') renderSearchPanel(panel);
   else if (tab === 'scm') renderScmPanel(panel);
   else renderProblemsPanel(panel);
+  const scroll = sidebar.querySelector('.panel-scroll');
+  if (scroll && keep) {
+    scroll.scrollTop = keep;
+    if (scroll.id === 'tree-list') renderTreeRows();
+  }
+  if (treeFocused) document.getElementById('tree-list')?.focus({ preventScroll: true });
   restoreFocus(focus);
+}
+
+function renderProblemBadge() {
+  const button = document.querySelector('.side-tab[data-tab="problems"]');
+  const { total } = totalDiagnostics();
+  if (button) button.innerHTML = `Problems ${total ? `<span class="badge">${total}</span>` : ''}`;
 }
 
 function fileIcon(rel, isDir, open) {
@@ -1843,43 +2046,29 @@ function visibleTreeEntries() {
       .filter((e) => !e.isDir && e.rel.toLowerCase().includes(filter))
       .map((e) => ({ ...e, depth: 0 }));
   }
+  if (!state.treeCollapsed.size) return state.tree;
   const out = [];
-  const collapsed = state.treeCollapsed;
+  let hidden = null; // entries follow their folder, so one prefix is enough
   for (const entry of state.tree) {
-    let hidden = false;
-    for (const dir of collapsed) {
-      if (entry.rel.startsWith(dir + '/')) {
-        hidden = true;
-        break;
-      }
-    }
-    if (!hidden) out.push(entry);
+    if (hidden && entry.rel.startsWith(hidden)) continue;
+    hidden = entry.isDir && state.treeCollapsed.has(entry.rel) ? `${entry.rel}/` : null;
+    out.push(entry);
   }
   return out;
 }
 
+const TREE_ROW_HEIGHT = 23; // matches .tree-row
+
 function renderFilesPanel(panel) {
-  const entries = visibleTreeEntries();
   const fileCount = state.tree.filter((e) => !e.isDir).length;
-  const folderCount = state.tree.filter((e) => e.isDir).length;
-  const rows = entries
-    .map((entry) => {
-      const open = !state.treeCollapsed.has(entry.rel);
-      const depth = entry.depth;
-      const selected = state.treeSelected === entry.rel;
-      const icon = entry.isDir ? `<span class="tree-chevron">${open ? '▾' : '▸'}</span><span class="tree-icon">${open ? '📂' : '📁'}</span>` : `<span class="tree-chevron"></span><span class="tree-icon">${fileIcon(entry.rel, false, false)}</span>`;
-      const name = state.treeFilter.trim() ? entry.rel : entry.name;
-      return `<div class="tree-row ${selected ? 'selected' : ''}" data-click="tree-row" data-rel="${escapeHtml(entry.rel)}" data-dir="${entry.isDir ? '1' : '0'}" draggable="true" style="padding-left:${8 + depth * 12}px">${icon}<span class="tree-name">${escapeHtml(name)}</span></div>`;
-    })
-    .join('');
+  const filtering = !!state.treeFilter.trim();
+  state.treeEntries = visibleTreeEntries();
   panel.innerHTML = `
     <div class="panel-header">
-      <input id="tree-filter" class="input grow" placeholder="Filter files…" value="${escapeHtml(state.treeFilter)}" />
+      <input id="tree-filter" class="input grow" aria-label="Filter files" placeholder="Filter files…" value="${escapeHtml(state.treeFilter)}" />
       <button class="icon-btn" data-action="refresh-tree" title="Refresh files">↻</button>
     </div>
-    <div class="panel-scroll" id="tree-list">
-      ${rows || `<div class="empty-hint">${state.treeFilter.trim() ? 'No matching files' : 'This folder is empty'}</div>`}
-    </div>
+    <div class="panel-scroll" id="tree-list" role="tree" aria-label="Files" tabindex="0"></div>
     <div class="panel-footer">
       <div style="display:flex;gap:4px">
         <button class="icon-btn" data-action="new-file" title="New file">＋ File</button>
@@ -1887,11 +2076,95 @@ function renderFilesPanel(panel) {
       </div>
     </div>
     <div class="panel-footer">
-      <span>${fileCount} files · ${folderCount} folders</span>
-      <span>${state.treeFilter.trim() ? `${entries.length} shown` : 'drag to move'}</span>
+      <span>${fileCount} files · ${state.tree.length - fileCount} folders</span>
+      <span id="tree-shown">${filtering ? `${state.treeEntries.length} shown` : 'drag to move'}</span>
     </div>
   `;
-  wireTreeDrag(panel.querySelector('#tree-list'));
+  const list = panel.querySelector('#tree-list');
+  list.addEventListener('scroll', () => renderTreeRows(), { passive: true });
+  list.addEventListener('keydown', onTreeKeydown);
+  wireTreeDrag(list);
+  renderTreeRows();
+}
+
+function refreshTreeRows() {
+  state.treeEntries = visibleTreeEntries();
+  const shown = document.getElementById('tree-shown');
+  if (shown) shown.textContent = state.treeFilter.trim() ? `${state.treeEntries.length} shown` : 'drag to move';
+  renderTreeRows();
+}
+
+/** Draws only the rows in view, so big folders stay quick. */
+function renderTreeRows() {
+  const list = document.getElementById('tree-list');
+  if (!list) return;
+  const entries = state.treeEntries || [];
+  const filtering = !!state.treeFilter.trim();
+  if (!entries.length) {
+    list.innerHTML = `<div class="empty-hint">${filtering ? 'No matching files' : 'This folder is empty'}</div>`;
+    return;
+  }
+  const first = Math.max(0, Math.floor(list.scrollTop / TREE_ROW_HEIGHT) - 10);
+  const last = Math.min(entries.length, first + Math.ceil((list.clientHeight || 800) / TREE_ROW_HEIGHT) + 20);
+  const rows = entries.slice(first, last).map((entry) => {
+    const open = !state.treeCollapsed.has(entry.rel);
+    const selected = state.treeSelected === entry.rel;
+    const icon = entry.isDir
+      ? `<span class="tree-chevron">${open ? '▾' : '▸'}</span><span class="tree-icon">${open ? '📂' : '📁'}</span>`
+      : `<span class="tree-chevron"></span><span class="tree-icon">${fileIcon(entry.rel, false, false)}</span>`;
+    return `<div class="tree-row ${selected ? 'selected' : ''}" ${selected ? 'id="tree-selected"' : ''} role="treeitem" aria-level="${entry.depth + 1}" aria-selected="${selected}" ${entry.isDir ? `aria-expanded="${open}"` : ''} data-click="tree-row" data-rel="${escapeHtml(entry.rel)}" data-dir="${entry.isDir ? '1' : '0'}" draggable="true" style="padding-left:${8 + entry.depth * 12}px">${icon}<span class="tree-name">${escapeHtml(filtering ? entry.rel : entry.name)}</span></div>`;
+  });
+  list.innerHTML = `<div style="height:${first * TREE_ROW_HEIGHT}px"></div>${rows.join('')}<div style="height:${(entries.length - last) * TREE_ROW_HEIGHT}px"></div>`;
+  list.setAttribute('aria-activedescendant', 'tree-selected');
+}
+
+function revealTreeRow(rel) {
+  const list = document.getElementById('tree-list');
+  const index = (state.treeEntries || []).findIndex((e) => e.rel === rel);
+  if (!list || index < 0) return;
+  const top = index * TREE_ROW_HEIGHT;
+  if (top < list.scrollTop) list.scrollTop = top;
+  else if (top + TREE_ROW_HEIGHT > list.scrollTop + list.clientHeight) list.scrollTop = top + TREE_ROW_HEIGHT - list.clientHeight;
+  renderTreeRows();
+}
+
+function onTreeKeydown(ev) {
+  if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+  const entries = state.treeEntries || [];
+  const at = entries.findIndex((e) => e.rel === state.treeSelected);
+  const entry = entries[at];
+  const select = (index) => {
+    const next = entries[Math.min(entries.length - 1, Math.max(0, index))];
+    if (!next) return;
+    state.treeSelected = next.rel;
+    revealTreeRow(next.rel);
+  };
+  const collapsed = entry && state.treeCollapsed.has(entry.rel);
+  const toggle = () => {
+    if (collapsed) state.treeCollapsed.delete(entry.rel);
+    else state.treeCollapsed.add(entry.rel);
+    renderSidebar();
+  };
+  const actions = {
+    ArrowDown: () => select(at + 1),
+    ArrowUp: () => select(at < 0 ? 0 : at - 1),
+    Home: () => select(0),
+    End: () => select(entries.length - 1),
+    ArrowRight: () => entry?.isDir && (collapsed ? toggle() : select(at + 1)),
+    ArrowLeft: () => {
+      if (entry?.isDir && !collapsed) toggle();
+      else if (entry) select(entries.findIndex((e) => e.rel === dirname(entry.rel)));
+    },
+    Enter: () => entry && (entry.isDir ? toggle() : openFile(entry.rel)),
+    ' ': () => entry && (entry.isDir ? toggle() : openFile(entry.rel)),
+    F2: () => entry && promptRename(entry.rel),
+    Delete: () => entry && confirmDelete(entry.rel),
+    Backspace: () => entry && confirmDelete(entry.rel),
+  };
+  if (!actions[ev.key]) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  actions[ev.key]();
 }
 
 function wireTreeDrag(container) {
@@ -1950,16 +2223,13 @@ async function moveOrCopyRel(from, targetDir, copy) {
 
 function updateOpenTabsAfterMove(from, to) {
   for (const tab of allTabs()) {
-    if (tab.rel === from) {
-      tab.rel = to;
-      tab.name = basename(to);
-    } else if (tab.rel.startsWith(from + '/')) {
-      tab.rel = to + tab.rel.slice(from.length);
-      tab.name = basename(tab.rel);
-    }
+    if (tab.rel !== from && !tab.rel.startsWith(from + '/')) continue;
+    closeLspDocument(tab.rel);
+    retargetTab(tab, to + tab.rel.slice(from.length));
+    openLspDocument(tab);
   }
-  renderTabStrips();
-  renderGroup(state.activeGroup);
+  scheduleDraftSave();
+  renderEditorGroups();
 }
 
 function scheduleWorkspaceSearch() {
@@ -1973,13 +2243,10 @@ async function runWorkspaceSearch() {
     if (state.search.activeId != null) {
       invoke('search_cancel', { id: state.search.activeId }).catch(() => {});
     }
-    state.search.activeId = null;
-    state.search.cancelling = false;
-    state.search.hits = [];
-    state.search.summary = null;
-    state.search.pending = false;
-    state.search.error = null;
-    renderSidebar();
+    state.search.gen++;
+    Object.assign(state.search, { activeId: null, cancelling: false, hits: [], summary: null, pending: false, error: null });
+    renderSearchResults();
+    renderStatusBar();
     return;
   }
   if (state.search.activeId != null && state.search.pending) {
@@ -1990,23 +2257,22 @@ async function runWorkspaceSearch() {
   state.search.pending = true;
   state.search.cancelling = false;
   state.search.error = null;
+  state.search.progress = null;
   renderSearchResults();
   renderStatusBar();
+  const progress = setInterval(async () => {
+    const now = await invoke('search_progress', { id: gen }).catch(() => null);
+    if (gen !== state.search.gen || !state.search.pending || !now) return;
+    state.search.progress = now;
+    renderSearchResults();
+  }, 250);
   try {
     const result = await invoke('workspace_search', {
       id: gen,
       root: state.root,
       query: q,
-      options: {
-        matchCase: state.search.matchCase,
-        wholeWord: state.search.wholeWord,
-        regex: state.search.regex,
-        include: state.search.include,
-        exclude: state.search.exclude,
-        maxFiles: state.settings.searchMaxFiles,
-        maxHits: state.settings.searchMaxHits,
-      },
-    });
+      options: searchOptions(),
+    }).finally(() => clearInterval(progress));
     if (gen !== state.search.gen) return;
     state.search.hits = result.hits;
     state.search.summary = result;
@@ -2023,7 +2289,6 @@ async function runWorkspaceSearch() {
   }
   renderSearchResults();
   renderStatusBar();
-  renderSidebar();
 }
 
 function renderSearchPanel(panel) {
@@ -2038,7 +2303,7 @@ function renderSearchPanel(panel) {
       <button class="icon-btn ${s.regex ? 'active' : ''}" data-action="search-option" data-option="regex" title="Regular expression">.*</button>
       <span class="grow"></span>
       <button class="btn" data-action="run-search">Search</button>
-      ${s.pending ? `<button class="btn danger" data-action="cancel-search" ${s.cancelling ? 'disabled' : ''}>${s.cancelling ? 'Cancelling…' : 'Cancel'}</button>` : ''}
+      <button class="btn danger" data-action="cancel-search" hidden>Cancel</button>
     </div>
     <div class="panel-header" style="padding-top:0;gap:4px">
       <input id="search-include" class="input grow" placeholder="Include e.g. *.rs" value="${escapeHtml(s.include)}" style="width:45%" />
@@ -2057,12 +2322,16 @@ function renderSearchResults() {
   const results = document.getElementById('search-results');
   if (!results) return;
   const s = state.search;
+  const cancel = document.querySelector('[data-action="cancel-search"]');
+  cancel.hidden = !s.pending;
+  cancel.disabled = s.cancelling;
+  document.querySelector('[data-action="replace-all"]').disabled = !s.query;
   if (s.error) {
     results.innerHTML = `<div class="empty-hint" style="color:var(--danger)">${escapeHtml(s.error)}</div>`;
     return;
   }
   if (s.pending) {
-    results.innerHTML = `<div class="search-summary">${s.cancelling ? 'Cancelling…' : 'Searching…'}</div>`;
+    results.innerHTML = `<div class="search-summary">${s.cancelling ? 'Cancelling…' : s.progress ? `Searching… ${s.progress[0]} of ${s.progress[1]} files, ${s.progress[2]} hits` : 'Searching…'}</div>`;
     return;
   }
   if (!s.query) {
@@ -2073,23 +2342,39 @@ function renderSearchResults() {
   const summary = s.summary;
   const summaryLine = `${s.hits.length}${summary.hitsTruncated ? '+' : ''} hits in ${summary.filesScanned} of ${summary.filesTotal} files${summary.filesTruncated ? ' (file limit reached)' : ''}${summary.cancelled ? ' · cancelled (partial results)' : ''}`;
   const groups = new Map();
+  const indexes = new Map(s.hits.map((hit, i) => [hit, i]));
   for (const hit of s.hits) {
     if (!groups.has(hit.rel)) groups.set(hit.rel, []);
     groups.get(hit.rel).push(hit);
   }
-  let html = `<div class="search-summary">${escapeHtml(summaryLine)}</div>`;
+  let html = `<div class="search-summary"><span>${escapeHtml(summaryLine)}</span><button class="icon-btn" data-action="search-limits" title="Change search limits">Limits…</button></div>`;
   if (!s.hits.length) {
     html += `<div class="empty-hint">No matches found</div>`;
   }
   for (const [rel, hits] of groups) {
     html += `<div class="search-file"><span>${escapeHtml(rel)}</span><span class="badge">${hits.length}</span></div>`;
     for (const hit of hits) {
-      html += `<div class="search-hit" data-click="search-hit" data-rel="${escapeHtml(rel)}" data-line="${hit.line}" data-col="${hit.column}" data-len="${Math.max(1, hit.end - hit.start)}">
+      html += `<div class="search-hit" role="button" tabindex="0" data-click="search-hit" data-rel="${escapeHtml(rel)}" data-line="${hit.line}" data-col="${hit.column}" data-len="${Math.max(1, hit.end - hit.start)}">
         <div class="line-text"><span class="line-no">${hit.line}:${hit.column}</span>${escapeHtml(hit.preview || hit.lineText)}</div>
+        ${s.replace ? `<button class="hit-replace" data-action="replace-hit" data-index="${indexes.get(hit)}" title="Replace this match">Replace</button>` : ''}
       </div>`;
     }
   }
   results.innerHTML = html;
+}
+
+function conflictRowHtml(entry) {
+  const rel = escapeHtml(entry.rel);
+  const button = (choice, label, title) => `<button data-action="resolve-conflict" data-rel="${rel}" data-choice="${choice}" title="${title}">${label}</button>`;
+  return `
+    <div class="change-row conflict" role="button" tabindex="0" data-click="conflict-row" data-rel="${rel}" title="${rel}">
+      <span class="status status-U">!</span>
+      <span class="rel">${rel}</span>
+      <span class="row-actions">
+        ${button('ours', 'Ours', 'Keep the current side')}${button('theirs', 'Theirs', 'Keep the incoming side')}${button('both', 'Both', 'Keep both sides, current first')}
+        <button data-action="stage-file" data-rel="${rel}" title="Mark as resolved">Stage</button>
+      </span>
+    </div>`;
 }
 
 function renderScmPanel(panel) {
@@ -2109,11 +2394,12 @@ function renderScmPanel(panel) {
     opBanner = `<div class="operation-banner"><strong>${label}</strong><span class="grow"></span>
       <button class="btn primary" data-action="git-continue">Continue</button>
       <button class="btn danger" data-action="git-abort">Abort</button>
+      ${op !== 'merge' ? '<button class="btn" data-action="git-skip" title="Leave out the current commit">Skip</button>' : ''}
       ${op.startsWith('rebase') ? `<button class="btn" data-action="show-rebase-todo">Edit todo</button>` : ''}
     </div>`;
   }
   const rowHtml = (entry, staged) => `
-    <div class="change-row" data-click="change-row" data-rel="${escapeHtml(entry.rel)}" data-staged="${staged ? '1' : '0'}" title="${escapeHtml(entry.rel)}">
+    <div class="change-row" role="button" tabindex="0" data-click="change-row" data-rel="${escapeHtml(entry.rel)}" data-staged="${staged ? '1' : '0'}" title="${escapeHtml(entry.rel)}">
       <span class="status status-${escapeHtml((entry.status || 'M')[0])}">${escapeHtml((entry.status || 'M')[0])}</span>
       <span class="rel">${escapeHtml(entry.rel)}</span>
       <span class="row-actions">
@@ -2123,20 +2409,21 @@ function renderScmPanel(panel) {
       </span>
     </div>`;
   const conflicts = g.conflicts.length
-    ? `<div class="section-title">Conflicts <span class="badge">${g.conflicts.length}</span></div>${g.conflicts.map((e) => rowHtml(e, false)).join('')}`
+    ? `<div class="section-title">Conflicts <span class="badge">${g.conflicts.length}</span></div>${g.conflicts.map(conflictRowHtml).join('')}`
     : '';
   const staged = g.staged.length
     ? `<div class="section-title">Staged changes <span><button class="icon-btn" data-action="unstage-all">Unstage all</button></span></div>${g.staged.map((e) => rowHtml(e, true)).join('')}`
     : '';
   const unstaged = g.unstaged.length
-    ? `<div class="section-title">Changes <span><button class="icon-btn" data-action="stage-all">Stage all</button></span></div>${g.unstaged.map((e) => rowHtml(e, false)).join('')}`
+    ? `<div class="section-title">Changes <span><button class="icon-btn" data-action="discard-all">Discard all</button><button class="icon-btn" data-action="stage-all">Stage all</button></span></div>${g.unstaged.map((e) => rowHtml(e, false)).join('')}`
     : '';
   const clean = !g.staged.length && !g.unstaged.length && !g.conflicts.length;
   panel.innerHTML = `
     <div class="panel-header" style="flex-direction:column;align-items:stretch;gap:6px">
       <div style="display:flex;gap:5px;align-items:center">
-        <select id="branch-select" class="input grow" title="Current branch">${branchOptions}</select>
+        <select id="branch-select" class="input grow" title="Current branch">${g.branch && (g.branches || []).some((b) => b.name === g.branch) ? '' : `<option value="" selected>${escapeHtml(g.branch || 'detached HEAD')}</option>`}${branchOptions}</select>
         <button class="icon-btn" data-action="new-branch" title="Create and check out a new branch">＋</button>
+        <button class="icon-btn" data-action="git-more" title="More Git actions" aria-label="More Git actions">⋯</button>
       </div>
       <div style="display:flex;gap:4px;flex-wrap:wrap">
         <button class="btn" data-action="git-fetch" ${state.gitBusy ? 'disabled' : ''}>Fetch</button>
@@ -2188,7 +2475,7 @@ function renderProblemsPanel(panel) {
         .map((d) => {
           const line = (d.range?.start?.line ?? 0) + 1;
           const col = (d.range?.start?.character ?? 0) + 1;
-          return `<div class="problem-row" data-click="problem-row" data-rel="${escapeHtml(d.rel)}" data-line="${line}" data-col="${col}">
+          return `<div class="problem-row" role="button" tabindex="0" data-click="problem-row" data-rel="${escapeHtml(d.rel)}" data-line="${line}" data-col="${col}">
             <div class="problem-msg"><span class="sev-${escapeHtml(d.severity)}">●</span> ${escapeHtml(d.message)}</div>
             <div class="problem-loc">${escapeHtml(d.rel)}:${line}:${col}${d.source ? ` · ${escapeHtml(d.source)}` : ''}</div>
           </div>`;
@@ -2203,9 +2490,10 @@ function renderProblemsPanel(panel) {
 // ---------------------------------------------------------------------------
 
 function renderWelcome(el) {
-  if (el.dataset.rendered === '1' && el.innerHTML) return;
-  el.dataset.rendered = '1';
   const recents = state.recents;
+  const key = JSON.stringify(recents);
+  if (el.dataset.rendered === key && el.innerHTML) return;
+  el.dataset.rendered = key;
   el.innerHTML = `
     <div>
       <h1>Tinta</h1>
@@ -2222,13 +2510,13 @@ function renderWelcome(el) {
       <div class="welcome-card">
         <h3>Recent folders</h3>
         ${recents.folders.length
-          ? recents.folders.slice(0, 8).map((p) => `<div class="recent-item" data-click="recent-folder" data-path="${escapeHtml(p)}"><span>${escapeHtml(basename(p.replace(/\/+$/, '')) || p)}</span><span class="path">${escapeHtml(p)}</span></div>`).join('')
+          ? recents.folders.slice(0, 8).map((p) => `<div class="recent-item" role="button" tabindex="0" data-click="recent-folder" data-path="${escapeHtml(p)}"><span>${escapeHtml(basename(p.replace(/\/+$/, '')) || p)}</span><span class="path">${escapeHtml(p)}</span></div>`).join('')
           : '<div class="empty-hint">No recent folders yet.</div>'}
       </div>
       <div class="welcome-card">
         <h3>Recent files</h3>
         ${recents.files.length
-          ? recents.files.slice(0, 8).map((p) => `<div class="recent-item" data-click="recent-file" data-path="${escapeHtml(p)}"><span>${escapeHtml(basename(p))}</span><span class="path">${escapeHtml(p)}</span></div>`).join('')
+          ? recents.files.slice(0, 8).map((p) => `<div class="recent-item" role="button" tabindex="0" data-click="recent-file" data-path="${escapeHtml(p)}"><span>${escapeHtml(basename(p))}</span><span class="path">${escapeHtml(p)}</span></div>`).join('')
           : '<div class="empty-hint">No recent files yet.</div>'}
       </div>
     </div>
@@ -2283,8 +2571,8 @@ function renderStatusBar() {
       right += `<button class="status-item" data-action="zoom-actual" title="Actual size">1:1</button>`;
     } else {
       right += `<button class="status-item" id="status-cursor" data-action="goto-line" title="Go to line">Ln ${state.lastCursor.line}, Col ${state.lastCursor.col}${state.lastCursor.selected ? ` (${state.lastCursor.selected} selected)` : ''}</button>`;
-      right += `<button class="status-item" data-action="change-indent" title="Indentation">Spaces: ${state.settings.indentWidth}</button>`;
-      right += `<button class="status-item" data-action="toggle-eol" title="Line endings">${lineEndingLabel(tab.text)}</button>`;
+      right += `<button class="status-item" data-action="change-indent" title="Indentation">${state.settings.useTabs ? 'Tabs' : 'Spaces'}: ${state.settings.indentWidth}</button>`;
+      right += `<button class="status-item" data-action="toggle-eol" title="Line endings">${tab.eol === '\r\n' ? 'CRLF' : 'LF'}</button>`;
       right += `<span class="status-item">${escapeHtml(languageLabel(tab.rel))}</span>`;
       right += `<button class="status-item" data-action="font-down" title="Decrease font size">${state.settings.fontSize}px</button>`;
     }
@@ -2308,17 +2596,6 @@ function coverageLinesForTab(tab) {
   if (!state.coverage.visible || !state.coverage.data) return [];
   const file = state.coverage.data.files.find((f) => f.rel === tab.rel);
   return file ? file.lines : [];
-}
-
-function updateCoverageForTab(tab) {
-  if (!tab || !tab._coverageComp) return;
-  const group = groupOfTab(tab);
-  if (!group) return;
-  const dom = groupDom[group];
-  if (!dom?.view || dom.renderedTabId !== tab.id) return;
-  try {
-    dom.view.dispatch({ effects: tab._coverageComp.reconfigure(coverageDecorationsExtension(coverageLinesForTab(tab))) });
-  } catch {}
 }
 
 function applyDiagnosticsForTab(tab, view) {
@@ -2391,23 +2668,32 @@ function showHistoryView() {
 
 function changesListHtml(g) {
   const row = (entry, staged) => `
-    <div class="change-row" data-click="change-row" data-rel="${escapeHtml(entry.rel)}" data-staged="${staged ? '1' : '0'}" title="${escapeHtml(entry.rel)}">
+    <div class="change-row" role="button" tabindex="0" data-click="change-row" data-rel="${escapeHtml(entry.rel)}" data-staged="${staged ? '1' : '0'}" title="${escapeHtml(entry.rel)}">
       <span class="status status-${escapeHtml((entry.status || 'M')[0])}">${escapeHtml((entry.status || 'M')[0])}</span>
       <span class="rel">${escapeHtml(entry.rel)}</span>
       ${state.diff && state.diff.rel === entry.rel && state.diffStaged === staged ? '<span class="badge">viewing</span>' : ''}
     </div>`;
   let html = '';
-  if (g.conflicts.length) html += `<div class="section-title">Conflicts</div>${g.conflicts.map((e) => row(e, false)).join('')}`;
+  if (g.conflicts.length) html += `<div class="section-title">Conflicts</div>${g.conflicts.map(conflictRowHtml).join('')}`;
   if (g.staged.length) html += `<div class="section-title">Staged <button class="icon-btn" data-action="unstage-all">Unstage all</button></div>${g.staged.map((e) => row(e, true)).join('')}`;
   if (g.unstaged.length) html += `<div class="section-title">Changes <button class="icon-btn" data-action="stage-all">Stage all</button></div>${g.unstaged.map((e) => row(e, false)).join('')}`;
   if (!g.staged.length && !g.unstaged.length && !g.conflicts.length) html = '<div class="empty-hint">Working tree clean.</div>';
   return html;
 }
 
-function diffHtml(rows) {
+function diffHtml(rows, pick = null) {
   return state.diffMode === 'split'
-    ? `<div class="diff-view diff-split">${rowsToSplitHtml(rows)}</div>`
-    : `<div class="diff-view">${rowsToHtml(rows)}</div>`;
+    ? `<div class="diff-view diff-split">${rowsToSplitHtml(rows, pick)}</div>`
+    : `<div class="diff-view">${rowsToHtml(rows, pick)}</div>`;
+}
+
+/** Lines can be picked unless the file is new, binary or in conflict. */
+function diffPicker() {
+  const { rel, patch } = state.diff;
+  const entry = state.git?.changes?.find((c) => c.rel === rel);
+  if (!entry || entry.conflicted || (!state.diffStaged && entry.status === '??') || !patch.includes('\n@@ ')) return null;
+  const actions = state.diffStaged ? [['apply-hunk', 'Unstage hunk']] : [['apply-hunk', 'Stage hunk'], ['discard-hunk', 'Discard hunk']];
+  return { selected: state.diffPicked, actions };
 }
 
 function diffModeToggle() {
@@ -2429,7 +2715,7 @@ function renderChangesView(root) {
     } else if (state.diff.error) {
       detail = `<div class="empty-hint" style="color:var(--danger)">${escapeHtml(state.diff.error)}</div>`;
     } else {
-      detail = `${diffHtml(parseUnifiedDiff(state.diff.patch || ''))}`;
+      detail = diffHtml(parseUnifiedDiff(state.diff.patch || ''), diffPicker());
     }
   } else {
     detail = `<div class="empty-hint">Select a changed file to view its diff.</div>`;
@@ -2453,6 +2739,7 @@ function renderChangesView(root) {
           <div class="git-header">
             ${state.diff ? `<strong>${escapeHtml(state.diff.rel)}</strong><span class="badge">${state.diffStaged ? 'staged' : 'working'}</span>
               ${state.diffStaged ? `<button class="btn" data-action="unstage-file" data-rel="${escapeHtml(state.diff.rel)}">Unstage</button>` : `<button class="btn" data-action="stage-file" data-rel="${escapeHtml(state.diff.rel)}">Stage</button>`}` : '<span>Diff</span>'}
+            <span id="picked-bar"></span>
             <span class="grow"></span>
             ${diffModeToggle()}
           </div>
@@ -2461,6 +2748,7 @@ function renderChangesView(root) {
       </div>
     </div>
   `;
+  renderPickedBar();
   if (!state.diff && !state.diffAutoTried) {
     const first = g.conflicts[0] || g.unstaged[0] || g.staged[0];
     if (first) {
@@ -2471,6 +2759,10 @@ function renderChangesView(root) {
 }
 
 async function openChangeDiff(rel, staged, silent = false) {
+  const again = state.diff?.rel === rel && state.diffStaged === staged;
+  const scroll = again ? document.querySelector('.git-detail .git-detail-scroll')?.scrollTop || 0 : 0;
+  state.diffPicked.clear();
+  state.diffAnchor = null;
   state.diff = { rel, staged, patch: '', loading: true, error: null };
   state.diffStaged = staged;
   if (state.activeView !== 'changes') {
@@ -2488,6 +2780,8 @@ async function openChangeDiff(rel, staged, silent = false) {
     if (err && err.stderr !== undefined) logError('Diff failed', err);
   }
   renderMainView();
+  const pane = document.querySelector('.git-detail .git-detail-scroll');
+  if (pane && scroll) pane.scrollTop = scroll;
   renderSidebar();
 }
 
@@ -2574,7 +2868,7 @@ function renderHistoryView(root) {
             ${!h.loading && !commits.length ? `<div class="empty-hint">${query ? 'No commits match every search term.' : 'No commits yet.'}</div>` : ''}
             ${commits
               .map(
-                (c) => `<div class="list-row commit-row ${c.hash === h.selectedHash ? 'selected' : ''}" data-click="history-row" data-hash="${escapeHtml(c.hash)}">
+                (c) => `<div class="list-row commit-row ${c.hash === h.selectedHash ? 'selected' : ''}" role="button" tabindex="0" data-click="history-row" data-hash="${escapeHtml(c.hash)}">
                   <div class="subject">${highlightTerms(c.subject, query)}</div>
                   <div class="meta">${escapeHtml(c.short)} · ${escapeHtml(c.author)} · ${escapeHtml(formatDate(c.date))}${c.refs ? ` · ${escapeHtml(c.refs)}` : ''}</div>
                 </div>`,
@@ -2601,7 +2895,7 @@ function renderBlameView(root) {
   else {
     body = b.lines
       .map(
-        (line) => `<div class="blame-row diff-line" data-click="blame-row" data-rel="${escapeHtml(b.rel)}" data-line="${line.line}" data-hash="${escapeHtml(line.hash)}" data-short="${escapeHtml(line.short)}" style="cursor:pointer">
+        (line) => `<div class="blame-row diff-line" role="button" tabindex="0" data-click="blame-row" data-rel="${escapeHtml(b.rel)}" data-line="${line.line}" data-hash="${escapeHtml(line.hash)}" data-short="${escapeHtml(line.short)}" style="cursor:pointer">
           <span class="ln" style="width:42px">${line.line}</span>
           <span class="blame-meta" style="width:230px;min-width:230px;padding:0 6px;color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--font-ui);font-size:11px">${escapeHtml(line.short)} ${escapeHtml(line.author)} ${escapeHtml(line.date)}</span>
           <span class="code" style="color:var(--text)">${escapeHtml(line.code)}</span>
@@ -2640,13 +2934,19 @@ function renderCompareView(root) {
   `;
 }
 
+/** Reads Git status and redraws only when it changed, so the poll never disturbs the sidebar. */
 async function refreshGit() {
+  const { root } = state;
+  let changed = false;
   try {
-    const status = await invoke('git_status', { root: state.root });
+    const status = await invoke('git_status', { root });
+    if (root !== state.root) return;
+    changed = JSON.stringify(status) !== JSON.stringify(state.git);
     state.git = status;
   } catch (err) {
     console.warn('git status failed', err);
   }
+  if (!changed) return;
   renderSidebar();
   applyDomSettings();
   renderStatusBar();
@@ -2657,51 +2957,146 @@ async function refreshGitAndView() {
   if (state.activeView === 'changes') renderMainView();
 }
 
+let retryGit = null;
+
 function runGitAction(context, fn, options = {}) {
   if (state.gitBusy) {
     toast('Another Git operation is running', 'error');
     return Promise.resolve(null);
   }
   state.gitBusy = context;
+  retryGit = null;
   renderSidebar();
   renderStatusBar();
   return (async () => {
     try {
       const result = await fn();
-      if (result?.output) {
-        setStatus(result.output.split('\n')[0].slice(0, 160));
-      } else {
-        setStatus(`${context.replace(/ failed$/i, '')} complete`);
-      }
+      setStatus(result?.output ? result.output.split('\n')[0].slice(0, 160) : `${context.replace(/ failed$/i, '')} complete`);
       return result;
     } catch (err) {
+      retryGit = () => runGitAction(context, fn, options);
       logError(context, err);
       return null;
     } finally {
       state.gitBusy = null;
       await refreshGit();
+      await checkDisk();
       if (!options.keepTree) await refreshTree();
-      if (state.activeView === 'changes' || state.activeView === 'history' || state.activeView === 'blame') {
-        if (state.activeView === 'changes' && state.diff) {
-          const d = state.diff;
-          if (!state.git?.changes?.some((c) => c.rel === d.rel)) state.diff = null;
-          else openChangeDiff(d.rel, state.diffStaged, true);
-        }
-        renderMainView();
+      if (state.activeView === 'changes' && state.diff) {
+        const { rel } = state.diff;
+        const still = state.git?.changes?.find((c) => c.rel === rel && (state.diffStaged ? c.staged : c.unstaged));
+        const other = state.git?.changes?.find((c) => c.rel === rel && !c.conflicted);
+        if (still) await openChangeDiff(rel, state.diffStaged, true);
+        else if (other) await openChangeDiff(rel, other.staged, true);
+        else state.diff = null;
       }
+      if (state.activeView === 'history') loadHistory();
+      else if (state.activeView !== 'editor') renderMainView();
       renderSidebar();
+      renderStatusBar();
     }
   })();
 }
 
+/** Staging marks a conflict as resolved, so make sure the markers are really gone. */
 async function stageFile(rel) {
+  if (state.git?.conflicts.some((c) => c.rel === rel)) {
+    const tab = allTabs().find((t) => t.rel === rel);
+    if (tab && isDirty(tab) && !(await confirmDirty({ title: `Save ${tab.name} before staging it?`, only: [tab] }))) return;
+    const file = await invoke('read_text_file', { root: state.root, rel }).catch(() => null);
+    if (file && hasConflictMarkers(toEditorText(file.text))) {
+      const answer = await ask({
+        title: 'Conflict markers remain',
+        message: `${rel} still contains conflict markers. Mark it as resolved anyway?`,
+        buttons: [{ label: 'Cancel', value: null }, { label: 'Stage anyway', kind: 'danger', value: 'stage' }],
+      });
+      if (!answer) return;
+    }
+  }
   await runGitAction('Stage failed', () => invoke('git_stage', { root: state.root, rels: [rel] }), { keepTree: true });
 }
+
+async function resolveConflict(rel, choice) {
+  const tab = allTabs().find((t) => t.rel === rel);
+  if (tab && isDirty(tab)) {
+    toast(`Save or undo your changes to ${tab.name} first`, 'error');
+    return;
+  }
+  await runGitAction('Resolve failed', () => invoke('git_resolve_conflict', { root: state.root, rel, choice }));
+}
+
+/** Discards every unstaged change. New files go to the Trash. */
+async function discardAll() {
+  const files = state.git?.unstaged || [];
+  if (!files.length) return;
+  const answer = await ask({
+    title: 'Discard all changes?',
+    message: `Discard unstaged changes in ${files.length} file${files.length === 1 ? '' : 's'}? Edits to tracked files cannot be brought back. New files move to the Trash.`,
+    buttons: [{ label: 'Cancel', value: null }, { label: 'Discard All', kind: 'danger', value: 'discard' }],
+  });
+  if (answer) await runGitAction('Discard failed', () => invoke('git_discard_all', { root: state.root }));
+}
+
+/** Stages, unstages or discards one hunk, or the lines picked in the diff. */
+async function applyDiffLines(discard, hunk = null) {
+  const { diff } = state;
+  if (!diff?.patch) return;
+  let lines = [...state.diffPicked];
+  if (hunk != null) {
+    lines = [];
+    const all = diff.patch.split('\n');
+    for (const row of parseUnifiedDiff(diff.patch)) {
+      if (row.line > hunk && row.type === 'hunk') break;
+      if (row.line > hunk && (row.type === 'add' || row.type === 'del') && all[row.line]) lines.push(row.line);
+    }
+  }
+  if (!lines.length) return;
+  if (discard) {
+    const answer = await ask({
+      title: 'Discard lines?',
+      message: `Discard ${lines.length} changed line${lines.length === 1 ? '' : 's'} in ${diff.rel}? This cannot be undone.`,
+      buttons: [{ label: 'Cancel', value: null }, { label: 'Discard', kind: 'danger', value: 'discard' }],
+    });
+    if (!answer) return;
+  }
+  state.diffPicked.clear();
+  const { rel, staged, patch } = diff;
+  const context = discard ? 'Discard failed' : staged ? 'Unstage failed' : 'Stage failed';
+  await runGitAction(context, () => invoke('git_apply_lines', { root: state.root, rel, staged, discard, lines, patch }), { keepTree: true });
+}
+
+function toggleDiffLine(el, extend) {
+  const line = Number(el.dataset.patchLine);
+  const on = !state.diffPicked.has(line);
+  const from = extend && state.diffAnchor != null ? state.diffAnchor : line;
+  for (const row of document.querySelectorAll('#view-root [data-patch-line]')) {
+    const n = Number(row.dataset.patchLine);
+    if (n < Math.min(from, line) || n > Math.max(from, line)) continue;
+    if (on) state.diffPicked.add(n);
+    else state.diffPicked.delete(n);
+    row.classList.toggle('picked', on);
+    row.setAttribute('aria-checked', String(on));
+  }
+  state.diffAnchor = line;
+  renderPickedBar();
+}
+
+function renderPickedBar() {
+  const bar = document.getElementById('picked-bar');
+  if (!bar || !state.diff) return;
+  const n = state.diffPicked.size;
+  const lines = `${n} line${n === 1 ? '' : 's'}`;
+  bar.innerHTML = !n ? '' : state.diffStaged
+    ? `<button class="btn" data-action="apply-picked">Unstage ${lines}</button>`
+    : `<button class="btn" data-action="apply-picked">Stage ${lines}</button><button class="btn danger" data-action="discard-picked">Discard ${lines}</button>`;
+}
+
 async function unstageFile(rel) {
   await runGitAction('Unstage failed', () => invoke('git_unstage', { root: state.root, rels: [rel] }), { keepTree: true });
 }
 async function stageAll() {
-  const rels = [...(state.git?.unstaged || []), ...(state.git?.conflicts || [])].map((c) => c.rel);
+  // Conflicts stay out: staging one marks it as resolved.
+  const rels = (state.git?.unstaged || []).map((c) => c.rel);
   if (!rels.length) return;
   await runGitAction('Stage failed', () => invoke('git_stage', { root: state.root, rels }), { keepTree: true });
 }
@@ -2711,9 +3106,10 @@ async function unstageAll() {
   await runGitAction('Unstage failed', () => invoke('git_unstage', { root: state.root, rels }), { keepTree: true });
 }
 async function discardFile(rel) {
+  const untracked = state.git?.unstaged.some((c) => c.rel === rel && c.status === '??');
   showModal({
     title: 'Discard changes?',
-    message: `Discard working tree changes to ${rel}? This cannot be undone.`,
+    message: untracked ? `${rel} is new. Move it to the Trash?` : `Discard working tree changes to ${rel}? This cannot be undone.`,
     buttons: [
       { label: 'Cancel', kind: 'secondary', action: () => closeModal() },
       { label: 'Discard', kind: 'danger', action: () => { closeModal(); runGitAction('Discard failed', () => invoke('git_discard', { root: state.root, rel })); } },
@@ -2730,9 +3126,120 @@ async function commitChanges() {
   if (result) {
     state.commitMessage = '';
     state.commitAmend = false;
+    renderSidebar();
     toast('Committed');
   }
 }
+async function setAmend(on) {
+  state.commitAmend = on;
+  if (on && !state.commitMessage.trim()) {
+    const message = await invoke('git_head_message', { root: state.root }).catch(() => null);
+    if (state.commitAmend && !state.commitMessage.trim()) state.commitMessage = state.amendPrefill = message || '';
+  } else if (!on && state.commitMessage === state.amendPrefill) {
+    state.commitMessage = '';
+  }
+  renderSidebar();
+}
+
+function pickBranch(title, branches, action) {
+  if (!branches.length) {
+    toast('No other branches');
+    return;
+  }
+  openPalette('branches', branches.map((name) => ({ label: name, action: () => action(name) })), title);
+}
+
+const otherBranches = () => (state.git?.branches || []).filter((b) => !b.current).map((b) => b.name);
+
+async function checkoutRemoteBranch() {
+  const names = await invoke('git_remote_branches', { root: state.root }).catch(() => []);
+  pickBranch('Check out a remote branch…', names, (branch) =>
+    runGitAction('Checkout failed', () => invoke('git_checkout_remote', { root: state.root, branch })));
+}
+
+function renameBranch() {
+  const from = state.git?.branch;
+  if (!from) return;
+  openPrompt({
+    title: 'Rename branch',
+    value: from,
+    onOk: async (value) => {
+      const to = value.trim();
+      if (to && to !== from) await runGitAction('Rename branch failed', () => invoke('git_rename_branch', { root: state.root, from, to }), { keepTree: true });
+    },
+  });
+}
+
+function deleteBranch() {
+  pickBranch('Delete a branch…', otherBranches(), async (name) => {
+    const remove = (force) => invoke('git_delete_branch', { root: state.root, name, force });
+    try {
+      await remove(false);
+    } catch (err) {
+      if (!/not fully merged/.test(err?.stderr || '')) {
+        logError('Delete branch failed', err);
+        return;
+      }
+      const answer = await ask({
+        title: 'Delete unmerged branch?',
+        message: `${name} has commits that are not merged. Deleting it can lose them.`,
+        buttons: [{ label: 'Cancel', value: null }, { label: 'Delete', kind: 'danger', value: 'delete' }],
+      });
+      if (!answer) return;
+      try {
+        await remove(true);
+      } catch (e) {
+        logError('Delete branch failed', e);
+        return;
+      }
+    }
+    setStatus(`Deleted branch ${name}`);
+    await refreshGit();
+  });
+}
+
+function promptInteractiveRebase() {
+  openPrompt({
+    title: 'Interactive rebase',
+    message: 'Rework the commits after this branch or commit. You can edit the list before anything runs.',
+    placeholder: 'main or HEAD~3',
+    onOk: async (value) => {
+      const onto = value.trim();
+      if (!onto) return;
+      if (await runGitAction('Interactive rebase failed', () => invoke('git_rebase_interactive', { root: state.root, onto }))) showRebaseTodo();
+    },
+  });
+}
+
+function promptPushOptions() {
+  openPrompt({
+    title: 'Push with options',
+    message: 'Server push options, separated by spaces. They are used for every push until cleared.',
+    value: state.settings.pushOptions,
+    placeholder: 'ci.skip',
+    onOk: async (value) => {
+      state.settings.pushOptions = value.trim();
+      scheduleSessionSave();
+      pushGit();
+    },
+  });
+}
+
+function gitMenuItems() {
+  return [
+    { label: 'Check Out Remote Branch…', action: checkoutRemoteBranch },
+    { label: 'Rename Branch…', action: renameBranch },
+    { label: 'Delete Branch…', action: deleteBranch },
+    { separator: true },
+    { label: 'Merge Branch…', action: promptMergeBranch },
+    { label: 'Rebase onto Branch…', action: promptRebaseBranch },
+    { label: 'Interactive Rebase…', action: promptInteractiveRebase },
+    { separator: true },
+    { label: 'Push with Options…', action: promptPushOptions },
+    { label: 'Discard All Changes…', danger: true, action: discardAll },
+  ];
+}
+
 async function checkoutBranch(branch) {
   if (!branch || branch === state.git?.branch) return;
   await runGitAction('Checkout failed', () => invoke('git_checkout', { root: state.root, branch }));
@@ -2788,7 +3295,7 @@ function pullGit(mode) {
   runGitAction('Pull failed', () => invoke('git_pull', { root: state.root, mode: mode || state.settings.pullMode }), { keepTree: false });
 }
 function pushGit() {
-  runGitAction('Push failed', () => invoke('git_push', { root: state.root, options: state.settings.pushOptions }), { keepTree: true });
+  runGitAction('Push failed', () => invoke('git_push', { root: state.root, options: state.settings.pushOptions.split(/\s+/).filter(Boolean) }), { keepTree: true });
 }
 
 async function loadHistory(debounce = false) {
@@ -2914,32 +3421,26 @@ async function loadBlame(rel) {
   renderMainView();
 }
 
-async function compareFileWithHead(rel) {
-  try {
-    const oldText = await invoke('git_file_at_rev', { root: state.root, rev: 'HEAD', rel });
-    const current = await invoke('read_text_file', { root: state.root, rel });
-    const diff = buildUnifiedDiff(oldText ?? '', current.text, `HEAD:${rel}`, rel);
-    state.compare = { rel, oldLabel: 'HEAD', newLabel: 'Working', rows: diff.rows, empty: diff.empty };
-    state.activeView = 'compare';
-    renderMainView();
-  } catch (err) {
-    logError('Compare failed', err);
-  }
+function promptCompareWith(rel) {
+  if (!rel) return;
+  openPrompt({
+    title: 'Compare with…',
+    message: `A branch, tag or commit to compare ${rel} with.`,
+    placeholder: 'main, v1.2 or a commit ID',
+    onOk: async (value) => {
+      if (value.trim()) await compareFileWithHead(rel, value.trim());
+    },
+  });
 }
 
-async function compareHistoryFileToWorking() {
-  const hash = state.history.selectedHash;
-  const cmp = state.history.compare;
-  if (!hash) return;
-  // Compare a single file from the selected commit to its working-tree version.
-  const target = state.history.fileSelected || state.history.detail?.files?.[0]?.rel;
-  if (!target) return;
-  state.history.fileSelected = target;
+async function compareFileWithHead(rel, rev = 'HEAD') {
   try {
-    const oldText = await invoke('git_file_at_rev', { root: state.root, rev: hash, rel: target });
-    const current = await invoke('read_text_file', { root: state.root, rel: target });
-    const diff = buildUnifiedDiff(oldText ?? '', current.text, `${hash.slice(0, 7)}:${target}`, target);
-    state.history.compare = { mode: 'working', label: `${hash.slice(0, 7)} → Working Tree · ${target}`, patch: diff.patch, rows: diff.rows, empty: diff.empty };
+    if (rev !== 'HEAD' && !(await invoke('git_rev_parse', { root: state.root, rev }))) throw new Error(`Unknown revision ${rev}`);
+    const oldText = await invoke('git_file_at_rev', { root: state.root, rev, rel });
+    const current = await invoke('read_text_file', { root: state.root, rel });
+    const diff = buildUnifiedDiff(oldText ?? '', current.text, `${rev}:${rel}`, rel);
+    state.compare = { rel, oldLabel: rev, newLabel: 'Working', rows: diff.rows, empty: diff.empty };
+    state.activeView = 'compare';
     renderMainView();
   } catch (err) {
     logError('Compare failed', err);
@@ -2974,29 +3475,38 @@ async function openFileHistory(rel) {
 function openPrompt({ title, message = '', value = '', placeholder = '', onOk }) {
   state.prompt = { title, message, value, placeholder, onOk };
   renderOverlays();
-  requestAnimationFrame(() => {
-    const input = document.getElementById('prompt-input');
-    if (input) {
-      input.focus();
-      input.select();
-    }
-  });
 }
 
 function closePrompt() {
   state.prompt = null;
   renderOverlays();
-  focusActiveEditor();
 }
 
-function showModal({ title, message = '', bodyHtml = '', buttons = [] }) {
-  state.modal = { title, message, bodyHtml, buttons: buttons.length ? buttons : [{ label: 'OK', kind: 'primary', action: () => closeModal() }] };
+function showModal({ title, message = '', bodyHtml = '', buttons = [], onClose = null }) {
+  const previous = state.modal;
+  state.modal = { title, message, bodyHtml, onClose, buttons: buttons.length ? buttons : [{ label: 'OK', kind: 'primary', action: () => closeModal() }] };
+  previous?.onClose?.();
   renderOverlays();
 }
 
 function closeModal() {
+  const modal = state.modal;
   state.modal = null;
+  modal?.onClose?.();
   renderOverlays();
+}
+
+/** Asks a question and resolves to the chosen button's value, or null when dismissed. */
+function ask({ title, message, buttons }) {
+  return new Promise((resolve) => {
+    let value = null;
+    showModal({
+      title,
+      message,
+      onClose: () => resolve(value),
+      buttons: buttons.map((b) => ({ ...b, action: () => { value = b.value; closeModal(); } })),
+    });
+  });
 }
 
 function closeContextMenu() {
@@ -3021,12 +3531,14 @@ function renderContextMenu() {
   const { items, x, y } = state.contextMenu;
   const menu = document.createElement('div');
   menu.className = 'context-menu';
+  menu.setAttribute('role', 'menu');
   menu.innerHTML = items
     .map((item, i) => {
       if (item.separator) return '<hr>';
-      return `<button data-menu-index="${i}" class="${item.danger ? 'danger' : ''}"><span>${escapeHtml(item.label)}</span>${item.shortcut ? `<span class="shortcut">${escapeHtml(item.shortcut)}</span>` : ''}</button>`;
+      return `<button role="menuitem" data-menu-index="${i}" class="${item.danger ? 'danger' : ''}"><span>${escapeHtml(item.label)}</span>${item.shortcut ? `<span class="shortcut">${escapeHtml(item.shortcut)}</span>` : ''}</button>`;
     })
     .join('');
+  root.innerHTML = '';
   root.appendChild(menu);
   const rect = menu.getBoundingClientRect();
   menu.style.left = `${Math.min(x, window.innerWidth - rect.width - 6)}px`;
@@ -3048,16 +3560,16 @@ function renderOverlays() {
   if (state.palette) {
     const p = state.palette;
     html += `<div class="overlay-backdrop" data-overlay-backdrop="palette">
-      <div class="palette-card">
-        <input class="palette-input" id="palette-input" placeholder="${escapeHtml(p.placeholder)}" value="${escapeHtml(p.query)}" autocomplete="off" spellcheck="false" />
-        <div class="palette-list" id="palette-list"></div>
+      <div class="palette-card" role="dialog" aria-modal="true" aria-label="${escapeHtml(p.placeholder)}">
+        <input class="palette-input" id="palette-input" role="combobox" aria-expanded="true" aria-controls="palette-list" placeholder="${escapeHtml(p.placeholder)}" value="${escapeHtml(p.query)}" autocomplete="off" spellcheck="false" />
+        <div class="palette-list" id="palette-list" role="listbox"></div>
       </div>
     </div>`;
   }
   if (state.prompt) {
     const p = state.prompt;
     html += `<div class="overlay-backdrop center" data-overlay-backdrop="prompt">
-      <div class="modal-card">
+      <div class="modal-card" role="dialog" aria-modal="true" aria-label="${escapeHtml(p.title)}">
         <h3>${escapeHtml(p.title)}</h3>
         ${p.message ? `<p>${escapeHtml(p.message)}</p>` : ''}
         <input class="input" id="prompt-input" value="${escapeHtml(p.value)}" placeholder="${escapeHtml(p.placeholder || '')}" autocomplete="off" spellcheck="false" />
@@ -3071,7 +3583,7 @@ function renderOverlays() {
   if (state.modal) {
     const m = state.modal;
     html += `<div class="overlay-backdrop center" data-overlay-backdrop="modal">
-      <div class="modal-card">
+      <div class="modal-card" role="dialog" aria-modal="true" aria-label="${escapeHtml(m.title)}">
         <h3>${escapeHtml(m.title)}</h3>
         ${m.message ? `<p>${escapeHtml(m.message)}</p>` : ''}
         ${m.bodyHtml || ''}
@@ -3090,16 +3602,53 @@ function renderOverlays() {
   if (state.coverage.popover) {
     html += renderCoveragePopover();
   }
+  const hadDialog = !!root.querySelector('[role="dialog"]');
+  if (!hadDialog && html.includes('role="dialog"')) {
+    focusBeforeDialog = document.activeElement;
+    focusIdBeforeDialog = focusBeforeDialog?.id || null;
+  }
   root.innerHTML = html;
   if (state.palette) updatePaletteList();
   restoreFocus(focus);
+  const dialog = topDialog();
+  if (dialog && !dialog.contains(document.activeElement)) {
+    const target = dialog.querySelector('input, textarea') || dialog.querySelector('.btn.primary') || dialog.querySelector('button');
+    target?.focus();
+    if (target?.id === 'prompt-input') target.select();
+  } else if (!dialog && hadDialog) {
+    const back = focusBeforeDialog?.isConnected ? focusBeforeDialog : focusIdBeforeDialog && document.getElementById(focusIdBeforeDialog);
+    if (back && back !== document.body) back.focus({ preventScroll: true });
+    else focusActiveEditor();
+  }
+}
+
+let focusBeforeDialog = null;
+let focusIdBeforeDialog = null;
+
+function topDialog() {
+  return [...document.querySelectorAll('#overlays [role="dialog"]')].at(-1) || null;
+}
+
+/** Keeps Tab inside the open dialog. */
+function trapTab(ev) {
+  const dialog = topDialog();
+  if (!dialog) return false;
+  const stops = [...dialog.querySelectorAll('button, input, textarea, select')].filter((el) => !el.disabled);
+  const at = stops.indexOf(document.activeElement);
+  const next = stops[(at + (ev.shiftKey ? -1 : 1) + stops.length) % stops.length];
+  ev.preventDefault();
+  next?.focus();
+  return true;
 }
 
 function renderShortcutsOverlay() {
   const isMac = state.isMac;
   const m = (k) => (isMac ? k : k.replaceAll('⌘', 'Ctrl+').replaceAll('⌥', 'Alt+').replaceAll('⇧', 'Shift+'));
   const rows = [
-    ['Quick open', m('⌘P')], ['Command palette', m('⇧⌘P')], ['Workspace symbols', m('⌘T')],
+    ['Open file', m('⌘O')], ['New file / window', m('⌘N') + ' / ' + m('⇧⌘N')], ['Save all', m('⌥⌘S')],
+    ['Symbols in file', m('⇧⌘O')], ['Next / previous problem', 'F8 / ' + m('⇧F8')], ['Find references', m('⇧F12')],
+    ['Code actions', m('⌘.')], ['Files / Problems panel', m('⇧⌘E') + ' / ' + m('⇧⌘M')], ['Go to tab 1–9', m('⌘1') + ' – ' + m('⌘9')],
+    ['Quick open', m('⌘P')], ['Command palette', m('⇧⌘P') + ' / F1'], ['Workspace symbols', m('⌘T')],
     ['Find / Replace', m('⌘F') + ' / ' + m('⌥⌘F')], ['Workspace search', m('⇧⌘F')],
     ['Save / Save as', m('⌘S') + ' / ' + m('⇧⌘S')], ['Go to line', m('⌘G')],
     ['Go to definition', 'F12'], ['Rename symbol', 'F2'], ['Trigger completion', 'Ctrl+Space'],
@@ -3109,7 +3658,7 @@ function renderShortcutsOverlay() {
     ['Format document', m('⇧⌥F')], ['Commit staged changes', m('⌘⏎')],
     ['Show hover', m('⌘I')], ['Zoom in / out', m('⌘+') + ' / ' + m('⌘−')],
     ['Fit image / 100%', m('⌘0') + ' / ' + m('⌘1')], ['Close tab', m('⌘W')],
-    ['Reopen closed tab', m('⇧⌘T')], ['Switch tab', m('⌃Tab')], ['Keyboard shortcuts', m('⌘/') + ' ?'],
+    ['Reopen closed tab', m('⇧⌘T')], ['Switch tab', m('⌃Tab')],
   ];
   return `<div class="overlay-backdrop center" data-overlay-backdrop="shortcuts">
     <div class="shortcuts-card">
@@ -3128,7 +3677,7 @@ function renderGitErrorOverlay() {
     commit: 'Commit staged changes', 'open-conflicts': 'Open Source Control', retry: 'Retry', copy: 'Copy stderr',
   };
   return `<div class="overlay-backdrop center" data-overlay-backdrop="git-error">
-    <div class="git-error-card">
+    <div class="git-error-card" role="dialog" aria-modal="true" aria-label="Git error">
       <div class="panel-header" style="justify-content:space-between;border-bottom:1px solid var(--border)">
         <strong>${escapeHtml(e.context || 'Git error')}</strong>
         <button class="icon-btn" data-action="close-git-error">✕</button>
@@ -3192,11 +3741,6 @@ function openPalette(kind, items, placeholder) {
   };
   updatePaletteRows(true);
   renderOverlays();
-  requestAnimationFrame(() => {
-    const input = document.getElementById('palette-input');
-    if (input) input.focus();
-    updatePaletteList();
-  });
 }
 
 function updatePaletteRows(resetSelection = false) {
@@ -3228,7 +3772,7 @@ function updatePaletteList() {
   }
   list.innerHTML = p.rows
     .slice(0, 200)
-    .map((row, i) => `<div class="palette-row ${i === p.selected ? 'selected' : ''}" data-action="palette-pick" data-index="${i}">
+    .map((row, i) => `<div class="palette-row ${i === p.selected ? 'selected' : ''}" role="option" aria-selected="${i === p.selected}" data-action="palette-pick" data-index="${i}">
       <span class="label">${escapeHtml(row.label)}${row.detail ? ` <span style="color:var(--text-muted);font-size:11px">${escapeHtml(row.detail)}</span>` : ''}</span>
       ${row.hint ? `<span class="hint">${escapeHtml(row.hint)}</span>` : ''}
     </div>`)
@@ -3250,15 +3794,27 @@ function pickPaletteRow(index) {
 
 function commandItems() {
   return [
-    { label: 'Open File…', hint: modKey('P'), action: () => chooseOpenFile() },
+    { label: 'Open File…', hint: modKey('O'), action: () => chooseOpenFile() },
     { label: 'Open Folder…', action: () => chooseOpenFolder() },
-    { label: 'New File…', action: () => promptNewFile('') },
+    { label: 'Open Recent…', action: () => openRecent() },
+    { label: 'New File…', hint: modKey('N'), action: () => promptNewFile('') },
     { label: 'New Folder…', action: () => promptNewFolder('') },
     { label: 'Save', hint: modKey('S'), action: () => { const t = activeTab(); if (t) saveTab(t); } },
     { label: 'Save As…', hint: modKey('Shift+S'), action: () => { const t = activeTab(); if (t) saveTabAs(t); } },
+    { label: 'Save All', hint: modKey('Alt+S'), action: () => saveAll() },
+    { label: 'Reload File from Disk', action: () => reloadActiveFile() },
+    { label: 'Duplicate File…', action: () => duplicateFile() },
     { label: 'Close Tab', hint: modKey('W'), action: () => { const t = activeTab(); if (t) closeTab(t.id); } },
     { label: 'Reopen Closed Tab', hint: modKey('Shift+T'), action: () => reopenClosedTab() },
     { label: 'Open in New Window', action: () => { const t = activeTab(); if (t) openInNewWindow(t.rel); } },
+    { label: 'New Window', hint: modKey('Shift+N'), action: () => openInNewWindow(null) },
+    { label: 'Move Tab to Other Pane', action: () => moveTabToOtherGroup() },
+    { label: 'Focus Other Pane', action: () => focusOtherGroup() },
+    { label: 'Fold All', action: () => editorCommand(foldAll) },
+    { label: 'Unfold All', action: () => editorCommand(unfoldAll) },
+    { label: 'Indentation…', action: () => promptChangeIndent() },
+    { label: 'Toggle Line Endings (LF / CRLF)', action: () => toggleLineEndings() },
+    { label: 'Toggle Preview Scroll Sync', action: () => toggleScrollSync() },
     { label: 'Toggle Sidebar', hint: modKey('B'), action: () => toggleSidebar() },
     { label: 'Toggle Split Editor', hint: modKey('\\'), action: () => toggleSplit() },
     { label: 'Toggle Word Wrap', action: () => toggleWordWrap() },
@@ -3274,6 +3830,7 @@ function commandItems() {
     { label: 'Replace in File', hint: modKey('Alt+F'), action: () => findInActive() },
     { label: 'Workspace Search', hint: modKey('Shift+F'), action: () => { state.settings.sidebarTab = 'search'; if (!state.settings.sidebarOpen) state.settings.sidebarOpen = true; applyDomSettings(); renderSidebar(); document.getElementById('search-query')?.focus(); } },
     { label: 'Workspace Symbols', hint: modKey('T'), action: () => openWorkspaceSymbols() },
+    { label: 'Go to Symbol in File…', hint: modKey('Shift+O'), action: () => openFileSymbols() },
     { label: 'Go to Line…', hint: modKey('G'), action: () => promptGotoLine() },
     { label: 'Undo Workspace Replace All', hint: modKey('Alt+Z'), action: () => undoWorkspaceReplace() },
     { label: 'Redo Workspace Replace All', hint: modKey('Alt+Shift+Z'), action: () => redoWorkspaceReplace() },
@@ -3289,17 +3846,25 @@ function commandItems() {
     { label: 'Pull', action: () => pullGit() },
     { label: 'Push', action: () => pushGit() },
     { label: 'Create Branch…', action: () => createBranch() },
-    { label: 'Merge Branch…', action: () => promptMergeBranch() },
-    { label: 'Rebase onto Branch…', action: () => promptRebaseBranch() },
+    ...gitMenuItems().filter((item) => !item.separator),
     { label: 'Compare Active File with Previous (HEAD)', action: () => { const t = activeTab(); if (t) compareFileWithHead(t.rel); } },
+    { label: 'Compare Active File with Specific Revision…', action: () => promptCompareWith(activeTab()?.rel) },
     { label: 'Search Commits for Active File…', action: () => { const t = activeTab(); if (t) openFileHistory(t.rel); } },
-    { label: 'Format Document', hint: '⇧⌥F', action: () => formatActiveDocument() },
+    { label: 'Format Document', hint: state.isMac ? '⇧⌥F' : 'Shift+Alt+F', action: () => formatActiveDocument() },
     { label: 'Trigger Completion', hint: 'Ctrl+Space', action: () => { const dom = groupDom[state.activeGroup]; if (dom?.view) startCompletion(dom.view); } },
     { label: 'Show Hover', hint: modKey('I'), action: () => requestHoverAtCursor() },
     { label: 'Go to Definition', hint: 'F12', action: () => goToDefinition() },
-    { label: 'Find References', action: () => findReferences() },
+    { label: 'Go to Type Definition', action: () => goToDefinition('type') },
+    { label: 'Go to Implementation', action: () => goToDefinition('implementation') },
+    { label: 'Go to Declaration', action: () => goToDefinition('declaration') },
+    { label: 'Find References', hint: state.isMac ? '⇧F12' : 'Shift+F12', action: () => findReferences() },
+    { label: 'Next Problem', hint: 'F8', action: () => goToProblem(1) },
+    { label: 'Previous Problem', hint: state.isMac ? '⇧F8' : 'Shift+F8', action: () => goToProblem(-1) },
     { label: 'Rename Symbol', hint: 'F2', action: () => renameSymbol() },
-    { label: 'Code Actions…', action: () => requestCodeActions() },
+    { label: 'Code Actions…', hint: modKey('.'), action: () => requestCodeActions() },
+    { label: 'Source Actions…', action: () => requestCodeActions('lsp_code_actions', true) },
+    { label: 'Organize Imports', action: () => requestCodeActions('lsp_organize_imports') },
+    { label: 'Restart Language Server', action: () => restartLsp(lspLanguage(activeTab()?.rel || '')) },
     { label: 'Toggle Line Comment', hint: modKey('/'), action: () => editorCommand(toggleComment) },
     { label: 'Delete Line', hint: modKey('Shift+K'), action: () => editorCommand(deleteLine) },
     { label: 'Move Line Up', hint: state.isMac ? '⌥↑' : 'Alt+↑', action: () => editorCommand(moveLineUp) },
@@ -3317,6 +3882,81 @@ function commandItems() {
   ];
 }
 
+function openRecent() {
+  const { folders, files } = state.recents;
+  const row = (path, hint, open) => ({ label: basename(path.replace(/\/+$/, '')) || path, detail: path, hint, action: () => open(path) });
+  openPalette('recent', [...folders.map((p) => row(p, 'folder', openRecentFolder)), ...files.map((p) => row(p, 'file', openRecentFile))], 'Open recent…');
+}
+
+async function reloadActiveFile() {
+  const tab = activeTab();
+  if (!tab) return;
+  if (tab.kind === 'image') {
+    loadImageTab(tab);
+    return;
+  }
+  if (isDirty(tab)) {
+    const answer = await ask({
+      title: `Reload ${tab.name}?`,
+      message: 'Your unsaved changes will be replaced by the file on disk. Undo brings them back.',
+      buttons: [{ label: 'Cancel', value: null }, { label: 'Reload', kind: 'danger', value: 'reload' }],
+    });
+    if (!answer) return;
+  }
+  await reloadTabFromDisk(tab);
+}
+
+function duplicateFile(rel = activeTab()?.rel) {
+  if (!rel) return;
+  const name = basename(rel);
+  const dot = name.lastIndexOf('.');
+  const copy = dot > 0 ? `${name.slice(0, dot)} copy${name.slice(dot)}` : `${name} copy`;
+  openPrompt({
+    title: 'Duplicate file',
+    message: 'Copies the version saved on disk.',
+    value: joinRel(dirname(rel), copy),
+    onOk: async (value) => {
+      const to = normalizeRelInput(value);
+      await invoke('copy_path', { root: state.root, from: rel, to });
+      await refreshTree();
+      await openFile(to);
+    },
+  });
+}
+
+function moveTabToOtherGroup() {
+  const tab = activeTab();
+  if (!tab) return;
+  const from = groupOfTab(tab);
+  const to = from === 'left' ? 'right' : 'left';
+  const source = state.groups[from];
+  source.tabs = source.tabs.filter((t) => t !== tab);
+  source.activeId = source.tabs.at(-1)?.id || null;
+  state.groups[to].tabs.push(tab);
+  state.groups[to].activeId = tab.id;
+  state.splitOpen = to === 'right' || source.tabs.length > 0;
+  state.activeGroup = to;
+  applyDomSettings();
+  renderEditorGroups();
+  renderStatusBar();
+  focusActiveEditor();
+  scheduleSessionSave();
+}
+
+function focusOtherGroup() {
+  if (!state.splitOpen) return;
+  state.activeGroup = state.activeGroup === 'left' ? 'right' : 'left';
+  renderTabStrips();
+  renderStatusBar();
+  focusActiveEditor();
+}
+
+function toggleScrollSync() {
+  state.settings.scrollSync = !state.settings.scrollSync;
+  setStatus(`Preview scroll sync: ${state.settings.scrollSync ? 'on' : 'off'}`);
+  scheduleSessionSave();
+}
+
 function openCommandPalette() {
   openPalette('commands', commandItems(), 'Type a command…');
 }
@@ -3332,26 +3972,75 @@ function openQuickOpen() {
 }
 
 async function openWorkspaceSymbols() {
-  const items = [];
-  openPalette('symbols', items, 'Search workspace symbols…');
-  const query = state.palette?.query || '';
-  try {
-    const hits = await invoke('workspace_symbols', { root: state.root, query });
-    const mapped = hits.map((h) => ({
-      label: h.name,
-      detail: `${h.kind} · ${h.rel}:${h.line + 1}`,
-      hint: h.kind,
-      action: () => openFile(h.rel).then((tab) => {
-        if (tab) revealInEditor(h.rel, h.line + 1, h.col + 1, h.name.length);
-      }),
-    }));
-    if (state.palette?.kind === 'symbols') {
-      state.palette.items = mapped;
+  openPalette('symbols', [], 'Search workspace symbols…');
+  const palette = state.palette;
+  let latest = 0;
+  const load = async (query) => {
+    const mine = ++latest;
+    try {
+      const hits = await invoke('workspace_symbols', { root: state.root, query });
+      if (state.palette !== palette || mine !== latest) return;
+      palette.items = hits.map((h) => ({
+        label: h.name,
+        detail: `${h.kind} · ${h.rel}:${h.line + 1}`,
+        action: () => goTo(h.rel, h.line, h.col, h.name.length),
+      }));
       updatePaletteRows(true);
+    } catch (err) {
+      logError('Workspace symbols failed', err);
     }
-  } catch (err) {
-    logError('Workspace symbols failed', err);
+  };
+  let timer = null;
+  palette.onQuery = (query) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => load(query.trim()), 200);
+  };
+  await load('');
+}
+
+/** Opens a file and selects a zero-based position. */
+async function goTo(rel, line, character = 0, length = 0) {
+  const tab = await openFile(rel);
+  if (tab) await revealInEditor(rel, line + 1, character + 1, length);
+}
+
+async function openFileSymbols() {
+  const tab = activeTab();
+  if (!tab || tab.kind === 'image') return;
+  const lsp = state.lspOpen.has(tab.rel) && (await lspRequest('lsp_document_symbols', { rel: tab.rel, text: tab.text }));
+  const show = (symbols) => {
+    if (!symbols.length) {
+      toast('No symbols in this file');
+      return;
+    }
+    openPalette('file-symbols', symbols.map((sym) => ({
+      label: sym.name,
+      hint: `${sym.kind} · ${sym.line + 1}`,
+      action: () => goTo(tab.rel, sym.line, sym.character, sym.name.length),
+    })), 'Go to symbol in file…');
+  };
+  if (lsp?.length) {
+    show(lsp.map((sym) => ({ ...sym, kind: kindLabelFromLsp(sym.kind) })));
+    return;
   }
+  const found = await invoke('heuristic_symbols', { text: tab.text, rel: tab.rel }).catch(() => []);
+  show(found.map((sym) => ({ ...sym, character: Math.max(0, sym.offset - positionToOffset(tab.text, { line: sym.line, character: 0 })) })));
+}
+
+/** Moves to the next or previous problem, in this file first and then in the others. */
+function goToProblem(step) {
+  const files = [...state.diagnostics.entries()].filter(([, list]) => list.length).sort(([a], [b]) => a.localeCompare(b));
+  const all = files.flatMap(([rel, list]) => list.map((d) => ({ rel, line: d.range.start.line, character: d.range.start.character, message: d.message })));
+  if (!all.length) {
+    toast('No problems');
+    return;
+  }
+  all.sort((a, b) => a.rel.localeCompare(b.rel) || a.line - b.line || a.character - b.character);
+  const rel = activeTab()?.rel || '';
+  const here = [rel, state.lastCursor.line - 1, state.lastCursor.col - 1];
+  const compare = (d) => d.rel.localeCompare(here[0]) || d.line - here[1] || d.character - here[2];
+  const next = step > 0 ? all.find((d) => compare(d) > 0) || all[0] : all.findLast((d) => compare(d) < 0) || all.at(-1);
+  goTo(next.rel, next.line, next.character).then(() => setStatus(next.message));
 }
 
 function openLocationsPalette(locations, title = 'Locations') {
@@ -3373,7 +4062,7 @@ function showShortcuts() {
 function showAbout() {
   showModal({
     title: 'Tinta',
-    message: `Version ${state.version || '0.1.0'} · Tauri ${state.platform}\n\nA lean, keyboard-first text editor with file browser, Git integration, code intelligence, and Markdown/Mermaid preview.`,
+    message: `Version ${state.version || 'unknown'} · Tauri ${state.platform}\n\nA lean, keyboard-first text editor with file browser, Git integration, code intelligence, and Markdown/Mermaid preview.`,
     buttons: [{ label: 'Close', kind: 'primary', action: () => closeModal() }],
   });
 }
@@ -3381,8 +4070,10 @@ function showAbout() {
 async function openRecentFile(path) {
   const parent = path.replace(/\\/g, '/').split('/').slice(0, -1).join('/') || '/';
   const name = path.replace(/\\/g, '/').split('/').pop() || path;
-  if (parent !== state.root) {
-    await changeWorkspace(parent, name);
+  if (path.startsWith(`${state.root}/`)) {
+    await openFile(path.slice(state.root.length + 1));
+  } else if (parent !== state.root) {
+    if (!(await changeWorkspace(parent, name))) return;
   } else {
     await openFile(name);
   }
@@ -3390,7 +4081,7 @@ async function openRecentFile(path) {
 }
 
 async function openRecentFolder(path) {
-  await changeWorkspace(path, null);
+  if (!(await changeWorkspace(path, null))) return;
   invoke('record_recent_folder', { path }).catch(() => {});
 }
 
@@ -3403,37 +4094,69 @@ async function clearRecents() {
   toast('Recent files and folders cleared');
 }
 
+/** Switches folders. Unsaved work is settled first, and nothing is closed if the folder can't be read. */
 async function changeWorkspace(root, openRel) {
-  await saveSessionNow().catch(() => {});
-  for (const tab of allTabs()) {
-    if (state.lspOpen.has(tab.rel)) invoke('lsp_close', { root: state.root, rel: tab.rel }).catch(() => {});
+  const safe = await confirmDirty();
+  if (!safe) return false;
+  let tree;
+  try {
+    tree = await invoke('list_tree', { root });
+  } catch (err) {
+    logError('Could not open folder', err);
+    return false;
   }
+  discardDrafts = safe === 'discard';
+  await saveSessionNow().catch(() => {});
+  await saveDraftsNow();
+  for (const tab of allTabs()) closeLspDocument(tab.rel);
+  invoke('lsp_shutdown', { root: state.root }).catch(() => {});
+  if (state.search.activeId != null) invoke('search_cancel', { id: state.search.activeId }).catch(() => {});
   state.lspOpen.clear();
+  state.lspUnavailable.clear();
+  state.closedTabs = [];
   state.groups.left = { tabs: [], activeId: null };
   state.groups.right = { tabs: [], activeId: null };
   state.splitOpen = false;
   state.activeView = 'editor';
+  state.git = null;
   state.diff = null;
+  state.commitMessage = '';
+  state.commitAmend = false;
   state.history = { query: '', commits: [], selectedHash: null, detail: null, hasMore: false, loading: false, compare: null, fileSelected: null };
   state.blame = null;
   state.compare = null;
   state.coverage = { data: null, visible: true, popover: false, stale: new Set(), loading: false, error: null, reportPath: null };
+  state.settings.coverageReport = null;
+  state.search.gen++;
+  Object.assign(state.search, { hits: [], summary: null, pending: false, error: null, activeId: null });
+  state.lastReplace = { undoId: null, redoId: null };
   state.diagnostics.clear();
   state.treeCollapsed.clear();
+  state.treeSelected = null;
   state.treeFilter = '';
   state.activeGroup = 'left';
-  state.activeView = 'editor';
-  if (openRel) state.launchOpenRel = openRel;
-  else state.launchOpenRel = null;
+  state.launchOpenRel = openRel || null;
+  draftsLoaded = false;
+  clearTimeout(draftTimer);
   state.root = root;
   state.projectName = basename(root.replace(/\/+$/, '')) || root;
-  state.tree = await invoke('list_tree', { root });
-  if (openRel) await openFile(openRel);
+  state.tree = tree;
+  discardDrafts = false;
+  const saved = await invoke('load_state', { windowId: state.windowId, root }).catch(() => null);
+  await restoreSession(saved?.settings && { ...saved.settings, windowPlacement: null });
+  await restoreDrafts();
   renderSidebar();
   applyDomSettings();
   renderMainView();
+  await restoreReplaceUndo();
   await refreshGit();
   await startCoverage();
+  return true;
+}
+
+async function restoreReplaceUndo() {
+  const undoId = await invoke('workspace_replace_restore', { root: state.root }).catch(() => null);
+  state.lastReplace = { undoId: undoId || null, redoId: null };
 }
 
 // ---------------------------------------------------------------------------
@@ -3559,6 +4282,37 @@ async function handleAction(action, el, ev) {
     case 'discard-file':
       ev.stopPropagation();
       discardFile(el.dataset.rel);
+      break;
+    case 'discard-all':
+      discardAll();
+      break;
+    case 'resolve-conflict':
+      ev.stopPropagation();
+      resolveConflict(el.dataset.rel, el.dataset.choice);
+      break;
+    case 'git-more': {
+      const box = el.getBoundingClientRect();
+      openContextMenu(gitMenuItems(), box.left, box.bottom + 4);
+      break;
+    }
+    case 'git-skip':
+      closeGitError();
+      runGitAction('Skip failed', () => invoke('git_skip', { root: state.root }));
+      break;
+    case 'apply-hunk':
+    case 'discard-hunk':
+      applyDiffLines(action === 'discard-hunk', Number(el.dataset.hunk));
+      break;
+    case 'apply-picked':
+    case 'discard-picked':
+      applyDiffLines(action === 'discard-picked');
+      break;
+    case 'replace-hit':
+      ev.stopPropagation();
+      replaceHit(Number(el.dataset.index));
+      break;
+    case 'search-limits':
+      promptSearchLimits();
       break;
     case 'git-commit':
       commitChanges();
@@ -3741,7 +4495,8 @@ function handleGitRecovery(action) {
     renderSidebar();
   } else if (action === 'retry') {
     closeGitError();
-    refreshGitAndView();
+    if (retryGit) retryGit();
+    else refreshGitAndView();
   }
 }
 
@@ -3804,12 +4559,12 @@ async function chooseOpenFile() {
     const idx = normalized.lastIndexOf('/');
     const parent = idx > 0 ? normalized.slice(0, idx) : '/';
     const name = normalized.slice(idx + 1);
-    if (parent === state.root) {
-      await openFile(name);
-    } else {
-      await changeWorkspace(parent, name);
+    if (normalized.startsWith(`${state.root}/`)) {
+      await openFile(normalized.slice(state.root.length + 1));
+    } else if (!(await changeWorkspace(parent, name))) {
+      return;
     }
-    invoke('record_recent_file', { path }).then((r) => { state.recents = r; });
+    invoke('record_recent_file', { path }).then((r) => { if (r) state.recents = r; }).catch(() => {});
   } catch (err) {
     logError('Open file failed', err);
   }
@@ -3819,8 +4574,8 @@ async function chooseOpenFolder() {
   try {
     const path = await invoke('pick_folder');
     if (!path) return;
-    await changeWorkspace(path, null);
-    invoke('record_recent_folder', { path }).then((r) => { state.recents = r; });
+    if (!(await changeWorkspace(path, null))) return;
+    invoke('record_recent_folder', { path }).then((r) => { if (r) state.recents = r; }).catch(() => {});
   } catch (err) {
     logError('Open folder failed', err);
   }
@@ -3894,9 +4649,11 @@ function promptRename(rel) {
 }
 
 function confirmDelete(rel) {
+  const within = (tab) => tab.rel === rel || tab.rel.startsWith(rel + '/');
+  const unsaved = allTabs().filter((tab) => within(tab) && isDirty(tab));
   showModal({
     title: 'Move to Trash?',
-    message: `Move ${rel} to the system Trash?`,
+    message: `Move ${rel} to the system Trash?${unsaved.length ? `\n\nUnsaved changes in ${unsaved.map((t) => t.name).join(', ')} will not be in the Trash. Reopen Closed Tab brings them back until Tinta closes.` : ''}`,
     buttons: [
       { label: 'Cancel', kind: 'secondary', action: () => closeModal() },
       { label: 'Move to Trash', kind: 'danger', action: async () => {
@@ -3904,7 +4661,9 @@ function confirmDelete(rel) {
         try {
           await invoke('delete_path', { root: state.root, rel });
           for (const tab of [...allTabs()]) {
-            if (tab.rel === rel || tab.rel.startsWith(rel + '/')) closeTabImmediate(tab.id);
+            if (!within(tab)) continue;
+            pushClosedTab(tab);
+            closeTabImmediate(tab.id);
           }
           await refreshTree();
           await refreshGit();
@@ -3937,17 +4696,7 @@ function showInFiles(rel) {
   }
   applyDomSettings();
   renderSidebar();
-  requestAnimationFrame(() => {
-    document.querySelector(`.tree-row[data-rel="${CSS.escape(rel)}"]`)?.scrollIntoView({ block: 'nearest' });
-  });
-}
-
-function applySavedStat(tab, stat) {
-  tab.savedText = tab.text;
-  tab.mtime = stat.mtime;
-  tab.dirty = false;
-  renderTabStrips();
-  updateCoverageForTab(tab);
+  revealTreeRow(rel);
 }
 
 async function saveTab(tab, options = {}) {
@@ -3956,113 +4705,214 @@ async function saveTab(tab, options = {}) {
     toast('Image tabs are read-only', 'error');
     return false;
   }
+  // One save at a time per file, so an older version can never land on top of a newer one.
+  const run = (tab.saving || Promise.resolve()).then(() => writeTab(tab, options));
+  tab.saving = run.catch(() => {});
+  return run;
+}
+
+async function writeTab(tab, options) {
+  // Typing continues while the file is written; only this version counts as saved.
+  const { text, eol, rel } = tab;
   try {
     const stat = await invoke('write_text_file', {
       root: state.root,
-      rel: tab.rel,
-      text: tab.text,
+      rel,
+      text: toDiskText(text, eol),
       expectedMtime: options.force ? null : tab.mtime,
+      createNew: false,
     });
-    applySavedStat(tab, stat);
-    if (!options.quiet) setStatus(`Saved ${tab.rel}`);
-    if (state.lspOpen.has(tab.rel)) {
-      invoke('lsp_save', { root: state.root, rel: tab.rel, text: tab.text }).catch(() => {});
-    }
+    tab.savedText = text;
+    tab.savedEol = eol;
+    tab.mtime = stat.mtime;
+    tab.conflict = false;
+    tab.dirty = isDirty(tab);
+    renderTabStrips();
+    if (!options.quiet) setStatus(`Saved ${rel}`);
+    if (state.lspOpen.has(rel)) lspSend('lsp_save', { root: state.root, rel, text }).catch(() => {});
     scheduleSessionSave();
+    scheduleDraftSave();
+    if (tab.dirty) markDirty(tab);
     return true;
   } catch (err) {
     const msg = errMessage(err);
-    if (msg.startsWith('disk-conflict:')) {
-      const actual = Number(msg.split(':')[1]);
-      showModal({
-        title: 'File changed on disk',
-        message: `${tab.rel} was modified outside Tinta since it was opened. Overwrite the file on disk with your buffer?`,
+    const missing = msg === 'disk-missing';
+    if (missing || msg.startsWith('disk-conflict:')) {
+      tab.conflict = true;
+      if (options.auto) {
+        toast(`${rel} ${missing ? 'was deleted' : 'changed'} outside Tinta and was not saved`, 'error', 9000, { label: 'Resolve', fn: () => saveTab(tab) });
+        return false;
+      }
+      const answer = await ask({
+        title: missing ? 'File deleted on disk' : 'File changed on disk',
+        message: missing
+          ? `${rel} was deleted outside Tinta. Create it again with your text?`
+          : `${rel} was modified outside Tinta since it was opened. Overwrite the file on disk with your text?`,
         buttons: [
-          { label: 'Cancel', kind: 'secondary', action: () => closeModal() },
-          { label: 'Reload from disk', action: async () => { closeModal(); await reloadTabFromDisk(tab); } },
-          { label: 'Overwrite', kind: 'danger', action: async () => { closeModal(); await saveTab(tab, { force: true }); } },
+          { label: 'Cancel', value: null },
+          ...(missing ? [] : [{ label: 'Reload from disk', value: 'reload' }]),
+          { label: missing ? 'Create' : 'Overwrite', kind: missing ? 'primary' : 'danger', value: 'force' },
         ],
       });
-      void actual;
-      return false;
+      if (answer === 'reload') await reloadTabFromDisk(tab);
+      return answer === 'force' ? writeTab(tab, { ...options, force: true }) : answer === 'reload';
     }
-    logError(`Save failed for ${tab.rel}`, err);
+    if (options.auto) tab.conflict = true;
+    logError(`Save failed for ${rel}`, err);
     return false;
   }
+}
+
+async function saveAll() {
+  const dirty = allTabs().filter(isDirty);
+  let ok = true;
+  for (const tab of dirty) ok = (await saveTab(tab, { quiet: true })) && ok;
+  if (dirty.length && ok) setStatus(`Saved ${dirty.length} file${dirty.length === 1 ? '' : 's'}`);
+  return ok;
+}
+
+/** Resolves true once unsaved work is saved or the user chose to drop it, false if they cancelled. */
+async function confirmDirty({ title = 'Save unsaved changes?', only = null } = {}) {
+  const dirty = (only || allTabs()).filter(isDirty);
+  if (!dirty.length) return true;
+  const answer = await ask({
+    title,
+    message: `${dirty.length === 1 ? `${dirty[0].name} has` : `${dirty.length} files have`} unsaved changes${dirty.length === 1 ? '.' : `: ${dirty.map((t) => t.name).join(', ')}`}`,
+    buttons: [
+      { label: 'Cancel', value: null },
+      { label: "Don't Save", kind: 'danger', value: 'discard' },
+      { label: dirty.length === 1 ? 'Save' : 'Save All', kind: 'primary', value: 'save' },
+    ],
+  });
+  if (answer === 'discard') return 'discard';
+  if (answer !== 'save') return false;
+  for (const tab of dirty) {
+    if (!(await saveTab(tab, { quiet: true })) || isDirty(tab)) return false;
+  }
+  return true;
 }
 
 function saveTabAs(tab) {
   if (!tab || tab.kind === 'image') return;
   openPrompt({
     title: 'Save As',
-    message: 'Save the active buffer to a workspace-relative path.',
+    message: 'Path in this workspace.',
     value: tab.rel,
     onOk: async (value) => {
-      try {
-        const nextRel = normalizeRelInput(value);
-        const group = groupOfTab(tab);
-        let caret = 0;
-        if (tab.cmState) caret = tab.cmState.selection.main.head;
-        const savedText = tab.text;
-        const stat = await invoke('write_text_file', { root: state.root, rel: nextRel, text: savedText, expectedMtime: null });
-        tab.savedText = savedText;
-        tab.mtime = stat.mtime;
-        tab.dirty = false;
-        if (nextRel !== tab.rel) {
-          if (state.lspOpen.has(tab.rel)) invoke('lsp_close', { root: state.root, rel: tab.rel }).catch(() => {});
-          closeTabImmediate(tab.id);
-          await refreshTree();
-          await openFile(nextRel, { group, caret, view: tab.view });
-          const newTab = allTabs().find((t) => t.rel === nextRel);
-          if (newTab && savedText !== newTab.savedText) {
-            const dom = groupDom[group || 'left'];
-            if (dom.view) {
-              dom.view.dispatch({ changes: { from: 0, to: dom.view.state.doc.length, insert: savedText } });
-            }
-          }
-        } else {
-          renderTabStrips();
-        }
-      } catch (err) {
-        logError('Save As failed', err);
+      const rel = normalizeRelInput(value);
+      if (rel === tab.rel) {
+        await saveTab(tab);
+        return;
       }
+      const { text, eol } = tab;
+      const write = (createNew) => invoke('write_text_file', { root: state.root, rel, text: toDiskText(text, eol), expectedMtime: null, createNew });
+      let stat;
+      try {
+        stat = await write(true);
+      } catch (err) {
+        if (errMessage(err) !== 'already-exists') {
+          logError('Save As failed', err);
+          return;
+        }
+        const answer = await ask({
+          title: 'Replace existing file?',
+          message: `${rel} already exists. Replace it?`,
+          buttons: [{ label: 'Cancel', value: null }, { label: 'Replace', kind: 'danger', value: 'replace' }],
+        });
+        if (answer !== 'replace') return;
+        try {
+          stat = await write(false);
+        } catch (e) {
+          logError('Save As failed', e);
+          return;
+        }
+      }
+      // The replaced file may be open too; this tab now stands for it.
+      const other = allTabs().find((t) => t !== tab && t.rel === rel);
+      if (other) closeTabImmediate(other.id);
+      closeLspDocument(tab.rel);
+      retargetTab(tab, rel);
+      tab.savedText = text;
+      tab.savedEol = eol;
+      tab.mtime = stat.mtime;
+      tab.conflict = false;
+      tab.dirty = false;
+      markDirty(tab);
+      openLspDocument(tab);
+      renderEditorGroups();
+      setStatus(`Saved ${rel}`);
+      await refreshTree();
+      await refreshGit();
     },
   });
+}
+
+/** Points an open tab at another path, keeping its text, cursor and undo history. */
+function retargetTab(tab, rel) {
+  tab.rel = rel;
+  tab.name = basename(rel);
+  const kind = tabKindFor(rel);
+  if (kind === tab.kind || kind === 'image' || tab.kind === 'image') return;
+  tab.kind = kind;
+  tab.view = 'source';
+  if (tab.cmState) updateTab(tab, { effects: languageEffects(rel) });
 }
 
 async function reloadTabFromDisk(tab) {
   if (!tab || tab.kind === 'image') return;
   try {
-    const file = await invoke('read_text_file', { root: state.root, rel: tab.rel });
-    tab.savedText = file.text;
-    tab.mtime = file.mtime;
-    tab.text = file.text;
-    tab.dirty = false;
-    tab.cmState = null;
-    const group = groupOfTab(tab);
-    if (group && state.groups[group].activeId === tab.id) {
-      renderGroup(group);
-    } else {
-      renderTabStrips();
-    }
+    adoptDiskText(tab, await invoke('read_text_file', { root: state.root, rel: tab.rel }));
+    renderTabStrips();
+    renderStatusBar();
+    scheduleDraftSave();
   } catch (err) {
     logError('Reload failed', err);
   }
 }
 
-async function reloadCleanTabs() {
-  for (const tab of allTabs()) {
-    if (tab.kind === 'image' || isDirty(tab)) continue;
-    try {
-      const file = await invoke('read_text_file', { root: state.root, rel: tab.rel });
-      tab.mtime = file.mtime;
-      if (isDirty(tab) || file.text === tab.text) continue;
-      tab.text = file.text;
-      tab.savedText = file.text;
-      tab.cmState = null;
-    } catch {}
-  }
-  renderEditorGroups();
+/**
+ * Picks up files changed by Git, Replace All or other programs. Tabs with unsaved text are never
+ * touched: they are marked, and saving asks what to do.
+ */
+let diskCheck = null;
+function checkDisk() {
+  diskCheck ??= (async () => {
+    const { root } = state;
+    const tabs = allTabs().filter((t) => t.kind !== 'image' && t.mtime != null);
+    if (!tabs.length) return;
+    const stats = await invoke('files_stat', { root, rels: tabs.map((t) => t.rel) });
+    if (!Array.isArray(stats)) return;
+    for (const [i, tab] of tabs.entries()) {
+      if (root !== state.root || !findTab(tab.id) || stats[i] === tab.mtime) continue;
+      await tab.saving;
+      if (stats[i] === tab.mtime) continue;
+      if (stats[i] == null) {
+        if (!tab.missing) setStatus(`${tab.rel} no longer exists on disk`, 'error');
+        tab.missing = true;
+        continue;
+      }
+      tab.missing = false;
+      if (isDirty(tab)) {
+        if (!tab.conflict) {
+          tab.conflict = true;
+          toast(`${tab.rel} changed outside Tinta. Your unsaved text is kept; saving will ask which to keep.`, 'error', 7000);
+        }
+        continue;
+      }
+      try {
+        const { mtime } = tab;
+        const file = await invoke('read_text_file', { root, rel: tab.rel });
+        if (root !== state.root || isDirty(tab) || tab.mtime !== mtime) continue;
+        const changed = toEditorText(file.text) !== tab.text;
+        adoptDiskText(tab, file);
+        if (changed) state.coverage.stale.add(tab.rel);
+      } catch {}
+    }
+    renderTabStrips();
+  })()
+    .catch((err) => console.warn('disk check failed', err))
+    .finally(() => { diskCheck = null; });
+  return diskCheck;
 }
 
 function closeTabImmediate(id) {
@@ -4086,29 +4936,18 @@ function closeTabImmediate(id) {
     groupDom[group].renderedTabId = null;
   }
   if (state.lspOpen.has(tab.rel)) {
-    invoke('lsp_close', { root: state.root, rel: tab.rel }).catch(() => {});
-    state.lspOpen.delete(tab.rel);
+    closeLspDocument(tab.rel);
   }
+  scheduleDraftSave();
   renderEditorGroups();
   renderStatusBar();
   scheduleSessionSave();
 }
 
-function closeTab(id) {
+async function closeTab(id) {
   const tab = findTab(id);
   if (!tab) return;
-  if (isDirty(tab)) {
-    showModal({
-      title: `Save changes to ${tab.name}?`,
-      message: 'Your changes will be lost if you close without saving.',
-      buttons: [
-        { label: 'Cancel', kind: 'secondary', action: () => closeModal() },
-        { label: "Don't Save", kind: 'danger', action: () => { closeModal(); pushClosedTab(tab); closeTabImmediate(tab.id); focusActiveEditor(); } },
-        { label: 'Save', kind: 'primary', action: async () => { closeModal(); pushClosedTab(tab); const ok = await saveTab(tab); if (ok) { closeTabImmediate(tab.id); focusActiveEditor(); } } },
-      ],
-    });
-    return;
-  }
+  if (!(await confirmDirty({ title: `Save changes to ${tab.name}?`, only: [tab] })) || !findTab(id)) return;
   pushClosedTab(tab);
   closeTabImmediate(id);
   focusActiveEditor();
@@ -4118,7 +4957,6 @@ function pushClosedTab(tab) {
   state.closedTabs.push({
     rel: tab.rel,
     text: tab.text,
-    savedText: tab.savedText,
     view: tab.view,
     caret: tab.cmState?.selection.main.head ?? null,
   });
@@ -4131,40 +4969,26 @@ async function reopenClosedTab() {
     toast('No closed tabs to reopen');
     return;
   }
-  const tab = await openFile(snapshot.rel, { view: snapshot.view, caret: snapshot.caret });
-  if (tab && snapshot.text != null && snapshot.text !== tab.savedText) {
-    const group = groupOfTab(tab);
-    const dom = groupDom[group];
-    if (dom?.view) {
-      dom.view.dispatch({ changes: { from: 0, to: dom.view.state.doc.length, insert: snapshot.text } });
-    }
+  // The file may be gone; its text is still here.
+  const tab = await openFile(snapshot.rel, { view: snapshot.view, caret: snapshot.caret, allowMissing: true });
+  if (tab && snapshot.text != null) setTabText(tab, snapshot.text);
+}
+
+async function closeTabs(tabs) {
+  if (!(await confirmDirty({ only: tabs }))) return;
+  for (const tab of tabs) {
+    pushClosedTab(tab);
+    closeTabImmediate(tab.id);
   }
 }
 
 function closeOtherTabs(id) {
-  const tab = findTab(id);
-  if (!tab) return;
-  const group = groupOfTab(tab);
-  for (const other of [...state.groups[group].tabs]) {
-    if (other.id !== id) {
-      if (isDirty(other)) {
-        toast(`${other.name} has unsaved changes; save or close it first`, 'error');
-      } else {
-        closeTabImmediate(other.id);
-      }
-    }
-  }
+  const group = groupOfTab(findTab(id));
+  if (group) closeTabs(state.groups[group].tabs.filter((t) => t.id !== id));
 }
 
 function closeAllTabs(group) {
-  if (!group) return;
-  for (const other of [...state.groups[group].tabs]) {
-    if (isDirty(other)) {
-      toast(`${other.name} has unsaved changes; save or close it first`, 'error');
-    } else {
-      closeTabImmediate(other.id);
-    }
-  }
+  if (group) closeTabs([...state.groups[group].tabs]);
 }
 
 // ---------------------------------------------------------------------------
@@ -4191,13 +5015,6 @@ function toggleTheme() {
 function toggleSplit() {
   if (state.splitOpen) {
     if (state.groups.right.tabs.length) {
-      const target = state.groups.left;
-      for (const tab of state.groups.right.tabs) {
-        if (isDirty(tab)) {
-          toast(`${tab.name} has unsaved changes; save it before closing the split`, 'error');
-          return;
-        }
-      }
       state.groups.left.tabs.push(...state.groups.right.tabs);
       if (!state.groups.left.activeId && state.groups.right.activeId) state.groups.left.activeId = state.groups.right.activeId;
       state.groups.right = { tabs: [], activeId: null };
@@ -4223,7 +5040,7 @@ function toggleSplit() {
 
 function toggleWordWrap() {
   state.settings.wordWrap = !state.settings.wordWrap;
-  recreateEditorStates();
+  applyEditorSettings();
   setStatus(`Word wrap: ${state.settings.wordWrap ? 'on' : 'off'}`);
   scheduleSessionSave();
 }
@@ -4250,14 +5067,11 @@ function adjustFont(delta) {
   scheduleSessionSave();
 }
 
-function recreateEditorStates() {
+function applyEditorSettings() {
   for (const tab of allTabs()) {
-    if (tab.kind === 'image') continue;
-    tab.cmState = null;
+    if (tab.cmState) updateTab(tab, { effects: settingsEffects(state.settings) });
   }
-  state.groups.left.activeId && (groupDom.left.renderedTabId = null);
-  groupDom.right.renderedTabId = null;
-  renderEditorGroups();
+  scheduleMinimap();
 }
 
 function activeEditorView() {
@@ -4306,30 +5120,24 @@ function promptGotoLine() {
 }
 
 function promptChangeIndent() {
-  openPrompt({
-    title: 'Indentation',
-    message: 'Indent width in spaces (1–16).',
-    value: String(state.settings.indentWidth),
-    onOk: async (value) => {
-      const n = Number(value);
-      if (!Number.isFinite(n)) return;
-      state.settings.indentWidth = Math.min(16, Math.max(1, Math.round(n)));
-      state.settings.useTabs = false;
-      recreateEditorStates();
+  const choose = (indentWidth, useTabs) => ({
+    label: useTabs ? `Tabs, ${indentWidth} wide` : `${indentWidth} spaces`,
+    hint: state.settings.useTabs === useTabs && state.settings.indentWidth === indentWidth ? 'current' : '',
+    action: () => {
+      Object.assign(state.settings, { indentWidth, useTabs });
+      applyEditorSettings();
       renderStatusBar();
       scheduleSessionSave();
+      focusActiveEditor();
     },
   });
+  openPalette('indent', [2, 3, 4, 8].flatMap((n) => [choose(n, false), choose(n, true)]), 'Indent with…');
 }
 
 function toggleLineEndings() {
   const tab = activeTab();
   if (!tab || tab.kind === 'image') return;
-  const view = activeEditorView();
-  if (!view) return;
-  const text = view.state.doc.toString();
-  const next = text.includes('\r\n') ? text.replaceAll('\r\n', '\n') : text.replace(/\r?\n/g, '\r\n');
-  view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: next } });
+  tab.eol = tab.eol === '\r\n' ? '\n' : '\r\n';
   markDirty(tab);
   renderStatusBar();
 }
@@ -4415,18 +5223,63 @@ function clearCoverage() {
   scheduleSessionSave();
 }
 
+function searchOptions() {
+  const { matchCase, wholeWord, regex, include, exclude } = state.search;
+  return { matchCase, wholeWord, regex, include, exclude, maxFiles: state.settings.searchMaxFiles, maxHits: state.settings.searchMaxHits };
+}
+
+/** Replaces one search result, in the editor when the file is open. */
+async function replaceHit(index) {
+  const hit = state.search.hits[index];
+  if (!hit) return;
+  const { rel } = hit;
+  try {
+    const insert = await invoke('search_expand_replacement', {
+      line: hit.lineText, start: hit.start, query: state.search.query, replacement: state.search.replace, options: searchOptions(),
+    });
+    const tab = allTabs().find((t) => t.rel === rel);
+    const file = tab ? null : await invoke('read_text_file', { root: state.root, rel });
+    const text = tab ? tab.text : toEditorText(file.text);
+    const lineStart = positionToOffset(text, { line: hit.line - 1, character: 0 });
+    if (!text.startsWith(hit.lineText, lineStart)) throw new Error(`${rel} changed since the search; search again`);
+    const change = { from: lineStart + hit.start, to: lineStart + hit.end, insert };
+    if (tab) {
+      const wasDirty = isDirty(tab);
+      updateTab(tab, { changes: change });
+      if (!wasDirty) await saveTab(tab, { quiet: true });
+    } else {
+      const next = toDiskText(applyChanges(text, [change]), detectEol(file.text));
+      await invoke('write_text_file', { root: state.root, rel, text: next, expectedMtime: file.mtime, createNew: false });
+    }
+    refreshGit();
+    await runWorkspaceSearch();
+  } catch (err) {
+    logError('Replace failed', err);
+  }
+}
+
+function promptSearchLimits() {
+  openPrompt({
+    title: 'Search limits',
+    message: 'Most files to scan, then most results to show.',
+    value: `${state.settings.searchMaxFiles}, ${state.settings.searchMaxHits}`,
+    onOk: async (value) => {
+      const [files, hits] = value.split(/[,\s]+/).map(Number);
+      if (!(files >= 1) || !(hits >= 1)) throw new Error('Enter two whole numbers');
+      state.settings.searchMaxFiles = Math.min(50000, Math.round(files));
+      state.settings.searchMaxHits = Math.min(5000, Math.round(hits));
+      scheduleSessionSave();
+      runWorkspaceSearch();
+    },
+  });
+}
+
 async function replaceAllWorkspace() {
   const s = state.search;
   if (!s.query) return;
-  const opts = {
-    matchCase: s.matchCase,
-    wholeWord: s.wholeWord,
-    regex: s.regex,
-    include: s.include,
-    exclude: s.exclude,
-    maxFiles: state.settings.searchMaxFiles,
-    maxHits: state.settings.searchMaxHits,
-  };
+  // Replacing works on the files on disk, so unsaved text has to get there first.
+  if (!(await confirmDirtyForReplace())) return;
+  const opts = searchOptions();
   showModal({
     title: 'Replace in workspace?',
     message: `Replace all matches of "${s.query}" with "${s.replace}" across workspace files.`,
@@ -4439,10 +5292,10 @@ async function replaceAllWorkspace() {
           const result = await invoke('workspace_replace', { root: state.root, query: s.query, replacement: s.replace, options: opts });
           if (result.error) logError('Replace failed', result.error);
           state.lastReplace = { undoId: result.undoId || null, redoId: null };
-          const msg = `Replaced ${result.replacements} occurrence${result.replacements === 1 ? '' : 's'} in ${result.filesChanged} file${result.filesChanged === 1 ? '' : 's'}`;
+          const msg = `Replaced ${result.replacements} occurrence${result.replacements === 1 ? '' : 's'} in ${result.filesChanged} file${result.filesChanged === 1 ? '' : 's'}${result.filesTruncated ? ` · stopped at the ${opts.maxFiles}-file limit` : ''}`;
           toast(msg, 'info', 7000, result.undoId ? { label: 'Undo', fn: undoWorkspaceReplace } : null);
           renderStatusBar();
-          await reloadCleanTabs();
+          await checkDisk();
           await refreshGit();
           runWorkspaceSearch();
         } catch (err) {
@@ -4453,6 +5306,21 @@ async function replaceAllWorkspace() {
   });
 }
 
+async function confirmDirtyForReplace() {
+  const dirty = allTabs().filter(isDirty);
+  if (!dirty.length) return true;
+  const answer = await ask({
+    title: 'Save files first?',
+    message: `Replace All changes files on disk. ${dirty.map((t) => t.name).join(', ')} ${dirty.length === 1 ? 'has' : 'have'} unsaved changes.`,
+    buttons: [{ label: 'Cancel', value: null }, { label: 'Save and Continue', kind: 'primary', value: 'save' }],
+  });
+  return answer === 'save' && saveAll();
+}
+
+function skippedNote(result) {
+  return result.skipped ? ` · ${result.skipped} changed since and left alone` : '';
+}
+
 async function undoWorkspaceReplace() {
   const id = state.lastReplace.undoId;
   if (!id) {
@@ -4460,14 +5328,14 @@ async function undoWorkspaceReplace() {
     return;
   }
   try {
-    const result = await invoke('workspace_replace_undo', { undoId: id });
+    const result = await invoke('workspace_replace_undo', { root: state.root, undoId: id });
     if (result.error) {
       logError('Undo Replace failed', result.error);
       return;
     }
     state.lastReplace = { undoId: null, redoId: result.redoId || null };
-    toast(`Undid Replace All in ${result.filesChanged} file${result.filesChanged === 1 ? '' : 's'}`, 'info', 7000, result.redoId ? { label: 'Redo', fn: redoWorkspaceReplace } : null);
-    await reloadCleanTabs();
+    toast(`Undid Replace All in ${result.filesChanged} file${result.filesChanged === 1 ? '' : 's'}${skippedNote(result)}`, 'info', 7000, result.redoId ? { label: 'Redo', fn: redoWorkspaceReplace } : null);
+    await checkDisk();
     await refreshGit();
     runWorkspaceSearch();
     renderStatusBar();
@@ -4483,14 +5351,14 @@ async function redoWorkspaceReplace() {
     return;
   }
   try {
-    const result = await invoke('workspace_replace_redo', { redoId: id });
+    const result = await invoke('workspace_replace_redo', { root: state.root, redoId: id });
     if (result.error) {
       logError('Redo Replace failed', result.error);
       return;
     }
     state.lastReplace = { undoId: result.undoId || null, redoId: null };
-    toast(`Redid Replace All in ${result.filesChanged} file${result.filesChanged === 1 ? '' : 's'}`, 'info', 7000, result.undoId ? { label: 'Undo', fn: undoWorkspaceReplace } : null);
-    await reloadCleanTabs();
+    toast(`Redid Replace All in ${result.filesChanged} file${result.filesChanged === 1 ? '' : 's'}${skippedNote(result)}`, 'info', 7000, result.undoId ? { label: 'Undo', fn: undoWorkspaceReplace } : null);
+    await checkDisk();
     await refreshGit();
     runWorkspaceSearch();
     renderStatusBar();
@@ -4517,21 +5385,21 @@ async function formatActiveDocument() {
     } catch {
       // fall through to LSP
     }
-    const token = state.lspTokens++;
-    state.pendingFormat = { token, rel: tab.rel };
-    const ok = await invoke('lsp_formatting', {
-      root: state.root,
-      rel: tab.rel,
-      text: tab.text,
-      tabSize: state.settings.indentWidth,
-      insertSpaces: !state.settings.useTabs,
-      token,
-    }).catch(() => false);
-    if (!ok) {
-      toast('No formatter available for this file', 'error');
+    const { text } = tab;
+    try {
+      const edits = await lspRequest('lsp_formatting', { rel: tab.rel, text, tabSize: state.settings.indentWidth, insertSpaces: !state.settings.useTabs });
+      if (edits) {
+        if (tab.text !== text) throw new Error('the file changed in the meantime; try again');
+        if (edits.length) updateTab(tab, { changes: editsToChanges(text, edits) });
+        setStatus('Formatted by the language server');
+        return;
+      }
+    } catch (err) {
+      logError('Format failed', err);
+      return;
     }
-    return;
   }
+  const { text: before } = tab;
   try {
     const out = await invoke('format_document', {
       root: state.root,
@@ -4541,6 +5409,7 @@ async function formatActiveDocument() {
       useTabs: state.settings.useTabs,
       allowExternal: true,
     });
+    if (tab.text !== before) throw new Error('the file changed in the meantime; try again');
     applyFormatted(tab, out.text, out.formatter || out.source);
   } catch (err) {
     toast(`Format unavailable: ${errMessage(err)}`, 'error');
@@ -4548,14 +5417,7 @@ async function formatActiveDocument() {
 }
 
 function applyFormatted(tab, text, formatter) {
-  const group = groupOfTab(tab);
-  const dom = groupDom[group];
-  if (dom?.view && dom.renderedTabId === tab.id) {
-    dom.view.dispatch({ changes: { from: 0, to: dom.view.state.doc.length, insert: text } });
-  } else {
-    tab.text = text;
-    markDirty(tab);
-  }
+  setTabText(tab, toEditorText(text));
   setStatus(`Formatted with ${formatter}`);
 }
 
@@ -4583,231 +5445,162 @@ async function exportDiagramSvg() {
 // LSP integration
 // ---------------------------------------------------------------------------
 
-function requestLspCompletions(tab, text, byte) {
-  return new Promise((resolve) => {
+const LSP_LANGUAGES = {
+  rs: 'rust', py: 'python', go: 'go', java: 'java', kt: 'kotlin', kts: 'kotlin',
+  c: 'cpp', h: 'cpp', cc: 'cpp', cpp: 'cpp', cxx: 'cpp', hpp: 'cpp', hh: 'cpp',
+  js: 'typescript', mjs: 'typescript', cjs: 'typescript', jsx: 'typescript', ts: 'typescript', tsx: 'typescript',
+};
+
+function lspLanguage(rel) {
+  return LSP_LANGUAGES[extensionOf(rel)] || null;
+}
+
+/** Last text sent for each open document, so a request never runs against an older version. */
+const lspSynced = new Map();
+
+function syncLspText(rel, text) {
+  if (!state.lspOpen.has(rel) || lspSynced.get(rel) === text) return;
+  lspSynced.set(rel, text);
+  lspSend('lsp_change', { root: state.root, rel, text }).catch(() => {});
+}
+
+/** Sends a request and resolves with its answer: null if the server declined or took too long. */
+function lspRequest(command, args, timeout = 15000) {
+  return new Promise((resolve, reject) => {
     const token = state.lspTokens++;
-    let settled = false;
-    const finish = (entries) => {
-      if (settled) return;
-      settled = true;
+    const settle = (error, value) => {
+      if (!state.lspWaiters.delete(token)) return;
       clearTimeout(timer);
-      state.lspCompletionWaiters.delete(token);
-      resolve(entries || []);
+      if (error) reject(new Error(error));
+      else resolve(value ?? null);
     };
-    const timer = setTimeout(() => finish([]), 450);
-    state.lspCompletionWaiters.set(token, finish);
-    invoke('lsp_completion', { root: state.root, rel: tab.rel, text, byte, token }).then((ok) => {
-      if (!ok) finish([]);
-    }).catch(() => finish([]));
+    const timer = setTimeout(() => settle(null, null), timeout);
+    state.lspWaiters.set(token, settle);
+    if (args.text != null) syncLspText(args.rel, args.text);
+    lspSend(command, { root: state.root, ...args, token }).then((sent) => {
+      if (!sent) settle(null, null);
+    }, (err) => settle(errMessage(err)));
   });
 }
 
+async function requestLspCompletions(tab, text, byte) {
+  return (await lspRequest('lsp_completion', { rel: tab.rel, text, byte }, 4000).catch(() => null)) || [];
+}
+
 async function openLspDocument(tab) {
-  if (!tab || tab.kind === 'image' || !tab.text) return;
-  if (state.lspOpen.has(tab.rel)) return;
-  const ext = extensionOf(tab.rel);
-  if (!['rs', 'py', 'go', 'c', 'h', 'cc', 'cpp', 'cxx', 'hpp', 'hh', 'js', 'mjs', 'cjs', 'jsx', 'ts', 'tsx', 'java', 'kt', 'kts'].includes(ext)) return;
+  if (!tab || tab.kind === 'image' || !lspLanguage(tab.rel) || state.lspOpen.has(tab.rel)) return;
+  const { root } = state;
+  const { rel, text } = tab;
   try {
-    const ok = await invoke('lsp_open', { root: state.root, rel: tab.rel, text: tab.text });
-    if (ok) state.lspOpen.add(tab.rel);
+    const ok = await lspSend('lsp_open', { root, rel, text });
+    if (!ok || root !== state.root) return;
+    state.lspOpen.add(rel);
+    lspSynced.set(rel, text);
+    if (tab.text !== text) scheduleLspChange(tab);
   } catch {}
+}
+
+function closeLspDocument(rel) {
+  state.diagnostics.delete(rel);
+  if (state.lspOpen.delete(rel)) lspSend('lsp_close', { root: state.root, rel }).catch(() => {});
+}
+
+// Servers announce new messages with an event. The slow timer only notices servers that died.
+let lspPollTimer = null;
+let lspPolling = false;
+
+function scheduleLspPoll(delay = 15) {
+  if (lspPollTimer) return;
+  lspPollTimer = setTimeout(async () => {
+    lspPollTimer = null;
+    if (lspPolling || !state.root) return;
+    lspPolling = true;
+    try {
+      const events = await invoke('lsp_poll', { root: state.root });
+      for (const ev of events || []) handleLspEvent(ev);
+      if (events?.length) scheduleLspPoll();
+    } catch {
+    } finally {
+      lspPolling = false;
+    }
+  }, delay);
 }
 
 function startLspPolling() {
   if (lspTimer) return;
-  lspTimer = setInterval(async () => {
-    if (!state.root) return;
-    try {
-      const events = await invoke('lsp_poll', { root: state.root });
-      for (const ev of events || []) handleLspEvent(ev);
-    } catch {}
-  }, 180);
+  listen('tinta-lsp', () => scheduleLspPoll()).catch(() => {});
+  scheduleLspPoll();
+  lspTimer = setInterval(() => {
+    if (state.lspOpen.size) scheduleLspPoll();
+  }, 2000);
 }
 
 function handleLspEvent(ev) {
-  if (!ev || !ev.kind) return;
-  switch (ev.kind) {
-    case 'diagnostics': {
-      state.diagnostics.set(ev.rel, ev.diagnostics || []);
-      renderSidebar();
-      renderStatusBar();
-      const tab = allTabs().find((t) => t.rel === ev.rel);
-      if (tab) {
-        const group = groupOfTab(tab);
-        if (group && state.groups[group].activeId === tab.id) applyDiagnosticsForTab(tab, groupDom[group].view);
-      }
-      break;
-    }
-    case 'hover': {
-      if (state.hoverToken !== ev.token) return;
-      if (ev.result && typeof ev.result === 'object' && ev.result.Ok) {
-        const hover = ev.result.Ok;
-        showHoverCard(hover?.markdown || '', hoverCoords.x, hoverCoords.y);
-      } else if (ev.result?.Ok === undefined && ev.result && typeof ev.result === 'object' && 'markdown' in ev.result) {
-        showHoverCard(ev.result.markdown || '', hoverCoords.x, hoverCoords.y);
-      }
-      break;
-    }
-    case 'completion': {
-      const waiter = state.lspCompletionWaiters.get(ev.token);
-      if (waiter) waiter(ev.entries || []);
-      break;
-    }
-    case 'completionFailed': {
-      const waiter = state.lspCompletionWaiters.get(ev.token);
-      if (waiter) waiter([]);
-      break;
-    }
-    case 'prepareRename': {
-      const pending = state.pendingRename;
-      if (!pending || pending.token !== ev.token) return;
-      const result = ev.result;
-      if (result && result.Err) {
-        toast(result.Err, 'error');
-        state.pendingRename = null;
-        return;
-      }
-      const target = result?.Ok ?? result;
-      const placeholder = target?.placeholder || target?.placeholder === '' ? target.placeholder : '';
-      openPrompt({
-        title: 'Rename symbol',
-        value: placeholder || pending.word || '',
-        onOk: async (value) => {
-          const name = value.trim();
-          if (!name || !state.pendingRename) return;
-          const renameToken = state.lspTokens++;
-          state.pendingRename.renameToken = renameToken;
-          try {
-            const ok = await invoke('lsp_rename', {
-              root: state.root,
-              rel: state.pendingRename.rel,
-              text: state.pendingRename.text,
-              byte: state.pendingRename.byte,
-              newName: name,
-              token: renameToken,
-            });
-            if (!ok) toast('Language server rejected rename', 'error');
-          } catch (err) {
-            logError('Rename failed', err);
-          }
-        },
-      });
-      break;
-    }
-    case 'rename': {
-      const pending = state.pendingRename;
-      if (!pending || pending.renameToken !== ev.token) return;
-      const result = ev.result;
-      if (result?.Err) {
-        toast(result.Err, 'error');
-      } else if (result?.Ok) {
-        applyLspFileEdits(result.Ok).then(() => {
-          toast('Renamed');
-          state.pendingRename = null;
-        });
-      }
-      break;
-    }
-    case 'formatting': {
-      const pending = state.pendingFormat;
-      if (!pending || pending.token !== ev.token) return;
-      state.pendingFormat = null;
-      const result = ev.result;
-      if (result?.Err) {
-        toast(result.Err, 'error');
-      } else if (result?.Ok) {
-        const tab = allTabs().find((t) => t.rel === ev.rel);
-        if (tab) {
-          const next = applyTextEdits(tab.text, result.Ok);
-          applyFormatted(tab, next, 'LSP');
-        }
-      }
-      break;
-    }
-    case 'definition': {
-      const pending = state.pendingDefinition;
-      if (!pending || pending.token !== ev.token) return;
-      const result = ev.result;
-      if (result?.Err) {
-        toast(result.Err, 'error');
-      } else if (result?.Ok && result.Ok.length) {
-        if (result.Ok.length === 1) {
-          const loc = result.Ok[0];
-          openFile(loc.rel).then((tab) => {
-            if (tab) revealInEditor(loc.rel, loc.range.start.line + 1, loc.range.start.character + 1, 0);
-          });
-        } else {
-          openLocationsPalette(result.Ok, 'Definitions');
-        }
-      } else {
-        toast('No definition found');
-      }
-      break;
-    }
-    case 'references': {
-      const pending = state.pendingReferences;
-      if (!pending || pending.token !== ev.token) return;
-      const result = ev.result;
-      if (result?.Err) toast(result.Err, 'error');
-      else if (result?.Ok?.length) openLocationsPalette(result.Ok, 'References');
-      else toast('No references found');
-      break;
-    }
-    case 'codeActions': {
-      const pending = state.pendingCodeActions;
-      if (!pending || pending.token !== ev.token) return;
-      const result = ev.result;
-      if (result?.Err) {
-        toast(result.Err, 'error');
-      } else if (result?.Ok?.length) {
-        openPalette(
-          'actions',
-          result.Ok.map((a) => ({
-            label: a.title,
-            hint: a.kind || (a.preferred ? 'preferred' : ''),
-            action: () => applyLspFileEdits(a.edits || []),
-          })),
-          'Code actions…',
-        );
-      } else {
-        toast('No code actions available');
-      }
-      break;
-    }
-    case 'codeActionsFailed': {
-      if (ev.message) toast(ev.message, 'error');
-      break;
-    }
-    case 'workspaceSymbols': {
-      const result = ev.result;
-      if (result?.Ok?.length) {
-        openPalette(
-          'symbols',
-          result.Ok.map((s) => ({
-            label: s.name,
-            hint: `${s.rel}:${s.line + 1}`,
-            detail: kindLabelFromLsp(s.kind),
-            action: () => openFile(s.rel).then((tab) => { if (tab) revealInEditor(s.rel, s.line + 1, s.character + 1, s.name.length); }),
-          })),
-          'Workspace symbols…',
-        );
-      }
-      break;
-    }
-    case 'serverUnavailable': {
-      if (!state.lspUnavailable.has(ev.language)) {
-        state.lspUnavailable.set(ev.language, ev.message || ev.command);
-        setStatus(`No ${ev.language} language server; using built-in heuristics`);
-      }
-      break;
-    }
-    case 'serverError': {
-      console.warn('LSP server error', ev);
-      break;
-    }
-    default:
-      break;
+  if (!ev?.kind) return;
+  if (ev.token != null) {
+    const settle = state.lspWaiters.get(ev.token);
+    if (!settle) return;
+    const result = ev.entries ?? ev.actions ?? ev.result;
+    if (ev.message || result?.Err) settle(ev.message || result.Err);
+    else settle(null, result && 'Ok' in result ? result.Ok : result);
+    return;
   }
+  if (ev.kind === 'diagnostics') {
+    state.diagnostics.set(ev.rel, ev.diagnostics || []);
+    if (state.settings.sidebarTab === 'problems') renderSidebar();
+    else renderProblemBadge();
+    renderStatusBar();
+    const tab = allTabs().find((t) => t.rel === ev.rel);
+    const group = groupOfTab(tab);
+    if (group && groupDom[group].viewTabId === tab.id) applyDiagnosticsForTab(tab, groupDom[group].view);
+  } else if (ev.kind === 'serverUnavailable') {
+    onLspServerGone(ev);
+  } else if (ev.kind === 'serverError') {
+    console.warn('LSP server error', ev);
+  }
+}
+
+const lspRestarts = new Map();
+
+function onLspServerGone(ev) {
+  const affected = [...state.lspOpen].filter((rel) => lspLanguage(rel) === ev.language);
+  for (const rel of affected) {
+    state.lspOpen.delete(rel);
+    state.diagnostics.delete(rel);
+  }
+  for (const settle of [...state.lspWaiters.values()]) settle(null, null);
+  renderSidebar();
+  renderStatusBar();
+  const first = !state.lspUnavailable.has(ev.language);
+  state.lspUnavailable.set(ev.language, ev.message || ev.command);
+  if (!String(ev.message).startsWith('server exited')) {
+    if (!first) return;
+    const reason = /^initialize failed: (.+)/s.exec(ev.message)?.[1];
+    if (reason) toast(`The ${ev.language} language server could not start: ${reason}`, 'error', 9000);
+    else setStatus(`No ${ev.language} language server; using built-in heuristics`);
+    return;
+  }
+  const count = (lspRestarts.get(ev.language) || 0) + 1;
+  lspRestarts.set(ev.language, count);
+  if (count > 3) {
+    toast(`The ${ev.language} language server keeps stopping`, 'error', 9000, { label: 'Restart', fn: () => restartLsp(ev.language) });
+    return;
+  }
+  setStatus(`The ${ev.language} language server stopped; restarting…`, 'error');
+  setTimeout(() => restartLsp(ev.language, false), 1500 * count);
+}
+
+async function restartLsp(language, manual = true) {
+  if (!language) {
+    toast('No language server for this file');
+    return;
+  }
+  if (manual) lspRestarts.delete(language);
+  for (const rel of [...state.lspOpen]) if (lspLanguage(rel) === language) closeLspDocument(rel);
+  await lspSend('lsp_restart', { root: state.root, language }).catch(() => {});
+  state.lspUnavailable.delete(language);
+  await Promise.all(allTabs().filter((t) => lspLanguage(t.rel) === language).map(openLspDocument));
+  if (allTabs().some((t) => state.lspOpen.has(t.rel) && lspLanguage(t.rel) === language)) setStatus(`Started the ${language} language server`);
 }
 
 function kindLabelFromLsp(kind) {
@@ -4815,93 +5608,89 @@ function kindLabelFromLsp(kind) {
   return map[kind] || 'symbol';
 }
 
-function lspPositionToOffset(text, pos) {
-  const lines = text.split('\n');
-  let offset = 0;
-  for (let i = 0; i < Math.min(pos.line, lines.length); i++) offset += lines[i].length + 1;
-  const line = lines[Math.min(pos.line, lines.length - 1)] || '';
-  return offset + Math.min(pos.character, line.length);
+/** The open buffers a server request was based on. Its edits only fit if they have not changed. */
+function bufferSnapshot() {
+  return new Map(allTabs().map((tab) => [tab.rel, tab.text]));
 }
 
-function applyTextEdits(text, edits) {
-  const sorted = [...(edits || [])].sort((a, b) => {
-    const ao = lspPositionToOffset(text, a.range.start);
-    const bo = lspPositionToOffset(text, b.range.start);
-    return bo - ao;
-  });
-  let out = text;
-  for (const edit of sorted) {
-    const from = lspPositionToOffset(out, edit.range.start);
-    const to = lspPositionToOffset(out, edit.range.end);
-    out = out.slice(0, from) + edit.newText + out.slice(to);
-  }
-  return out;
-}
-
-async function applyLspFileEdits(fileEdits) {
-  for (const fe of fileEdits || []) {
-    try {
-      const openTab = allTabs().find((t) => t.rel === fe.rel);
-      let text;
-      let mtime = null;
-      if (openTab) {
-        text = openTab.text;
+/**
+ * Applies edits across files, or none of them. Open files change in the editor as one undo step
+ * and stay unsaved; closed files are written, and put back if any write fails.
+ */
+async function applyLspFileEdits(fileEdits, basis) {
+  const open = [];
+  const closed = [];
+  try {
+    for (const { rel, edits } of fileEdits || []) {
+      const tab = allTabs().find((t) => t.rel === rel);
+      if (tab) {
+        if (basis && basis.get(rel) !== tab.text) throw new Error(`${rel} changed in the meantime; try again`);
+        open.push({ tab, text: tab.text, changes: editsToChanges(tab.text, edits) });
       } else {
-        const file = await invoke('read_text_file', { root: state.root, rel: fe.rel });
-        text = file.text;
-        mtime = file.mtime;
+        const file = await invoke('read_text_file', { root: state.root, rel });
+        const text = toEditorText(file.text);
+        const next = toDiskText(applyChanges(text, editsToChanges(text, edits)), detectEol(file.text));
+        closed.push({ rel, before: file.text, next, mtime: file.mtime });
       }
-      const next = applyTextEdits(text, fe.edits || []);
-      const stat = await invoke('write_text_file', { root: state.root, rel: fe.rel, text: next, expectedMtime: mtime });
-      if (openTab) {
-        openTab.text = next;
-        openTab.savedText = next;
-        openTab.mtime = stat.mtime;
-        openTab.dirty = false;
-        openTab.cmState = null;
-        const group = groupOfTab(openTab);
-        if (group && state.groups[group].activeId === openTab.id) renderGroup(group);
-      }
+    }
+    const moved = open.find(({ tab, text }) => tab.text !== text);
+    if (moved) throw new Error(`${moved.tab.rel} changed in the meantime; try again`);
+  } catch (err) {
+    logError('No files were changed', err);
+    return false;
+  }
+  const written = [];
+  for (const file of closed) {
+    try {
+      const stat = await invoke('write_text_file', { root: state.root, rel: file.rel, text: file.next, expectedMtime: file.mtime, createNew: false });
+      written.push({ ...file, mtime: stat.mtime });
     } catch (err) {
-      logError(`Edit failed for ${fe.rel}`, err);
+      const stuck = [];
+      for (const { rel, before, mtime } of written) {
+        await invoke('write_text_file', { root: state.root, rel, text: before, expectedMtime: mtime, createNew: false }).catch(() => stuck.push(rel));
+      }
+      logError(stuck.length ? `Edit failed for ${file.rel}; ${stuck.join(', ')} could not be put back` : `Edit failed for ${file.rel}; no files were changed`, err);
+      return false;
     }
   }
-  renderTabStrips();
-  await refreshGit();
+  for (const { tab, changes } of open) updateTab(tab, { changes });
+  if (written.length) refreshGit();
+  return true;
 }
 
-function editToken() {
-  return state.lspTokens++;
-}
-
-async function goToDefinition() {
+/** `kind` is definition, type, implementation or declaration. */
+async function goToDefinition(kind = 'definition') {
   const tab = activeTab();
   const view = activeEditorView();
   if (!tab || !view) return;
   const byte = view.state.selection.main.head;
-  if (state.lspOpen.has(tab.rel)) {
-    const token = state.lspTokens++;
-    state.pendingDefinition = { token };
-    try {
-      const ok = await invoke('lsp_definition', { root: state.root, rel: tab.rel, text: tab.text, byte, token });
-      if (ok) return;
-    } catch {}
-  }
-  // Heuristic fallback: search workspace symbols by identifier under caret.
   try {
+    if (state.lspOpen.has(tab.rel)) {
+      const found = await lspRequest('lsp_definition', { rel: tab.rel, text: tab.text, byte, kind });
+      if (found?.length === 1) {
+        const { rel, range } = found[0];
+        await goTo(rel, range.start.line, range.start.character);
+        return;
+      }
+      if (found?.length) {
+        openLocationsPalette(found, 'Definitions');
+        return;
+      }
+    }
+    if (kind !== 'definition') {
+      toast(`No ${kind} found`);
+      return;
+    }
+    // Fallback: search workspace symbols for the identifier under the cursor.
     const ident = await invoke('heuristic_identifier_at', { text: tab.text, caret: byte });
     if (!ident) {
       toast('No identifier at cursor');
       return;
     }
     const hits = await invoke('workspace_symbols', { root: state.root, query: ident.name });
-    const match = hits.find((h) => h.name === ident.name) || hits[0];
-    if (match) {
-      const target = await openFile(match.rel);
-      if (target) revealInEditor(match.rel, match.line + 1, match.col + 1, match.name.length);
-    } else {
-      toast(`No definition found for ${ident.name}`);
-    }
+    const match = hits.find((h) => h.name === ident.name);
+    if (match) await goTo(match.rel, match.line, match.col, match.name.length);
+    else toast(`No definition found for ${ident.name}`);
   } catch (err) {
     logError('Go to definition failed', err);
   }
@@ -4911,70 +5700,68 @@ async function findReferences() {
   const tab = activeTab();
   const view = activeEditorView();
   if (!tab || !view) return;
+  const { text } = tab;
   const byte = view.state.selection.main.head;
-  if (state.lspOpen.has(tab.rel)) {
-    const token = state.lspTokens++;
-    state.pendingReferences = { token };
-    try {
-      const ok = await invoke('lsp_references', { root: state.root, rel: tab.rel, text: tab.text, byte, token });
-      if (ok) return;
-    } catch {}
-  }
-  const ident = await invoke('heuristic_identifier_at', { text: tab.text, caret: byte }).catch(() => null);
-  if (!ident) {
-    toast('No identifier at cursor');
-    return;
-  }
-  const occurrences = await invoke('heuristic_rename_occurrences', { text: tab.text, rel: tab.rel, name: ident.name }).catch(() => []);
-  if (!occurrences.length) {
-    toast('No references found');
-    return;
-  }
-  openLocationsPalette(
-    occurrences.map((o) => {
-      const before = tab.text.slice(0, o.start);
+  try {
+    if (state.lspOpen.has(tab.rel)) {
+      const found = await lspRequest('lsp_references', { rel: tab.rel, text, byte });
+      if (found?.length) {
+        openLocationsPalette(found, 'References');
+        return;
+      }
+    }
+    const ident = await invoke('heuristic_identifier_at', { text, caret: byte });
+    const occurrences = ident ? await invoke('heuristic_rename_occurrences', { text, rel: tab.rel, name: ident.name }) : [];
+    if (!occurrences.length) {
+      toast(ident ? 'No references found' : 'No identifier at cursor');
+      return;
+    }
+    openLocationsPalette(occurrences.map((o) => {
+      const before = text.slice(0, o.start);
       const line = before.split('\n').length - 1;
       const character = o.start - (before.lastIndexOf('\n') + 1);
       return { rel: tab.rel, range: { start: { line, character }, end: { line, character: character + ident.name.length } } };
-    }),
-    'References',
-  );
+    }), 'References in this file');
+  } catch (err) {
+    logError('Find references failed', err);
+  }
 }
 
 async function renameSymbol() {
   const tab = activeTab();
   const view = activeEditorView();
   if (!tab || !view) return;
+  const { rel, text } = tab;
   const byte = view.state.selection.main.head;
-  const ident = await invoke('heuristic_identifier_at', { text: tab.text, caret: byte }).catch(() => null);
-  if (state.lspOpen.has(tab.rel)) {
-    try {
-      const support = await invoke('lsp_rename_support', { root: state.root, rel: tab.rel });
-      const prepareSupported = Array.isArray(support) ? support[0] : support?.prepare;
-      const renameSupported = Array.isArray(support) ? support[1] : support?.rename;
-      if (renameSupported) {
-        if (prepareSupported) {
-          const token = state.lspTokens++;
-          state.pendingRename = { token, rel: tab.rel, text: tab.text, byte, word: ident?.name || '' };
-          const ok = await invoke('lsp_prepare_rename', { root: state.root, rel: tab.rel, text: tab.text, byte, token });
-          if (ok) return;
-          state.pendingRename = null;
-        } else {
-          openPrompt({
-            title: 'Rename symbol',
-            value: ident?.name || '',
-            onOk: async (value) => {
-              const name = value.trim();
-              if (!name) return;
-              const token = state.lspTokens++;
-              state.pendingRename = { rel: tab.rel, text: tab.text, byte, renameToken: token };
-              await invoke('lsp_rename', { root: state.root, rel: tab.rel, text: tab.text, byte, newName: name, token }).catch((err) => logError('Rename failed', err));
-            },
-          });
+  const basis = bufferSnapshot();
+  const ident = await invoke('heuristic_identifier_at', { text, caret: byte }).catch(() => null);
+  try {
+    if (state.lspOpen.has(rel)) {
+      const [prepare, rename] = (await invoke('lsp_rename_support', { root: state.root, rel })) || [];
+      if (rename) {
+        const target = prepare ? await lspRequest('lsp_prepare_rename', { rel, text, byte }) : { placeholder: '' };
+        if (!target) {
+          toast('This symbol cannot be renamed', 'error');
           return;
         }
+        const old = target.placeholder || ident?.name || '';
+        openPrompt({
+          title: 'Rename symbol',
+          value: old,
+          onOk: async (value) => {
+            const newName = value.trim();
+            if (!newName || newName === old) return;
+            const edits = await lspRequest('lsp_rename', { rel, text, byte, newName });
+            if (!edits?.length) toast('The language server did not rename anything', 'error');
+            else if (await applyLspFileEdits(edits, basis)) setStatus(`Renamed in ${edits.length} file${edits.length === 1 ? '' : 's'}`);
+          },
+        });
+        return;
       }
-    } catch {}
+    }
+  } catch (err) {
+    logError('Rename failed', err);
+    return;
   }
   if (!ident) {
     toast('No identifier at cursor');
@@ -4982,26 +5769,25 @@ async function renameSymbol() {
   }
   openPrompt({
     title: `Rename ${ident.name}`,
-    message: 'Rename occurrences in this file (built-in heuristic; language server unavailable).',
+    message: 'Renames matching names in this file only (no language server available).',
     value: ident.name,
     onOk: async (value) => {
       const next = value.trim();
       if (!next || next === ident.name) return;
-      const occurrences = await invoke('heuristic_rename_occurrences', { text: tab.text, rel: tab.rel, name: ident.name }).catch(() => []);
-      const liveTab = findTab(tab.id);
-      const targetView = activeEditorView();
-      if (!liveTab || !targetView || !occurrences.length) return;
-      const changes = occurrences
-        .sort((a, b) => b.start - a.start)
-        .map((o) => ({ from: Math.min(o.start, targetView.state.doc.length), to: Math.min(o.end, targetView.state.doc.length), insert: next }));
-      targetView.dispatch({ changes });
-      targetView.focus();
-      setStatus(`Renamed ${occurrences.length} occurrence${occurrences.length === 1 ? '' : 's'}`);
+      const found = await invoke('heuristic_rename_occurrences', { text, rel, name: ident.name });
+      if (!findTab(tab.id) || tab.text !== text) {
+        toast('The file changed in the meantime; try again', 'error');
+        return;
+      }
+      if (!found.length) return;
+      updateTab(tab, { changes: found.map((o) => ({ from: o.start, to: o.end, insert: next })) });
+      focusActiveEditor();
+      setStatus(`Renamed ${found.length} occurrence${found.length === 1 ? '' : 's'}`);
     },
   });
 }
 
-async function requestCodeActions() {
+async function requestCodeActions(command = 'lsp_code_actions', sourceOnly = false) {
   const tab = activeTab();
   const view = activeEditorView();
   if (!tab || !view) return;
@@ -5009,12 +5795,27 @@ async function requestCodeActions() {
     toast('No language server for this file');
     return;
   }
-  const token = state.lspTokens++;
-  state.pendingCodeActions = { token };
-  const sel = view.state.selection.main;
+  const { from, to } = view.state.selection.main;
+  const { text } = tab;
+  const basis = bufferSnapshot();
+  const organize = command === 'lsp_organize_imports';
+  // Servers offer fixes for the diagnostics they are shown.
+  const diagnostics = (state.diagnostics.get(tab.rel) || []).filter((d) =>
+    positionToOffset(text, d.range.start) <= to && positionToOffset(text, d.range.end) >= from);
   try {
-    const ok = await invoke('lsp_code_actions', { root: state.root, rel: tab.rel, text: tab.text, start: sel.from, end: sel.to, token });
-    if (!ok) toast('No code actions available');
+    const args = organize ? { rel: tab.rel, text } : { rel: tab.rel, text, start: from, end: to, diagnostics, sourceOnly };
+    const actions = ((await lspRequest(command, args)) || []).filter((a) => a.edits?.length);
+    if (!actions.length) {
+      toast(organize ? 'Imports are already organized' : 'No code actions available');
+    } else if (organize) {
+      await applyLspFileEdits(actions[0].edits, basis);
+    } else {
+      openPalette('actions', actions.map((a) => ({
+        label: a.title,
+        hint: a.preferred ? 'preferred' : a.kind || '',
+        action: () => applyLspFileEdits(a.edits, basis),
+      })), 'Code actions…');
+    }
   } catch (err) {
     logError('Code actions failed', err);
   }
@@ -5028,12 +5829,17 @@ function requestHoverAtCursor() {
     toast('No language server for this file');
     return;
   }
-  const byte = view.state.selection.main.head;
-  const coords = view.coordsAtPos(byte);
+  const pos = view.state.selection.main.head;
+  const coords = view.coordsAtPos(pos);
   if (coords) hoverCoords = { x: coords.left, y: coords.bottom + 8 };
-  const token = state.lspTokens++;
-  state.hoverToken = token;
-  invoke('lsp_hover', { root: state.root, rel: tab.rel, text: tab.text, byte, token }).catch(() => {});
+  requestHover(tab, pos);
+}
+
+let hoverSeq = 0;
+async function requestHover(tab, byte) {
+  const mine = ++hoverSeq;
+  const hover = await lspRequest('lsp_hover', { rel: tab.rel, text: tab.text, byte }).catch(() => null);
+  if (mine === hoverSeq && hover?.markdown) showHoverCard(hover.markdown, hoverCoords.x, hoverCoords.y);
 }
 
 function showHoverCard(markdown, x, y) {
@@ -5047,11 +5853,16 @@ function showHoverCard(markdown, x, y) {
     document.body.appendChild(el);
   }
   el.innerHTML = markdownToSafeHtml(markdown);
+  el.onclick = (ev) => {
+    const href = ev.target.closest('a')?.getAttribute('href');
+    if (href) openRenderedLink(href, el, null);
+  };
   el.style.left = `${Math.min(x, window.innerWidth - 540)}px`;
   el.style.top = `${Math.min(y, window.innerHeight - 340)}px`;
 }
 
 function hideHoverCard() {
+  hoverSeq++;
   state.hover = null;
   document.getElementById('hover-card')?.remove();
 }
@@ -5060,6 +5871,7 @@ function setupHoverTracking() {
   document.addEventListener('mousemove', (ev) => {
     const editor = ev.target.closest?.('.cm-editor');
     if (!editor) {
+      clearTimeout(hoverTimer);
       if (state.hover && !ev.target.closest?.('#hover-card')) hideHoverCard();
       return;
     }
@@ -5070,14 +5882,10 @@ function setupHoverTracking() {
     if (pos == null) return;
     hoverCoords = { x: ev.clientX + 12, y: ev.clientY + 16 };
     clearTimeout(hoverTimer);
-    hoverTimer = setTimeout(() => {
-      const token = state.lspTokens++;
-      state.hoverToken = token;
-      invoke('lsp_hover', { root: state.root, rel: tab.rel, text: tab.text, byte: pos, token }).catch(() => {});
-    }, 450);
+    hoverTimer = setTimeout(() => requestHover(tab, pos), 450);
   });
-  document.addEventListener('scroll', () => {
-    if (state.hover) hideHoverCard();
+  document.addEventListener('scroll', (ev) => {
+    if (state.hover && !ev.target.closest?.('#hover-card')) hideHoverCard();
   }, true);
   document.addEventListener('keydown', (ev) => {
     if (ev.key === 'Escape' && state.hover) hideHoverCard();
@@ -5144,6 +5952,7 @@ function onGlobalKeydown(ev) {
   const key = ev.key;
   const lower = key.length === 1 ? key.toLowerCase() : key;
   const palette = state.palette;
+  if (key === 'Tab' && !ev.metaKey && !ev.ctrlKey && trapTab(ev)) return;
   if (palette) {
     if (key === 'ArrowDown') {
       palette.selected = Math.min(palette.rows.length - 1, palette.selected + 1);
@@ -5171,7 +5980,7 @@ function onGlobalKeydown(ev) {
     return;
   }
   if (state.prompt) {
-    if (key === 'Enter') {
+    if (key === 'Enter' && !ev.target.closest?.('button')) {
       ev.preventDefault();
       submitPrompt();
     } else if (key === 'Escape') {
@@ -5187,223 +5996,133 @@ function onGlobalKeydown(ev) {
     }
     return;
   }
+  if (state.contextMenu && ['ArrowDown', 'ArrowUp'].includes(key)) {
+    const buttons = [...document.querySelectorAll('.context-menu button')];
+    const at = buttons.indexOf(document.activeElement);
+    buttons[(at + (key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length]?.focus();
+    ev.preventDefault();
+    ev.stopPropagation();
+    return;
+  }
   if (key === 'Escape') {
     if (closeTopOverlay()) {
       ev.preventDefault();
       return;
     }
   }
-  const mod = state.isMac ? ev.metaKey : ev.ctrlKey;
-  const shift = ev.shiftKey;
-  const alt = ev.altKey;
-
-  const consume = () => {
+  // Rows that act like buttons answer to the keyboard as well.
+  if ((key === 'Enter' || key === ' ') && !ev.metaKey && !ev.ctrlKey && ev.target.matches?.('[data-click], [data-patch-line]')) {
     ev.preventDefault();
-    ev.stopPropagation();
-  };
+    ev.target.click();
+    return;
+  }
 
-  if (ev.ctrlKey && !ev.metaKey && ev.code === 'Space') {
-    consume();
-    const view = activeEditorView();
-    if (view) startCompletion(view);
-    return;
-  }
-  if (key === 'F2') {
-    consume();
-    renameSymbol();
-    return;
-  }
-  if (key === 'F12') {
-    consume();
-    goToDefinition();
-    return;
-  }
-  if (mod && shift && alt && lower === 'f') {
-    consume();
-    formatActiveDocument();
-    return;
-  }
-  if (mod && !shift && alt && lower === 'f') {
-    consume();
-    findInActive();
-    return;
-  }
-  if (mod && shift && lower === 'p') {
-    consume();
-    openCommandPalette();
-    return;
-  }
-  if (mod && !shift && lower === 'p') {
-    consume();
-    openQuickOpen();
-    return;
-  }
-  if (mod && !shift && lower === 's') {
-    consume();
-    const tab = activeTab();
-    if (tab) saveTab(tab);
-    return;
-  }
-  if (mod && shift && lower === 's') {
-    consume();
-    const tab = activeTab();
-    if (tab) saveTabAs(tab);
-    return;
-  }
-  if (mod && !shift && lower === 'f') {
-    consume();
-    findInActive();
-    return;
-  }
-  if (mod && shift && lower === 'f') {
-    consume();
-    state.settings.sidebarTab = 'search';
-    state.settings.sidebarOpen = true;
+  const mod = state.isMac ? ev.metaKey : ev.ctrlKey;
+  // Option types symbols on macOS (⌥F is "ƒ"), so read the physical key when it is held.
+  const code = /^(?:Key([A-Z])|Digit(\d))$/.exec(ev.code || '');
+  let name = lower;
+  if (ev.altKey && code) name = (code[1] || code[2]).toLowerCase();
+  if (name === ' ' || ev.code === 'Space') name = 'Space';
+  if (name === '\\' || ev.code === 'Backslash') name = 'Backslash';
+  const chord = `${mod ? 'Mod+' : ''}${ev.ctrlKey && (state.isMac || !mod) ? 'Ctrl+' : ''}${ev.altKey ? 'Alt+' : ''}${ev.shiftKey ? 'Shift+' : ''}${name}`;
+  // "+" needs Shift on most layouts.
+  const command = SHORTCUTS[chord.replace(/^Mod\+(Shift\+)?\+$|^Mod\+Shift\+=$/, 'Mod+=')];
+  if (!command) return;
+  const [run, editorOnly] = Array.isArray(command) ? command : [command, false];
+  // Text fields keep their own undo, redo and cursor keys.
+  if (editorOnly && ev.target.closest?.('input, textarea, select')) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  run();
+}
+
+const withTab = (fn) => () => {
+  const tab = activeTab();
+  if (tab) fn(tab);
+};
+
+const zoomOr = (zoom, otherwise) => () => {
+  if (activeTab()?.kind === 'image') zoomImageActive(zoom);
+  else otherwise();
+};
+
+function showSidebarTab(tab, focusId = null) {
+  state.settings.sidebarTab = tab;
+  state.settings.sidebarOpen = true;
+  applyDomSettings();
+  renderSidebar();
+  if (focusId) document.getElementById(focusId)?.focus();
+}
+
+/** Chords use Mod for ⌘ on macOS and Ctrl elsewhere. `[fn, true]` only applies outside text fields. */
+const SHORTCUTS = {
+  'Ctrl+Space': () => { const view = activeEditorView(); if (view) startCompletion(view); },
+  'Mod+Space': () => { const view = activeEditorView(); if (view && !state.isMac) startCompletion(view); },
+  F1: () => openCommandPalette(),
+  F2: [() => renameSymbol(), true],
+  F8: () => goToProblem(1),
+  'Shift+F8': () => goToProblem(-1),
+  F12: () => goToDefinition(),
+  'Shift+F12': () => findReferences(),
+  'Alt+Shift+f': () => formatActiveDocument(),
+  'Mod+Alt+Shift+f': () => formatActiveDocument(),
+  'Mod+Alt+f': () => findInActive(),
+  'Mod+f': () => findInActive(),
+  'Mod+Shift+f': () => showSidebarTab('search', 'search-query'),
+  'Mod+Shift+e': () => showSidebarTab('files', 'tree-list'),
+  'Mod+Shift+m': () => showSidebarTab('problems'),
+  'Mod+p': () => openQuickOpen(),
+  'Mod+Shift+p': () => openCommandPalette(),
+  'Mod+o': () => chooseOpenFile(),
+  'Mod+Shift+o': () => openFileSymbols(),
+  'Mod+n': () => promptNewFile(''),
+  'Mod+Shift+n': () => openInNewWindow(null),
+  'Mod+s': withTab((tab) => saveTab(tab)),
+  'Mod+Shift+s': withTab((tab) => saveTabAs(tab)),
+  'Mod+Alt+s': () => saveAll(),
+  'Mod+t': () => openWorkspaceSymbols(),
+  'Mod+Shift+t': () => reopenClosedTab(),
+  'Mod+w': withTab((tab) => closeTab(tab.id)),
+  'Mod+b': () => toggleSidebar(),
+  'Mod+Backslash': () => toggleSplit(),
+  'Mod+g': () => promptGotoLine(),
+  'Mod+i': [() => requestHoverAtCursor(), true],
+  'Mod+.': () => requestCodeActions(),
+  'Mod+Enter': () => commitChanges(),
+  'Mod+Alt+z': () => undoWorkspaceReplace(),
+  'Mod+Alt+Shift+z': () => redoWorkspaceReplace(),
+  'Mod+z': [() => editorCommand(undo), true],
+  'Mod+Shift+z': [() => editorCommand(redo), true],
+  'Mod+y': [() => editorCommand(redo), true],
+  'Mod+d': [() => editorCommand(selectNextOccurrence), true],
+  'Mod+/': [() => editorCommand(toggleComment), true],
+  'Mod+Shift+k': [() => editorCommand(deleteLine), true],
+  'Mod+Alt+ArrowUp': [() => editorCommand(addCursorAbove), true],
+  'Mod+Alt+ArrowDown': [() => editorCommand(addCursorBelow), true],
+  'Alt+Shift+ArrowUp': [() => editorCommand(copyLineUp), true],
+  'Alt+Shift+ArrowDown': [() => editorCommand(copyLineDown), true],
+  'Alt+ArrowUp': [() => editorCommand(moveLineUp), true],
+  'Alt+ArrowDown': [() => editorCommand(moveLineDown), true],
+  'Mod+=': zoomOr('in', () => adjustFont(1)),
+  'Mod+-': zoomOr('out', () => adjustFont(-1)),
+  'Mod+0': zoomOr('fit', () => {
+    state.settings.fontSize = 13;
     applyDomSettings();
-    renderSidebar();
-    document.getElementById('search-query')?.focus();
-    return;
-  }
-  if (mod && shift && lower === 't') {
-    consume();
-    reopenClosedTab();
-    return;
-  }
-  if (mod && !shift && lower === 't') {
-    consume();
-    openWorkspaceSymbols();
-    return;
-  }
-  if (mod && !shift && lower === 'b') {
-    consume();
-    toggleSidebar();
-    return;
-  }
-  if (mod && key === '\\') {
-    consume();
-    toggleSplit();
-    return;
-  }
-  if (mod && !shift && lower === 'g') {
-    consume();
-    promptGotoLine();
-    return;
-  }
-  if (mod && !shift && lower === 'w') {
-    consume();
-    const tab = activeTab();
-    if (tab) closeTab(tab.id);
-    return;
-  }
-  if (mod && !shift && lower === 'd') {
-    consume();
-    editorCommand(selectNextOccurrence);
-    return;
-  }
-  if (mod && !shift && lower === '/') {
-    consume();
-    editorCommand(toggleComment);
-    return;
-  }
-  if (mod && shift && lower === 'k') {
-    consume();
-    editorCommand(deleteLine);
-    return;
-  }
-  if (mod && !shift && lower === 'i') {
-    consume();
-    requestHoverAtCursor();
-    return;
-  }
-  if (mod && lower === 'enter') {
-    consume();
-    commitChanges();
-    return;
-  }
-  if (mod && alt && key === 'ArrowUp') {
-    consume();
-    editorCommand(addCursorAbove);
-    return;
-  }
-  if (mod && alt && key === 'ArrowDown') {
-    consume();
-    editorCommand(addCursorBelow);
-    return;
-  }
-  if (shift && alt && key === 'ArrowUp') {
-    consume();
-    editorCommand(copyLineUp);
-    return;
-  }
-  if (shift && alt && key === 'ArrowDown') {
-    consume();
-    editorCommand(copyLineDown);
-    return;
-  }
-  if (alt && !mod && !shift && key === 'ArrowUp') {
-    consume();
-    editorCommand(moveLineUp);
-    return;
-  }
-  if (alt && !mod && !shift && key === 'ArrowDown') {
-    consume();
-    editorCommand(moveLineDown);
-    return;
-  }
-  if (mod && alt && lower === 'z' && !shift) {
-    consume();
-    undoWorkspaceReplace();
-    return;
-  }
-  if (mod && alt && lower === 'z' && shift) {
-    consume();
-    redoWorkspaceReplace();
-    return;
-  }
-  if (mod && lower === 'z' && !shift) {
-    consume();
-    editorCommand(undo);
-    return;
-  }
-  if (mod && ((lower === 'z' && shift) || lower === 'y')) {
-    consume();
-    editorCommand(redo);
-    return;
-  }
-  if (mod && (key === '=' || key === '+')) {
-    consume();
-    if (activeTab()?.kind === 'image') zoomImageActive('in');
-    else adjustFont(1);
-    return;
-  }
-  if (mod && key === '-') {
-    consume();
-    if (activeTab()?.kind === 'image') zoomImageActive('out');
-    else adjustFont(-1);
-    return;
-  }
-  if (mod && key === '0') {
-    consume();
-    if (activeTab()?.kind === 'image') zoomImageActive('fit');
-    else {
-      state.settings.fontSize = 13;
-      applyDomSettings();
-      renderStatusBar();
-      scheduleSessionSave();
-    }
-    return;
-  }
-  if (mod && key === '1') {
-    consume();
-    if (activeTab()?.kind === 'image') zoomImageActive('actual');
-    else switchTab(1);
-    return;
-  }
-  if (ev.ctrlKey && key === 'Tab') {
-    consume();
-    switchTab(shift ? -1 : 1);
-    return;
-  }
+    renderStatusBar();
+    scheduleSessionSave();
+  }),
+  'Ctrl+Tab': () => switchTab(1),
+  'Ctrl+Shift+Tab': () => switchTab(-1),
+  'Mod+Tab': () => switchTab(1),
+  'Mod+Shift+Tab': () => switchTab(-1),
+};
+for (let n = 1; n <= 9; n++) {
+  const open = () => {
+    const { tabs } = state.groups[state.activeGroup];
+    const tab = n === 9 ? tabs.at(-1) : tabs[n - 1];
+    if (tab) activateTab(state.activeGroup, tab.id);
+  };
+  SHORTCUTS[`Mod+${n}`] = n === 1 ? zoomOr('actual', open) : open;
 }
 
 function switchTab(delta) {
@@ -5421,10 +6140,20 @@ function switchTab(delta) {
 
 let closeInProgress = false;
 
-async function finishClose() {
+/** Saves the session and settles unsaved work. Resolves false when the user cancels. */
+async function prepareToClose() {
+  const safe = await confirmDirty();
+  if (!safe) return false;
+  discardDrafts = safe === 'discard';
+  await Promise.all([saveSessionNow().catch(() => {}), saveDraftsNow()]);
+  return true;
+}
+
+async function onCloseRequested(ev) {
   if (closeInProgress) return;
+  ev.preventDefault();
+  if (state.modal || !(await prepareToClose())) return;
   closeInProgress = true;
-  await saveSessionNow().catch(() => {});
   try {
     await invoke('close_window', { label: state.windowId });
   } catch {
@@ -5432,33 +6161,16 @@ async function finishClose() {
   }
 }
 
-async function onCloseRequested(ev) {
-  if (closeInProgress) return;
-  ev.preventDefault();
-  const dirty = allTabs().filter((t) => isDirty(t));
-  if (!dirty.length) {
-    await finishClose();
-    return;
-  }
-  showModal({
-    title: 'Save unsaved changes?',
-    message: `${dirty.length} file${dirty.length === 1 ? '' : 's'} ${dirty.length === 1 ? 'has' : 'have'} unsaved changes: ${dirty.map((t) => t.name).join(', ')}`,
-    buttons: [
-      { label: 'Cancel', kind: 'secondary', action: () => closeModal() },
-      { label: "Don't Save", kind: 'danger', action: async () => { closeModal(); await finishClose(); } },
-      { label: 'Save All', kind: 'primary', action: async () => {
-        let allOk = true;
-        for (const tab of dirty) {
-          const ok = await saveTab(tab, { quiet: true });
-          if (!ok) allOk = false;
-        }
-        if (allOk) {
-          closeModal();
-          await finishClose();
-        }
-      } },
-    ],
-  });
+/** Quit asks every window; the app only exits once all of them have answered. */
+async function onQuitRequested() {
+  const ready = !state.modal && (await prepareToClose());
+  invoke('answer_quit', { ready }).catch(() => {});
+}
+
+function onQuitCancelled() {
+  if (!discardDrafts) return;
+  discardDrafts = false;
+  scheduleDraftSave();
 }
 
 async function boot() {
@@ -5478,7 +6190,7 @@ async function boot() {
     state.platform = platform;
     state.isMac = platform === 'macos';
     state.modLabel = state.isMac ? '⌘' : 'Ctrl+';
-    state.version = await invoke('app_version').catch(() => '0.1.0');
+    state.version = await invoke('app_version').catch(() => '');
 
     const loaded = await invoke('load_state', { windowId: state.windowId, root: state.root });
     applySettingsFromSaved(loaded.settings);
@@ -5490,9 +6202,20 @@ async function boot() {
     wireSidebarGrip();
     applyDomSettings();
 
+    const win = getCurrentWindow();
+    if (win && typeof win.onCloseRequested === 'function') {
+      win.onCloseRequested(onCloseRequested).catch(() => {});
+    }
+    listen('tinta-quit', onQuitRequested)
+      .then(() => listen('tinta-quit-cancelled', onQuitCancelled))
+      .then(() => invoke('guard_quit'))
+      .catch(() => {});
+
     state.tree = await invoke('list_tree', { root: state.root });
     renderSidebar();
     await restoreSession(loaded.settings);
+    await restoreDrafts();
+    await restoreReplaceUndo();
     if (!allTabs().length) renderEditorGroups();
     await refreshGit();
     await startCoverage();
@@ -5504,10 +6227,17 @@ async function boot() {
     startLspPolling();
     setupHoverTracking();
 
-    gitPollTimer = setInterval(() => {
-      if (!state.root || state.gitBusy) return;
+    setInterval(() => {
+      if (!state.root || state.gitBusy || document.hidden) return;
       refreshGit();
+      checkDisk();
     }, 4500);
+    window.addEventListener('focus', () => {
+      if (state.gitBusy) return;
+      refreshGit();
+      checkDisk();
+      refreshTree();
+    });
     setInterval(() => {
       if (!state.coverage.reportPath || state.coverage.loading) return;
       invoke('coverage_load', { root: state.root, path: state.coverage.reportPath })
@@ -5522,17 +6252,15 @@ async function boot() {
     }, 7000);
     setInterval(() => saveSessionNow().catch(() => {}), 15000);
 
-    const win = getCurrentWindow();
-    if (win && typeof win.onCloseRequested === 'function') {
-      win.onCloseRequested(onCloseRequested).catch(() => {});
-    }
-
     if (state.windowId === 'main') {
       setTimeout(() => {
         invoke('restore_windows').catch(() => {});
       }, 500);
     }
-    setTimeout(() => focusActiveEditor(), 60);
+    setTimeout(() => {
+      if (document.activeElement === document.body) focusActiveEditor();
+      state.booted = true;
+    }, 60);
   } catch (err) {
     console.error('Boot failed', err);
     invoke('frontend_log', { message: 'boot failed: ' + errMessage(err) }).catch(() => {});
@@ -5541,7 +6269,7 @@ async function boot() {
   }
 }
 
-boot();
+// The browser tests set this flag to inspect the app; the app itself never does.
+if (window.__TINTA_TEST__) window.__tinta = { state, openFile, saveTab, handleAction, refreshGit, checkDisk };
 
-// Expose a tiny debug surface for automated UI audits.
-window.__tinta = { state, openFile, saveTab, handleAction, refreshGit };
+boot();

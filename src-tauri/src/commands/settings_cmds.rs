@@ -29,7 +29,13 @@ fn merge_window_settings(window_id: &str, root: &str) -> Settings {
     };
     let prefs = load_pref_base(&state_path);
     let session_file = settings::session_path(&state_path, window_id, root);
-    let session = if session_file.is_file() {
+    // Versions before this one saved the main window only to `state.conf`, which can leave an older
+    // session file behind. Use whichever was written last.
+    let modified = |path: &std::path::Path| std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    let outdated = window_id == "main"
+        && Settings::load(&state_path).root.as_deref() == Some(root)
+        && modified(&state_path) > modified(&session_file);
+    let session = if session_file.is_file() && !outdated {
         let loaded = Settings::load(&session_file);
         loaded.has_session_data().then_some(loaded)
     } else if window_id == "main" {
@@ -80,14 +86,39 @@ pub fn save_state(window_id: String, root: String, mut state: Settings) -> Resul
     if window_id == "main" {
         state.session_saved = Some(true);
         state.save(&state_path).map_err(|e| e.to_string())?;
-    } else {
-        let session = settings::session_path(&state_path, &window_id, &root);
-        if let Some(parent) = session.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        state.save(&session).map_err(|e| e.to_string())?;
     }
+    // Every window also keeps one session per workspace, which `load_state` prefers.
+    state.save(&settings::session_path(&state_path, &window_id, &root)).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// Unsaved buffers, kept beside the session so a crash or forced quit cannot lose them.
+fn drafts_path(window_id: &str, root: &str) -> Option<std::path::PathBuf> {
+    Some(settings::session_path(&settings::default_path()?, window_id, root).with_extension("drafts.json"))
+}
+
+#[tauri::command]
+pub fn save_drafts(window_id: String, root: String, drafts: Vec<serde_json::Value>) -> Result<(), String> {
+    let Some(path) = drafts_path(&window_id, &root) else { return Ok(()) };
+    if drafts.is_empty() {
+        return match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+            _ => Ok(()),
+        };
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let json = serde_json::to_vec(&drafts).map_err(|e| e.to_string())?;
+    crate::commands::fs::write_atomic(&path, &json).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn load_drafts(window_id: String, root: String) -> Vec<serde_json::Value> {
+    drafts_path(&window_id, &root)
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
 }
 
 #[tauri::command]

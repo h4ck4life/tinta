@@ -1,10 +1,9 @@
 // CodeMirror 6 editor integration for Tinta.
-import { EditorState, Compartment, RangeSetBuilder } from '@codemirror/state';
+import { EditorState, Compartment } from '@codemirror/state';
 import {
   EditorView,
   keymap,
   lineNumbers,
-  highlightActiveLine,
   highlightActiveLineGutter,
   highlightSpecialChars,
   drawSelection,
@@ -29,6 +28,10 @@ import {
   codeFolding,
   foldGutter,
   foldKeymap,
+  foldable,
+  foldedRanges,
+  foldEffect,
+  ensureSyntaxTree,
   indentUnit,
   StreamLanguage,
 } from '@codemirror/language';
@@ -38,7 +41,6 @@ import {
   closeBrackets,
   closeBracketsKeymap,
   completionKeymap,
-  startCompletion,
 } from '@codemirror/autocomplete';
 import { searchKeymap, highlightSelectionMatches } from '@codemirror/search';
 import { setDiagnostics } from '@codemirror/lint';
@@ -257,11 +259,43 @@ function utf16ToOffset(text, units) {
   return text.length;
 }
 
-export function coverageDecorations(lines) {
-  if (!lines || !lines.length) return Decoration.none;
-  const builder = new RangeSetBuilder();
-  // Caller passes full line definitions; use EditorView.decorations.of instead for positions.
-  return builder;
+// Settings that can change while a file is open. Reconfiguring keeps the undo history and folds.
+const wrapComp = new Compartment();
+const indentComp = new Compartment();
+const languageComp = new Compartment();
+
+const wrapExtension = (wordWrap) => (wordWrap ? EditorView.lineWrapping : []);
+const indentExtension = (width, useTabs) => [
+  EditorState.tabSize.of(width || 4),
+  indentUnit.of(useTabs ? '\t' : ' '.repeat(width || 4)),
+];
+
+export function settingsEffects({ wordWrap, indentWidth, useTabs }) {
+  return [wrapComp.reconfigure(wrapExtension(wordWrap)), indentComp.reconfigure(indentExtension(indentWidth, useTabs))];
+}
+
+export function languageEffects(rel) {
+  return languageComp.reconfigure(languageForRel(rel));
+}
+
+/** First line (0-based) of every folded range. */
+export function foldedLines(state) {
+  const lines = [];
+  foldedRanges(state).between(0, state.doc.length, (from) => {
+    lines.push(state.doc.lineAt(from).number - 1);
+  });
+  return lines;
+}
+
+export function foldLinesEffects(state, lines) {
+  if (!lines?.length) return [];
+  ensureSyntaxTree(state, state.doc.length, 200);
+  return lines.flatMap((n) => {
+    if (n + 1 > state.doc.lines) return [];
+    const line = state.doc.line(n + 1);
+    const range = foldable(state, line.from, line.to);
+    return range ? [foldEffect.of(range)] : [];
+  });
 }
 
 export function createTabState({ text, rel, wordWrap, indentWidth, useTabs, callbacks, coverageComp }) {
@@ -305,12 +339,8 @@ export function createTabState({ text, rel, wordWrap, indentWidth, useTabs, call
     crosshairCursor(),
     highlightSelectionMatches(),
     autocompletion({
-      override: [
-        async (context) => {
-          if (!callbacks.complete) return null;
-          return callbacks.complete(context);
-        },
-      ],
+      // Separate sources, so a slow language server never holds back the built-in suggestions.
+      override: callbacks.completionSources || [],
       activateOnTyping: true,
       defaultKeymap: true,
       icons: false,
@@ -326,15 +356,14 @@ export function createTabState({ text, rel, wordWrap, indentWidth, useTabs, call
       ...foldKeymap,
       ...completionKeymap,
     ]),
-    languageForRel(rel),
-    wordWrap ? EditorView.lineWrapping : [],
-    EditorState.tabSize.of(indentWidth || 4),
-    indentUnit.of(useTabs ? '\t' : ' '.repeat(indentWidth || 4)),
+    languageComp.of(languageForRel(rel)),
+    wrapComp.of(wrapExtension(wordWrap)),
+    indentComp.of(indentExtension(indentWidth, useTabs)),
     coverageComp.of([]),
     EditorView.updateListener.of((update) => {
       if (update.docChanged) callbacks.onChange?.(update);
       if (update.selectionSet || update.docChanged) callbacks.onCursor?.(update);
-      if (update.focusChanged) callbacks.onFocus?.(update);
+      if (update.focusChanged && update.view.hasFocus) callbacks.onFocus?.(update);
       callbacks.onState?.(update);
     }),
     EditorView.domEventHandlers({
@@ -353,10 +382,6 @@ export function createTabState({ text, rel, wordWrap, indentWidth, useTabs, call
     }),
   ];
   return EditorState.create({ doc: text, extensions });
-}
-
-export function setWordWrap(state, wordWrap) {
-  return state;
 }
 
 class CoverageMarker extends GutterMarker {

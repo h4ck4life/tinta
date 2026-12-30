@@ -64,7 +64,11 @@
   --border-soft: #e3e7ee;
   --text: #1d2330;
   --text-muted: #5d6676;
-  --text-faint: #8b94a3;
+  --text-faint: #6b7483;
+  --danger: #c62f2f;
+  --warning: #8a5a00;
+  --success: #1a7f37;
+  --info: #0b62a8;
   --shadow: 0 12px 32px rgba(20, 30, 50, 0.18);
   --diff-add-bg: rgba(46, 160, 67, 0.13);
   --diff-add-fg: #1a7f37;
@@ -1041,6 +1045,8 @@ button {
   opacity: 0;
 }
 
+.change-row:focus-within .row-actions,
+.change-row.conflict .row-actions,
 .change-row:hover .row-actions {
   opacity: 1;
 }
@@ -1416,6 +1422,10 @@ button.status-item:hover {
   gap: 16px;
 }
 
+.context-menu button.danger {
+  color: var(--danger);
+}
+
 .context-menu button:hover {
   background: var(--bg-hover);
 }
@@ -1476,6 +1486,30 @@ button.status-item:hover {
   font-size: 11px;
   color: var(--text-muted);
   border-bottom: 1px solid var(--border-soft);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.search-hit {
+  position: relative;
+}
+
+.hit-replace {
+  position: absolute;
+  right: 8px;
+  top: 4px;
+  display: none;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--text);
+  border-radius: 4px;
+  font-size: 10px;
+}
+
+.search-hit:hover .hit-replace,
+.search-hit:focus-within .hit-replace {
+  display: block;
 }
 
 .search-file {
@@ -1691,4 +1725,48 @@ button.status-item:hover {
   border-radius: 4px;
   padding: 0 4px;
   font-size: 10px;
+}
+
+/* ---------------- Line staging ---------------- */
+[data-patch-line] {
+  cursor: pointer;
+}
+
+[data-patch-line].picked {
+  box-shadow: inset 3px 0 0 var(--accent);
+  background: var(--accent-soft);
+}
+
+.hunk-action {
+  margin-left: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--text);
+  border-radius: 4px;
+  font-size: 10px;
+  line-height: 14px;
+  cursor: pointer;
+}
+
+#picked-bar {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.completion-docs {
+  max-width: 420px;
+  max-height: 260px;
+  overflow: auto;
+}
+
+/* ---------------- Keyboard focus ---------------- */
+button:focus-visible,
+select:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+[hidden] {
+  display: none !important;
 }
