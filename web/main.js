@@ -963,6 +963,7 @@ function applyDomSettings() {
 
 function wireGlobalEvents() {
   document.addEventListener('click', onDocumentClick);
+  keepClicksThroughRedraws();
   document.addEventListener('auxclick', (ev) => {
     if (ev.target.closest('a')) ev.preventDefault();
   });
@@ -1036,6 +1037,22 @@ async function openRenderedLink(href, container, fromRel) {
       scrollToAnchor(groupDom[group].preview, anchor);
     }
   }
+}
+
+/** A panel can be redrawn between press and release. The browser then drops the click, so pass it to the new copy. */
+function keepClicksThroughRedraws() {
+  const control = (el) => el?.closest?.('[data-action], [data-click]');
+  let pressed = null;
+  document.addEventListener('mousedown', (ev) => {
+    pressed = ev.button === 0 ? control(ev.target) : null;
+  }, true);
+  document.addEventListener('mouseup', (ev) => {
+    const old = pressed;
+    pressed = null;
+    if (!old || old.isConnected || ev.button !== 0) return;
+    const now = control(document.elementFromPoint(ev.clientX, ev.clientY));
+    if (now && now.tagName === old.tagName && JSON.stringify(now.dataset) === JSON.stringify(old.dataset)) now.click();
+  }, true);
 }
 
 function onDocumentClick(ev) {
