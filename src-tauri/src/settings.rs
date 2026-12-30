@@ -50,7 +50,7 @@ pub struct Settings {
     pub indent_width: Option<u32>,
     /// Whether Tab inserts literal tabs instead of spaces; defaults to false.
     pub use_tabs: Option<bool>,
-    /// Workspace-search scan cap (files) and match cap (hits); defaults are 3000 / 200.
+    /// Workspace-search scan cap (files) and match cap (hits); defaults are 100000 / 2000.
     pub search_max_files: Option<usize>,
     pub search_max_hits: Option<usize>,
     pub auto_save: Option<bool>,
@@ -842,6 +842,22 @@ fn take_window_record(state_path: &Path, window_id: &str) -> Option<WindowRecord
     let removed = registry.windows.remove(pos);
     let _ = registry.save(&path);
     Some(removed)
+}
+
+/// Notes that a secondary window now shows another folder, so it comes back there.
+pub fn move_window(state_path: &Path, window_id: &str, root: &str) {
+    let path = windows_path(state_path);
+    let moved = |registry: &WindowRegistry| registry.windows.iter().position(|w| w.id == window_id && w.root != root);
+    if moved(&WindowRegistry::load(&path)).is_none() {
+        return;
+    }
+    let Some(_lock) = acquire_file_lock(&path.with_extension("lock")) else { return };
+    let mut registry = WindowRegistry::load(&path);
+    if let Some(at) = moved(&registry) {
+        registry.windows[at].root = root.to_string();
+        registry.windows[at].open_rel = None;
+        let _ = registry.save(&path);
+    }
 }
 
 /// Removes a secondary window entry (and its orphaned session file) from the registry.

@@ -2293,7 +2293,8 @@ impl LspManager {
     }
 
     fn spawn_server(&mut self, language: &str) -> bool {
-        if self.unavailable.contains(language) {
+        // Servers load code from the project, so they wait until it is trusted.
+        if self.unavailable.contains(language) || !crate::trust::is_trusted(&self.root) {
             return false;
         }
         let (program, args) = self.command_for(language);

@@ -1120,6 +1120,10 @@ button {
   text-align: left;
 }
 
+.tree-truncated {
+  color: var(--warning);
+}
+
 .change-row .row-actions {
   display: flex;
   gap: 4px;

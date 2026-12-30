@@ -14,11 +14,12 @@ mod paths;
 mod proc;
 mod settings;
 mod trash;
+mod trust;
 
 use tauri::Manager;
 
 use commands::editor::{
-    coverage_auto_detect, coverage_load, format_document, heuristic_completions, heuristic_context,
+    coverage_auto_detect, coverage_load, coverage_modified, format_document, heuristic_completions, heuristic_context,
     heuristic_identifier_at, heuristic_rename_occurrences, heuristic_signature, heuristic_symbols,
     markdown_anchors, workspace_symbols,
 };
@@ -117,6 +118,7 @@ pub fn run() {
                 let label = window.label();
                 let quit = window.state::<QuitState>();
                 quit.window_closed(label);
+                window.state::<LspState>().stop(label, None);
                 if label != "main" && !quit.is_quitting() {
                     if let Some(state_path) = settings::default_path() {
                         settings::unregister_window(&state_path, label);
@@ -129,6 +131,8 @@ pub fn run() {
             frontend_log,
             platform_name,
             launch_info,
+            trust::folder_trusted,
+            trust::trust_folder,
             list_tree,
             list_files,
             read_text_file,
@@ -223,6 +227,7 @@ pub fn run() {
             format_document,
             coverage_auto_detect,
             coverage_load,
+            coverage_modified,
             lsp_open,
             lsp_change,
             lsp_save,

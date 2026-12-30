@@ -17,7 +17,7 @@ import {
   undo,
   redo,
 } from '@codemirror/commands';
-import { openSearchPanel, selectNextOccurrence } from '@codemirror/search';
+import { findNext, findPrevious, openSearchPanel, searchPanelOpen, selectNextOccurrence } from '@codemirror/search';
 import { completionStatus, selectedCompletionIndex, startCompletion, snippet, insertCompletionText, pickedCompletion } from '@codemirror/autocomplete';
 import { foldAll, unfoldAll } from '@codemirror/language';
 
@@ -72,8 +72,8 @@ const state = {
     minimap: true,
     indentWidth: 4,
     useTabs: false,
-    searchMaxFiles: 3000,
-    searchMaxHits: 200,
+    searchMaxFiles: 100000,
+    searchMaxHits: 2000,
     autoSave: false,
     pullMode: 'ff-only',
     pushOptions: '',
@@ -81,6 +81,8 @@ const state = {
   },
   recents: { files: [], folders: [] },
   tree: [],
+  treeTruncated: false, // there are more files than the tree lists
+  trusted: true, // Git, language servers and formatters may run here
   treeFilter: '',
   treeCollapsed: new Set(),
   treeSelected: null,
@@ -166,6 +168,7 @@ let previewTimer = null;
 let autosaveTimer = null;
 let sessionTimer = null;
 let draftTimer = null;
+let draftDue = 0;
 
 function errMessage(err) {
   if (!err) return 'Unknown error';
@@ -241,6 +244,8 @@ function logError(context, err) {
     setStatus(`${context}: ${errMessage(err)}`, 'error');
   }
 }
+
+const counted = (n, noun) => `${n} ${noun}${n === 1 ? '' : 's'}`;
 
 function basename(rel) {
   return rel.split('/').pop() || rel;
@@ -373,17 +378,23 @@ let draftsLoaded = false; // until then, saving would replace drafts that were n
 
 function scheduleDraftSave() {
   clearTimeout(draftTimer);
-  draftTimer = setTimeout(() => saveDraftsNow(), 1000);
+  // Steady typing keeps moving the first deadline, never the second.
+  draftDue ||= Date.now() + 3000;
+  draftTimer = setTimeout(() => saveDraftsNow(), Math.min(1000, Math.max(0, draftDue - Date.now())));
 }
 
+let draftWrite = Promise.resolve();
 function saveDraftsNow() {
   clearTimeout(draftTimer);
+  draftDue = 0;
   if (!state.root || !draftsLoaded) return Promise.resolve();
   const drafts = discardDrafts ? [] : allTabs().filter(isDirty).map((tab) => ({
     rel: tab.rel, text: tab.text, eol: tab.eol, mtime: tab.mtime, group: groupOfTab(tab),
   }));
   const args = { windowId: state.windowId, root: state.root, drafts };
-  return invoke('save_drafts', args).catch((err) => console.warn('draft save failed', err));
+  // One after another, so an older set can never replace a newer one.
+  draftWrite = draftWrite.then(() => invoke('save_drafts', args)).catch((err) => console.warn('draft save failed', err));
+  return draftWrite;
 }
 
 async function restoreDrafts() {
@@ -835,8 +846,11 @@ function wireSplitGrip(grip) {
 }
 
 function applySplitRatio() {
-  if (!state.splitOpen) return;
   const left = groupDom.left.section;
+  if (!state.splitOpen) {
+    left.style.flex = '';
+    return;
+  }
   const right = groupDom.right.section;
   left.style.flex = `0 0 calc(${(state.settings.splitRatio * 100).toFixed(2)}% - 3px)`;
   right.style.flex = '1 1 0';
@@ -864,9 +878,10 @@ function wireGlobalEvents() {
   document.addEventListener('auxclick', (ev) => {
     if (ev.target.closest('a')) ev.preventDefault();
   });
-  // A field with nothing left to undo must not make the browser undo the editor instead.
+  // Input goes to the text selection, which WebKit leaves in the editor when a button takes focus.
+  // The same happens to undo in a field with nothing left to undo.
   document.addEventListener('beforeinput', (ev) => {
-    if (/^history/.test(ev.inputType) && !ev.target.contains(document.activeElement)) {
+    if (!ev.target.contains(document.activeElement)) {
       ev.preventDefault();
       ev.stopPropagation();
     }
@@ -1200,9 +1215,11 @@ function wireSidebarGrip() {
 async function refreshTree() {
   const { root } = state;
   try {
-    const tree = await invoke('list_tree', { root });
-    if (root !== state.root || JSON.stringify(tree) === JSON.stringify(state.tree)) return;
-    state.tree = tree;
+    const { entries, truncated } = await invoke('list_tree', { root });
+    const same = entries.length === state.tree.length && entries.every((e, i) => e.rel === state.tree[i].rel && e.isDir === state.tree[i].isDir);
+    if (root !== state.root || (same && truncated === state.treeTruncated)) return;
+    state.tree = entries;
+    state.treeTruncated = truncated;
   } catch (err) {
     logError('Could not list workspace', err);
   }
@@ -1345,14 +1362,11 @@ function activateTab(group, id) {
 function renderEditorGroups() {
   if (!state.splitOpen) {
     groupDom.right.section.style.display = 'none';
-    const g = state.groups.right;
-    if (g.activeId && !state.groups.left.tabs.length && g.tabs.length) {
-      // keep tabs accessible in left if split closed
-    }
   } else {
     groupDom.right.section.style.display = 'flex';
-    applySplitRatio();
   }
+  document.getElementById('split-grip').style.display = state.splitOpen ? 'block' : 'none';
+  applySplitRatio();
   renderGroup('left');
   if (state.splitOpen) renderGroup('right');
   renderTabStrips();
@@ -1470,7 +1484,13 @@ function renderTabStrip(group) {
       </div>`;
     })
     .join('');
-  if (focusedTab) dom.strip.querySelector('[aria-selected="true"]')?.focus();
+  const current = dom.strip.querySelector('[aria-selected="true"]');
+  if (focusedTab) current?.focus({ preventScroll: true });
+  // Bring a newly shown tab into view, but leave the strip where it was scrolled to otherwise.
+  if (dom.stripTabId !== g.activeId) {
+    dom.stripTabId = g.activeId;
+    current?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
   dom.strip.onkeydown = (ev) => {
     const step = { ArrowLeft: -1, ArrowRight: 1 }[ev.key];
     const id = ev.target.closest('.tab-chip')?.dataset.tabId;
@@ -1940,13 +1960,18 @@ function serializeSettings() {
   };
 }
 
+let savedSession = '';
+
 async function saveSessionNow() {
   if (!state.root) return;
   try {
     const placement = await invoke('get_window_placement').catch(() => null);
     if (placement) state.windowPlacement = placement;
     const payload = serializeSettings();
+    const json = JSON.stringify(payload);
+    if (json === savedSession) return;
     await invoke('save_state', { windowId: state.windowId, root: state.root, state: payload });
+    savedSession = json;
   } catch (err) {
     console.warn('session save failed', err);
   }
@@ -2013,6 +2038,9 @@ function applySettingsFromSaved(saved) {
     if (saved[key] !== undefined && saved[key] !== null) s[key] = saved[key];
   };
   ['fontSize', 'sidebarW', 'sidebarOpen', 'sidebarTab', 'splitRatio', 'scrollSync', 'wordWrap', 'minimap', 'indentWidth', 'useTabs', 'searchMaxFiles', 'searchMaxHits', 'autoSave', 'pullMode', 'pushOptions'].forEach(assign);
+  // The limits older versions saved without being asked.
+  if (s.searchMaxFiles === 3000) s.searchMaxFiles = 100000;
+  if (s.searchMaxHits === 200) s.searchMaxHits = 2000;
   if (saved.darkOverride != null) {
     state.theme = saved.darkOverride ? 'dark' : 'light';
   } else {
@@ -2024,11 +2052,20 @@ function applySettingsFromSaved(saved) {
 // Sidebar rendering
 // ---------------------------------------------------------------------------
 
+// What tells two controls apart when a panel is drawn again.
+const FOCUS_KEYS = ['action', 'click', 'rel', 'staged', 'hash', 'line', 'path', 'tab', 'mode', 'choice', 'recovery'];
+const focusables = (container) => [...container.querySelectorAll('button, input, textarea, select, [tabindex="0"]')];
+
+/** Remembers which control has focus, to find it (or the one that took its place) after a redraw. */
 function captureFocus(container) {
   const active = document.activeElement;
-  if (!active || !container.contains(active) || !active.id) return null;
+  if (!active || !container.contains(active)) return null;
+  const alike = focusables(container).filter((el) => el.dataset.click === active.dataset.click && el.dataset.action === active.dataset.action);
   return {
+    container,
     id: active.id,
+    keys: FOCUS_KEYS.map((key) => active.dataset[key]),
+    index: alike.indexOf(active),
     start: typeof active.selectionStart === 'number' ? active.selectionStart : null,
     end: typeof active.selectionEnd === 'number' ? active.selectionEnd : null,
   };
@@ -2036,7 +2073,17 @@ function captureFocus(container) {
 
 function restoreFocus(info) {
   if (!info) return;
-  const el = document.getElementById(info.id);
+  let el = info.id && document.getElementById(info.id);
+  if (!info.id) {
+    if (info.keys.every((key) => key == null)) return;
+    const all = focusables(info.container).filter((c) => !c.disabled);
+    el = all.find((c) => FOCUS_KEYS.every((key, i) => c.dataset[key] === info.keys[i]));
+    if (!el) {
+      // The row is gone, for example because it was staged: go to the one that followed it.
+      const alike = all.filter((c) => c.dataset.click === info.keys[1] && c.dataset.action === info.keys[0]);
+      el = alike[Math.min(info.index, alike.length - 1)];
+    }
+  }
   if (!el) return;
   el.focus({ preventScroll: true });
   if (info.start != null && typeof el.setSelectionRange === 'function') {
@@ -2135,6 +2182,7 @@ const TREE_ROW_HEIGHT = 23; // matches .tree-row
 
 function renderFilesPanel(panel) {
   const fileCount = state.tree.filter((e) => !e.isDir).length;
+  const folderCount = state.tree.length - fileCount;
   const filtering = !!state.treeFilter.trim();
   state.treeEntries = visibleTreeEntries();
   panel.innerHTML = `
@@ -2150,7 +2198,9 @@ function renderFilesPanel(panel) {
       </div>
     </div>
     <div class="panel-footer">
-      <span>${fileCount} files · ${state.tree.length - fileCount} folders</span>
+      ${state.treeTruncated
+        ? `<span class="tree-truncated" title="Files past this limit are not in the tree, Quick Open or search. Open a smaller folder to reach them.">First ${fileCount} files only</span>`
+        : `<span>${counted(fileCount, 'file')} · ${counted(folderCount, 'folder')}</span>`}
       <span id="tree-shown">${filtering ? `${state.treeEntries.length} shown` : 'drag to move'}</span>
     </div>
   `;
@@ -2448,6 +2498,12 @@ function hitPreview({ lineText, start, end }) {
   return `${cut ? '…' : ''}${escapeHtml(lineText.slice(from, start))}<mark>${escapeHtml(lineText.slice(start, end))}</mark>${escapeHtml(lineText.slice(end, end + 200))}`;
 }
 
+/** Whether a line still reads as it did in the search. Very long lines come back cut to the match. */
+function isHitLine(text, { lineText, column, start }) {
+  const cut = column - 1 - start;
+  return text?.startsWith(lineText, cut) && (cut > 0 || lineText.length > 400 || text.length === lineText.length);
+}
+
 async function openSearchHit(index) {
   const hit = state.search.hits[index];
   if (!hit) return;
@@ -2465,8 +2521,9 @@ async function openSearchHit(index) {
     return best;
   };
   const match = hit.lineText.slice(hit.start, hit.end);
-  let column = hit.start;
-  let line = lines[hit.line - 1] === hit.lineText ? hit.line - 1 : nearest((text) => text === hit.lineText);
+  let column = hit.column - 1;
+  const same = (text) => isHitLine(text, hit);
+  let line = same(lines[hit.line - 1]) ? hit.line - 1 : nearest(same);
   if (line < 0) {
     line = nearest((text) => text.includes(match));
     column = line < 0 ? 0 : lines[line].indexOf(match);
@@ -2481,7 +2538,7 @@ function conflictRowHtml(entry) {
   return `
     <div class="change-row conflict" role="button" tabindex="0" data-click="conflict-row" data-rel="${rel}" title="${rel}">
       <span class="status status-U">!</span>
-      <span class="rel">${rel}</span>
+      <span class="rel"><bdi>${rel}</bdi></span>
       <span class="row-actions">
         ${button('ours', 'Ours', 'Keep the current side')}${button('theirs', 'Theirs', 'Keep the incoming side')}${button('both', 'Both', 'Keep both sides, current first')}
         <button data-action="stage-file" data-rel="${rel}" title="Mark as resolved">Stage</button>
@@ -2491,6 +2548,10 @@ function conflictRowHtml(entry) {
 
 function renderScmPanel(panel) {
   const index = state.git;
+  if (!state.trusted) {
+    panel.innerHTML = `<div class="empty-hint">Git is off because this folder is not trusted.<br><br><button class="btn" data-action="trust-folder">Trust Folder…</button></div>`;
+    return;
+  }
   if (!index || !index.isRepo) {
     panel.innerHTML = `<div class="empty-hint">This folder is not a Git repository.<br><br>Open a repository folder to see changes, branches and history.</div>`;
     return;
@@ -2513,7 +2574,7 @@ function renderScmPanel(panel) {
   const rowHtml = (entry, staged) => `
     <div class="change-row" role="button" tabindex="0" data-click="change-row" data-rel="${escapeHtml(entry.rel)}" data-staged="${staged ? '1' : '0'}" title="${escapeHtml(entry.rel)}">
       <span class="status status-${escapeHtml((entry.status || 'M')[0])}">${escapeHtml((entry.status || 'M')[0])}</span>
-      <span class="rel">${escapeHtml(entry.rel)}</span>
+      <span class="rel"><bdi>${escapeHtml(entry.rel)}</bdi></span>
       <span class="row-actions">
         ${staged
           ? `<button data-action="unstage-file" data-rel="${escapeHtml(entry.rel)}">Unstage</button>`
@@ -2531,9 +2592,9 @@ function renderScmPanel(panel) {
     : '';
   const clean = !g.staged.length && !g.unstaged.length && !g.conflicts.length;
   panel.innerHTML = `
-    <div class="panel-header" style="flex-direction:column;align-items:stretch;gap:6px">
+    <div class="panel-header" style="flex-direction:column;flex-wrap:nowrap;align-items:stretch;gap:6px">
       <div style="display:flex;gap:5px;align-items:center">
-        <select id="branch-select" class="input grow" title="Current branch">${g.branch && (g.branches || []).some((b) => b.name === g.branch) ? '' : `<option value="" selected>${escapeHtml(g.branch || 'detached HEAD')}</option>`}${branchOptions}</select>
+        <select id="branch-select" class="input grow" style="width:0" title="Current branch">${g.branch && (g.branches || []).some((b) => b.name === g.branch) ? '' : `<option value="" selected>${escapeHtml(g.branch || 'detached HEAD')}</option>`}${branchOptions}</select>
         <button class="btn" data-action="new-branch" title="Create a new branch" ${state.gitBusy ? 'disabled' : ''}>＋ Branch</button>
         <button class="icon-btn" data-action="git-more" title="More Git actions" aria-label="More Git actions">⋯</button>
       </div>
@@ -2785,7 +2846,7 @@ function changesListHtml(g) {
   const row = (entry, staged) => `
     <div class="change-row" role="button" tabindex="0" data-click="change-row" data-rel="${escapeHtml(entry.rel)}" data-staged="${staged ? '1' : '0'}" title="${escapeHtml(entry.rel)}">
       <span class="status status-${escapeHtml((entry.status || 'M')[0])}">${escapeHtml((entry.status || 'M')[0])}</span>
-      <span class="rel">${escapeHtml(entry.rel)}</span>
+      <span class="rel"><bdi>${escapeHtml(entry.rel)}</bdi></span>
       ${state.diff && state.diff.rel === entry.rel && state.diffStaged === staged ? '<span class="badge">viewing</span>' : ''}
     </div>`;
   let html = '';
@@ -3639,9 +3700,10 @@ function closePrompt() {
   renderOverlays();
 }
 
-function showModal({ title, message = '', bodyHtml = '', buttons = [], onClose = null }) {
+/** A `passive` question gives way when its window is closed. */
+function showModal({ title, message = '', bodyHtml = '', buttons = [], onClose = null, passive = false }) {
   const previous = state.modal;
-  state.modal = { title, message, bodyHtml, onClose, buttons: buttons.length ? buttons : [{ label: 'OK', kind: 'primary', action: () => closeModal() }] };
+  state.modal = { title, message, bodyHtml, onClose, passive, buttons: buttons.length ? buttons : [{ label: 'OK', kind: 'primary', action: () => closeModal() }] };
   previous?.onClose?.();
   renderOverlays();
 }
@@ -3654,12 +3716,13 @@ function closeModal() {
 }
 
 /** Asks a question and resolves to the chosen button's value, or null when dismissed. */
-function ask({ title, message, buttons }) {
+function ask({ title, message, buttons, passive = false }) {
   return new Promise((resolve) => {
     let value = null;
     showModal({
       title,
       message,
+      passive,
       onClose: () => resolve(value),
       buttons: buttons.map((b) => ({ ...b, action: () => { value = b.value; closeModal(); } })),
     });
@@ -3769,7 +3832,7 @@ function renderOverlays() {
         ${m.message ? `<p>${escapeHtml(m.message)}</p>` : ''}
         ${m.bodyHtml || ''}
         <div class="modal-actions">
-          ${m.buttons.map((b, i) => `<button class="btn ${b.kind || ''}" data-action="modal-button" data-index="${i}">${escapeHtml(b.label)}</button>`).join('')}
+          ${m.buttons.map((b, i) => `<button class="btn ${b.kind || ''}" ${b.focus ? 'data-first' : ''} data-action="modal-button" data-index="${i}">${escapeHtml(b.label)}</button>`).join('')}
         </div>
       </div>
     </div>`;
@@ -3806,7 +3869,7 @@ function renderOverlays() {
   restoreFocus(focus);
   const dialog = topDialog();
   if (dialog && !dialog.contains(document.activeElement)) {
-    const target = dialog.querySelector('input, textarea') || dialog.querySelector('.btn.primary') || dialog.querySelector('button');
+    const target = dialog.querySelector('[data-first]') || dialog.querySelector('input, textarea') || dialog.querySelector('.btn.primary') || dialog.querySelector('button');
     target?.focus();
     if (target?.id === 'prompt-input') target.select();
   } else if (!dialog && hadDialog) {
@@ -3843,7 +3906,7 @@ function renderShortcutsOverlay() {
     ['Symbols in file', m('⇧⌘O')], ['Next / previous problem', 'F8 / ' + m('⇧F8')], ['Find references', m('⇧F12')],
     ['Code actions', m('⌘.')], ['Files / Problems panel', m('⇧⌘E') + ' / ' + m('⇧⌘M')], ['Go to tab 1–9', m('⌘1') + ' – ' + m('⌘9')],
     ['Quick open', m('⌘P')], ['Command palette', m('⇧⌘P') + ' / F1'], ['Workspace symbols', m('⌘T')],
-    ['Find / Replace', m('⌘F') + ' / ' + m('⌥⌘F')], ['Workspace search', m('⇧⌘F')],
+    ['Find / Replace', m('⌘F') + ' / ' + m('⌥⌘F')], ['Next / previous match', m('⌘G') + ' / ' + m('⇧⌘G')], ['Workspace search', m('⇧⌘F')],
     ['Save / Save as', m('⌘S') + ' / ' + m('⇧⌘S')], ['Go to line', m('⌘G')],
     ['Go to definition', 'F12'], ['Rename symbol', 'F2'], ['Trigger completion', 'Ctrl+Space'],
     ['Toggle line comment', m('⌘/')], ['Delete line', m('⇧⌘K')], ['Move line up / down', m('⌥↑') + ' / ' + m('⌥↓')],
@@ -3855,8 +3918,8 @@ function renderShortcutsOverlay() {
     ['Reopen closed tab', m('⇧⌘T')], ['Switch tab', m('⌃Tab')],
   ];
   return `<div class="overlay-backdrop center" data-overlay-backdrop="shortcuts">
-    <div class="shortcuts-card">
-      <div class="panel-header" style="justify-content:space-between"><strong>Keyboard shortcuts</strong><button class="icon-btn" data-action="close-shortcuts">✕</button></div>
+    <div class="shortcuts-card" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts">
+      <div class="panel-header" style="justify-content:space-between"><strong>Keyboard shortcuts</strong><button class="icon-btn" data-action="close-shortcuts" aria-label="Close">✕</button></div>
       <div class="shortcuts-scroll">
         ${rows.map(([a, k]) => `<div class="shortcut-row"><span>${escapeHtml(a)}</span><kbd>${escapeHtml(k)}</kbd></div>`).join('')}
       </div>
@@ -4000,6 +4063,7 @@ function commandItems() {
     { label: 'Open File…', hint: modKey('O'), action: () => chooseOpenFile() },
     { label: 'Open Folder…', action: () => chooseOpenFolder() },
     { label: 'Open Recent…', action: () => openRecent() },
+    ...(state.trusted ? [] : [{ label: 'Trust This Folder…', action: () => askTrust(true) }]),
     { label: 'New File…', hint: modKey('N'), action: () => promptNewFile('') },
     { label: 'New Folder…', action: () => promptNewFolder('') },
     { label: 'Save', hint: modKey('S'), action: () => { const t = activeTab(); if (t) saveTab(t); } },
@@ -4312,18 +4376,22 @@ async function clearRecents() {
 
 /** Switches folders. Unsaved work is settled first, and nothing is closed if the folder can't be read. */
 async function changeWorkspace(root, openRel) {
-  const safe = await confirmDirty();
-  if (!safe) return false;
   let tree;
+  let trusted;
   try {
     tree = await invoke('list_tree', { root });
+    trusted = await invoke('folder_trusted', { root });
   } catch (err) {
     logError('Could not open folder', err);
     return false;
   }
+  const safe = await confirmDirty();
+  if (!safe) return false;
   discardDrafts = safe === 'discard';
   await saveSessionNow().catch(() => {});
   await saveDraftsNow();
+  // Typing goes on while those are written.
+  if (!discardDrafts && allTabs().some(isDirty)) return changeWorkspace(root, openRel);
   for (const tab of allTabs()) closeLspDocument(tab.rel);
   invoke('lsp_shutdown', { root: state.root }).catch(() => {});
   if (state.search.activeId != null) invoke('search_cancel', { id: state.search.activeId }).catch(() => {});
@@ -4356,7 +4424,9 @@ async function changeWorkspace(root, openRel) {
   clearTimeout(draftTimer);
   state.root = root;
   state.projectName = basename(root.replace(/\/+$/, '')) || root;
-  state.tree = tree;
+  state.tree = tree.entries;
+  state.treeTruncated = tree.truncated;
+  state.trusted = trusted;
   discardDrafts = false;
   const saved = await invoke('load_state', { windowId: state.windowId, root }).catch(() => null);
   await restoreSession(saved?.settings && { ...saved.settings, windowPlacement: null });
@@ -4367,7 +4437,47 @@ async function changeWorkspace(root, openRel) {
   await restoreReplaceUndo();
   await refreshGit();
   await startCoverage();
+  askTrust();
   return true;
+}
+
+// Opening a folder must not run anything in it. Git runs programs named in a repository's settings,
+// and language servers and formatters load code from the project, so the backend starts none of
+// them until the folder is trusted.
+const TRUST_ASKED = 'tinta-trust-asked';
+
+async function askTrust(again = false) {
+  if (state.trusted) return;
+  const { root } = state;
+  let asked = [];
+  try {
+    asked = JSON.parse(localStorage.getItem(TRUST_ASKED)) || [];
+  } catch {}
+  if (!again && (asked.includes(root) || state.modal)) return;
+  const answer = await ask({
+    title: `Do you trust “${state.projectName}”?`,
+    message: 'Git, language servers and formatters can run code that is stored in a folder. Trust it if you know where it came from. Otherwise you can still read, search and edit its files.\n\n' + root,
+    buttons: [{ label: 'Browse Safely', value: 'no', focus: true }, { label: 'Trust Folder', kind: 'primary', value: 'yes' }],
+    passive: true,
+  });
+  if (root !== state.root) return;
+  if (answer === 'no') {
+    try {
+      localStorage.setItem(TRUST_ASKED, JSON.stringify([...asked.filter((r) => r !== root), root].slice(-200)));
+    } catch {}
+  }
+  if (answer !== 'yes') return;
+  try {
+    await invoke('trust_folder', { root });
+  } catch (err) {
+    logError('Could not remember that this folder is trusted', err);
+  }
+  state.trusted = await invoke('folder_trusted', { root }).catch(() => false);
+  await refreshTree();
+  await refreshGit();
+  renderSidebar();
+  renderStatusBar();
+  allTabs().forEach(openLspDocument);
 }
 
 async function restoreReplaceUndo() {
@@ -4381,6 +4491,9 @@ async function restoreReplaceUndo() {
 
 async function handleAction(action, el, ev) {
   switch (action) {
+    case 'trust-folder':
+      askTrust(true);
+      break;
     case 'toggle-sidebar':
       toggleSidebar();
       break;
@@ -4944,6 +5057,7 @@ async function writeTab(tab, options) {
       text: toDiskText(text, eol),
       expectedMtime: options.force ? null : tab.mtime,
       createNew: false,
+      allowOutside: !!tab.allowOutside,
     });
     tab.savedText = text;
     tab.savedEol = eol;
@@ -4980,7 +5094,22 @@ async function writeTab(tab, options) {
       if (answer === 'reload') await reloadTabFromDisk(tab);
       return answer === 'force' ? writeTab(tab, { ...options, force: true }) : answer === 'reload';
     }
+    const target = /^outside-link:(.*)/s.exec(msg)?.[1];
+    if (target && !options.auto) {
+      const answer = await ask({
+        title: 'Save outside this folder?',
+        message: `${rel} is a link to ${target}. Saving changes that file.`,
+        buttons: [{ label: 'Cancel', value: null }, { label: 'Save', kind: 'primary', value: 'save' }],
+      });
+      if (answer !== 'save') return false;
+      tab.allowOutside = true;
+      return writeTab(tab, options);
+    }
     if (options.auto) tab.conflict = true;
+    if (target) {
+      toast(`${rel} links outside this folder, so it was not saved automatically`, 'error', 9000, { label: 'Save', fn: () => saveTab(tab) });
+      return false;
+    }
     logError(`Save failed for ${rel}`, err);
     return false;
   }
@@ -5103,12 +5232,14 @@ function checkDisk() {
     const { root } = state;
     const tabs = allTabs().filter((t) => t.kind !== 'image' && t.mtime != null);
     if (!tabs.length) return;
+    const known = tabs.map((t) => t.mtime);
     const stats = await invoke('files_stat', { root, rels: tabs.map((t) => t.rel) });
     if (!Array.isArray(stats)) return;
     for (const [i, tab] of tabs.entries()) {
       if (root !== state.root || !findTab(tab.id) || stats[i] === tab.mtime) continue;
       await tab.saving;
-      if (stats[i] === tab.mtime) continue;
+      // Saved in the meantime, so the answer is about an older version.
+      if (tab.mtime !== known[i]) continue;
       if (stats[i] == null) {
         if (!tab.missing) setStatus(`${tab.rel} no longer exists on disk`, 'error');
         tab.missing = true;
@@ -5179,7 +5310,8 @@ async function closeTab(id) {
 function pushClosedTab(tab) {
   state.closedTabs.push({
     rel: tab.rel,
-    text: tab.text,
+    // Saved text is read again from the file, which may be newer by then.
+    unsaved: isDirty(tab) ? { text: tab.text, eol: tab.eol, mtime: tab.mtime } : null,
     view: tab.view,
     caret: tab.cmState?.selection.main.head ?? null,
   });
@@ -5192,9 +5324,18 @@ async function reopenClosedTab() {
     toast('No closed tabs to reopen');
     return;
   }
-  // The file may be gone; its text is still here.
-  const tab = await openFile(snapshot.rel, { view: snapshot.view, caret: snapshot.caret, allowMissing: true });
-  if (tab && snapshot.text != null) setTabText(tab, snapshot.text);
+  const { rel, view, caret, unsaved } = snapshot;
+  if (allTabs().some((t) => t.rel === rel)) {
+    await openFile(rel);
+    return;
+  }
+  const tab = await openFile(rel, { view, caret, allowMissing: !!unsaved });
+  if (!tab || !unsaved || tab.kind === 'image') return;
+  tab.eol = unsaved.eol;
+  // Saving compares with the version that was being edited, so changes made since are noticed.
+  if (unsaved.mtime != null) tab.mtime = unsaved.mtime;
+  setTabText(tab, unsaved.text);
+  markDirty(tab);
 }
 
 async function closeTabs(tabs) {
@@ -5322,6 +5463,14 @@ function findInActive() {
   const view = activeEditorView();
   if (!view) return;
   openSearchPanel(view);
+}
+
+/** Moves to another match while the find bar is open. */
+function findAgain(move) {
+  const view = activeEditorView();
+  if (!view || state.activeView !== 'editor' || !searchPanelOpen(view.state)) return false;
+  move(view);
+  return true;
 }
 
 function promptGotoLine() {
@@ -5464,8 +5613,9 @@ async function replaceHit(index) {
     const file = tab ? null : await invoke('read_text_file', { root: state.root, rel });
     const text = tab ? tab.text : toEditorText(file.text);
     const lineStart = positionToOffset(text, { line: hit.line - 1, character: 0 });
-    if (!text.startsWith(hit.lineText, lineStart)) throw new Error(`${rel} changed since the search; search again`);
-    const change = { from: lineStart + hit.start, to: lineStart + hit.end, insert };
+    const from = lineStart + hit.column - 1;
+    if (!text.startsWith(hit.lineText, from - hit.start)) throw new Error(`${rel} changed since the search; search again`);
+    const change = { from, to: from + hit.end - hit.start, insert };
     if (tab) {
       const wasDirty = isDirty(tab);
       updateTab(tab, { changes: change });
@@ -5489,7 +5639,7 @@ function promptSearchLimits() {
     onOk: async (value) => {
       const [files, hits] = value.split(/[,\s]+/).map(Number);
       if (!(files >= 1) || !(hits >= 1)) throw new Error('Enter two whole numbers');
-      state.settings.searchMaxFiles = Math.min(50000, Math.round(files));
+      state.settings.searchMaxFiles = Math.min(100000, Math.round(files));
       state.settings.searchMaxHits = Math.min(5000, Math.round(hits));
       scheduleSessionSave();
       runWorkspaceSearch();
@@ -5516,6 +5666,7 @@ async function replaceAllWorkspace() {
           if (result.error) logError('Replace failed', result.error);
           state.lastReplace = { undoId: result.undoId || null, redoId: null };
           const msg = `Replaced ${result.replacements} occurrence${result.replacements === 1 ? '' : 's'} in ${result.filesChanged} file${result.filesChanged === 1 ? '' : 's'}${result.filesTruncated ? ` · stopped at the ${opts.maxFiles}-file limit` : ''}`;
+          if (result.failed?.length) toast(`Could not write ${result.failed.slice(0, 5).join(', ')}${result.failed.length > 5 ? ` and ${result.failed.length - 5} more` : ''}`, 'error', 9000);
           toast(msg, 'info', 7000, result.undoId ? { label: 'Undo', fn: undoWorkspaceReplace } : null);
           renderStatusBar();
           await checkDisk();
@@ -5862,6 +6013,11 @@ async function applyLspFileEdits(fileEdits, basis) {
     logError('No files were changed', err);
     return false;
   }
+  // Open files change first, while their text is known to match; typing may go on during the writes.
+  for (const file of open) {
+    updateTab(file.tab, { changes: file.changes });
+    file.after = file.tab.text;
+  }
   const written = [];
   for (const file of closed) {
     try {
@@ -5872,11 +6028,14 @@ async function applyLspFileEdits(fileEdits, basis) {
       for (const { rel, before, mtime } of written) {
         await invoke('write_text_file', { root: state.root, rel, text: before, expectedMtime: mtime, createNew: false }).catch(() => stuck.push(rel));
       }
+      for (const { tab, text, after } of open) {
+        if (tab.text === after) setTabText(tab, text);
+        else stuck.push(tab.rel);
+      }
       logError(stuck.length ? `Edit failed for ${file.rel}; ${stuck.join(', ')} could not be put back` : `Edit failed for ${file.rel}; no files were changed`, err);
       return false;
     }
   }
-  for (const { tab, changes } of open) updateTab(tab, { changes });
   if (written.length) refreshGit();
   return true;
 }
@@ -6086,9 +6245,11 @@ function hoverDom(markdown) {
 
 /** Closes popovers in every editor. An open completion list takes Escape first. */
 function closeEditorPopovers() {
+  signatureSeq++; // an answer still on its way must not open it again
   let closed = false;
   for (const { view } of Object.values(groupDom)) {
-    if (view && !completionStatus(view.state)) closed = closePopovers(view) || closed;
+    // Escape is for the list of suggestions first, but only once there is one.
+    if (view && completionStatus(view.state) !== 'active') closed = closePopovers(view) || closed;
   }
   return closed;
 }
@@ -6195,14 +6356,21 @@ function onGlobalKeydown(ev) {
       ev.preventDefault();
       return;
     }
+    if (state.activeView !== 'editor' && !ev.target.closest?.('.sidebar, input, textarea')) {
+      ev.preventDefault();
+      handleAction('close-view');
+      return;
+    }
   }
+  if (state.shortcutsOpen || state.gitError) return; // these cover the editor
   // Rows that act like buttons answer to the keyboard as well.
   if ((key === 'ArrowDown' || key === 'ArrowUp') && !ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey) {
     // Move through the rows of a result list; Down from the search box enters it.
-    const rows = [...document.querySelectorAll('#sidebar-panel .panel-scroll > [data-click]')];
+    const list = ev.target.closest?.('#view-root .panel-scroll') || document.querySelector('#sidebar-panel .panel-scroll');
+    const rows = list ? [...list.querySelectorAll(':scope > [data-click]')] : [];
     const at = ev.target.id === 'search-query' && key === 'ArrowDown' ? -1 : rows.indexOf(ev.target);
     const next = rows[at + (key === 'ArrowDown' ? 1 : -1)];
-    if (next && (at >= 0 || ev.target.id === 'search-query') && state.settings.sidebarTab !== 'files') {
+    if (next && (at >= 0 || (ev.target.id === 'search-query' && state.settings.sidebarTab === 'search'))) {
       ev.preventDefault();
       next.focus();
       return;
@@ -6225,6 +6393,8 @@ function onGlobalKeydown(ev) {
   // "+" needs Shift on most layouts.
   const command = SHORTCUTS[chord.replace(/^Mod\+(Shift\+)?\+$|^Mod\+Shift\+=$/, 'Mod+=')];
   if (!command) return;
+  // Elsewhere the chord belongs to the editor, which adds a line below.
+  if (chord === 'Mod+Enter' && ev.target.id !== 'commit-message') return;
   const [run, editorOnly] = Array.isArray(command) ? command : [command, false];
   // Text fields keep their own undo, redo and cursor keys.
   if (editorOnly && ev.target.closest?.('input, textarea, select')) return;
@@ -6282,7 +6452,8 @@ const SHORTCUTS = {
   'Mod+w': withTab((tab) => closeTab(tab.id)),
   'Mod+b': () => toggleSidebar(),
   'Mod+Backslash': () => toggleSplit(),
-  'Mod+g': () => promptGotoLine(),
+  'Mod+g': () => findAgain(findNext) || promptGotoLine(),
+  'Mod+Shift+g': () => findAgain(findPrevious),
   'Mod+i': [() => requestHoverAtCursor(), true],
   'Mod+.': () => requestCodeActions(),
   'Mod+Enter': () => commitChanges(),
@@ -6349,6 +6520,7 @@ async function prepareToClose() {
 async function onCloseRequested(ev) {
   if (closeInProgress) return;
   ev.preventDefault();
+  if (state.modal?.passive) closeModal();
   if (state.modal || !(await prepareToClose())) return;
   closeInProgress = true;
   try {
@@ -6360,6 +6532,7 @@ async function onCloseRequested(ev) {
 
 /** Quit asks every window; the app only exits once all of them have answered. */
 async function onQuitRequested() {
+  if (state.modal?.passive) closeModal();
   const ready = !state.modal && (await prepareToClose());
   invoke('answer_quit', { ready }).catch(() => {});
 }
@@ -6408,7 +6581,10 @@ async function boot() {
       .then(() => invoke('guard_quit'))
       .catch(() => {});
 
-    state.tree = await invoke('list_tree', { root: state.root });
+    const tree = await invoke('list_tree', { root: state.root });
+    state.tree = tree.entries;
+    state.treeTruncated = tree.truncated;
+    state.trusted = await invoke('folder_trusted', { root: state.root });
     renderSidebar();
     await restoreSession(loaded.settings);
     await restoreDrafts();
@@ -6423,8 +6599,11 @@ async function boot() {
 
     startLspPolling();
 
+    let tick = 0;
     setInterval(() => {
       if (!state.root || state.gitBusy || document.hidden) return;
+      // Another app is in front, so there is no hurry.
+      if (!document.hasFocus() && ++tick % 4) return;
       refreshGit();
       checkDisk();
     }, 4500);
@@ -6435,10 +6614,13 @@ async function boot() {
       refreshTree();
     });
     setInterval(() => {
-      if (!state.coverage.reportPath || state.coverage.loading) return;
-      invoke('coverage_load', { root: state.root, path: state.coverage.reportPath })
+      if (!state.coverage.reportPath || state.coverage.loading || document.hidden) return;
+      const { root } = state;
+      const path = state.coverage.reportPath;
+      invoke('coverage_modified', { path })
+        .then((modified) => (modified && modified !== state.coverage.data?.modifiedMs ? invoke('coverage_load', { root, path }) : null))
         .then((data) => {
-          if (!data) return;
+          if (!data || root !== state.root) return;
           if (data.modifiedMs !== state.coverage.data?.modifiedMs) {
             applyCoverageData(data);
             setStatus('Coverage report reloaded');
@@ -6456,6 +6638,7 @@ async function boot() {
     setTimeout(() => {
       if (document.activeElement === document.body) focusActiveEditor();
       state.booted = true;
+      askTrust();
     }, 60);
   } catch (err) {
     console.error('Boot failed', err);

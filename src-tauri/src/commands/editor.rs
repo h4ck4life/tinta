@@ -134,8 +134,12 @@ pub fn format_document(
         let formatted = result?;
         return Ok(FormatOutcome { text: formatted, source: "builtin".into(), formatter: None });
     }
+    let root_path = paths::canonicalize(&root);
+    // Formatters come from the project, or load plugins its settings name.
+    if allow_external.unwrap_or(true) && !crate::trust::is_trusted(&root_path) {
+        return Err("This folder is not trusted, so its formatter was not run".into());
+    }
     if allow_external.unwrap_or(true) {
-        let root_path = paths::canonicalize(&root);
         if let Some(plan) = format::external_format_plan(&root_path, &rel) {
             let formatted = format::run_external_formatter(&root_path, &rel, &text, &plan)?;
             return Ok(FormatOutcome {
@@ -205,6 +209,12 @@ fn summary_dto(report: &CoverageReport) -> CoverageSummaryDto {
 pub fn coverage_auto_detect(root: String) -> Option<String> {
     let root_path = paths::canonicalize(&root);
     coverage::auto_detect_report(&root_path).map(|p| p.to_string_lossy().into_owned())
+}
+
+/// When a report was last written, so it is only read again after it changes.
+#[tauri::command(async)]
+pub fn coverage_modified(path: String) -> Option<u64> {
+    crate::commands::fs::mtime_ms(&std::fs::metadata(path).ok()?)
 }
 
 #[tauri::command(async)]

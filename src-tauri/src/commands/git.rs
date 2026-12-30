@@ -194,22 +194,34 @@ fn git_command(root: &Path) -> Command {
         command.env_remove(key);
     }
     command
+        // File names are names, not patterns: `[id].tsx` must not also mean `i.tsx`.
+        .env("GIT_LITERAL_PATHSPECS", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")
         .env("GIT_EDITOR", "true")
         .env("GIT_SEQUENCE_EDITOR", "true")
         .stdin(Stdio::null());
-    if std::env::var_os("GIT_SSH_COMMAND").is_none() && std::env::var_os("GIT_SSH").is_none() {
-        command.env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes");
-    }
     command
 }
 
 fn run_git(root: &Path, args: &[&str]) -> std::process::Output {
-    git_command(root).args(args).output().unwrap_or_else(could_not_run)
+    if !crate::trust::is_trusted(root) {
+        return could_not_run("this folder is not trusted");
+    }
+    let mut command = git_command(root);
+    // Keep ssh from asking for a password, unless the user chose their own ssh command.
+    let remote = matches!(args.first(), Some(&("fetch" | "pull" | "push")));
+    if remote
+        && std::env::var_os("GIT_SSH_COMMAND").is_none()
+        && std::env::var_os("GIT_SSH").is_none()
+        && git_stdout(root, &["config", "core.sshCommand"]).is_none()
+    {
+        command.env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes");
+    }
+    command.args(args).output().unwrap_or_else(could_not_run)
 }
 
-fn could_not_run(error: std::io::Error) -> std::process::Output {
+fn could_not_run(error: impl std::fmt::Display) -> std::process::Output {
     #[cfg(unix)]
     use std::os::unix::process::ExitStatusExt;
     #[cfg(windows)]
@@ -1273,6 +1285,55 @@ mod tests {
             let _ = Command::new("git").arg("-C").arg(&dir).args(["config", k, v]).status();
         }
         dir
+    }
+
+    #[test]
+    fn file_names_are_not_patterns() {
+        let repo = temp_repo("names");
+        let r = repo.to_string_lossy().into_owned();
+        for name in ["[id].tsx", "i.tsx"] {
+            std::fs::write(repo.join(name), "old\n").unwrap();
+        }
+        git_stage(r.clone(), vec!["[id].tsx".into(), "i.tsx".into()]).unwrap();
+        git_commit(r.clone(), "one".into(), false).unwrap();
+        for name in ["[id].tsx", "i.tsx"] {
+            std::fs::write(repo.join(name), "new\n").unwrap();
+        }
+        git_stage(r.clone(), vec!["[id].tsx".into()]).unwrap();
+        assert_eq!(git_status(r.clone()).staged.len(), 1);
+        git_unstage(r.clone(), vec!["[id].tsx".into()]).unwrap();
+        git_discard(r, "[id].tsx".into()).unwrap();
+        assert_eq!(std::fs::read_to_string(repo.join("[id].tsx")).unwrap(), "old\n");
+        assert_eq!(std::fs::read_to_string(repo.join("i.tsx")).unwrap(), "new\n");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nothing_from_an_untrusted_folder_runs() {
+        use std::os::unix::fs::PermissionsExt;
+        let outer = temp_repo("trust");
+        let repo = outer.join("untrusted");
+        std::fs::create_dir_all(&repo).unwrap();
+        let ran = outer.join("ran");
+        let script = outer.join("hook.sh");
+        std::fs::write(&script, format!("#!/bin/sh\ntouch '{}'\n", ran.display())).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for args in [vec!["init", "-q"], vec!["config", "core.fsmonitor", script.to_str().unwrap()]] {
+            assert!(Command::new("git").arg("-C").arg(&repo).args(args).status().unwrap().success());
+        }
+        std::fs::write(repo.join("a.txt"), "a").unwrap();
+        let r = repo.to_string_lossy().into_owned();
+        assert!(!git_status(r.clone()).is_repo);
+        assert!(git_stage(r.clone(), vec!["a.txt".into()]).is_err());
+        assert!(git_history(r.clone(), None, None, None).commits.is_empty());
+        assert!(crate::commands::fs::build_tree(&repo).iter().any(|e| e.rel == "a.txt"));
+        assert!(crate::commands::editor::format_document(r, "a.py".into(), "x=1".into(), None, None, None).is_err());
+        assert!(!ran.exists());
+        // The script does run once Git is let in, so the checks above mean something.
+        let _ = Command::new("git").arg("-C").arg(&repo).args(["status"]).output();
+        assert!(ran.exists());
+        let _ = std::fs::remove_dir_all(&outer);
     }
 
     #[test]

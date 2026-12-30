@@ -11,9 +11,9 @@ use serde::{Deserialize, Serialize};
 use crate::paths;
 use crate::commands::fs::{build_tree, ensure_no_symlink_path, write_atomic};
 
-const SEARCH_MAX_FILE_BYTES: u64 = 512 * 1024;
-const DEFAULT_MAX_FILES: usize = 3_000;
-const DEFAULT_MAX_HITS: usize = 200;
+const SEARCH_MAX_FILE_BYTES: u64 = crate::commands::fs::MAX_OPEN_BYTES;
+const DEFAULT_MAX_FILES: usize = 100_000;
+const DEFAULT_MAX_HITS: usize = 2_000;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -23,7 +23,6 @@ pub struct SearchHit {
     pub column: usize,
     pub start: usize,
     pub end: usize,
-    pub preview: String,
     pub line_text: String,
 }
 
@@ -62,6 +61,8 @@ pub struct ReplaceResult {
     pub redo_id: Option<String>,
     /// Files left alone because they changed since the replace.
     pub skipped: usize,
+    /// Files that matched but could not be written.
+    pub failed: Vec<String>,
     /// More files matched the filters than the configured limit allows.
     pub files_truncated: bool,
 }
@@ -268,60 +269,73 @@ pub fn search_impl_with(
             return result;
         }
     };
-    'files: for rel in selected {
+    // Files are scanned side by side in small batches, and their hits kept in order.
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
+    for batch in selected.chunks(threads * 8) {
         if should_cancel([result.files_scanned, result.files_total, result.hits.len()]) {
             result.cancelled = true;
             break;
         }
-        let Some(abs) = paths::canonicalize_existing(root_path.join(&rel)) else { continue };
-        if !abs.starts_with(&root_path) {
-            continue;
+        let room = max_hits - result.hits.len();
+        let scan = |rel: &String| scan_file(&root_path, rel, &re, room + 1);
+        let found: Vec<Option<Vec<SearchHit>>> = std::thread::scope(|scope| {
+            let workers: Vec<_> = batch
+                .chunks(batch.len().div_ceil(threads))
+                .map(|part| scope.spawn(move || part.iter().map(scan).collect::<Vec<_>>()))
+                .collect();
+            workers.into_iter().flat_map(|worker| worker.join().unwrap_or_default()).collect()
+        });
+        for hits in found.into_iter().flatten() {
+            result.files_scanned += 1;
+            result.hits.extend(hits);
         }
-        let Ok(meta) = std::fs::metadata(&abs) else { continue };
-        if !meta.is_file() || meta.len() > SEARCH_MAX_FILE_BYTES {
-            continue;
-        }
-        let Ok(bytes) = std::fs::read(&abs) else { continue };
-        if bytes.contains(&0) {
-            continue;
-        }
-        let Ok(text) = String::from_utf8(bytes) else { continue };
-        result.files_scanned += 1;
-        for (line_idx, line) in text.split('\n').enumerate() {
-            if line_idx % 128 == 0 && should_cancel([result.files_scanned, result.files_total, result.hits.len()]) {
-                result.cancelled = true;
-                break 'files;
-            }
-            let line_text = line.strip_suffix('\r').unwrap_or(line);
-            for m in re.find_iter(line_text) {
-                if m.start() == m.end() {
-                    continue;
-                }
-                let column = crate::offsets::to_utf16(line_text, m.start()) + 1;
-                let mut preview = line_text.trim().to_string();
-                let max_len = 240usize;
-                if preview.chars().count() > max_len {
-                    // Keep the match in view with a simple leading trim when possible.
-                    let skip = line_text[..m.start()].chars().count().saturating_sub(80);
-                    preview = line_text.chars().skip(skip).take(max_len).collect();
-                }
-                result.hits.push(SearchHit {
-                    rel: rel.clone(),
-                    line: line_idx + 1,
-                    column,
-                    start: column - 1,
-                    end: column - 1 + m.as_str().encode_utf16().count(),
-                    preview,
-                    line_text: line_text.to_string(),
-                });
-                if result.hits.len() >= max_hits {
-                    result.hits_truncated = true;
-                    break 'files;
-                }
-            }
+        if result.hits.len() > max_hits {
+            result.hits.truncate(max_hits);
+            result.hits_truncated = true;
+            break;
         }
     }
     result
+}
+
+/// The matches in one file, or nothing when it is not a text file that can be searched.
+fn scan_file(root: &std::path::Path, rel: &str, re: &Regex, limit: usize) -> Option<Vec<SearchHit>> {
+    let abs = paths::canonicalize_existing(root.join(rel)).filter(|abs| abs.starts_with(root))?;
+    let meta = std::fs::metadata(&abs).ok()?;
+    if !meta.is_file() || meta.len() > SEARCH_MAX_FILE_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(&abs).ok().filter(|bytes| !bytes.contains(&0))?;
+    let text = String::from_utf8(bytes).ok()?;
+    let mut hits = Vec::new();
+    for (index, line) in text.split('\n').enumerate() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        for m in re.find_iter(line).filter(|m| !m.is_empty()) {
+            let start = crate::offsets::to_utf16(line, m.start());
+            let end = start + m.as_str().encode_utf16().count();
+            // Minified files have lines of many thousands of characters: keep the part near the match.
+            let (line_text, cut) = if line.len() > 2_000 { near(line, m.start(), m.end()) } else { (line, 0) };
+            hits.push(SearchHit {
+                rel: rel.to_string(),
+                line: index + 1,
+                column: start + 1,
+                start: start - cut,
+                end: end - cut,
+                line_text: line_text.to_string(),
+            });
+            if hits.len() >= limit {
+                return Some(hits);
+            }
+        }
+    }
+    Some(hits)
+}
+
+/// The part of a long line around a match, and how many UTF-16 units were cut before it.
+fn near(line: &str, start: usize, end: usize) -> (&str, usize) {
+    let from = line.floor_char_boundary(start.saturating_sub(400));
+    let to = line.ceil_char_boundary((end + 400).min(line.len()));
+    (&line[from..to], crate::offsets::to_utf16(line, from))
 }
 
 
@@ -372,6 +386,26 @@ pub fn search_cancel(state: tauri::State<'_, SearchState>, id: u64) -> bool {
     state.cancel(id)
 }
 
+/// Replaces the matches a search would list: within lines, never their endings or empty matches.
+fn replace_lines(re: &Regex, text: &str, replacement: &str) -> (String, usize) {
+    let mut out = String::with_capacity(text.len());
+    let mut count = 0;
+    for line in text.split_inclusive('\n') {
+        let body = line.strip_suffix('\n').unwrap_or(line);
+        let body = body.strip_suffix('\r').unwrap_or(body);
+        out.push_str(&re.replace_all(body, |caps: &regex::Captures| {
+            let mut new = String::new();
+            if !caps[0].is_empty() {
+                count += 1;
+                caps.expand(replacement, &mut new);
+            }
+            new
+        }));
+        out.push_str(&line[body.len()..]);
+    }
+    (out, count)
+}
+
 fn replace_impl_tracked(
     root: &str,
     query: &str,
@@ -390,6 +424,7 @@ fn replace_impl_tracked(
         undo_id: None,
         redo_id: None,
         skipped: 0,
+        failed: Vec::new(),
         files_truncated: false,
     };
     let mut journal = Vec::new();
@@ -435,12 +470,15 @@ fn replace_impl_tracked(
             continue;
         }
         let Ok(text) = String::from_utf8(bytes) else { continue };
-        let count = re.find_iter(&text).filter(|m| m.start() != m.end()).count();
+        let (next, count) = replace_lines(&re, &text, &replacement);
         if count == 0 {
             continue;
         }
-        let next = re.replace_all(&text, replacement.as_str()).into_owned();
-        if next != text && write_atomic(&abs, next.as_bytes()).is_ok() {
+        if next != text {
+            if write_atomic(&abs, next.as_bytes()).is_err() {
+                out.failed.push(rel);
+                continue;
+            }
             out.files_changed += 1;
             out.replacements += count;
             out.rels.push(rel.clone());
@@ -483,6 +521,7 @@ fn apply_replace_entry(entry: &ReplaceEntry) -> (ReplaceResult, Vec<ReplaceFile>
         undo_id: None,
         redo_id: None,
         skipped: 0,
+        failed: Vec::new(),
         files_truncated: false,
     };
     let mut swapped = Vec::new();
@@ -513,6 +552,7 @@ fn swap_impl(state: &SearchState, id: &str, action: &str) -> (ReplaceResult, Opt
                 undo_id: None,
                 redo_id: None,
                 skipped: 0,
+                failed: Vec::new(),
                 files_truncated: false,
             },
             None,
@@ -677,7 +717,7 @@ mod tests {
     #[test]
     fn search_cancellation_stops_mid_scan_and_reports_partial_hits() {
         let root = temp_root("cancel");
-        for i in 0..6 {
+        for i in 0..400 {
             std::fs::write(root.join(format!("f{i}.txt")), "needle\n").unwrap();
         }
         let mut seen = 0;
@@ -686,7 +726,7 @@ mod tests {
             seen > 3
         });
         assert!(res.cancelled);
-        assert!(res.hits.len() < 6, "search should stop before scanning every file");
+        assert!(res.hits.len() < 400, "search should stop before scanning every file");
     }
 
     #[test]
@@ -713,6 +753,26 @@ mod tests {
         assert_eq!(redo.files_changed, 2);
         assert_eq!(std::fs::read_to_string(&a).unwrap(), "beta one\nbeta two\n");
         assert!(redo.undo_id.is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn replace_changes_exactly_what_search_lists() {
+        let root = temp_root("lines");
+        let root_s = root.to_string_lossy().into_owned();
+        let regex = || SearchOptions { regex: true, ..Default::default() };
+        for (query, before, after) in [
+            ("foo[^;]*", "foo a\nkeep;\n", "X\nkeep;\n"),
+            ("foo.*", "foo a\r\nb\r\n", "X\r\nb\r\n"),
+            ("a\\s*", "a\n\nb a \n", "X\n\nb X\n"),
+            ("z*", "abc\n", "abc\n"),
+        ] {
+            std::fs::write(root.join("f.txt"), before).unwrap();
+            let hits = search_impl(&root_s, query, regex()).hits.len();
+            let result = replace_impl(&root_s, query, "X", regex());
+            assert_eq!(std::fs::read_to_string(root.join("f.txt")).unwrap(), after, "{query}");
+            assert_eq!(result.replacements, hits, "{query}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

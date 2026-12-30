@@ -86,6 +86,8 @@ pub fn save_state(window_id: String, root: String, mut state: Settings) -> Resul
     if window_id == "main" {
         state.session_saved = Some(true);
         state.save(&state_path).map_err(|e| e.to_string())?;
+    } else {
+        settings::move_window(&state_path, &window_id, &root);
     }
     // Every window also keeps one session per workspace, which `load_state` prefers.
     state.save(&settings::session_path(&state_path, &window_id, &root)).map_err(|e| e.to_string())?;
@@ -97,7 +99,7 @@ fn drafts_path(window_id: &str, root: &str) -> Option<std::path::PathBuf> {
     Some(settings::session_path(&settings::default_path()?, window_id, root).with_extension("drafts.json"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn save_drafts(window_id: String, root: String, drafts: Vec<serde_json::Value>) -> Result<(), String> {
     let Some(path) = drafts_path(&window_id, &root) else { return Ok(()) };
     if drafts.is_empty() {
@@ -113,7 +115,7 @@ pub fn save_drafts(window_id: String, root: String, drafts: Vec<serde_json::Valu
     crate::commands::fs::write_atomic(&path, &json).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn load_drafts(window_id: String, root: String) -> Vec<serde_json::Value> {
     drafts_path(&window_id, &root)
         .and_then(|path| std::fs::read(path).ok())

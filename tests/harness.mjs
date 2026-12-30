@@ -267,8 +267,12 @@ export function mockInitScript(hostPlatform) {
         E2E.savedStates.push(args.state);
         return null;
       case 'list_tree':
-      case 'list_files':
-        return tree();
+        return { entries: tree(), truncated: !!E2E.treeTruncated };
+      case 'folder_trusted':
+        return !E2E.untrusted;
+      case 'trust_folder':
+        E2E.untrusted = false;
+        return null;
       case 'read_text_file': {
         if (!(args.rel in E2E.files)) throw new Error(`missing ${args.rel}`);
         const text = E2E.files[args.rel];
@@ -276,7 +280,9 @@ export function mockInitScript(hostPlatform) {
       }
       case 'write_text_file': {
         const current = mtimeOf(args.rel);
+        if (E2E.writeDelay && E2E.failWrites?.includes(args.rel)) await new Promise((done) => setTimeout(done, E2E.writeDelay));
         if (E2E.failWrites?.includes(args.rel)) throw 'disk full';
+        if (E2E.outsideLinks?.includes(args.rel) && !args.allowOutside) throw 'outside-link:/elsewhere/real.txt';
         if (args.createNew && current != null) throw 'already-exists';
         if (args.expectedMtime != null && current == null) throw 'disk-missing';
         if (args.expectedMtime != null && current !== args.expectedMtime) throw `disk-conflict:${current}`;
@@ -284,12 +290,29 @@ export function mockInitScript(hostPlatform) {
         E2E.files[args.rel] = args.text;
         return { exists: true, isDir: false, isFile: true, mtime: mtimeOf(args.rel), size: args.text.length };
       }
+      case 'delete_path':
+        for (const rel of Object.keys(E2E.files)) if (rel === args.rel || rel.startsWith(`${args.rel}/`)) delete E2E.files[rel];
+        return null;
+      case 'create_file':
+        E2E.files[args.rel] = '';
+        return args.rel;
+      case 'create_folder':
+        return args.rel;
+      case 'copy_path':
+      case 'move_path':
+      case 'rename_path':
+        for (const rel of Object.keys(E2E.files)) {
+          if (rel !== args.from && !rel.startsWith(`${args.from}/`)) continue;
+          E2E.files[args.to + rel.slice(args.from.length)] = E2E.files[rel];
+          if (cmd !== 'copy_path') delete E2E.files[rel];
+        }
+        return args.to;
       case 'read_media':
         return { rel: args.rel, ...E2E.media[args.rel] };
       case 'file_stat':
         return { exists: args.rel in E2E.files, isDir: false, isFile: args.rel in E2E.files, mtime: 1000, size: 10 };
       case 'git_status':
-        return gitStatus();
+        return E2E.untrusted ? { ...gitStatus(), isRepo: false, staged: [], unstaged: [], conflicts: [], branches: [] } : gitStatus();
       case 'git_diff':
         return 'diff --git a/note.txt b/note.txt\n--- a/note.txt\n+++ b/note.txt\n@@ -1,2 +1,2 @@\n alpha\n-needle here\n+needle changed\n';
       case 'git_diff_range':
@@ -352,6 +375,8 @@ export function mockInitScript(hostPlatform) {
         return null;
       case 'coverage_auto_detect':
         return '/ws/coverage/lcov.info';
+      case 'coverage_modified':
+        return coverage().modifiedMs;
       case 'coverage_load':
         return coverage();
       case 'workspace_search': {
@@ -447,6 +472,11 @@ export function mockInitScript(hostPlatform) {
       case 'clear_recents':
         E2E.recent = { files: [], folders: [] };
         return E2E.recent;
+      case 'guard_quit':
+      case 'answer_quit':
+      case 'workspace_replace_restore':
+      case 'search_progress':
+        return null;
       case 'restore_windows':
         return [];
       case 'pick_file':
@@ -461,6 +491,7 @@ export function mockInitScript(hostPlatform) {
         return E2E.lspEvents.splice(0);
       case 'lsp_open':
         return E2E.lspOpenRels.includes(args.rel);
+      case 'lsp_restart':
       case 'lsp_change':
       case 'lsp_save':
         return true;
@@ -519,6 +550,8 @@ export function mockInitScript(hostPlatform) {
           },
         });
         return true;
+      case 'lsp_document_symbols':
+        return false;
       case 'lsp_references':
         E2E.lspEvents.push({
           kind: 'references',
@@ -620,7 +653,8 @@ export function mockInitScript(hostPlatform) {
         }
         if (cmd.startsWith('plugin:event|')) return 1;
         if (cmd.startsWith('plugin:window|')) return null;
-        return null;
+        E2E.frontendLogs.push(`unknown command ${cmd}`);
+        throw new Error(`unknown command ${cmd}`);
     }
   };
 
@@ -662,7 +696,10 @@ export function mockInitScript(hostPlatform) {
 export async function openApp(browser, url, errors, setup = null, arg = null) {
   const context = await browser.newContext({ viewport: { width: 1180, height: 760 } });
   const page = await context.newPage();
-  page.setDefaultTimeout(10000);
+  // TINTA_E2E_SLOW=6 makes Chromium six times slower, to find tests that depend on a fast machine.
+  const slow = Number(process.env.TINTA_E2E_SLOW) || 1;
+  page.setDefaultTimeout(process.env.CI || slow > 1 ? 30000 : 10000);
+  if (slow > 1) await (await context.newCDPSession(page)).send('Emulation.setCPUThrottlingRate', { rate: slow });
   page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
   page.on('console', (msg) => {
     if (/Content Security Policy/i.test(msg.text())) errors.push(`csp: ${msg.text()}`);
