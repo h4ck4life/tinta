@@ -637,8 +637,10 @@ function buildEditorGroups() {
 }
 
 function modKey(key) {
-  const parts = key.split('+').map((p) => (p === 'Mod' ? state.modLabel : p === 'Shift' ? '⇧' : p === 'Alt' ? '⌥' : p));
-  return parts.join('');
+  // Labels a shortcut that uses the platform modifier: 'Shift+P' is ⇧⌘P on macOS, Ctrl+Shift+P elsewhere.
+  const [, alt, shift, base] = key.match(/^(Alt\+)?(Shift\+)?(.+)$/);
+  if (state.isMac) return `${alt ? '⌥' : ''}${shift ? '⇧' : ''}${state.modLabel}${base}`;
+  return `${state.modLabel}${alt || ''}${shift || ''}${base}`;
 }
 
 function wireSplitGrip(grip) {
@@ -674,6 +676,7 @@ function applySplitRatio() {
 function applyDomSettings() {
   const app = document.getElementById('app');
   app.dataset.theme = state.theme;
+  document.documentElement.dataset.theme = state.theme;
   document.documentElement.style.setProperty('--sidebar-w', `${state.settings.sidebarW}px`);
   document.documentElement.style.setProperty('--font-size-editor', `${state.settings.fontSize}px`);
   document.querySelector('.sidebar').style.display = state.settings.sidebarOpen ? 'flex' : 'none';
@@ -3211,8 +3214,8 @@ function commandItems() {
     { label: 'Code Actions…', action: () => requestCodeActions() },
     { label: 'Toggle Line Comment', hint: modKey('/'), action: () => editorCommand(toggleComment) },
     { label: 'Delete Line', hint: modKey('Shift+K'), action: () => editorCommand(deleteLine) },
-    { label: 'Move Line Up', hint: modKey('Alt+↑'), action: () => editorCommand(moveLineUp) },
-    { label: 'Move Line Down', hint: modKey('Alt+↓'), action: () => editorCommand(moveLineDown) },
+    { label: 'Move Line Up', hint: state.isMac ? '⌥↑' : 'Alt+↑', action: () => editorCommand(moveLineUp) },
+    { label: 'Move Line Down', hint: state.isMac ? '⌥↓' : 'Alt+↓', action: () => editorCommand(moveLineDown) },
     { label: 'Add Next Occurrence', hint: modKey('D'), action: () => editorCommand(selectNextOccurrence) },
     { label: 'Add Cursor Above', hint: modKey('Alt+↑'), action: () => editorCommand(addCursorAbove) },
     { label: 'Add Cursor Below', hint: modKey('Alt+↓'), action: () => editorCommand(addCursorBelow) },
