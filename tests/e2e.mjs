@@ -152,7 +152,7 @@ function mockInitScript(hostPlatform) {
     darkOverride: true,
     scrollSync: true,
     wordWrap: false,
-    minimap: false,
+    minimap: null,
     indentWidth: 4,
     useTabs: false,
     searchMaxFiles: 3000,
@@ -598,6 +598,81 @@ function mockInitScript(hostPlatform) {
 }
 
 const MOD = process.platform === 'darwin' ? 'Meta' : 'Control';
+const DOC_START = process.platform === 'darwin' ? 'Meta+ArrowUp' : 'Control+Home';
+const DOC_END = process.platform === 'darwin' ? 'Meta+ArrowDown' : 'Control+End';
+
+// Typing must never move the editor away from the caret, with or without a live preview, and the
+// minimap must follow and drive the editor's scroll position.
+async function testScrollStability(browser, url, errors) {
+  const page = await browser.newPage({ viewport: { width: 1180, height: 760 } });
+  page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
+  await page.addInitScript(mockInitScript, process.platform);
+  await page.addInitScript(() => {
+    const { files } = window.__E2E__;
+    files['src/main.rs'] = Array.from({ length: 400 }, (_, i) => `let line_${i} = ${i};`).join('\n');
+    files['README.md'] = Array.from({ length: 200 }, (_, i) => (i % 7 ? `para ${i}\n` : `# Head ${i}\n`)).join('\n');
+  });
+  await page.goto(url);
+  await page.waitForSelector('.cm-editor');
+  const editorTop = () => page.evaluate(() => document.querySelector('.cm-scroller').scrollTop);
+  const caretVisible = () => page.evaluate(() => {
+    const caret = document.querySelector('.cm-cursor-primary').getBoundingClientRect();
+    const pane = document.querySelector('.cm-scroller').getBoundingClientRect();
+    return caret.top >= pane.top && caret.bottom <= pane.bottom;
+  });
+  // Scrolls to the middle of the file and puts the caret there with a real click.
+  const editMiddle = async () => {
+    await page.evaluate(() => {
+      const scroller = document.querySelector('.cm-scroller');
+      scroller.scrollTop = scroller.scrollHeight / 2;
+    });
+    await page.waitForTimeout(200);
+    await page.mouse.click(600, 400);
+    const top = await editorTop();
+    assert.ok(top > 500, 'editor is scrolled into the file');
+    for (const text of ['abc', ' def']) {
+      await page.keyboard.type(text);
+      await page.waitForTimeout(450); // outlast the preview debounce
+      assert.ok(Math.abs((await editorTop()) - top) <= 2, 'editor stays put after typing');
+      assert.ok(await caretVisible(), 'caret stays in view after typing');
+    }
+    return top;
+  };
+
+  await page.click('.tree-row[data-rel="src/main.rs"]');
+  await page.waitForFunction(() => window.__tinta.state.groups.left.tabs.length === 2);
+  const rustTop = await editMiddle();
+
+  // The minimap is on by default, its thumb follows the editor, and clicking it scrolls.
+  const thumbTop = () => page.evaluate(() => {
+    const thumb = document.querySelector('[data-minimap="left"] .minimap-thumb').getBoundingClientRect();
+    return thumb.top - document.querySelector('[data-minimap="left"]').getBoundingClientRect().top;
+  });
+  assert.ok((await thumbTop()) > 50, 'minimap thumb tracks the scroll position');
+  const map = await page.locator('[data-minimap="left"]').boundingBox();
+  await page.mouse.click(map.x + 30, map.y + 2);
+  await page.waitForFunction(() => document.querySelector('.cm-scroller').scrollTop === 0);
+  await page.waitForFunction(() => new DOMMatrix(getComputedStyle(document.querySelector('.minimap-thumb')).transform).f === 0);
+  await page.evaluate((top) => (document.querySelector('.cm-scroller').scrollTop = top), rustTop);
+
+  // Markdown source and split view.
+  await page.click('.tree-row[data-rel="README.md"]');
+  await page.waitForFunction(() => window.__tinta.state.groups.left.tabs.length === 3);
+  await editMiddle();
+  await page.click('[data-action="tab-view"][data-view="split"]');
+  await page.waitForSelector('.preview-pane h1');
+  await editMiddle();
+  // Scrolling the preview still drives the editor.
+  await page.mouse.move(1000, 400);
+  await page.mouse.wheel(0, -100000);
+  await page.waitForFunction(() => document.querySelector('.cm-scroller').scrollTop === 0);
+
+  // Switching tabs returns to where each file was scrolled.
+  await page.locator('.tab-chip .tab-name', { hasText: 'main.rs' }).click();
+  await page.waitForTimeout(200);
+  assert.ok(Math.abs((await editorTop()) - rustTop) <= 25, 'tab switch restores the scroll position');
+  await page.close();
+}
 
 async function main() {
   const browser = await launchBrowser();
@@ -608,6 +683,7 @@ async function main() {
   const { server, url } = await serveDist();
   const errors = [];
   try {
+    await testScrollStability(browser, url, errors);
     const page = await browser.newPage({ viewport: { width: 1180, height: 760 } });
     page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
     await page.addInitScript(mockInitScript, process.platform);
@@ -771,7 +847,7 @@ async function main() {
     await page.click('[data-action="tab-view"][data-view="source"]');
     await page.waitForSelector('.cm-editor');
     await page.click('.cm-content');
-    await page.keyboard.press(`${MOD}+ArrowDown`);
+    await page.keyboard.press(DOC_END);
     await page.keyboard.type('<!-- edited -->');
     await page.click('[data-action="tab-view"][data-view="preview"]');
     await page.waitForSelector('.preview-pane img[alt="SVG preview"]');
@@ -786,7 +862,7 @@ async function main() {
     await page.keyboard.press('Enter');
     await page.waitForFunction(() => window.__tinta.state.settings.autoSave === true);
     await page.click('.cm-content');
-    await page.keyboard.press(`${MOD}+ArrowDown`);
+    await page.keyboard.press(DOC_END);
     await page.keyboard.type(' auto-saved');
     await page.waitForFunction(() => window.__E2E__.files['note.txt'].includes('auto-saved'), null, { timeout: 6000 });
     await page.keyboard.press(`${MOD}+Shift+P`);
@@ -804,7 +880,7 @@ async function main() {
     await page.waitForSelector('.cm-foldPlaceholder');
     await page.click('.cm-foldPlaceholder');
     await page.waitForFunction(() => !document.querySelector('.cm-foldPlaceholder'));
-    await page.keyboard.press(`${MOD}+ArrowUp`);
+    await page.keyboard.press(DOC_START);
     await page.keyboard.press(`${MOD}+Alt+ArrowDown`);
     await page.keyboard.press(`${MOD}+Alt+ArrowDown`);
     await page.keyboard.type('X');
@@ -819,7 +895,7 @@ async function main() {
     // 7f. LSP completion, hover, definition, rename, formatting and code actions.
     await page.waitForFunction(() => window.__tinta.state.lspOpen.has('src/main.rs'));
     await page.click('.cm-content');
-    await page.keyboard.press(`${MOD}+ArrowUp`);
+    await page.keyboard.press(DOC_START);
     await page.keyboard.press('Control+Space');
     await page.waitForSelector('.cm-tooltip-autocomplete');
     await page.waitForFunction(() => document.querySelector('.cm-tooltip-autocomplete')?.textContent?.includes('lsp_macro'));
@@ -942,6 +1018,14 @@ async function main() {
     assert.match(await page.textContent('.commit-row'), /Second feature/);
 
     // 11. Split editor toggle and session persistence.
+    // Diffs open side by side and can be switched to unified.
+    await page.locator('.commit-row').first().click();
+    await page.waitForSelector('.diff-split .diff-pair');
+    assert.equal(await page.textContent('.diff-pair .diff-cell.del + .diff-cell.add .code'), 'new');
+    await page.click('[data-action="diff-mode"][data-mode="unified"]');
+    await page.waitForFunction(() => !document.querySelector('.diff-split') && document.querySelector('.diff-view .diff-line.add'));
+    await page.click('[data-action="diff-mode"][data-mode="split"]');
+    await page.waitForSelector('.diff-split');
     await page.click('[data-action="close-view"]');
     await page.locator('.tab-chip .tab-name', { hasText: 'note.txt' }).click();
     await page.waitForFunction(() => window.__tinta.state.activeView === 'editor');

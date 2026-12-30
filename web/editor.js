@@ -26,6 +26,7 @@ import {
   HighlightStyle,
   indentOnInput,
   bracketMatching,
+  codeFolding,
   foldGutter,
   foldKeymap,
   indentUnit,
@@ -274,6 +275,24 @@ export function createTabState({ text, rel, wordWrap, indentWidth, useTabs, call
     foldGutter({
       openText: '▾',
       closedText: '▸',
+    }),
+    codeFolding({
+      placeholderDOM(view, unfold) {
+        const el = document.createElement('span');
+        el.className = 'cm-foldPlaceholder';
+        el.textContent = '…';
+        el.title = 'Unfold';
+        el.setAttribute('aria-label', 'folded code');
+        // Unfold on mousedown: it moves the cursor and redraws the line, so WebKit never sees a click.
+        el.onmousedown = (event) => {
+          if (event.button !== 0) return;
+          event.preventDefault();
+          event.stopPropagation();
+          unfold(event);
+          view.focus();
+        };
+        return el;
+      },
     }),
     drawSelection(),
     dropCursor(),

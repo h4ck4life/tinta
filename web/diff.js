@@ -4,7 +4,7 @@ export function parseUnifiedDiff(patch) {
   const rows = [];
   let oldLine = 0;
   let newLine = 0;
-  for (const raw of (patch || '').split('\n')) {
+  for (const raw of (patch || '').replace(/\n$/, '').split('\n')) {
     if (raw.startsWith('diff --git ') || raw.startsWith('index ') || raw.startsWith('--- ') || raw.startsWith('+++ ')) {
       if (raw.startsWith('diff --git ') || raw.startsWith('+++ ')) {
         rows.push({ type: 'file', text: raw });
@@ -125,4 +125,45 @@ export function rowsToHtml(rows) {
     }
   }
   return out.join('');
+}
+
+/** Pairs each run of deletions with the additions that follow it: `{ left, right }` or `{ full }`. */
+export function pairRows(rows) {
+  const out = [];
+  let dels = [];
+  let adds = [];
+  const flush = () => {
+    for (let i = 0; i < Math.max(dels.length, adds.length); i++) {
+      out.push({ left: dels[i] ?? null, right: adds[i] ?? null });
+    }
+    dels = [];
+    adds = [];
+  };
+  for (const row of rows) {
+    if (row.type === 'del') {
+      if (adds.length) flush();
+      dels.push(row);
+    } else if (row.type === 'add') {
+      adds.push(row);
+    } else {
+      flush();
+      out.push(row.type === 'ctx' ? { left: row, right: row } : { full: row });
+    }
+  }
+  flush();
+  return out;
+}
+
+export function rowsToSplitHtml(rows) {
+  const cell = (row, no) => {
+    if (!row) return '<div class="diff-cell empty"></div>';
+    const cls = row.type === 'ctx' ? '' : ` ${row.type}`;
+    const marker = row.type === 'add' ? '+' : row.type === 'del' ? '-' : ' ';
+    return `<div class="diff-cell diff-line${cls}"><span class="ln">${no ?? ''}</span><span class="marker">${marker}</span><span class="code">${escapeHtml(row.text)}</span></div>`;
+  };
+  return pairRows(rows)
+    .map((pair) => (pair.full
+      ? rowsToHtml([pair.full])
+      : `<div class="diff-pair">${cell(pair.left, pair.left?.oldNo)}${cell(pair.right, pair.right?.newNo)}</div>`))
+    .join('');
 }
