@@ -9,23 +9,71 @@ on:
 permissions:
   contents: write
 
+env:
+  # Shown in the app and its bundle. Empty for manual runs, which use the crate version.
+  TINTA_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+
 jobs:
+  # Nothing is built or published from a commit that fails the tests.
+  test:
+    uses: ./.github/workflows/ci.yml
+
   macos-universal:
+    needs: [test]
+    outputs:
+      signed: ${{ steps.sign.outputs.signed }}
     name: macOS universal (arm64 + x86_64)
-    # Intel runner label: standard macOS arm64 runners are not available to every plan, and both
-    # slices are cross-compiled anyway before `lipo` merges them.
-    runs-on: macos-15-intel
+    # Both slices are cross-compiled and merged with `lipo`, so the standard macOS runner works
+    # regardless of its host architecture. `macos-latest` is available to public repositories,
+    # unlike some fixed Intel labels that can sit queued indefinitely.
+    runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Build frontend
+        run: npm ci && npm run build
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build arm64
         run: cargo build --release --locked --target aarch64-apple-darwin
       - name: Build x86_64
         run: cargo build --release --locked --target x86_64-apple-darwin
+      # Signing needs these repository secrets, from a paid Apple Developer account:
+      #   APPLE_CERTIFICATE           "Developer ID Application" certificate (.p12), base64
+      #   APPLE_CERTIFICATE_PASSWORD  its password
+      #   APPLE_SIGNING_IDENTITY      its name, "Developer ID Application: Name (TEAMID)"
+      #   APPLE_ID, APPLE_PASSWORD (an app-specific password), APPLE_TEAM_ID
+      - name: Load signing certificate
+        id: sign
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          set -eu
+          if [ -z "$APPLE_CERTIFICATE" ]; then
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::No signing certificate is configured, so this build is not signed or notarized."
+            exit 0
+          fi
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password="$(openssl rand -hex 16)"
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          rm "$RUNNER_TEMP/certificate.p12"
+          echo "signed=true" >> "$GITHUB_OUTPUT"
       - name: Make universal app bundle
+        env:
+          TINTA_SIGN_IDENTITY: ${{ steps.sign.outputs.signed == 'true' && secrets.APPLE_SIGNING_IDENTITY || '' }}
         run: |
           set -eu
           mkdir -p dist target/universal
@@ -35,22 +83,43 @@ jobs:
             target/x86_64-apple-darwin/release/tinta
           chmod +x target/universal/tinta
           lipo -info target/universal/tinta
-          TINTA_VERSION="${GITHUB_REF_NAME#v}" TINTA_BUNDLE_BIN="$PWD/target/universal/tinta" scripts/bundle-macos.sh "$PWD/dist/bundle"
+          TINTA_BUNDLE_BIN="$PWD/target/universal/tinta" scripts/bundle-macos.sh "$PWD/dist/bundle"
           ditto -c -k --keepParent dist/bundle/Tinta.app dist/tinta-macos-universal.zip
           ls -lh dist/tinta-macos-universal.zip
-      - uses: actions/upload-artifact@v4
+      - name: Notarize
+        if: steps.sign.outputs.signed == 'true'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -eu
+          xcrun notarytool submit dist/tinta-macos-universal.zip --wait --timeout 30m \
+            --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID"
+          xcrun stapler staple dist/bundle/Tinta.app
+          spctl --assess --type execute --verbose dist/bundle/Tinta.app
+          rm dist/tinta-macos-universal.zip
+          ditto -c -k --keepParent dist/bundle/Tinta.app dist/tinta-macos-universal.zip
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: tinta-macos-universal
           path: dist/tinta-macos-universal.zip
           if-no-files-found: error
 
   windows-x64:
+    needs: [test]
     name: Windows x64 (Intel/AMD)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Build frontend
+        run: npm ci && npm run build
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build
         run: cargo build --release --locked --target x86_64-pc-windows-msvc
       - name: Package zip
@@ -61,19 +130,26 @@ jobs:
           Copy-Item README.md, LICENSE dist/pkg/
           Compress-Archive -Path dist/pkg/* -DestinationPath dist/tinta-windows-x64.zip -Force
           Get-Item dist/tinta-windows-x64.zip | Format-List Name, Length
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: tinta-windows-x64
           path: dist/tinta-windows-x64.zip
           if-no-files-found: error
 
   windows-arm64:
+    needs: [test]
     name: Windows ARM64
     runs-on: windows-11-arm
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Build frontend
+        run: npm ci && npm run build
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build
         run: cargo build --release --locked --target aarch64-pc-windows-msvc
       - name: Package zip
@@ -84,7 +160,7 @@ jobs:
           Copy-Item README.md, LICENSE dist/pkg/
           Compress-Archive -Path dist/pkg/* -DestinationPath dist/tinta-windows-arm64.zip -Force
           Get-Item dist/tinta-windows-arm64.zip | Format-List Name, Length
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: tinta-windows-arm64
           path: dist/tinta-windows-arm64.zip
@@ -96,20 +172,20 @@ jobs:
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/')
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           merge-multiple: true
       - name: List assets
         run: ls -lh dist
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: dist/*.zip
           generate_release_notes: true
           body: |
             ## tinta ${{ github.ref_name }}
 
-            Native Rust/Rune text editor with file tree, git working tree, Markdown/Mermaid diagrams and a diagram studio.
+            Native Rust/Tauri text editor with file tree, git working tree, Markdown/Mermaid diagrams and a diagram studio.
 
             | Asset | Platform |
             | --- | --- |
@@ -119,7 +195,7 @@ jobs:
 
             ### Notes
             - Requires `git` on `PATH` for Source Control features.
-            - macOS builds are unsigned: right-click → Open, or `xattr -dr com.apple.quarantine Tinta.app` if Gatekeeper blocks it.
+            - ${{ needs.macos-universal.outputs.signed == 'true' && 'The macOS app is signed and notarized by Apple.' || 'The macOS app is not notarized by Apple. If macOS refuses to open it, use System Settings → Privacy & Security → Open Anyway, or `xattr -dr com.apple.quarantine Tinta.app`.' }}
             - Windows builds are unsigned; if SmartScreen warns, choose "More info" → "Run anyway".
             - Run with a folder or file: `tinta .` / `tinta path/to/dir`.
 
@@ -129,7 +205,7 @@ jobs:
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Resolve release asset digests
         id: hashes
         env:

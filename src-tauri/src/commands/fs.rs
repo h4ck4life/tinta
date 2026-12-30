@@ -1,0 +1,928 @@
+//! Workspace filesystem commands for Tauri.
+
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use base64::Engine as _;
+use serde::Serialize;
+
+use crate::paths;
+use crate::trash;
+
+pub const MAX_OPEN_BYTES: u64 = 8 * 1024 * 1024;
+pub const MAX_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_TREE_FILES: usize = 100_000;
+const MAX_TREE_FOLDERS: usize = 50_000;
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TreeEntry {
+    pub rel: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub depth: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileText {
+    pub rel: String,
+    pub text: String,
+    pub mtime: Option<u64>,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileStat {
+    pub exists: bool,
+    pub is_dir: bool,
+    pub is_file: bool,
+    pub mtime: Option<u64>,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchInfo {
+    pub root: String,
+    pub open_rel: Option<String>,
+    pub read_only: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaData {
+    pub rel: String,
+    pub mime: String,
+    pub base64: String,
+    pub size: u64,
+}
+
+pub fn mtime_ms(meta: &std::fs::Metadata) -> Option<u64> {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+}
+
+/// Rejects absolute paths, `..` and `.git` components and normalizes separators.
+pub fn normalize_rel(input: &str, allow_dir: bool) -> Result<String, String> {
+    let trimmed = input.trim().replace('\\', "/");
+    if trimmed.is_empty() {
+        return Err("Enter a name".into());
+    }
+    if trimmed.starts_with('/') || trimmed.as_bytes().get(1) == Some(&b':') {
+        return Err("Use a path relative to the workspace".into());
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for part in trimmed.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => return Err("Path cannot contain ..".into()),
+            p => {
+                if p.contains('\0') {
+                    return Err("Invalid character in path".into());
+                }
+                let stem = p.trim_end_matches([' ', '.']);
+                if stem.eq_ignore_ascii_case(".git") {
+                    return Err("Cannot modify .git".into());
+                }
+                parts.push(p);
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err("Enter a name".into());
+    }
+    if !allow_dir && parts.len() > 1 {
+        // Files may still live in subfolders.
+    }
+    Ok(parts.join("/"))
+}
+
+/// Rejects workspace-relative paths that traverse or end at an existing symlink.
+pub fn ensure_no_symlink_path(root: &Path, rel: &str) -> Result<(), String> {
+    let parts: Vec<&str> = rel.split('/').collect();
+    let mut cur = root.to_path_buf();
+    for (i, part) in parts.iter().enumerate() {
+        cur.push(part);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "{rel} uses a symbolic link; choose a path inside the workspace"
+                    ));
+                }
+                if i + 1 < parts.len() && !meta.is_dir() {
+                    return Err(format!("Cannot create {rel}: {part} is not a directory"));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(format!("Could not check {rel}: {e}")),
+        }
+    }
+    Ok(())
+}
+
+pub fn workspace_path(root: &str, rel: &str) -> Result<(PathBuf, String), String> {
+    let root_path = paths::canonicalize(root);
+    let rel = normalize_rel(rel, true)?;
+    ensure_no_symlink_path(&root_path, &rel)?;
+    Ok((root_path.join(&rel), rel))
+}
+
+/// Resolves a path for reading. Symlinks may be followed here; writes go through `workspace_path`.
+fn readable_path(root: &str, rel: &str) -> Result<(PathBuf, String), String> {
+    let rel = normalize_rel(rel, true)?;
+    Ok((paths::canonicalize(root).join(&rel), rel))
+}
+
+/// Resolves a file for saving. A link is followed, so saving changes the file it points to; one
+/// that leaves the workspace needs `allow_outside`.
+fn save_path(root: &str, rel: &str, allow_outside: bool) -> Result<(PathBuf, String), String> {
+    let root_path = paths::canonicalize(root);
+    let rel = normalize_rel(rel, true)?;
+    if ensure_no_symlink_path(&root_path, &rel).is_ok() {
+        return Ok((root_path.join(&rel), rel));
+    }
+    let target = std::fs::canonicalize(root_path.join(&rel))
+        .map(paths::canonicalize)
+        .map_err(|e| format!("Could not follow the link {rel}: {e}"))?;
+    if target.components().any(|part| part.as_os_str().eq_ignore_ascii_case(".git")) {
+        return Err("Cannot modify .git".into());
+    }
+    if !target.starts_with(&root_path) && !allow_outside {
+        return Err(format!("outside-link:{}", target.display()));
+    }
+    Ok((target, rel))
+}
+
+/// Replaces a file in one step, so a crash or full disk cannot leave it truncated.
+pub fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = path.with_file_name(format!(".{name}.tinta-{}-{seq}", std::process::id()));
+    let existing = std::fs::metadata(path).ok();
+    if existing.as_ref().is_some_and(|m| m.permissions().readonly()) {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "file is read-only"));
+    }
+    // The folder may forbid new files.
+    let Ok(mut file) = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) else {
+        return overwrite(path, contents);
+    };
+    let written = file.write_all(contents).and_then(|()| file.sync_all()).and_then(|()| match &existing {
+        Some(meta) => std::fs::set_permissions(&tmp, meta.permissions()),
+        None => Ok(()),
+    });
+    drop(file);
+    if let Err(err) = written {
+        // Most likely a full disk. The file itself has not been touched.
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if std::fs::rename(&tmp, path).is_err() {
+        // Another program may hold the file open.
+        let _ = std::fs::remove_file(&tmp);
+        return overwrite(path, contents);
+    }
+    Ok(())
+}
+
+/// Writes over a file that cannot be replaced, putting its contents back if that fails.
+fn overwrite(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let before = match std::fs::read(path) {
+        Ok(before) => Some(before),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+    std::fs::write(path, contents).inspect_err(|_| {
+        if let Some(before) = &before {
+            let _ = std::fs::write(path, before);
+        }
+    })
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+pub fn is_git_repo(root: &Path) -> bool {
+    if !crate::trust::is_trusted(root) {
+        return false;
+    }
+    root.join(".git").exists()
+        || crate::proc::command("git")
+            .args(["-C", &root.to_string_lossy(), "rev-parse", "--is-inside-work-tree"])
+            .output()
+            .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
+}
+
+fn walk_dir(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    files: &mut usize,
+    folders: &mut usize,
+    out: &mut Vec<TreeEntry>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut items: Vec<(String, PathBuf, bool)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == ".git" {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        items.push((name, entry.path(), meta.is_dir()));
+    }
+    items.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
+    for (name, path, is_dir) in items {
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if is_dir {
+            *folders += 1;
+            out.push(TreeEntry { rel, name, is_dir: true, depth });
+            // Past the limit, what is beside the open folders is still listed but not entered.
+            if *folders < MAX_TREE_FOLDERS && *files < MAX_TREE_FILES {
+                walk_dir(root, &path, depth + 1, files, folders, out);
+            }
+        } else {
+            *files += 1;
+            out.push(TreeEntry { rel, name, is_dir: false, depth });
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct TreeListing {
+    pub entries: Vec<TreeEntry>,
+    /// The workspace has more files or folders than are listed.
+    pub truncated: bool,
+}
+
+pub fn build_tree(root: &Path) -> Vec<TreeEntry> {
+    list_workspace(root).entries
+}
+
+/// Lists a workspace tree, using Git's ignore rules for repositories.
+pub fn list_workspace(root: &Path) -> TreeListing {
+    if is_git_repo(root) {
+        let output = crate::proc::command("git")
+            .arg("-C")
+            .arg(root)
+            .args(["ls-files", "--cached", "--others", "--exclude-standard", "-z"])
+            .output();
+        if let Ok(out) = output {
+            if out.status.success() {
+                let listed = String::from_utf8_lossy(&out.stdout);
+                let mut truncated = listed.split('\0').filter(|s| !s.is_empty()).count() > MAX_TREE_FILES;
+                let mut file_rels: Vec<String> = listed
+                    .split('\0')
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.replace('\\', "/"))
+                    .filter(|s| !s.starts_with(".git/"))
+                    .take(MAX_TREE_FILES)
+                    .collect();
+                file_rels.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+                // Build a nested tree preserving folder ordering.
+                let mut out = Vec::new();
+                let mut folders: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+                for rel in &file_rels {
+                    let parts: Vec<&str> = rel.split('/').collect();
+                    for i in 1..parts.len() {
+                        let dir = parts[..i].join("/");
+                        if !folders.insert(dir) {
+                            continue;
+                        }
+                        truncated |= folders.len() > MAX_TREE_FOLDERS;
+                        if folders.len() <= MAX_TREE_FOLDERS {
+                            let name = parts[i - 1].to_string();
+                            out.push(TreeEntry { rel: parts[..i].join("/"), name, is_dir: true, depth: i - 1 });
+                        }
+                    }
+                    let name = parts.last().unwrap_or(&"").to_string();
+                    out.push(TreeEntry { rel: rel.clone(), name, is_dir: false, depth: parts.len() - 1 });
+                }
+                out.sort_by(|a, b| {
+                    let ap: Vec<&str> = a.rel.split('/').collect();
+                    let bp: Vec<&str> = b.rel.split('/').collect();
+                    // Compare directory-by-directory; dirs before files at each level.
+                    let n = ap.len().min(bp.len());
+                    for i in 0..n {
+                        let a_dir = i + 1 < ap.len() || a.is_dir;
+                        let b_dir = i + 1 < bp.len() || b.is_dir;
+                        if i + 1 == ap.len() && i + 1 == bp.len() {
+                            return a.is_dir.cmp(&b.is_dir).reverse().then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+                        }
+                        if ap[i] != bp[i] {
+                            if a_dir && b_dir {
+                                return ap[i].to_lowercase().cmp(&bp[i].to_lowercase());
+                            }
+                            return a_dir.cmp(&b_dir).reverse();
+                        }
+                    }
+                    a.rel.len().cmp(&b.rel.len())
+                });
+                out.dedup_by(|a, b| a.rel == b.rel);
+                return TreeListing { entries: out, truncated };
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut files = 0;
+    let mut folders = 0;
+    walk_dir(root, root, 0, &mut files, &mut folders, &mut out);
+    TreeListing { entries: out, truncated: files >= MAX_TREE_FILES || folders >= MAX_TREE_FOLDERS }
+}
+
+/// Resolves the folder/file argument passed to the app at launch.
+pub fn resolve_launch() -> LaunchInfo {
+    let mut picked: Option<PathBuf> = None;
+    if let Some(root) = std::env::var_os("TINTA_ROOT") {
+        if !root.is_empty() {
+            picked = Some(PathBuf::from(root));
+        }
+    }
+    if picked.is_none() {
+        let mut args: Vec<String> = std::env::args().skip(1).collect();
+        // Skip Tauri/webview internal flags and any flag with a value.
+        let mut i = 0;
+        while i < args.len() {
+            let a = args[i].clone();
+            if a == "--" {
+                if let Some(next) = args.get(i + 1) {
+                    picked = Some(PathBuf::from(next));
+                }
+                break;
+            }
+            if a.starts_with('-') {
+                i += 1;
+                continue;
+            }
+            picked = Some(PathBuf::from(&a));
+            break;
+        }
+        args.clear();
+    }
+    if let Ok(open) = std::env::var("TINTA_OPEN") {
+        if !open.is_empty() && picked.is_some() {
+            return finish_launch(picked.unwrap(), Some(open));
+        }
+    }
+    let path = picked.unwrap_or_else(|| {
+        let here = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        if here.parent().is_some() { here } else { last_folder().unwrap_or(here) }
+    });
+    finish_launch(path, None)
+}
+
+/// The folder to show when the app was opened from Finder or a launcher, which start it at `/`.
+fn last_folder() -> Option<PathBuf> {
+    let state = crate::settings::default_path()?;
+    crate::settings::RecentLists::load(&crate::settings::recent_path(&state))
+        .folders
+        .into_iter()
+        .map(PathBuf::from)
+        .chain(crate::settings::Settings::load(&state).root.map(PathBuf::from))
+        .find(|folder| folder.is_dir() && folder.parent().is_some())
+}
+
+fn finish_launch(path: PathBuf, explicit_open: Option<String>) -> LaunchInfo {
+    let is_file = path.is_file();
+    if is_file {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().replace('\\', "/"));
+        return LaunchInfo {
+            root: paths::canonicalize(&parent).to_string_lossy().into_owned(),
+            open_rel: name,
+            read_only: false,
+        };
+    }
+    let root = if path.as_os_str().is_empty() { PathBuf::from(".") } else { path };
+    LaunchInfo {
+        root: paths::canonicalize(&root).to_string_lossy().into_owned(),
+        open_rel: explicit_open,
+        read_only: false,
+    }
+}
+
+#[tauri::command(async)]
+pub fn launch_info() -> LaunchInfo {
+    resolve_launch()
+}
+
+#[tauri::command(async)]
+pub fn list_tree(root: String) -> Result<TreeListing, String> {
+    let root_path = PathBuf::from(&root);
+    if !root_path.is_dir() {
+        return Err(format!("Workspace not found: {root}"));
+    }
+    Ok(list_workspace(&paths::canonicalize(&root_path)))
+}
+
+#[tauri::command(async)]
+pub fn read_text_file(root: String, rel: String) -> Result<FileText, String> {
+    let (abs, rel) = readable_path(&root, &rel)?;
+    let meta = std::fs::metadata(&abs).map_err(|e| format!("Could not open {rel}: {e}"))?;
+    if meta.is_dir() {
+        return Err(format!("{rel} is a folder"));
+    }
+    if meta.len() > MAX_OPEN_BYTES {
+        return Err(format!(
+            "{rel} is too large to open ({:.1} MB; limit 8 MB)",
+            meta.len() as f64 / (1024.0 * 1024.0)
+        ));
+    }
+    let bytes = std::fs::read(&abs).map_err(|e| format!("Could not open {rel}: {e}"))?;
+    let text = String::from_utf8(bytes).map_err(|_| format!("{rel} is not UTF-8 text"))?;
+    Ok(FileText {
+        rel,
+        text,
+        mtime: mtime_ms(&meta),
+        size: meta.len(),
+    })
+}
+
+#[tauri::command(async)]
+pub fn read_media(root: String, rel: String) -> Result<MediaData, String> {
+    let (abs, rel) = readable_path(&root, &rel)?;
+    let meta = std::fs::metadata(&abs).map_err(|e| format!("Could not open {rel}: {e}"))?;
+    if meta.len() > MAX_IMAGE_BYTES {
+        return Err(format!(
+            "{rel} is too large ({:.1} MB; limit 64 MB)",
+            meta.len() as f64 / (1024.0 * 1024.0)
+        ));
+    }
+    let ext = Path::new(&rel)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "svg" => "image/svg+xml",
+        _ => "application/octet-stream",
+    };
+    let bytes = std::fs::read(&abs).map_err(|e| format!("Could not open {rel}: {e}"))?;
+    Ok(MediaData {
+        rel,
+        mime: mime.to_string(),
+        base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+        size: meta.len(),
+    })
+}
+
+/// Stats several files at once so open tabs can notice changes made by other programs.
+#[tauri::command(async)]
+pub fn files_stat(root: String, rels: Vec<String>) -> Vec<Option<u64>> {
+    rels.iter()
+        .map(|rel| {
+            let (abs, _) = readable_path(&root, rel).ok()?;
+            std::fs::metadata(abs).ok().filter(|m| m.is_file()).as_ref().and_then(mtime_ms)
+        })
+        .collect()
+}
+
+#[tauri::command(async)]
+pub fn write_text_file(
+    root: String,
+    rel: String,
+    text: String,
+    expected_mtime: Option<u64>,
+    create_new: Option<bool>,
+    allow_outside: Option<bool>,
+) -> Result<FileStat, String> {
+    let (abs, rel) = save_path(&root, &rel, allow_outside.unwrap_or(false))?;
+    if create_new.unwrap_or(false) && abs.exists() {
+        return Err("already-exists".into());
+    }
+    if let Some(expected) = expected_mtime {
+        match std::fs::metadata(&abs) {
+            Ok(meta) => {
+                if let Some(actual) = mtime_ms(&meta) {
+                    if actual != expected {
+                        return Err(format!("disk-conflict:{actual}"));
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err("disk-missing".into()),
+            Err(e) => return Err(format!("Could not check {rel}: {e}")),
+        }
+    }
+    if let Some(parent) = abs.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Could not create folder for {rel}: {e}"))?;
+    }
+    write_atomic(&abs, text.as_bytes()).map_err(|e| format!("Save failed for {rel}: {e}"))?;
+    let meta = std::fs::metadata(&abs).map_err(|e| format!("Could not stat {rel}: {e}"))?;
+    Ok(FileStat {
+        exists: true,
+        is_dir: meta.is_dir(),
+        is_file: meta.is_file(),
+        mtime: mtime_ms(&meta),
+        size: meta.len(),
+    })
+}
+
+#[tauri::command(async)]
+pub fn create_file(root: String, rel: String) -> Result<String, String> {
+    let (abs, rel) = workspace_path(&root, &rel)?;
+    if abs.exists() {
+        return Err(format!("{rel} already exists"));
+    }
+    if let Some(parent) = abs.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Could not create folder: {e}"))?;
+    }
+    std::fs::write(&abs, b"").map_err(|e| format!("Could not create {rel}: {e}"))?;
+    Ok(rel)
+}
+
+#[tauri::command(async)]
+pub fn create_folder(root: String, rel: String) -> Result<String, String> {
+    let (abs, rel) = workspace_path(&root, &rel)?;
+    if abs.exists() {
+        return Err(format!("{rel} already exists"));
+    }
+    std::fs::create_dir_all(&abs).map_err(|e| format!("Could not create folder {rel}: {e}"))?;
+    Ok(rel)
+}
+
+#[tauri::command(async)]
+pub fn rename_path(root: String, from: String, to: String) -> Result<String, String> {
+    let (abs_from, from) = workspace_path(&root, &from)?;
+    let (abs_to, to) = workspace_path(&root, &to)?;
+    if !abs_from.exists() {
+        return Err(format!("{from} does not exist"));
+    }
+    // A case-only rename finds the same file on case-insensitive disks.
+    if abs_to.exists() && !same_file(&abs_from, &abs_to) {
+        return Err(format!("{to} already exists"));
+    }
+    if let Some(parent) = abs_to.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Could not create folder: {e}"))?;
+    }
+    std::fs::rename(&abs_from, &abs_to).map_err(|e| format!("Could not rename {from}: {e}"))?;
+    Ok(to)
+}
+
+#[tauri::command(async)]
+pub fn move_path(root: String, from: String, to: String) -> Result<String, String> {
+    let (abs_from, from) = workspace_path(&root, &from)?;
+    let (abs_to, to) = workspace_path(&root, &to)?;
+    if !abs_from.exists() {
+        return Err(format!("{from} does not exist"));
+    }
+    if abs_to.exists() {
+        return Err(format!("{to} already exists"));
+    }
+    if let Some(parent) = abs_to.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Could not create folder: {e}"))?;
+    }
+    if abs_from.is_dir() {
+        std::fs::rename(&abs_from, &abs_to).map_err(|e| format!("Could not move {from}: {e}"))?;
+    } else if std::fs::rename(&abs_from, &abs_to).is_err() {
+        std::fs::copy(&abs_from, &abs_to).map_err(|e| format!("Could not copy {from}: {e}"))?;
+        std::fs::remove_file(&abs_from).map_err(|e| format!("Could not remove {from}: {e}"))?;
+    }
+    Ok(to)
+}
+
+#[tauri::command(async)]
+pub fn copy_path(root: String, from: String, to: String) -> Result<String, String> {
+    let (abs_from, from) = workspace_path(&root, &from)?;
+    let (abs_to, to) = workspace_path(&root, &to)?;
+    if !abs_from.exists() {
+        return Err(format!("{from} does not exist"));
+    }
+    if abs_to.exists() {
+        return Err(format!("{to} already exists"));
+    }
+    if let Some(parent) = abs_to.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Could not create folder: {e}"))?;
+    }
+    if abs_from.is_dir() {
+        copy_dir_recursive(&abs_from, &abs_to).map_err(|e| format!("Could not copy {from}: {e}"))?;
+    } else {
+        std::fs::copy(&abs_from, &abs_to).map_err(|e| format!("Could not copy {from}: {e}"))?;
+    }
+    Ok(to)
+}
+
+fn copy_dir_recursive(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.metadata()?.is_dir() {
+            copy_dir_recursive(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command(async)]
+pub fn delete_path(root: String, rel: String) -> Result<String, String> {
+    let (abs, rel) = workspace_path(&root, &rel)?;
+    if !abs.exists() {
+        return Err(format!("{rel} does not exist"));
+    }
+    trash::move_to_trash(&abs)?;
+    Ok(rel)
+}
+
+#[tauri::command(async)]
+pub fn reveal_in_file_manager(root: String, rel: String) -> Result<(), String> {
+    let (abs, _) = workspace_path(&root, &rel)?;
+    let is_dir = abs.is_dir();
+    let (program, args, _) = reveal_command(&abs, is_dir);
+    crate::proc::command(&program)
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Could not open file manager: {e}"))?;
+    Ok(())
+}
+
+fn reveal_command(abs: &Path, is_dir: bool) -> (String, Vec<String>, String) {
+    let path = paths::strip_verbatim_prefix(abs);
+    let p = path.to_string_lossy().into_owned();
+    if cfg!(target_os = "macos") {
+        // Plain `open` would start an app, which is a folder on a Mac.
+        ("open".into(), vec!["-R".into(), p.clone()], p)
+    } else if cfg!(target_os = "windows") {
+        ("explorer".into(), vec![format!("/select,{p}")], p)
+    } else {
+        let target = if is_dir {
+            p.clone()
+        } else {
+            path.parent()
+                .map(|parent| parent.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.clone())
+        };
+        ("xdg-open".into(), vec![target.clone()], target)
+    }
+}
+
+#[tauri::command(async)]
+pub fn pick_folder() -> Result<Option<String>, String> {
+    run_picker("folder")
+}
+
+#[tauri::command(async)]
+pub fn pick_file() -> Result<Option<String>, String> {
+    run_picker("file")
+}
+
+fn run_picker(kind: &str) -> Result<Option<String>, String> {
+    let (program, args): (String, Vec<String>) = if cfg!(target_os = "macos") {
+        let script = if kind == "folder" {
+            "POSIX path of (choose folder with prompt \"Open folder in Tinta\")"
+        } else {
+            "POSIX path of (choose file with prompt \"Open file in Tinta\")"
+        };
+        ("osascript".into(), vec!["-e".into(), script.into()])
+    } else if cfg!(target_os = "windows") {
+        let (dialog, select) = if kind == "folder" {
+            ("New-Object System.Windows.Forms.FolderBrowserDialog", "$d.SelectedPath")
+        } else {
+            ("New-Object System.Windows.Forms.OpenFileDialog", "$d.FileName")
+        };
+        let script = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; $d = {dialog}; if ($d.ShowDialog() -eq 'OK') {{ {select} }} else {{ exit 1 }}"
+        );
+        ("powershell".into(), vec!["-NoProfile".into(), "-Command".into(), script])
+    } else {
+        let (zenity, kdialog) = if kind == "folder" {
+            ("--file-selection --directory", "--getexistingdirectory")
+        } else {
+            ("--file-selection", "--getopenfilename")
+        };
+        let script = format!(
+            "if command -v zenity >/dev/null 2>&1; then exec zenity {zenity}; elif command -v kdialog >/dev/null 2>&1; then exec kdialog {kdialog}; else echo 'no folder picker available (install zenity or kdialog)' >&2; exit 2; fi"
+        );
+        ("sh".into(), vec!["-c".into(), script])
+    };
+    let out = crate::proc::command(&program)
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("could not run {program}: {e}"))?;
+    if out.status.success() {
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Ok((!path.is_empty()).then_some(path))
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if stderr.is_empty() {
+            // Cancelled dialogs also exit non-zero; treat as no selection.
+            Ok(None)
+        } else {
+            Err(stderr)
+        }
+    }
+}
+
+/// Opens an http(s)/mailto URL in the user's default browser.
+#[tauri::command(async)]
+pub fn open_external(url: String) -> Result<(), String> {
+    let lower = url.to_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")) {
+        return Err("Only http, https and mailto links can be opened externally".into());
+    }
+    if url.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '<' | '>' | '\\')) {
+        return Err("This link contains characters that are not allowed in an address".into());
+    }
+    let (program, args): (String, Vec<String>) = if cfg!(target_os = "macos") {
+        ("open".into(), vec![url])
+    } else if cfg!(target_os = "windows") {
+        // Never through `cmd`, which would run anything after an `&` in the address.
+        ("rundll32".into(), vec!["url.dll,FileProtocolHandler".into(), url])
+    } else {
+        ("xdg-open".into(), vec![url])
+    };
+    crate::proc::command(program)
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Could not open browser: {e}"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_guard_existing_missing_and_moved_targets() {
+        let root = temp_root("guards");
+        let r = root.to_string_lossy().into_owned();
+        std::fs::create_dir_all(root.join("dir")).unwrap();
+        std::fs::write(root.join("a.txt"), "a").unwrap();
+        std::fs::write(root.join("dir/a.txt"), "keep").unwrap();
+        assert!(move_path(r.clone(), "a.txt".into(), "dir/a.txt".into()).is_err());
+        assert_eq!(std::fs::read_to_string(root.join("dir/a.txt")).unwrap(), "keep");
+        let write = |rel: &str, mtime, new| write_text_file(r.clone(), rel.into(), "x".into(), mtime, new, None);
+        assert_eq!(write("a.txt", None, Some(true)).unwrap_err(), "already-exists");
+        assert_eq!(write("gone.txt", Some(1), None).unwrap_err(), "disk-missing");
+        assert!(write("a.txt", Some(1), None).unwrap_err().starts_with("disk-conflict:"));
+        write("a.txt", None, None).unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "x");
+        assert!(std::fs::read_dir(&root).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains("tinta-")));
+        rename_path(r.clone(), "a.txt".into(), "A.txt".into()).unwrap();
+        assert!(files_stat(r, vec!["A.txt".into(), "nope".into()])[1].is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_through_a_link_changes_its_target_and_keeps_the_link() {
+        use std::os::unix::fs::symlink;
+        let root = temp_root("links");
+        let outside = temp_root("links-outside");
+        let r = root.to_string_lossy().into_owned();
+        std::fs::write(root.join("real.md"), "hi").unwrap();
+        std::fs::write(outside.join("far.md"), "far").unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".git/config"), "safe").unwrap();
+        symlink("real.md", root.join("link.md")).unwrap();
+        symlink(outside.join("far.md"), root.join("far.md")).unwrap();
+        symlink(".git/config", root.join("sneaky")).unwrap();
+        let write = |rel: &str, outside| write_text_file(r.clone(), rel.into(), "x".into(), None, None, outside);
+        assert_eq!(read_text_file(r.clone(), "link.md".into()).unwrap().text, "hi");
+        write("link.md", None).unwrap();
+        assert!(std::fs::symlink_metadata(root.join("link.md")).unwrap().is_symlink());
+        assert_eq!(std::fs::read_to_string(root.join("real.md")).unwrap(), "x");
+        assert!(write("far.md", None).unwrap_err().starts_with("outside-link:"));
+        assert_eq!(std::fs::read_to_string(outside.join("far.md")).unwrap(), "far");
+        write("far.md", Some(true)).unwrap();
+        assert_eq!(std::fs::read_to_string(outside.join("far.md")).unwrap(), "x");
+        assert!(write("sneaky", Some(true)).is_err());
+        assert_eq!(std::fs::read_to_string(root.join(".git/config")).unwrap(), "safe");
+        for dir in [root, outside] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_in_folders_that_refuse_new_files_can_still_be_saved() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root("locked");
+        let file = root.join("a.txt");
+        std::fs::write(&file, "before").unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let saved = write_atomic(&file, b"after");
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        saved.unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Point `TINTA_TEST_SMALL_DISK` at a disk with less than 4 MB free.
+    #[test]
+    fn a_full_disk_leaves_the_file_as_it_was() {
+        let Some(disk) = std::env::var_os("TINTA_TEST_SMALL_DISK") else { return };
+        let file = PathBuf::from(disk).join("a.txt");
+        std::fs::write(&file, "before").unwrap();
+        assert!(write_atomic(&file, &vec![b'x'; 4 * 1024 * 1024]).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "before");
+        assert_eq!(std::fs::read_dir(file.parent().unwrap()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains("tinta-")).count(), 0);
+    }
+
+    #[test]
+    fn open_external_rejects_shell_like_addresses() {
+        for url in ["file:///etc/passwd", "https://x/ calc", "https://x/\"&calc", "https://x/\n"] {
+            assert!(open_external(url.into()).is_err(), "{url}");
+        }
+    }
+
+    fn temp_root(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tinta-fs-{name}-{}-{}",
+            process_id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn process_id() -> u32 {
+        std::process::id()
+    }
+
+    #[test]
+    fn normalize_rel_rejects_unsafe_paths() {
+        assert_eq!(normalize_rel("src/main.rs", false).unwrap(), "src/main.rs");
+        assert_eq!(normalize_rel("./a\\b.txt", false).unwrap(), "a/b.txt");
+        assert!(normalize_rel("/etc/passwd", false).is_err());
+        assert!(normalize_rel("../x", false).is_err());
+        assert!(normalize_rel(".git/config", true).is_err());
+        assert!(normalize_rel("", false).is_err());
+    }
+
+    #[test]
+    fn reads_writes_creates_renames_and_copies() {
+        let root = temp_root("rw");
+        let root_s = root.to_string_lossy().into_owned();
+        create_folder(root_s.clone(), "src".into()).unwrap();
+        create_file(root_s.clone(), "src/main.rs".into()).unwrap();
+        let saved = write_text_file(root_s.clone(), "src/main.rs".into(), "fn main() {}\n".into(), None, None, None).unwrap();
+        assert_eq!(saved.size, 13);
+        let read = read_text_file(root_s.clone(), "src/main.rs".into()).unwrap();
+        assert_eq!(read.text, "fn main() {}\n");
+        let moved = rename_path(root_s.clone(), "src/main.rs".into(), "src/app.rs".into()).unwrap();
+        assert_eq!(moved, "src/app.rs");
+        copy_path(root_s.clone(), "src/app.rs".into(), "src/copy.rs".into()).unwrap();
+        assert!(root.join("src/copy.rs").is_file());
+        assert_eq!(read_text_file(root_s.clone(), "src/copy.rs".into()).unwrap().text, "fn main() {}\n");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_tree_lists_workspace_entries_without_git_metadata() {
+        let root = temp_root("tree");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join("README.md"), "hi").unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
+        std::fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let tree = build_tree(&root);
+        let rels: Vec<&str> = tree.iter().map(|t| t.rel.as_str()).collect();
+        assert!(rels.contains(&"README.md"));
+        assert!(rels.contains(&"src"));
+        assert!(rels.contains(&"src/main.rs"));
+        assert!(!rels.iter().any(|r| r.starts_with(".git")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn delete_path_refuses_missing_and_git_paths() {
+        let root = temp_root("delete");
+        let root_s = root.to_string_lossy().into_owned();
+        assert!(delete_path(root_s.clone(), "missing.txt".into()).is_err());
+        assert!(delete_path(root_s, ".git/config".into()).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
