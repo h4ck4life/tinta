@@ -594,6 +594,36 @@ const tests = {
     assert.ok((await disk(page, 'note.txt')).includes('needle'));
   },
 
+  async 'a new branch can start anywhere'(open) {
+    const page = await open();
+    await page.click('[data-action="sidebar-tab"][data-tab="scm"]');
+    await page.click('[data-action="new-branch"]');
+    const create = button(page, 'Create Branch');
+    const note = page.locator('#prompt-note');
+    assert.equal(await create.isDisabled(), true);
+    await page.fill('#prompt-input', 'feature');
+    assert.match(await note.textContent(), /already exists/);
+    await page.keyboard.press('Enter');
+    assert.equal(await page.locator('#prompt-input').count(), 1, 'a bad name keeps the dialog open');
+    await page.fill('#prompt-input', 'my new branch');
+    assert.equal(await note.textContent(), 'Will be named my-new-branch');
+    await page.selectOption('[data-prompt-field="from"]', 'origin/topic');
+    await page.uncheck('[data-prompt-field="switch"]');
+    await create.click();
+    await waitCall(page, 'git_create_branch');
+    assert.deepEqual((await called(page, 'git_create_branch'))[0], { root: '/ws', name: 'my-new-branch', from: 'origin/topic', switch: false });
+    await page.waitForFunction(() => !window.__tinta.state.gitBusy);
+
+    await page.click('[data-action="show-history"]');
+    await page.locator('.commit-row').first().click();
+    await page.click('[data-action="branch-from-commit"]');
+    const hash = await page.locator('.commit-row.selected').getAttribute('data-hash');
+    await page.fill('#prompt-input', 'from-commit');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => window.__E2E__.calls.filter((c) => c.cmd === 'git_create_branch').length === 2);
+    assert.deepEqual((await called(page, 'git_create_branch'))[1], { root: '/ws', name: 'from-commit', from: hash, switch: true });
+  },
+
   async 'the Git menu reaches branch and rebase actions'(open) {
     const page = await open();
     await page.click('[data-action="sidebar-tab"][data-tab="scm"]');

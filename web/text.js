@@ -159,3 +159,25 @@ export function toCodeMirrorSnippet(source) {
   };
   return parse(null, false);
 }
+
+/** The branch name for what was typed: Git allows no spaces, so they become dashes. */
+export function branchName(text) {
+  return text.trim().replace(/\s+/g, '-');
+}
+
+/** Why Git would refuse a branch name, or an empty string when it is fine. */
+export function branchNameProblem(name, existing = []) {
+  if (!name) return '';
+  if (existing.includes(name)) return `A branch named ${name} already exists`;
+  const bad = /[\x00-\x20\x7f~^:?*[\\]|\.\.|@\{/.exec(name);
+  if (bad) return `A branch name cannot contain ${bad[0]}`;
+  if (name === '@' || name === 'HEAD') return `A branch cannot be named ${name}`;
+  if (name.startsWith('-')) return 'A branch name cannot start with -';
+  if (/^\/|\/$|\/\//.test(name)) return 'A branch name needs text on both sides of each /';
+  if (/(^|\/)\./.test(name)) return 'No part of a branch name can start with a dot';
+  if (/\.$/.test(name)) return 'A branch name cannot end with a dot';
+  if (/\.lock(\/|$)/.test(name)) return 'No part of a branch name can end with .lock';
+  // Git stores branches as files, so a name cannot also be a folder of others.
+  const clash = existing.find((other) => other.startsWith(`${name}/`) || name.startsWith(`${other}/`));
+  return clash ? `This name conflicts with the branch ${clash}` : '';
+}

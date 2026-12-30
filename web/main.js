@@ -44,7 +44,7 @@ import {
 import { parseUnifiedDiff, buildUnifiedDiff, rowsToHtml, rowsToSplitHtml, escapeHtml } from './diff.js';
 import { initMarkdown, renderMarkdownTo, renderMermaidTo, configureMermaid, markdownToSafeHtml, scrollToAnchor } from './preview.js';
 import {
-  applyChanges, detectEol, editsToChanges, hasConflictMarkers, minimalChange, positionToOffset, resolveRel, toCodeMirrorSnippet, toDiskText, toEditorText,
+  applyChanges, branchName, branchNameProblem, detectEol, editsToChanges, hasConflictMarkers, minimalChange, positionToOffset, resolveRel, toCodeMirrorSnippet, toDiskText, toEditorText,
 } from './text.js';
 
 // ---------------------------------------------------------------------------
@@ -1111,6 +1111,8 @@ function onDocumentChange(ev) {
   } else if (t.id === 'pull-mode-select') {
     state.settings.pullMode = t.value;
     scheduleSessionSave();
+  } else if (t.dataset?.promptField && state.prompt) {
+    state.prompt.fields[t.dataset.promptField] = t.type === 'checkbox' ? t.checked : t.value;
   } else if (t.id === 'branch-select') {
     checkoutBranch(t.value);
   } else if (t.id === 'commit-amend') {
@@ -1164,6 +1166,7 @@ function onDocumentInput(ev) {
       break;
     case 'prompt-input':
       state.prompt.value = t.value;
+      updatePromptCheck();
       break;
     default:
       break;
@@ -2531,7 +2534,7 @@ function renderScmPanel(panel) {
     <div class="panel-header" style="flex-direction:column;align-items:stretch;gap:6px">
       <div style="display:flex;gap:5px;align-items:center">
         <select id="branch-select" class="input grow" title="Current branch">${g.branch && (g.branches || []).some((b) => b.name === g.branch) ? '' : `<option value="" selected>${escapeHtml(g.branch || 'detached HEAD')}</option>`}${branchOptions}</select>
-        <button class="icon-btn" data-action="new-branch" title="Create and check out a new branch">＋</button>
+        <button class="btn" data-action="new-branch" title="Create a new branch" ${state.gitBusy ? 'disabled' : ''}>＋ Branch</button>
         <button class="icon-btn" data-action="git-more" title="More Git actions" aria-label="More Git actions">⋯</button>
       </div>
       <div style="display:flex;gap:4px;flex-wrap:wrap">
@@ -2947,6 +2950,7 @@ function renderHistoryView(root) {
         <div style="display:flex;gap:6px;flex-wrap:wrap">
           <button class="btn" data-action="compare-history-working">Compare with Working Tree</button>
           <button class="btn" data-action="compare-history-head">Compare with HEAD</button>
+          <button class="btn" data-action="branch-from-commit" data-hash="${escapeHtml(c.hash)}" title="Create a branch that starts at this commit">New Branch Here…</button>
           <button class="btn" data-action="cherry-pick-commit" data-hash="${escapeHtml(c.hash)}">Cherry-pick</button>
           <button class="btn" data-action="revert-commit" data-hash="${escapeHtml(c.hash)}">Revert</button>
           ${diffModeToggle()}
@@ -3339,6 +3343,7 @@ function promptPushOptions() {
 
 function gitMenuItems() {
   return [
+    { label: 'New Branch…', action: () => createBranch() },
     { label: 'Check Out Remote Branch…', action: checkoutRemoteBranch },
     { label: 'Rename Branch…', action: renameBranch },
     { label: 'Delete Branch…', action: deleteBranch },
@@ -3356,17 +3361,42 @@ async function checkoutBranch(branch) {
   if (!branch || branch === state.git?.branch) return;
   await runGitAction('Checkout failed', () => invoke('git_checkout', { root: state.root, branch }));
 }
-async function createBranch() {
+/** Asks for a new branch, starting from `from` (the current commit unless given). */
+async function createBranch(from = '') {
+  if (!state.git?.isRepo) {
+    toast('This folder is not a Git repository');
+    return;
+  }
+  const root = state.root;
+  const remotes = from ? [] : await invoke('git_remote_branches', { root }).catch(() => []);
+  if (root !== state.root) return;
+  const { git } = state;
+  const existing = (git.branches || []).map((b) => b.name);
+  const here = git.branch ? `${git.branch} (current)` : 'Current commit';
+  const option = (value, label) => `<option value="${escapeHtml(value)}">${escapeHtml(label)}</option>`;
+  const group = (label, names) => (names.length ? `<optgroup label="${label}">${names.map((n) => option(n, n)).join('')}</optgroup>` : '');
   openPrompt({
     title: 'New branch',
-    message: 'Create and check out a new branch from HEAD.',
-    value: '',
     placeholder: 'feature/my-change',
-    onOk: async (value) => {
-      const name = value.trim();
-      if (!name) return;
-      closePrompt();
-      await runGitAction('Create branch failed', () => invoke('git_create_branch', { root: state.root, name }));
+    okLabel: 'Create Branch',
+    fields: { from, switch: true },
+    check: (value) => {
+      const name = branchName(value);
+      const problem = branchNameProblem(name, existing);
+      return { problem, note: !problem && name !== value.trim() ? `Will be named ${name}` : '', ready: !!name && !problem };
+    },
+    bodyHtml: `<label class="prompt-field">Start from
+        <select class="input" data-prompt-field="from">${from ? option(from, `Commit ${from.slice(0, 8)}`) : `${option('', here)}${group('Local branches', otherBranches())}${group('Remote branches', remotes)}`}</select>
+      </label>
+      <label class="prompt-check"><input type="checkbox" data-prompt-field="switch" checked /> Switch to the new branch</label>`,
+    onOk: async (value, fields) => {
+      const name = branchName(value);
+      const done = await runGitAction(
+        'Create branch failed',
+        () => invoke('git_create_branch', { root, name, from: fields.from || null, switch: fields.switch }),
+        { keepTree: !fields.switch || !fields.from },
+      );
+      if (done) toast(fields.switch ? `Switched to new branch ${name}` : `Created branch ${name}`);
     },
   });
 }
@@ -3584,9 +3614,24 @@ async function openFileHistory(rel) {
 // Overlays, prompts, palette and context menus
 // ---------------------------------------------------------------------------
 
-function openPrompt({ title, message = '', value = '', placeholder = '', onOk }) {
-  state.prompt = { title, message, value, placeholder, onOk };
+/**
+ * Asks for a line of text. `bodyHtml` can add `data-prompt-field` controls, whose values start
+ * as `fields`; `check` reports on the text as it is typed: `{ problem, note, ready }`.
+ */
+function openPrompt({ title, message = '', value = '', placeholder = '', okLabel = 'OK', bodyHtml = '', fields = {}, check = null, onOk }) {
+  state.prompt = { title, message, value, placeholder, okLabel, bodyHtml, fields, check, onOk };
   renderOverlays();
+}
+
+function updatePromptCheck() {
+  const p = state.prompt;
+  const note = document.getElementById('prompt-note');
+  if (!p?.check || !note) return;
+  const { problem, note: text, ready } = p.check(p.value);
+  note.textContent = problem || text;
+  note.classList.toggle('problem', !!problem);
+  document.getElementById('prompt-input').setAttribute('aria-invalid', String(!!problem));
+  document.querySelector('[data-action="prompt-ok"]').disabled = !ready;
 }
 
 function closePrompt() {
@@ -3634,12 +3679,12 @@ function closeContextMenu() {
 
 async function submitPrompt() {
   const p = state.prompt;
-  if (!p) return;
+  if (!p || (p.check && !p.check(p.value).ready)) return;
   const value = p.value;
   state.prompt = null;
   renderOverlays();
   try {
-    await p.onOk?.(value);
+    await p.onOk?.(value, p.fields);
   } catch (err) {
     logError('Action failed', err);
   }
@@ -3706,10 +3751,12 @@ function renderOverlays() {
       <div class="modal-card" role="dialog" aria-modal="true" aria-label="${escapeHtml(p.title)}">
         <h3>${escapeHtml(p.title)}</h3>
         ${p.message ? `<p>${escapeHtml(p.message)}</p>` : ''}
-        <input class="input" id="prompt-input" value="${escapeHtml(p.value)}" placeholder="${escapeHtml(p.placeholder || '')}" autocomplete="off" spellcheck="false" />
+        <input class="input" id="prompt-input" value="${escapeHtml(p.value)}" placeholder="${escapeHtml(p.placeholder || '')}" autocomplete="off" autocapitalize="off" spellcheck="false" ${p.check ? 'aria-describedby="prompt-note"' : ''} />
+        ${p.check ? '<div id="prompt-note" class="prompt-note" aria-live="polite"></div>' : ''}
+        ${p.bodyHtml}
         <div class="modal-actions">
           <button class="btn" data-action="prompt-cancel">Cancel</button>
-          <button class="btn primary" data-action="prompt-ok">OK</button>
+          <button class="btn primary" data-action="prompt-ok">${escapeHtml(p.okLabel)}</button>
         </div>
       </div>
     </div>`;
@@ -3747,6 +3794,15 @@ function renderOverlays() {
   root.innerHTML = html;
   placeCoveragePopover();
   if (state.palette) updatePaletteList();
+  if (state.prompt) {
+    // Keep what was chosen when the overlays are drawn again.
+    for (const el of root.querySelectorAll('[data-prompt-field]')) {
+      const chosen = state.prompt.fields[el.dataset.promptField];
+      if (el.type === 'checkbox') el.checked = !!chosen;
+      else el.value = chosen;
+    }
+    updatePromptCheck();
+  }
   restoreFocus(focus);
   const dialog = topDialog();
   if (dialog && !dialog.contains(document.activeElement)) {
@@ -3992,7 +4048,7 @@ function commandItems() {
     { label: 'Fetch', action: () => fetchGit() },
     { label: 'Pull', action: () => pullGit() },
     { label: 'Push', action: () => pushGit() },
-    { label: 'Create Branch…', action: () => createBranch() },
+    { label: 'New Branch…', action: () => createBranch() },
     ...gitMenuItems().filter((item) => !item.separator),
     { label: 'Compare Active File with Previous (HEAD)', action: () => { const t = activeTab(); if (t) compareFileWithHead(t.rel); } },
     { label: 'Compare Active File with Specific Revision…', action: () => promptCompareWith(activeTab()?.rel) },
@@ -4528,6 +4584,9 @@ async function handleAction(action, el, ev) {
       break;
     case 'copy-commit-short':
       copyText(el.dataset.hash);
+      break;
+    case 'branch-from-commit':
+      createBranch(el.dataset.hash);
       break;
     case 'cherry-pick-commit':
       runGitAction('Cherry-pick failed', () => invoke('git_cherry_pick', { root: state.root, hash: el.dataset.hash }));
