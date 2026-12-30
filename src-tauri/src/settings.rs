@@ -744,6 +744,10 @@ pub fn acquire_file_lock(lock_path: &Path) -> Option<FileLock> {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
+            // Windows refuses access for a moment while the previous owner's file is being removed.
+            Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
             Err(_) => return None,
         }
     }
@@ -1235,6 +1239,20 @@ mod tests {
         });
         assert!(cleared.files.is_empty() && cleared.folders.is_empty());
         assert!(RecentLists::load(&recent_path(&state)).files.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_busy_file_lock_is_waited_for() {
+        let dir = std::env::temp_dir().join(format!("tinta-lock-busy-{}", std::process::id()));
+        let path = dir.join("state.lock");
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let path = path.clone();
+                std::thread::spawn(move || (0..50).all(|_| acquire_file_lock(&path).is_some()))
+            })
+            .collect();
+        assert!(threads.into_iter().all(|t| t.join().unwrap()), "every attempt gets the lock");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
