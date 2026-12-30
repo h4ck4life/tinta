@@ -2,7 +2,9 @@
 
 A lean, keyboard-first text editor built with a Rust backend and [Tauri 2](https://tauri.app): file tree, Git, code intelligence, and Markdown/Mermaid preview with two-way scroll sync. The webview UI is bundled with CodeMirror 6, marked, KaTeX and Mermaid.
 
-![Tinta - Markdown split view](assets/screenshots/markdown.png)
+![Tinta in the dark theme, with a Markdown file beside its preview](assets/screenshots/markdown.png)
+
+![Tinta in the light theme, with changed lines marked beside the code](assets/screenshots/editor-light.png)
 
 ## Install
 
@@ -32,11 +34,12 @@ Pre-built downloads are on the [releases page](https://github.com/h4ck4life/tint
 - **Images & SVG**: Native read-only viewer for PNG, JPEG, GIF, WebP, BMP and ICO (first frame), plus SVG preview with editable source and XML formatting. Zoom 10%–1600% with fit/100% shortcuts, Cmd/Ctrl + wheel, trackpad pinch, scroll/drag pan, and status-bar dimensions, format and zoom; per-tab zoom restores with the session.
 - **Code intelligence**: LSP diagnostics, completion, quick fixes, formatting, definitions, references, hover, rename, organize imports, code actions, and symbols. Picking a completion from another file adds its import when the server offers one. Built-in JSON, YAML, XML and SVG-source formatting works offline; programming languages use LSP formatting or auto-detected external formatters (`prettier`, `rustfmt`, `gofmt`, `ruff`/`black`, `clang-format`, `stylua`, `shfmt`). Heuristic fallback covers diagnostics, completion, symbols and rename.
 - **Coverage**: loads existing LCOV and Cobertura XML reports with covered, partial and uncovered gutter markers plus a subtle line tint. Hover a gutter marker for line hit and branch counts. Click the status summary for active-file and workspace totals, Load Report, Refresh, Toggle overlay and Clear. Standard report paths are detected automatically, the selected report is remembered per workspace, report changes reload automatically, and edited or outdated files are marked stale until refreshed.
-- **Search**: quick open (recent files first, `name:12` for a line), command palette, find/replace, workspace search with glob filters, live progress, cancel, and undoable Replace All.
-- **Git**: markers beside changed lines, staging by file, hunk or line, stashes, diffs, history with live full-history commit search (message, author, hash; every word must match and matches are highlighted), blame, branches, fetch/pull/push, conflict resolution (Ours, Theirs or Both), and merge/rebase/cherry-pick/revert. Right-click History rows, the selected commit header, changed-file chips, or Blame rows to copy full or short commit IDs; History also compares a commit against HEAD, the working tree, or one file. Right-click a file in Files to compare with Previous (HEAD) or Compare with Specific… and search that file's commits in the palette. Failures show a persistent summary with a full details card, copyable stderr, and contextual recovery actions such as pull with rebase or merge.
+- **Search**: quick open (recent files first, `name:12` for a line), command palette, find/replace with a match count, workspace search with glob filters, live progress, cancel, and undoable Replace All.
+- **Git**: changed files colored in the file tree, markers beside changed lines, staging by file, hunk or line, stashes, diffs, history with live full-history commit search (message, author, hash; every word must match and matches are highlighted), blame, branches, fetch/pull/push, conflict resolution (Ours, Theirs or Both), and merge/rebase/cherry-pick/revert. Right-click History rows, the selected commit header, changed-file chips, or Blame rows to copy full or short commit IDs; History also compares a commit against HEAD, the working tree, or one file. Right-click a file in Files to compare with Previous (HEAD) or Compare with Specific… and search that file's commits in the palette. Failures show a persistent summary with a full details card, copyable stderr, and contextual recovery actions such as pull with rebase or merge.
 - **Workspace**: gitignore-aware tree, rename, drag move/copy, Trash delete, recents, system pickers, light/dark themes, and multi-window layouts. Right-click a tab to Show in Files without switching tabs, or reveal the file in Finder / File Explorer.
 - **Consistent files**: `.editorconfig` sets indentation, line endings, trailing spaces and the final newline. Without one, trimming and the final newline can be turned on in the command palette.
 - **Safe to look around**: Git, language servers and formatters can run code that is stored in a folder, so none of them start until you say you trust it. Reading, searching and editing work without that.
+- **Fast**: opens in about half a second with 12 tabs in a folder of 30,000 files, and typing stays quick in files of 100,000 lines. See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the measurements.
 - **Lean by design**: no AI features, telemetry, or integrated terminal.
 
 ## Shortcuts

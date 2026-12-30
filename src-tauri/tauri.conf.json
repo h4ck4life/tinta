@@ -20,7 +20,11 @@
         "fullscreen": false,
         "decorations": true,
         "visible": true,
-        "dragDropEnabled": false
+        "dragDropEnabled": false,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "trafficLightPosition": { "x": 14, "y": 20 },
+        "backgroundColor": "#16181d"
       }
     ],
     "security": {

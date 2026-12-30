@@ -296,6 +296,53 @@ const tests = {
     await page.waitForFunction(() => window.__tinta.state.groups.left.tabs.at(-1).text.endsWith('for i in all {}'));
   },
 
+  async 'the find bar counts matches'(open) {
+    const page = await open();
+    await page.click('.tree-row[data-rel="note.txt"]');
+    await page.click('.cm-content');
+    await page.keyboard.press(`${MOD}+f`);
+    await page.waitForSelector('.cm-search');
+    await page.keyboard.type('needle');
+    await page.waitForFunction(() => /^\d+ (of|found)/.test(document.querySelector('.find-count')?.textContent));
+    await page.keyboard.type(' not in this file');
+    await page.waitForFunction(() => document.querySelector('.find-count').textContent === 'No results');
+  },
+
+  async 'restored tabs keep their order, position and text without being shown'(open) {
+    const page = await open(() => {
+      window.__TINTA_BOOT__ = { windowId: 'main', root: '/ws' }; // no file to open, so the session decides
+      window.__E2E__.session = {
+        openFiles: ['README.md', 'src/main.rs', 'note.txt'], activeFile: 'src/main.rs', rightOpenFiles: [],
+        tabLayouts: [{ rel: 'note.txt', view: 'source', caret: 3, collapsedFolds: [] }],
+      };
+    });
+    const left = () => page.evaluate(() => {
+      const { tabs, activeId } = window.__tinta.state.groups.left;
+      return { rels: tabs.map((t) => t.rel), active: tabs.find((t) => t.id === activeId)?.rel, unread: tabs.filter((t) => !t.text).length, dirty: document.querySelectorAll('.tab-chip.dirty').length };
+    });
+    assert.deepEqual(await left(), { rels: ['README.md', 'src/main.rs', 'note.txt'], active: 'src/main.rs', unread: 0, dirty: 0 });
+    // A tab that was never shown still saves where its cursor was.
+    await page.click('.tab-chip[title="README.md"]');
+    await page.waitForFunction(() => window.__E2E__.savedStates.at(-1)?.activeFile === 'README.md');
+    assert.equal(await page.evaluate(() => window.__E2E__.savedStates.at(-1).tabLayouts.find((l) => l.rel === 'note.txt').caret), 3);
+    await page.click('.tab-chip[title="note.txt"]');
+    await page.waitForFunction(() => document.getElementById('status-cursor').textContent === 'Ln 1, Col 4');
+  },
+
+  async 'a tab is unsaved only while its text differs'(open) {
+    const page = await open();
+    await page.click('.tree-row[data-rel="note.txt"]');
+    await page.click('.cm-content');
+    await page.keyboard.type('x');
+    await page.waitForSelector('.tab-chip.dirty');
+    await page.keyboard.press('Backspace');
+    await page.waitForFunction(() => !document.querySelector('.tab-chip.dirty'));
+    // The same length, but not the same text.
+    await page.keyboard.press('Shift+ArrowRight');
+    await page.keyboard.type('Z');
+    await page.waitForSelector('.tab-chip.dirty');
+  },
+
   async 'hunks and single lines can be staged'(open) {
     const page = await open();
     await page.click('[data-action="sidebar-tab"][data-tab="scm"]');
@@ -394,7 +441,7 @@ const tests = {
     const page = await open();
     await page.keyboard.press(`${MOD}+Backslash`);
     await page.waitForFunction(() => window.__tinta.state.splitOpen);
-    await page.mouse.click(1000, 400);
+    await page.mouse.click(1000, 690); // below the welcome screen's buttons
     await page.click('.tree-row[data-rel="src/main.rs"]');
     await page.waitForFunction(() => window.__tinta.state.groups.right.tabs[0]?.rel === 'src/main.rs');
     await page.locator('.cm-content').last().click();

@@ -1,5 +1,6 @@
 import './styles.css';
 import { invoke } from '@tauri-apps/api/core';
+import { ICON_SPRITE, fileIcon, icon } from './icons.js';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { Compartment, EditorState } from '@codemirror/state';
@@ -85,6 +86,7 @@ const state = {
   },
   recents: { files: [], folders: [] },
   tree: [],
+  treeLoading: true, // until the first listing arrives
   treeTruncated: false, // there are more files than the tree lists
   trusted: true, // Git, language servers and formatters may run here
   treeFilter: '',
@@ -227,9 +229,14 @@ function toast(message, kind = 'info', timeout = 2600, action = null) {
   });
 }
 
+let statusTimer = 0;
+
 function setStatus(message, kind = 'info') {
   state.status = { message, kind };
   renderStatusBar();
+  clearTimeout(statusTimer);
+  // Errors stay until something else happens; the rest has been read by then.
+  if (message && kind !== 'error') statusTimer = setTimeout(() => setStatus(''), 5000);
 }
 
 function logError(context, err) {
@@ -348,9 +355,15 @@ function languageLabel(rel) {
   return names[ext] || ext.toUpperCase();
 }
 
+function textLength(tab) {
+  return tab._text == null ? tab._doc?.length ?? 0 : tab._text.length;
+}
+
 function isDirty(tab) {
   if (!tab || tab.kind === 'image') return false;
-  return tab.text !== tab.savedText || tab.eol !== tab.savedEol;
+  // Most edits change the length, which is known without building the whole text.
+  if (tab.eol !== tab.savedEol || textLength(tab) !== tab.savedText.length) return true;
+  return tab.text !== tab.savedText;
 }
 
 function markDirty(tab) {
@@ -401,9 +414,9 @@ function saveDraftsNow() {
   return draftWrite;
 }
 
-async function restoreDrafts() {
+async function restoreDrafts(load = invoke('load_drafts', { windowId: state.windowId, root: state.root }).catch(() => null)) {
   const { root } = state;
-  const drafts = (await invoke('load_drafts', { windowId: state.windowId, root: state.root }).catch(() => null)) || [];
+  const drafts = (await load) || [];
   let restored = 0;
   const before = activeTab();
   for (const draft of drafts) {
@@ -442,7 +455,7 @@ function setTabText(tab, text) {
 }
 
 function onTabDocChanged(tab, changes) {
-  tab.text = tab.cmState.doc.toString();
+  tab.doc = tab.cmState.doc;
   for (const place of [...places.back, ...places.forward]) {
     if (place.rel === tab.rel && place.pos <= changes.length) place.pos = changes.mapPos(place.pos);
   }
@@ -492,7 +505,7 @@ function createStateForTab(tab) {
       if (!t) return;
       t.cmState = update.state;
       onTabDocChanged(t, update.changes);
-      scheduleMinimap();
+      scheduleMinimap(120);
     },
     onCursor: (update) => {
       const t = findTab(tab.id);
@@ -519,7 +532,7 @@ function createStateForTab(tab) {
       t.cmState = update.state;
       const { anchor, head } = update.state.selection.main;
       t.lastSelection = { anchor, head };
-      if (update.geometryChanged && !update.docChanged) scheduleMinimap();
+      if (update.geometryChanged && !update.docChanged) scheduleMinimap(120);
     },
   };
   tab.cmState = createTabState({
@@ -691,9 +704,18 @@ async function completeFromServer(tab, context) {
 }
 
 let minimapFrame = 0;
+let minimapTimer = 0;
 
-function scheduleMinimap() {
+/** Draws the minimaps in the next frame, or after `delay` ms so steady typing is not held up. */
+function scheduleMinimap(delay = 0) {
   if (!state.settings.minimap || minimapFrame) return;
+  if (delay) {
+    minimapTimer ||= setTimeout(() => {
+      minimapTimer = 0;
+      scheduleMinimap();
+    }, delay);
+    return;
+  }
   minimapFrame = requestAnimationFrame(() => {
     minimapFrame = 0;
     drawMinimapForGroup('left');
@@ -711,6 +733,7 @@ function updateCursorStatus(docState) {
   };
   const el = document.getElementById('status-cursor');
   if (el) el.textContent = `Ln ${state.lastCursor.line}, Col ${state.lastCursor.col}`;
+  shownHtml.delete(document.getElementById('statusbar'));
 }
 
 function schedulePreview(tabId) {
@@ -788,16 +811,18 @@ function signatureDom(sig) {
 function createShell() {
   const app = document.getElementById('app');
   app.innerHTML = `
-    <div class="topbar">
-      <span class="brand"><span class="brand-dot"></span>Tinta</span>
-      <button class="icon-btn" data-action="toggle-sidebar" title="Toggle sidebar (${modKey('B')})">☰</button>
-      <span class="topbar-title" id="project-title"></span>
-      <span class="topbar-spacer"></span>
-      <button class="icon-btn" data-action="open-file" title="Open file">Open File</button>
-      <button class="icon-btn" data-action="open-folder" title="Open folder">Open Folder</button>
-      <button class="icon-btn" data-action="show-history" title="Git history">History</button>
-      <button class="icon-btn" data-action="toggle-theme" title="Toggle light / dark theme">◐</button>
-      <button class="icon-btn" data-action="command-palette" title="Command palette (${modKey('Shift+P')})">Commands</button>
+    ${ICON_SPRITE}
+    <div class="topbar" data-tauri-drag-region>
+      <button class="icon-btn" data-action="toggle-sidebar" title="Toggle sidebar (${modKey('B')})" aria-label="Toggle sidebar">${icon('sidebar')}</button>
+      <span class="topbar-title" id="project-title" data-tauri-drag-region></span>
+      <button class="topbar-search" data-action="quick-open" title="Go to file (${modKey('P')})">${icon('search')}<span>Go to file</span><kbd>${modKey('P')}</kbd></button>
+      <span class="topbar-actions">
+        <button class="icon-btn" data-action="open-file" title="Open file (${modKey('O')})" aria-label="Open file">${icon('file')}</button>
+        <button class="icon-btn" data-action="open-folder" title="Open folder" aria-label="Open folder">${icon('folder')}</button>
+        <button class="icon-btn" data-action="show-history" title="Git history" aria-label="Git history">${icon('history')}</button>
+        <button class="icon-btn" data-action="toggle-theme" title="Switch between light and dark" aria-label="Switch between light and dark">${icon('theme')}</button>
+        <button class="icon-btn" data-action="command-palette" title="All commands (${modKey('Shift+P')})" aria-label="All commands">${icon('commands')}</button>
+      </span>
     </div>
     <div class="body-row">
       <aside class="sidebar" id="sidebar"></aside>
@@ -913,6 +938,11 @@ function applySplitRatio() {
 function applyDomSettings() {
   const app = document.getElementById('app');
   app.dataset.theme = state.theme;
+  app.dataset.platform = state.platform;
+  app.classList.toggle('scm-open', state.settings.sidebarOpen && state.settings.sidebarTab === 'scm');
+  try {
+    localStorage.setItem('tinta-theme', state.theme); // guard.js paints it before the app loads
+  } catch {}
   document.documentElement.dataset.theme = state.theme;
   document.documentElement.style.setProperty('--sidebar-w', `${state.settings.sidebarW}px`);
   document.documentElement.style.setProperty('--font-size-editor', `${state.settings.fontSize}px`);
@@ -1183,9 +1213,6 @@ function onDocumentChange(ev) {
     state.settings.indentWidth = Number(t.value) || 4;
     applyEditorSettings();
     scheduleSessionSave();
-  } else if (t.id === 'pull-mode-select') {
-    state.settings.pullMode = t.value;
-    scheduleSessionSave();
   } else if (t.dataset?.promptField && state.prompt) {
     state.prompt.fields[t.dataset.promptField] = t.type === 'checkbox' ? t.checked : t.value;
   } else if (t.id === 'branch-select') {
@@ -1301,12 +1328,26 @@ async function openFile(rel, options = {}) {
   let group = options.group || (state.activeGroup === 'right' && state.splitOpen ? 'right' : 'left');
   if (group === 'right' && !state.splitOpen) group = 'left';
   const kind = tabKindFor(rel);
+  /** @type {any} */
   const tab = {
     id: newTabId(),
     rel,
     name: basename(rel),
     kind,
-    text: null,
+    // Built from the document only when something reads it, so typing never copies a large file.
+    _text: null,
+    _doc: null,
+    get text() {
+      return (this._text ??= this._doc?.toString() ?? null);
+    },
+    set text(text) {
+      this._text = text;
+      this._doc = null;
+    },
+    set doc(doc) {
+      this._doc = doc;
+      this._text = null;
+    },
     savedText: '',
     eol: '\n',
     savedEol: '\n',
@@ -1336,6 +1377,10 @@ async function openFile(rel, options = {}) {
     if (kind === 'image') {
       // Metadata loads asynchronously; the tab appears immediately with a loading state.
       state.groups[group].tabs.push(tab);
+      if (options.background) {
+        loadImageTab(tab);
+        return tab;
+      }
       activateTab(group, tab.id);
       state.activeView = 'editor';
       renderMainView();
@@ -1368,6 +1413,10 @@ async function openFile(rel, options = {}) {
     setPendingLine(tab, options.scrollLine);
   }
   state.groups[group].tabs.push(tab);
+  if (options.background) {
+    openLspDocument(tab);
+    return tab;
+  }
   const wasEditor = state.activeView === 'editor';
   activateTab(group, tab.id);
   if (!wasEditor) renderMainView();
@@ -1496,6 +1545,7 @@ function activateTab(group, id) {
 }
 
 function renderEditorGroups() {
+  document.getElementById('editor-groups').classList.toggle('split', state.splitOpen);
   if (!state.splitOpen) {
     groupDom.right.section.style.display = 'none';
   } else {
@@ -1604,22 +1654,29 @@ function renderTabStrips() {
   if (state.splitOpen) renderTabStrip('right');
 }
 
+/** Sets the content of `el` unless it is what `el` already shows, which keeps repeated renders cheap. */
+function setHtml(el, html) {
+  if (shownHtml.get(el) === html) return;
+  shownHtml.set(el, html);
+  el.innerHTML = html;
+}
+const shownHtml = new WeakMap();
+
 function renderTabStrip(group) {
   const dom = groupDom[group];
   if (!dom) return;
   const g = state.groups[group];
   const focusedTab = dom.strip.contains(document.activeElement);
-  dom.strip.innerHTML = g.tabs
+  setHtml(dom.strip, g.tabs
     .map((tab) => {
       const active = tab.id === g.activeId && state.activeGroup === group && state.activeView === 'editor';
-      const icon = tab.kind === 'image' ? '🖼' : tab.kind === 'markdown' ? 'M↓' : tab.kind === 'svg' ? '◈' : tab.kind === 'diagram' ? '◇' : '';
-      return `<div class="tab-chip ${active ? 'active' : ''}" role="tab" aria-selected="${tab.id === g.activeId}" tabindex="${tab.id === g.activeId ? 0 : -1}" title="${escapeHtml(tab.rel)}" data-tab-id="${tab.id}">
-        <span class="tab-name">${icon ? icon + ' ' : ''}${escapeHtml(tab.name)}</span>
-        ${isDirty(tab) ? '<span class="dirty-dot" title="Unsaved changes"></span>' : ''}
-        <button class="tab-close" data-action="close-tab" data-tab-id="${tab.id}" title="Close" aria-label="Close ${escapeHtml(tab.name)}" tabindex="-1">×</button>
+      return `<div class="tab-chip ${active ? 'active' : ''} ${isDirty(tab) ? 'dirty' : ''}" role="tab" aria-selected="${tab.id === g.activeId}" tabindex="${tab.id === g.activeId ? 0 : -1}" title="${escapeHtml(tab.rel)}" data-tab-id="${tab.id}">
+        ${fileIcon(tab.rel)}
+        <span class="tab-name">${escapeHtml(tab.name)}</span>
+        <button class="tab-close" data-action="close-tab" data-tab-id="${tab.id}" title="Close" aria-label="Close ${escapeHtml(tab.name)}${isDirty(tab) ? ', unsaved changes' : ''}" tabindex="-1"><span class="dirty-dot"></span>${icon('close')}</button>
       </div>`;
     })
-    .join('');
+    .join(''));
   const current = dom.strip.querySelector('[aria-selected="true"]');
   if (focusedTab) current?.focus({ preventScroll: true });
   // Bring a newly shown tab into view, but leave the strip where it was scrolled to otherwise.
@@ -1686,7 +1743,7 @@ function renderTabToolbar(group, tab) {
       </div>
       <span>${escapeHtml(tab.rel)}</span>
       <span class="grow"></span>
-      ${tab.kind === 'markdown' ? `<button class="icon-btn" data-action="refresh-preview" title="Refresh preview">Refresh</button>` : ''}
+      ${tab.kind === 'markdown' ? `<button class="icon-btn" data-action="refresh-preview" title="Refresh preview" aria-label="Refresh preview">${icon('refresh')}</button>` : ''}
     `;
   } else if (tab.kind === 'diagram') {
     const presets = ['Default', 'Paper', 'Transparent'];
@@ -1986,12 +2043,15 @@ function drawMinimapForGroup(group) {
   const canvas = dom.minimap.querySelector('canvas');
   const m = minimapMetrics(dom);
   const dpr = window.devicePixelRatio || 1;
-  canvas.width = Math.floor(MINIMAP_WIDTH * dpr);
-  canvas.height = Math.floor(m.trackH * dpr);
+  const width = Math.floor(MINIMAP_WIDTH * dpr);
+  const height = Math.floor(m.trackH * dpr);
+  if (canvas.width !== width) canvas.width = width;
+  if (canvas.height !== height) canvas.height = height;
   const ctx = canvas.getContext('2d');
-  ctx.scale(dpr, dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, MINIMAP_WIDTH, m.trackH);
   ctx.fillStyle = getComputedStyle(dom.minimap).getPropertyValue('--text-muted');
-  ctx.globalAlpha = 0.6;
+  ctx.globalAlpha = 0.45;
   const doc = view.state.doc;
   const tab = ' '.repeat(state.settings.indentWidth || 4);
   const step = Math.max(1, Math.floor(doc.lines / (m.trackH * 2)));
@@ -2058,6 +2118,8 @@ function serializeSettings() {
     let caret = null;
     if (tab.cmState) {
       caret = tab.cmState.selection.main.head;
+    } else if (tab.kind !== 'image') {
+      caret = tab.pendingCaret ?? null; // restored but not shown yet
     }
     return {
       rel: tab.rel,
@@ -2129,10 +2191,14 @@ async function restoreSession(saved) {
     await openFile(state.launchOpenRel);
     return;
   }
+  if (saved.windowPlacement) {
+    invoke('apply_window_placement', { placement: saved.windowPlacement }).catch(() => {});
+  }
   const openWithLayout = async (rel, group) => {
     const layout = layouts.get(rel);
     const tab = await openFile(rel, {
       group,
+      background: true,
       view: layout?.view,
       diagramStyle: layout?.diagramStyle,
       zoom: layout?.zoom,
@@ -2143,37 +2209,25 @@ async function restoreSession(saved) {
     });
     if (tab && layout?.caret != null && tab.kind !== 'image') tab.pendingCaret = layout.caret;
   };
-  const leftFiles = saved.openFiles || [];
-  for (const rel of leftFiles) {
-    await openWithLayout(rel, 'left');
-  }
-  const leftActiveRel = saved.activeFile;
-  if (leftActiveRel) {
-    const tab = state.groups.left.tabs.find((t) => t.rel === leftActiveRel);
-    if (tab) state.groups.left.activeId = tab.id;
-  }
+  // Read every file at once and draw only the ones in front; the others wait until they are shown.
+  const restoreGroup = async (group, rels, activeRel) => {
+    await Promise.all(rels.map((rel) => openWithLayout(rel, group)));
+    const g = state.groups[group];
+    g.tabs.sort((a, b) => rels.indexOf(a.rel) - rels.indexOf(b.rel));
+    for (const tab of g.tabs) noteOpened(tab.rel);
+    const tab = g.tabs.find((t) => t.rel === activeRel) || g.tabs.at(-1);
+    if (!tab) return;
+    g.activeId = tab.id;
+    noteOpened(tab.rel);
+  };
   const rightFiles = saved.rightOpenFiles || [];
-  if (rightFiles.length) {
-    state.splitOpen = true;
-    groupDom.right.section.style.display = 'flex';
-    for (const rel of rightFiles) {
-      await openWithLayout(rel, 'right');
-    }
-    const rightActiveRel = saved.rightActiveFile;
-    if (rightActiveRel) {
-      const tab = state.groups.right.tabs.find((t) => t.rel === rightActiveRel);
-      if (tab) state.groups.right.activeId = tab.id;
-    }
-    state.activeGroup = saved.activeGroup === 'right' ? 'right' : 'left';
-  }
-  if (!leftFiles.length && !rightFiles.length) {
-    renderEditorGroups();
-  } else {
-    renderEditorGroups();
-  }
-  if (saved.windowPlacement) {
-    invoke('apply_window_placement', { placement: saved.windowPlacement }).catch(() => {});
-  }
+  if (rightFiles.length) state.splitOpen = true;
+  await Promise.all([
+    restoreGroup('left', saved.openFiles || [], saved.activeFile),
+    restoreGroup('right', rightFiles, saved.rightActiveFile),
+  ]);
+  if (rightFiles.length) state.activeGroup = saved.activeGroup === 'right' ? 'right' : 'left';
+  renderEditorGroups();
 }
 
 function applySettingsFromSaved(saved) {
@@ -2252,6 +2306,8 @@ function totalDiagnostics() {
   return { total, errors, warnings };
 }
 
+const countBadge = (count) => (count ? `<span class="badge">${count > 99 ? '99+' : count}</span>` : '');
+
 function renderSidebar() {
   const sidebar = document.getElementById('sidebar');
   if (!sidebar) return;
@@ -2259,16 +2315,19 @@ function renderSidebar() {
   const oldScroll = sidebar.querySelector('.panel-scroll');
   const keep = sidebar.dataset.tab === state.settings.sidebarTab ? oldScroll?.scrollTop || 0 : 0;
   sidebar.dataset.tab = state.settings.sidebarTab;
+  document.getElementById('app').classList.toggle('scm-open', state.settings.sidebarOpen && state.settings.sidebarTab === 'scm');
   const treeFocused = document.activeElement?.id === 'tree-list';
   const scmCount = state.git ? state.git.staged.length + state.git.unstaged.length + state.git.conflicts.length : 0;
   const diag = totalDiagnostics();
   const tab = state.settings.sidebarTab;
+  const sideTab = (id, name, glyph, count = 0) => `
+      <button class="side-tab ${tab === id ? 'active' : ''}" role="tab" aria-selected="${tab === id}" data-action="sidebar-tab" data-tab="${id}" title="${name}" aria-label="${name}${count ? `, ${count}` : ''}">${icon(glyph)}${countBadge(count)}</button>`;
   sidebar.innerHTML = `
     <div class="side-tabs" role="tablist" aria-label="Sidebar">
-      <button class="side-tab ${tab === 'files' ? 'active' : ''}" role="tab" aria-selected="${tab === 'files'}" data-action="sidebar-tab" data-tab="files">Files</button>
-      <button class="side-tab ${tab === 'search' ? 'active' : ''}" role="tab" aria-selected="${tab === 'search'}" data-action="sidebar-tab" data-tab="search">Search</button>
-      <button class="side-tab ${tab === 'scm' ? 'active' : ''}" role="tab" aria-selected="${tab === 'scm'}" data-action="sidebar-tab" data-tab="scm">Git ${scmCount ? `<span class="badge">${scmCount}</span>` : ''}</button>
-      <button class="side-tab ${tab === 'problems' ? 'active' : ''}" role="tab" aria-selected="${tab === 'problems'}" data-action="sidebar-tab" data-tab="problems">Problems ${diag.total ? `<span class="badge">${diag.total}</span>` : ''}</button>
+      ${sideTab('files', 'Files', 'files')}
+      ${sideTab('search', 'Search', 'search')}
+      ${sideTab('scm', 'Git', 'git', scmCount)}
+      ${sideTab('problems', 'Problems', 'problems', diag.total)}
     </div>
     <div class="panel" id="sidebar-panel"></div>
   `;
@@ -2289,20 +2348,10 @@ function renderSidebar() {
 function renderProblemBadge() {
   const button = document.querySelector('.side-tab[data-tab="problems"]');
   const { total } = totalDiagnostics();
-  if (button) button.innerHTML = `Problems ${total ? `<span class="badge">${total}</span>` : ''}`;
-}
-
-function fileIcon(rel, isDir, open) {
-  if (isDir) return open ? '▾' : '▸';
-  const ext = extensionOf(rel);
-  if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico'].includes(ext)) return '🖼';
-  if (ext === 'md' || ext === 'markdown') return 'M↓';
-  if (ext === 'rs') return 'R';
-  if (['js', 'mjs', 'cjs', 'jsx', 'ts', 'tsx'].includes(ext)) return 'JS';
-  if (['json', 'jsonc'].includes(ext)) return '{}';
-  if (ext === 'svg') return '◇';
-  if (ext === 'mmd') return '❖';
-  return '·';
+  if (button) {
+    button.innerHTML = icon('problems') + countBadge(total);
+    button.setAttribute('aria-label', `Problems${total ? `, ${total}` : ''}`);
+  }
 }
 
 function visibleTreeEntries() {
@@ -2323,7 +2372,7 @@ function visibleTreeEntries() {
   return out;
 }
 
-const TREE_ROW_HEIGHT = 23; // matches .tree-row
+const TREE_ROW_HEIGHT = 24; // matches .tree-row
 
 function renderFilesPanel(panel) {
   const fileCount = state.tree.filter((e) => !e.isDir).length;
@@ -2332,25 +2381,23 @@ function renderFilesPanel(panel) {
   state.treeEntries = visibleTreeEntries();
   panel.innerHTML = `
     <div class="panel-header">
-      <input id="tree-filter" class="input grow" aria-label="Filter files" placeholder="Filter files…" value="${escapeHtml(state.treeFilter)}" />
-      <button class="icon-btn" data-action="refresh-tree" title="Refresh files">↻</button>
+      <input id="tree-filter" class="input grow" aria-label="Filter files" placeholder="Filter files" value="${escapeHtml(state.treeFilter)}" spellcheck="false" />
+      <button class="icon-btn" data-action="new-file" title="New file" aria-label="New file">${icon('file-plus')}</button>
+      <button class="icon-btn" data-action="new-folder" title="New folder" aria-label="New folder">${icon('folder-plus')}</button>
+      <button class="icon-btn" data-action="refresh-tree" title="Refresh files" aria-label="Refresh files">${icon('refresh')}</button>
     </div>
     <div class="panel-scroll" id="tree-list" role="tree" aria-label="Files" tabindex="0"></div>
-    <div class="panel-footer">
-      <div style="display:flex;gap:4px">
-        <button class="icon-btn" data-action="new-file" title="New file">＋ File</button>
-        <button class="icon-btn" data-action="new-folder" title="New folder">＋ Folder</button>
-      </div>
-    </div>
     <div class="panel-footer">
       ${state.treeTruncated
         ? `<span class="tree-truncated" title="Files past this limit are not in the tree, Quick Open or search. Open a smaller folder to reach them.">First ${fileCount} files only</span>`
         : `<span>${counted(fileCount, 'file')} · ${counted(folderCount, 'folder')}</span>`}
-      <span id="tree-shown">${filtering ? `${state.treeEntries.length} shown` : 'drag to move'}</span>
+      <span id="tree-shown">${filtering ? `${state.treeEntries.length} shown` : ''}</span>
     </div>
   `;
   const list = panel.querySelector('#tree-list');
-  list.addEventListener('scroll', () => renderTreeRows(), { passive: true });
+  list.addEventListener('scroll', () => {
+    if (Math.abs(firstTreeRow(list) - treeFirst) >= 8) renderTreeRows();
+  }, { passive: true });
   list.addEventListener('keydown', onTreeKeydown);
   wireTreeDrag(list);
   renderTreeRows();
@@ -2359,31 +2406,37 @@ function renderFilesPanel(panel) {
 function refreshTreeRows() {
   state.treeEntries = visibleTreeEntries();
   const shown = document.getElementById('tree-shown');
-  if (shown) shown.textContent = state.treeFilter.trim() ? `${state.treeEntries.length} shown` : 'drag to move';
+  if (shown) shown.textContent = state.treeFilter.trim() ? `${state.treeEntries.length} shown` : '';
   renderTreeRows();
 }
 
 /** Draws only the rows in view, so big folders stay quick. */
+// Rows are drawn a little past both edges, so scrolling redraws only every few rows.
+let treeFirst = 0;
+const firstTreeRow = (list) => Math.max(0, Math.floor(list.scrollTop / TREE_ROW_HEIGHT) - 12);
+
 function renderTreeRows() {
   const list = document.getElementById('tree-list');
   if (!list) return;
   const entries = state.treeEntries || [];
   const filtering = !!state.treeFilter.trim();
   if (!entries.length) {
-    list.innerHTML = `<div class="empty-hint">${filtering ? 'No matching files' : 'This folder is empty'}</div>`;
+    setHtml(list, `<div class="empty-hint">${state.treeLoading ? '' : filtering ? 'No matching files' : 'This folder is empty'}</div>`);
     return;
   }
-  const first = Math.max(0, Math.floor(list.scrollTop / TREE_ROW_HEIGHT) - 10);
-  const last = Math.min(entries.length, first + Math.ceil((list.clientHeight || 800) / TREE_ROW_HEIGHT) + 20);
+  const first = (treeFirst = firstTreeRow(list));
+  const last = Math.min(entries.length, first + Math.ceil((list.clientHeight || 800) / TREE_ROW_HEIGHT) + 30);
+  const changed = new Map((state.git?.changes || []).map((c) => [c.rel, c.conflicted ? '!' : c.status[0] === '?' ? 'U' : c.status[0]]));
   const rows = entries.slice(first, last).map((entry) => {
     const open = !state.treeCollapsed.has(entry.rel);
     const selected = state.treeSelected === entry.rel;
-    const icon = entry.isDir
-      ? `<span class="tree-chevron">${open ? '▾' : '▸'}</span><span class="tree-icon">${open ? '📂' : '📁'}</span>`
-      : `<span class="tree-chevron"></span><span class="tree-icon">${fileIcon(entry.rel, false, false)}</span>`;
-    return `<div class="tree-row ${selected ? 'selected' : ''}" ${selected ? 'id="tree-selected"' : ''} role="treeitem" aria-level="${entry.depth + 1}" aria-selected="${selected}" ${entry.isDir ? `aria-expanded="${open}"` : ''} data-click="tree-row" data-rel="${escapeHtml(entry.rel)}" data-dir="${entry.isDir ? '1' : '0'}" draggable="true" style="padding-left:${8 + entry.depth * 12}px">${icon}<span class="tree-name">${escapeHtml(filtering ? entry.rel : entry.name)}</span></div>`;
+    const glyph = entry.isDir
+      ? `<span class="tree-chevron ${open ? 'open' : ''}">${icon('chevron')}</span>${icon(open ? 'folder-open' : 'folder', 'tint-folder')}`
+      : `<span class="tree-chevron"></span>${fileIcon(entry.rel)}`;
+    const git = entry.isDir ? '' : changed.get(entry.rel);
+    return `<div class="tree-row ${selected ? 'selected' : ''} ${git ? `status-${git}` : ''}" ${selected ? 'id="tree-selected"' : ''} role="treeitem" aria-level="${entry.depth + 1}" aria-selected="${selected}" ${entry.isDir ? `aria-expanded="${open}"` : ''} data-click="tree-row" data-rel="${escapeHtml(entry.rel)}" data-dir="${entry.isDir ? '1' : '0'}" draggable="true" style="padding-left:${4 + entry.depth * 12}px">${glyph}<span class="tree-name">${escapeHtml(filtering ? entry.rel : entry.name)}</span>${git ? `<span class="tree-status">${git}</span>` : ''}</div>`;
   });
-  list.innerHTML = `<div style="height:${first * TREE_ROW_HEIGHT}px"></div>${rows.join('')}<div style="height:${(entries.length - last) * TREE_ROW_HEIGHT}px"></div>`;
+  setHtml(list, `<div style="height:${first * TREE_ROW_HEIGHT}px"></div>${rows.join('')}<div style="height:${(entries.length - last) * TREE_ROW_HEIGHT}px"></div>`);
   list.setAttribute('aria-activedescendant', 'tree-selected');
 }
 
@@ -2575,24 +2628,23 @@ async function runWorkspaceSearch() {
 function renderSearchPanel(panel) {
   const s = state.search;
   panel.innerHTML = `
-    <div class="panel-header">
-      <input id="search-query" class="input full" placeholder="Search workspace…" value="${escapeHtml(s.query)}" />
-    </div>
-    <div class="panel-header" style="padding-top:0">
-      <button class="icon-btn ${s.matchCase ? 'active' : ''}" data-action="search-option" data-option="matchCase" title="Match case">Aa</button>
-      <button class="icon-btn ${s.wholeWord ? 'active' : ''}" data-action="search-option" data-option="wholeWord" title="Whole word">ab</button>
-      <button class="icon-btn ${s.regex ? 'active' : ''}" data-action="search-option" data-option="regex" title="Regular expression">.*</button>
-      <span class="grow"></span>
-      <button class="btn" data-action="run-search">Search</button>
-      <button class="btn danger" data-action="cancel-search" hidden>Cancel</button>
-    </div>
-    <div class="panel-header" style="padding-top:0;gap:4px">
-      <input id="search-include" class="input grow" placeholder="Include e.g. *.rs" value="${escapeHtml(s.include)}" style="width:45%" />
-      <input id="search-exclude" class="input grow" placeholder="Exclude" value="${escapeHtml(s.exclude)}" style="width:45%" />
-    </div>
-    <div class="panel-header" style="padding-top:0;gap:4px">
-      <input id="search-replace" class="input grow" placeholder="Replace…" value="${escapeHtml(s.replace)}" />
-      <button class="btn" data-action="replace-all" ${!s.query ? 'disabled' : ''}>Replace All</button>
+    <div class="panel-header search-form">
+      <div class="field">
+        <input id="search-query" class="input full" aria-label="Search" placeholder="Search in files" value="${escapeHtml(s.query)}" spellcheck="false" />
+        <span class="field-actions">
+          <button class="toggle ${s.matchCase ? 'active' : ''}" aria-pressed="${s.matchCase}" data-action="search-option" data-option="matchCase" title="Match case">Aa</button>
+          <button class="toggle ${s.wholeWord ? 'active' : ''}" aria-pressed="${s.wholeWord}" data-action="search-option" data-option="wholeWord" title="Whole word"><u>ab</u></button>
+          <button class="toggle ${s.regex ? 'active' : ''}" aria-pressed="${s.regex}" data-action="search-option" data-option="regex" title="Regular expression">.*</button>
+        </span>
+      </div>
+      <button class="icon-btn" data-action="run-search" title="Search again" aria-label="Search again">${icon('refresh')}</button>
+      <input id="search-replace" class="input" aria-label="Replace with" placeholder="Replace with" value="${escapeHtml(s.replace)}" spellcheck="false" />
+      <button class="icon-btn" data-action="replace-all" title="Replace all" aria-label="Replace all" ${!s.query ? 'disabled' : ''}>${icon('replace')}</button>
+      <div class="field-pair">
+        <input id="search-include" class="input" aria-label="Files to include" placeholder="Include *.rs" title="Files to include, for example *.rs, src/**" value="${escapeHtml(s.include)}" spellcheck="false" />
+        <input id="search-exclude" class="input" aria-label="Files to exclude" placeholder="Exclude" title="Files to leave out" value="${escapeHtml(s.exclude)}" spellcheck="false" />
+      </div>
+      <button class="icon-btn" data-action="search-limits" title="Search limits" aria-label="Search limits">${icon('config')}</button>
     </div>
     <div id="search-results" class="panel-scroll"></div>
   `;
@@ -2603,16 +2655,13 @@ function renderSearchResults() {
   const results = document.getElementById('search-results');
   if (!results) return;
   const s = state.search;
-  const cancel = document.querySelector('[data-action="cancel-search"]');
-  cancel.hidden = !s.pending;
-  cancel.disabled = s.cancelling;
   document.querySelector('[data-action="replace-all"]').disabled = !s.query;
   if (s.error) {
     results.innerHTML = `<div class="empty-hint" style="color:var(--danger)">${escapeHtml(s.error)}</div>`;
     return;
   }
   if (s.pending) {
-    results.innerHTML = `<div class="search-summary">${s.cancelling ? 'Cancelling…' : s.progress ? `Searching… ${s.progress[0]} of ${s.progress[1]} files, ${s.progress[2]} hits` : 'Searching…'}</div>`;
+    results.innerHTML = `<div class="search-summary"><span>${s.cancelling ? 'Cancelling…' : s.progress ? `Searching… ${s.progress[0]} of ${s.progress[1]} files, ${s.progress[2]} hits` : 'Searching…'}</span><button class="btn small" data-action="cancel-search" ${s.cancelling ? 'disabled' : ''}>Cancel</button></div>`;
     return;
   }
   if (!s.query) {
@@ -2621,20 +2670,21 @@ function renderSearchResults() {
   }
   if (!s.summary) return;
   const summary = s.summary;
-  const summaryLine = `${s.hits.length}${summary.hitsTruncated ? '+' : ''} hits in ${summary.filesScanned} of ${summary.filesTotal} files${summary.filesTruncated ? ' (file limit reached)' : ''}${summary.cancelled ? ' · cancelled (partial results)' : ''}`;
+  const matched = new Set(s.hits.map((hit) => hit.rel)).size;
+  const summaryLine = `${summary.hitsTruncated ? `First ${s.hits.length} results` : counted(s.hits.length, 'result')} in ${counted(matched, 'file')} · ${summary.filesScanned === summary.filesTotal ? `${summary.filesTotal} searched` : `${summary.filesScanned} of ${summary.filesTotal} searched`}${summary.filesTruncated ? ' (file limit reached)' : ''}${summary.cancelled ? ' · cancelled (partial results)' : ''}`;
   const groups = new Map();
   const indexes = new Map(s.hits.map((hit, i) => [hit, i]));
   for (const hit of s.hits) {
     if (!groups.has(hit.rel)) groups.set(hit.rel, []);
     groups.get(hit.rel).push(hit);
   }
-  let html = `<div class="search-summary"><span>${escapeHtml(summaryLine)}</span><button class="icon-btn" data-action="search-limits" title="Change search limits">Limits…</button></div>`;
+  let html = `<div class="search-summary"><span>${escapeHtml(summaryLine)}</span></div>`;
   if (!s.hits.length) {
     html += `<div class="empty-hint">No matches found</div>`;
   }
   for (const [rel, hits] of groups) {
     const open = !s.collapsed.has(rel);
-    html += `<div class="search-file" role="button" tabindex="0" aria-expanded="${open}" data-click="search-file" data-rel="${escapeHtml(rel)}"><span class="chevron">${open ? '▾' : '▸'}</span><span class="path">${escapeHtml(rel)}</span><span class="badge">${hits.length}</span></div>`;
+    html += `<div class="search-file" role="button" tabindex="0" aria-expanded="${open}" data-click="search-file" data-rel="${escapeHtml(rel)}"><span class="tree-chevron ${open ? 'open' : ''}">${icon('chevron')}</span>${fileIcon(rel)}<span class="path">${pathHtml(rel)}</span><span class="badge">${hits.length}</span></div>`;
     if (!open) continue;
     for (const hit of hits) {
       html += `<div class="search-hit ${hit === s.selected ? 'selected' : ''}" role="button" tabindex="0" data-click="search-hit" data-index="${indexes.get(hit)}" data-rel="${escapeHtml(rel)}" title="${escapeHtml(rel)}:${hit.line}:${hit.column}">
@@ -2696,13 +2746,15 @@ function conflictRowHtml(entry) {
   return `
     <div class="change-row conflict" role="button" tabindex="0" data-click="conflict-row" data-rel="${rel}" title="${rel}">
       <span class="status status-U">!</span>
-      <span class="rel"><bdi>${rel}</bdi></span>
+      <span class="rel">${pathHtml(entry.rel)}</span>
       <span class="row-actions">
         ${button('ours', 'Ours', 'Keep the current side')}${button('theirs', 'Theirs', 'Keep the incoming side')}${button('both', 'Both', 'Keep both sides, current first')}
         <button data-action="stage-file" data-rel="${rel}" title="Mark as resolved">Stage</button>
       </span>
     </div>`;
 }
+
+const PULL_MODES = { 'ff-only': 'fast-forward only', merge: 'merge', rebase: 'rebase' };
 
 function renderScmPanel(panel) {
   const index = state.git;
@@ -2732,45 +2784,38 @@ function renderScmPanel(panel) {
   const rowHtml = (entry, staged) => `
     <div class="change-row" role="button" tabindex="0" data-click="change-row" data-rel="${escapeHtml(entry.rel)}" data-staged="${staged ? '1' : '0'}" title="${escapeHtml(entry.rel)}">
       <span class="status status-${escapeHtml((entry.status || 'M')[0])}">${escapeHtml((entry.status || 'M')[0])}</span>
-      <span class="rel"><bdi>${escapeHtml(entry.rel)}</bdi></span>
+      <span class="rel">${pathHtml(entry.rel)}</span>
       <span class="row-actions">
         ${staged
-          ? `<button data-action="unstage-file" data-rel="${escapeHtml(entry.rel)}">Unstage</button>`
-          : `<button data-action="stage-file" data-rel="${escapeHtml(entry.rel)}">Stage</button><button data-action="discard-file" data-rel="${escapeHtml(entry.rel)}">Discard</button>`}
+          ? `<button class="icon-btn" data-action="unstage-file" data-rel="${escapeHtml(entry.rel)}" title="Unstage" aria-label="Unstage ${escapeHtml(entry.rel)}">${icon('minus')}</button>`
+          : `<button class="icon-btn" data-action="discard-file" data-rel="${escapeHtml(entry.rel)}" title="Discard" aria-label="Discard ${escapeHtml(entry.rel)}">${icon('discard')}</button><button class="icon-btn" data-action="stage-file" data-rel="${escapeHtml(entry.rel)}" title="Stage" aria-label="Stage ${escapeHtml(entry.rel)}">${icon('plus')}</button>`}
       </span>
     </div>`;
   const conflicts = g.conflicts.length
     ? `<div class="section-title">Conflicts <span class="badge">${g.conflicts.length}</span></div>${g.conflicts.map(conflictRowHtml).join('')}`
     : '';
   const staged = g.staged.length
-    ? `<div class="section-title">Staged changes <span><button class="icon-btn" data-action="unstage-all">Unstage all</button></span></div>${g.staged.map((e) => rowHtml(e, true)).join('')}`
+    ? `<div class="section-title">Staged <span class="badge">${g.staged.length}</span><span class="grow"></span><button class="icon-btn" data-action="unstage-all" title="Unstage all" aria-label="Unstage all">${icon('minus')}</button></div>${g.staged.map((e) => rowHtml(e, true)).join('')}`
     : '';
   const unstaged = g.unstaged.length
-    ? `<div class="section-title">Changes <span><button class="icon-btn" data-action="discard-all">Discard all</button><button class="icon-btn" data-action="stage-all">Stage all</button></span></div>${g.unstaged.map((e) => rowHtml(e, false)).join('')}`
+    ? `<div class="section-title">Changes <span class="badge">${g.unstaged.length}</span><span class="grow"></span><button class="icon-btn" data-action="discard-all" title="Discard all" aria-label="Discard all">${icon('discard')}</button><button class="icon-btn" data-action="stage-all" title="Stage all" aria-label="Stage all">${icon('plus')}</button></div>${g.unstaged.map((e) => rowHtml(e, false)).join('')}`
     : '';
   const clean = !g.staged.length && !g.unstaged.length && !g.conflicts.length;
   panel.innerHTML = `
-    <div class="panel-header" style="flex-direction:column;flex-wrap:nowrap;align-items:stretch;gap:6px">
-      <div style="display:flex;gap:5px;align-items:center">
-        <select id="branch-select" class="input grow" style="width:0" title="Current branch">${g.branch && (g.branches || []).some((b) => b.name === g.branch) ? '' : `<option value="" selected>${escapeHtml(g.branch || 'detached HEAD')}</option>`}${branchOptions}</select>
-        <button class="btn" data-action="new-branch" title="Create a new branch" ${state.gitBusy ? 'disabled' : ''}>＋ Branch</button>
-        <button class="icon-btn" data-action="git-more" title="More Git actions" aria-label="More Git actions">⋯</button>
+    <div class="panel-header scm-header">
+      <div class="scm-row">
+        <select id="branch-select" class="input grow" title="Current branch" aria-label="Current branch">${g.branch && (g.branches || []).some((b) => b.name === g.branch) ? '' : `<option value="" selected>${escapeHtml(g.branch || 'detached HEAD')}</option>`}${branchOptions}</select>
+        <button class="icon-btn" data-action="new-branch" title="New branch" aria-label="New branch" ${state.gitBusy ? 'disabled' : ''}>${icon('plus')}</button>
+        <button class="icon-btn" data-action="git-more" title="More Git actions" aria-label="More Git actions">${icon('more')}</button>
       </div>
-      <div style="display:flex;gap:4px;flex-wrap:wrap">
-        <button class="btn" data-action="git-fetch" ${state.gitBusy ? 'disabled' : ''}>Fetch</button>
-        <button class="btn" data-action="git-pull" ${state.gitBusy ? 'disabled' : ''}>Pull</button>
-        <button class="btn" data-action="git-push" ${state.gitBusy ? 'disabled' : ''}>Push</button>
-        <button class="btn" data-action="show-history">History</button>
-        <button class="btn" data-action="show-blame">Blame</button>
-      </div>
-      <div style="display:flex;gap:5px;align-items:center;font-size:11px;color:var(--text-muted)">
-        <span>Pull</span>
-        <select id="pull-mode-select" class="input" style="height:22px;font-size:11px">
-          <option value="ff-only" ${state.settings.pullMode === 'ff-only' ? 'selected' : ''}>FF only</option>
-          <option value="merge" ${state.settings.pullMode === 'merge' ? 'selected' : ''}>Merge</option>
-          <option value="rebase" ${state.settings.pullMode === 'rebase' ? 'selected' : ''}>Rebase</option>
-        </select>
-        ${g.ahead || g.behind ? `<span style="margin-left:auto">↑${g.ahead} ↓${g.behind}</span>` : ''}
+      <div class="scm-row">
+        <span class="button-group">
+          <button class="btn" data-action="git-fetch" title="Fetch" ${state.gitBusy ? 'disabled' : ''}>Fetch</button>
+          <button class="btn" data-action="git-pull" title="Pull (${PULL_MODES[state.settings.pullMode] || 'fast-forward only'})" ${state.gitBusy ? 'disabled' : ''}>Pull${g.behind ? ` <span class="count">↓${g.behind}</span>` : ''}</button>
+          <button class="btn" data-action="git-push" title="Push" ${state.gitBusy ? 'disabled' : ''}>Push${g.ahead ? ` <span class="count">↑${g.ahead}</span>` : ''}</button>
+        </span>
+        <button class="icon-btn" data-action="show-history" title="History" aria-label="History">${icon('history')}</button>
+        <button class="icon-btn" data-action="show-blame" title="Blame the open file" aria-label="Blame the open file">${icon('blame')}</button>
       </div>
     </div>
     ${opBanner}
@@ -2778,12 +2823,12 @@ function renderScmPanel(panel) {
       ${conflicts}${staged}${unstaged}
       ${clean ? `<div class="empty-hint">Working tree clean${g.branch ? ` on ${escapeHtml(g.branch)}` : ''}.</div>` : ''}
     </div>
-    <div style="border-top:1px solid var(--border-soft);padding:8px;display:flex;flex-direction:column;gap:6px">
-      <textarea id="commit-message" class="input" rows="3" placeholder="Commit message… (${modKey('Enter')} to commit)" style="height:auto;padding:6px 8px;resize:vertical;font-family:var(--font-ui)">${escapeHtml(state.commitMessage)}</textarea>
-      <div style="display:flex;align-items:center;gap:6px">
-        <label style="font-size:11px;color:var(--text-muted);display:flex;gap:4px;align-items:center"><input type="checkbox" id="commit-amend" ${state.commitAmend ? 'checked' : ''}/> Amend</label>
+    <div class="commit-box">
+      <textarea id="commit-message" class="input" rows="3" aria-label="Commit message" placeholder="Commit message (${modKey('Enter')} to commit)">${escapeHtml(state.commitMessage)}</textarea>
+      <div class="scm-row">
+        <label class="check"><input type="checkbox" id="commit-amend" ${state.commitAmend ? 'checked' : ''}/> Amend</label>
         <span class="grow"></span>
-        <button class="btn primary" data-action="git-commit" ${state.gitBusy || (!g.staged.length && !state.commitAmend) ? 'disabled' : ''}>Commit</button>
+        <button class="btn primary" data-action="git-commit" ${state.gitBusy || (!g.staged.length && !state.commitAmend) ? 'disabled' : ''}>Commit${g.staged.length ? ` ${counted(g.staged.length, 'file')}` : ''}</button>
       </div>
     </div>
   `;
@@ -2796,18 +2841,18 @@ function renderProblemsPanel(panel) {
   }
   groups.sort((a, b) => a.rel.localeCompare(b.rel) || (a.range?.start?.line ?? 0) - (b.range?.start?.line ?? 0));
   panel.innerHTML = `
-    <div class="panel-header" style="justify-content:space-between">
+    <div class="search-summary">
       <span>${groups.length} problem${groups.length === 1 ? '' : 's'}</span>
-      <button class="icon-btn" data-action="clear-diagnostics" title="Clear list">Clear</button>
+      <button class="icon-btn" data-action="clear-diagnostics" title="Clear list" aria-label="Clear list">${icon('close')}</button>
     </div>
     <div class="panel-scroll">
-      ${groups.length ? '' : '<div class="empty-hint">No diagnostics reported by language servers.</div>'}
+      ${groups.length ? '' : '<div class="empty-hint">No problems found.</div>'}
       ${groups
         .map((d) => {
           const line = (d.range?.start?.line ?? 0) + 1;
           const col = (d.range?.start?.character ?? 0) + 1;
           return `<div class="problem-row" role="button" tabindex="0" data-click="problem-row" data-rel="${escapeHtml(d.rel)}" data-line="${line}" data-col="${col}">
-            <div class="problem-msg"><span class="sev-${escapeHtml(d.severity)}">●</span> ${escapeHtml(d.message)}</div>
+            <div class="problem-msg"><span class="sev-${escapeHtml(d.severity)}">${icon(d.severity === 'error' ? 'error' : 'problems')}</span> ${escapeHtml(d.message)}</div>
             <div class="problem-loc">${escapeHtml(d.rel)}:${line}:${col}${d.source ? ` · ${escapeHtml(d.source)}` : ''}</div>
           </div>`;
         })
@@ -2825,17 +2870,15 @@ function renderWelcome(el) {
   const key = JSON.stringify(recents);
   if (el.dataset.rendered === key && el.innerHTML) return;
   el.dataset.rendered = key;
+  const start = (action, glyph, label, key) => `<button class="welcome-action" data-action="${action}">${icon(glyph)}<span>${label}</span>${key ? `<kbd>${key}</kbd>` : ''}</button>`;
   el.innerHTML = `
-    <div>
-      <h1>Tinta</h1>
-      <div class="subtitle">A lean, keyboard-first editor. Open a file or folder, or pick up from a recent workspace.</div>
-    </div>
+    <h1>Tinta</h1>
     <div class="welcome-actions">
-      <button class="btn primary" data-action="open-file">Open File…</button>
-      <button class="btn" data-action="open-folder">Open Folder…</button>
-      <button class="btn" data-action="new-file">New File</button>
-      <button class="btn" data-action="command-palette">Command Palette</button>
-      <button class="btn" data-action="show-shortcuts">Keyboard Shortcuts</button>
+      ${start('open-folder', 'folder', 'Open folder', '')}
+      ${start('open-file', 'file', 'Open file', modKey('O'))}
+      ${start('new-file', 'file-plus', 'New file', modKey('N'))}
+      ${start('command-palette', 'commands', 'All commands', modKey('Shift+P'))}
+      ${start('show-shortcuts', 'keyboard', 'Keyboard shortcuts', '')}
     </div>
     <div class="welcome-grid">
       <div class="welcome-card">
@@ -2864,28 +2907,25 @@ function renderStatusBar() {
   const statusClass = state.status.kind === 'error' ? 'error' : '';
   let left = '';
   if (git?.isRepo) {
-    left += `<button class="status-item" data-action="show-changes" title="Source control">⑂ ${escapeHtml(git.branch || 'detached')}${git.ahead ? ` ↑${git.ahead}` : ''}${git.behind ? ` ↓${git.behind}` : ''}</button>`;
+    left += `<button class="status-item" data-action="show-changes" title="Changes">${icon('git')}${escapeHtml(git.branch || 'detached')}${git.ahead ? ` ↑${git.ahead}` : ''}${git.behind ? ` ↓${git.behind}` : ''}</button>`;
   }
   if (state.gitBusy) left += `<span class="status-item">${escapeHtml(state.gitBusy)}…</span>`;
   if (state.gitError) {
-    left += `<button class="status-item status-pill" data-action="show-git-error">⚠ Git error · Details</button>`;
+    left += `<button class="status-item status-pill" data-action="show-git-error">${icon('problems')}Git error</button>`;
   }
   if (state.lastReplace.undoId) {
-    left += `<button class="status-item" data-action="undo-replace" title="Undo last Replace All">↶ Undo Replace</button>`;
+    left += `<button class="status-item" data-action="undo-replace" title="Undo last Replace All">${icon('discard')}Undo Replace</button>`;
   } else if (state.lastReplace.redoId) {
-    left += `<button class="status-item" data-action="redo-replace" title="Redo Replace All">↷ Redo Replace</button>`;
+    left += `<button class="status-item" data-action="redo-replace" title="Redo Replace All">Redo Replace</button>`;
   }
   if (state.status.message) {
     left += `<span class="status-item status-message ${statusClass}" title="${escapeHtml(state.status.message)}">${escapeHtml(state.status.message)}</span>`;
-  }
-  if (!tab && state.activeView === 'editor') {
-    // still show git/status
   }
   if (cov) {
     left += `<button class="status-item" data-action="toggle-coverage-popover" title="Coverage summary">${escapeHtml(cov.label)}</button>`;
   }
   if (diag.total) {
-    left += `<button class="status-item ${diag.errors ? 'error' : 'warn'}" data-action="show-problems" title="Show problems">✖ ${diag.errors} ⚠ ${diag.warnings}</button>`;
+    left += `<button class="status-item ${diag.errors ? 'error' : 'warn'}" data-action="show-problems" title="Show problems">${icon('error')}${diag.errors} ${icon('problems')}${diag.warnings}</button>`;
   }
   if (state.search.pending) {
     left += `<button class="status-item" data-action="cancel-search">${state.search.cancelling ? 'Cancelling search…' : 'Searching… (cancel)'}</button>`;
@@ -2905,16 +2945,9 @@ function renderStatusBar() {
       right += `<button class="status-item" data-action="change-indent" title="Indentation${!tab.indent && (tab.style?.indentWidth ?? tab.style?.useTabs) != null ? ', set by .editorconfig' : ''}">${indentOf(tab).useTabs ? 'Tabs' : 'Spaces'}: ${indentOf(tab).indentWidth}</button>`;
       right += `<button class="status-item" data-action="toggle-eol" title="Line endings">${tab.eol === '\r\n' ? 'CRLF' : 'LF'}</button>`;
       right += `<span class="status-item">${escapeHtml(languageLabel(tab.rel))}</span>`;
-      right += `<button class="status-item" data-action="font-down" title="Smaller text" aria-label="Smaller text">−</button>`;
-      right += `<span class="status-item">${state.settings.fontSize}px</span>`;
-      right += `<button class="status-item" data-action="font-up" title="Larger text" aria-label="Larger text">+</button>`;
     }
   }
-  bar.innerHTML = `
-    ${left}
-    <span class="status-spacer"></span>
-    ${right}
-  `;
+  setHtml(bar, `${left}<span class="status-spacer"></span>${right}`);
 }
 
 function coverageSummary() {
@@ -3011,11 +3044,17 @@ function showHistoryView() {
   loadHistory();
 }
 
+/** A path with the file's own name first in weight and its folder dimmed after it. */
+function pathHtml(rel) {
+  const dir = dirname(rel);
+  return `<bdi>${escapeHtml(basename(rel))}</bdi>${dir ? ` <span class="dir">${escapeHtml(dir)}</span>` : ''}`;
+}
+
 function changesListHtml(g) {
   const row = (entry, staged) => `
     <div class="change-row" role="button" tabindex="0" data-click="change-row" data-rel="${escapeHtml(entry.rel)}" data-staged="${staged ? '1' : '0'}" title="${escapeHtml(entry.rel)}">
       <span class="status status-${escapeHtml((entry.status || 'M')[0])}">${escapeHtml((entry.status || 'M')[0])}</span>
-      <span class="rel"><bdi>${escapeHtml(entry.rel)}</bdi></span>
+      <span class="rel">${pathHtml(entry.rel)}</span>
       ${state.diff && state.diff.rel === entry.rel && state.diffStaged === staged ? '<span class="badge">viewing</span>' : ''}
     </div>`;
   let html = '';
@@ -3060,7 +3099,7 @@ function renderChangesView(root) {
     } else if (state.diff.error) {
       detail = `<div class="empty-hint" style="color:var(--danger)">${escapeHtml(state.diff.error)}</div>`;
     } else {
-      detail = diffHtml(parseUnifiedDiff(state.diff.patch || ''), diffPicker());
+      detail = diffHtml(parseUnifiedDiff(state.diff.patch || '').filter((row) => row.type !== 'file'), diffPicker()) // the header names the file;
     }
   } else {
     detail = `<div class="empty-hint">Select a changed file to view its diff.</div>`;
@@ -3072,14 +3111,14 @@ function renderChangesView(root) {
         <span class="branch-chip">${escapeHtml(g.branch || 'detached')}</span>
         <span class="badge">${total}</span>
         <span class="grow"></span>
-        <button class="btn" data-action="refresh-git">Refresh</button>
+        <button class="icon-btn" data-action="refresh-git" title="Refresh" aria-label="Refresh">${icon('refresh')}</button>
         <button class="btn" data-action="stage-all" ${!g.unstaged.length ? 'disabled' : ''}>Stage all</button>
         <button class="btn" data-action="unstage-all" ${!g.staged.length ? 'disabled' : ''}>Unstage all</button>
         <button class="btn" data-action="show-history">History</button>
-        <button class="btn" data-action="close-view">Close</button>
+        <button class="icon-btn" data-action="close-view" title="Close" aria-label="Close">${icon('close')}</button>
       </div>
       <div class="git-body">
-        <div class="git-list"><div class="panel-scroll">${changesListHtml(g)}</div></div>
+        <div class="git-list changes-list"><div class="panel-scroll">${changesListHtml(g)}</div></div>
         <div class="git-detail" style="flex:1">
           <div class="git-header">
             ${state.diff ? `<strong>${escapeHtml(state.diff.rel)}</strong><span class="badge">${state.diffStaged ? 'staged' : 'working'}</span>
@@ -3167,25 +3206,25 @@ function renderHistoryView(root) {
     const c = h.detail.commit;
     const files = h.detail.files || [];
     const fileChips = files
-      .map((f) => `<button class="btn" data-click="history-file" data-rel="${escapeHtml(f.rel)}" style="${h.fileSelected === f.rel ? 'border-color:var(--accent)' : ''}"><span class="status-${escapeHtml((f.status || 'M')[0])}">${escapeHtml((f.status || 'M')[0])}</span> ${escapeHtml(f.rel)}</button>`)
+      .map((f) => `<button class="btn small ${h.fileSelected === f.rel ? 'selected' : ''}" data-click="history-file" data-rel="${escapeHtml(f.rel)}"><span class="status-${escapeHtml((f.status || 'M')[0])}">${escapeHtml((f.status || 'M')[0])}</span> ${escapeHtml(f.rel)}</button>`)
       .join('');
     detailHtml = `
-      <div class="git-header" style="align-items:flex-start;flex-direction:column">
-        <div style="display:flex;align-items:center;gap:6px;width:100%">
-          <strong style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(c.subject)}</strong>
-          <button class="btn" data-action="copy-commit-full" data-hash="${escapeHtml(c.hash)}">Copy ID</button>
-          <button class="btn" data-action="copy-commit-short" data-hash="${escapeHtml(c.short)}">Short</button>
-        </div>
-        <div style="font-size:11px;color:var(--text-muted)">${escapeHtml(c.author)} &lt;${escapeHtml(c.email)}&gt; · ${escapeHtml(formatDate(c.date))} · <span class="kbd">${escapeHtml(c.short)}</span> ${c.refs ? `· ${escapeHtml(c.refs)}` : ''}</div>
-        <div style="display:flex;gap:6px;flex-wrap:wrap">
-          <button class="btn" data-action="compare-history-working">Compare with Working Tree</button>
-          <button class="btn" data-action="compare-history-head">Compare with HEAD</button>
-          <button class="btn" data-action="branch-from-commit" data-hash="${escapeHtml(c.hash)}" title="Create a branch that starts at this commit">New Branch Here…</button>
-          <button class="btn" data-action="cherry-pick-commit" data-hash="${escapeHtml(c.hash)}">Cherry-pick</button>
-          <button class="btn" data-action="revert-commit" data-hash="${escapeHtml(c.hash)}">Revert</button>
+      <div class="git-header commit-head">
+        <div class="scm-row">
+          <strong class="subject">${escapeHtml(c.subject)}</strong>
           ${diffModeToggle()}
         </div>
-        ${files.length ? `<div style="display:flex;gap:4px;flex-wrap:wrap">${fileChips}</div>` : ''}
+        <div class="meta">${escapeHtml(c.author)} &lt;${escapeHtml(c.email)}&gt; · ${escapeHtml(formatDate(c.date))} · ${escapeHtml(c.short)}${c.refs ? ` · ${escapeHtml(c.refs)}` : ''}</div>
+        <div class="scm-row">
+          <button class="btn small" data-action="compare-history-working">Compare with working tree</button>
+          <button class="btn small" data-action="compare-history-head">Compare with HEAD</button>
+          <button class="btn small" data-action="branch-from-commit" data-hash="${escapeHtml(c.hash)}" title="Create a branch that starts at this commit">New branch here</button>
+          <button class="btn small" data-action="cherry-pick-commit" data-hash="${escapeHtml(c.hash)}">Cherry-pick</button>
+          <button class="btn small" data-action="revert-commit" data-hash="${escapeHtml(c.hash)}">Revert</button>
+          <button class="btn small" data-action="copy-commit-full" data-hash="${escapeHtml(c.hash)}">Copy ID</button>
+          <button class="btn small" data-action="copy-commit-short" data-hash="${escapeHtml(c.short)}">Copy short ID</button>
+        </div>
+        ${files.length ? `<div class="scm-row">${fileChips}</div>` : ''}
       </div>
       <div class="git-detail-scroll">
         ${diffHtml(parseUnifiedDiff((h.fileSelected ? h.filePatch : h.detail.patch) || ''))}
@@ -3200,9 +3239,9 @@ function renderHistoryView(root) {
         <h2>History</h2>
         <span class="branch-chip">${escapeHtml(state.git?.branch || '')}</span>
         <span class="grow"></span>
-        <button class="btn" data-action="refresh-history">Refresh</button>
+        <button class="icon-btn" data-action="refresh-history" title="Refresh" aria-label="Refresh">${icon('refresh')}</button>
         <button class="btn" data-action="show-blame">Blame</button>
-        <button class="btn" data-action="close-view">Close</button>
+        <button class="icon-btn" data-action="close-view" title="Close" aria-label="Close">${icon('close')}</button>
       </div>
       <div class="git-body">
         <div class="git-list">
@@ -3255,7 +3294,7 @@ function renderBlameView(root) {
         <h2>Blame · ${escapeHtml(b.rel)}</h2>
         <span class="grow"></span>
         <button class="btn" data-action="show-history">History</button>
-        <button class="btn" data-action="close-view">Close</button>
+        <button class="icon-btn" data-action="close-view" title="Close" aria-label="Close">${icon('close')}</button>
       </div>
       <div class="git-detail-scroll"><div class="diff-view" style="width:100%">${body}</div></div>
     </div>
@@ -3271,7 +3310,7 @@ function renderCompareView(root) {
         <span class="branch-chip">${escapeHtml(cmp.oldLabel)} → ${escapeHtml(cmp.newLabel)}</span>
         <span class="grow"></span>
         ${diffModeToggle()}
-        <button class="btn" data-action="close-view">Close</button>
+        <button class="icon-btn" data-action="close-view" title="Close" aria-label="Close">${icon('close')}</button>
       </div>
       <div class="git-detail-scroll">
         ${cmp.empty ? '<div class="empty-hint">No differences.</div>' : diffHtml(cmp.rows)}
@@ -3281,11 +3320,11 @@ function renderCompareView(root) {
 }
 
 /** Reads Git status and redraws only when it changed, so the poll never disturbs the sidebar. */
-async function refreshGit() {
+async function refreshGit(load = null) {
   const { root } = state;
   let changed = false;
   try {
-    const status = await invoke('git_status', { root });
+    const status = await (load || invoke('git_status', { root }));
     if (root !== state.root) return;
     changed = JSON.stringify(status) !== JSON.stringify(state.git);
     state.git = status;
@@ -3639,6 +3678,16 @@ function gitMenuItems() {
     { separator: true },
     { label: 'Stash Changes…', action: promptStash },
     { label: 'Stashes…', action: showStashes },
+    { separator: true },
+    ...Object.entries(PULL_MODES).map(([mode, name]) => ({
+      label: `Pull: ${name}`,
+      checked: state.settings.pullMode === mode,
+      action: () => {
+        state.settings.pullMode = mode;
+        renderSidebar();
+        scheduleSessionSave();
+      },
+    })),
     { separator: true },
     { label: 'Push with Options…', action: promptPushOptions },
     { label: 'Discard All Changes…', danger: true, action: discardAll },
@@ -4071,7 +4120,7 @@ function renderContextMenu() {
   menu.innerHTML = items
     .map((item, i) => {
       if (item.separator) return '<hr>';
-      return `<button role="menuitem" data-menu-index="${i}" class="${item.danger ? 'danger' : ''}"><span>${escapeHtml(item.label)}</span>${item.shortcut ? `<span class="shortcut">${escapeHtml(item.shortcut)}</span>` : ''}</button>`;
+      return `<button ${item.checked == null ? 'role="menuitem"' : `role="menuitemradio" aria-checked="${item.checked}"`} data-menu-index="${i}" class="${item.danger ? 'danger' : ''}"><span>${escapeHtml(item.label)}</span>${item.checked ? '<span class="shortcut">✓</span>' : ''}${item.shortcut ? `<span class="shortcut">${escapeHtml(item.shortcut)}</span>` : ''}</button>`;
     })
     .join('');
   root.innerHTML = '';
@@ -4215,7 +4264,7 @@ function renderShortcutsOverlay() {
   ];
   return `<div class="overlay-backdrop center" data-overlay-backdrop="shortcuts">
     <div class="shortcuts-card" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts">
-      <div class="panel-header" style="justify-content:space-between"><strong>Keyboard shortcuts</strong><button class="icon-btn" data-action="close-shortcuts" aria-label="Close">✕</button></div>
+      <div class="panel-header" style="justify-content:space-between"><strong>Keyboard shortcuts</strong><button class="icon-btn" data-action="close-shortcuts" aria-label="Close">${icon('close')}</button></div>
       <div class="shortcuts-scroll">
         ${rows.map(([a, k]) => `<div class="shortcut-row"><span>${escapeHtml(a)}</span><kbd>${escapeHtml(k)}</kbd></div>`).join('')}
       </div>
@@ -4233,7 +4282,7 @@ function renderGitErrorOverlay() {
     <div class="git-error-card" role="dialog" aria-modal="true" aria-label="Git error">
       <div class="panel-header" style="justify-content:space-between;border-bottom:1px solid var(--border)">
         <strong>${escapeHtml(e.context || 'Git error')}</strong>
-        <button class="icon-btn" data-action="close-git-error">✕</button>
+        <button class="icon-btn" data-action="close-git-error" title="Close" aria-label="Close">${icon('close')}</button>
       </div>
       <div style="padding:12px;display:flex;flex-direction:column;gap:10px;overflow:auto">
         ${e.message ? `<div style="color:var(--danger)">${escapeHtml(e.message)}</div>` : ''}
@@ -4837,6 +4886,9 @@ async function handleAction(action, el, ev) {
       break;
     case 'open-folder':
       chooseOpenFolder();
+      break;
+    case 'quick-open':
+      openQuickOpen();
       break;
     case 'command-palette':
       openCommandPalette();
@@ -6328,7 +6380,7 @@ function onLspServerGone(ev) {
     toast(`The ${ev.language} language server keeps stopping`, 'error', 9000, { label: 'Restart', fn: () => restartLsp(ev.language) });
     return;
   }
-  setStatus(`The ${ev.language} language server stopped; restarting…`, 'error');
+  setStatus(`The ${ev.language} language server stopped; restarting…`);
   setTimeout(() => restartLsp(ev.language, false), 1500 * count);
 }
 
@@ -6927,23 +6979,28 @@ function onQuitCancelled() {
 async function boot() {
   try {
     const bootInfo = window.__TINTA_BOOT__ || null;
-    let info;
-    if (bootInfo && bootInfo.root) {
-      info = { root: bootInfo.root, openRel: bootInfo.openRel ?? null };
-    } else {
-      info = await invoke('launch_info');
-    }
+    const [info, platform, version] = await Promise.all([
+      bootInfo?.root ? { root: bootInfo.root, openRel: bootInfo.openRel ?? null } : invoke('launch_info'),
+      invoke('platform_name').catch(() => (navigator.platform.toLowerCase().includes('mac') ? 'macos' : 'linux')),
+      invoke('app_version').catch(() => ''),
+    ]);
     state.windowId = bootInfo?.windowId || 'main';
     state.root = info.root;
     state.launchOpenRel = info.openRel || null;
     state.projectName = basename(state.root.replace(/\/+$/, '')) || state.root;
-    const platform = await invoke('platform_name').catch(() => (navigator.platform.toLowerCase().includes('mac') ? 'macos' : 'linux'));
     state.platform = platform;
     state.isMac = platform === 'macos';
     state.modLabel = state.isMac ? '⌘' : 'Ctrl+';
-    state.version = await invoke('app_version').catch(() => '');
+    state.version = version;
 
-    const loaded = await invoke('load_state', { windowId: state.windowId, root: state.root });
+    // Everything the first screen needs is asked for at once.
+    const { root, windowId } = state;
+    const treeLoad = invoke('list_tree', { root });
+    const trustLoad = invoke('folder_trusted', { root });
+    const gitLoad = invoke('git_status', { root });
+    const draftsLoad = invoke('load_drafts', { windowId, root }).catch(() => null);
+    for (const load of [treeLoad, trustLoad, gitLoad]) load.catch(() => {}); // handled where they are awaited
+    const loaded = await invoke('load_state', { windowId, root });
     applySettingsFromSaved(loaded.settings);
     state.recents = { files: loaded.recentFiles || [], folders: loaded.recentFolders || [] };
     state.windowPlacement = loaded.settings?.windowPlacement || null;
@@ -6951,6 +7008,11 @@ async function boot() {
     createShell();
     wireSidebarGrip();
     applyDomSettings();
+
+    // The macOS window buttons leave the top bar in full screen, and so does the space kept for them.
+    const noteFullscreen = () => document.getElementById('app').classList.toggle('fullscreen', window.innerHeight >= window.screen.height);
+    noteFullscreen();
+    window.addEventListener('resize', noteFullscreen);
 
     const win = getCurrentWindow();
     if (win && typeof win.onCloseRequested === 'function') {
@@ -6961,21 +7023,21 @@ async function boot() {
       .then(() => invoke('guard_quit'))
       .catch(() => {});
 
-    const tree = await invoke('list_tree', { root: state.root });
-    state.tree = tree.entries;
-    state.treeTruncated = tree.truncated;
-    state.trusted = await invoke('folder_trusted', { root: state.root });
-    renderSidebar();
+    // The open files and the file list do not wait for each other.
+    const treeShown = Promise.all([treeLoad, trustLoad]).then(([tree, trusted]) => {
+      state.tree = tree.entries;
+      state.treeTruncated = tree.truncated;
+      state.treeLoading = false;
+      state.trusted = trusted;
+      renderSidebar();
+    });
+    treeShown.catch(() => {});
     await restoreSession(loaded.settings);
-    await restoreDrafts();
-    await restoreReplaceUndo();
     if (!allTabs().length) renderEditorGroups();
-    await refreshGit();
-    await startCoverage();
-    renderMainView();
+    await treeShown;
+    await restoreDrafts(draftsLoad);
+    await Promise.all([restoreReplaceUndo(), refreshGit(gitLoad), startCoverage()]);
     renderStatusBar();
-    renderSidebar();
-    scheduleMinimap();
 
     startLspPolling();
 

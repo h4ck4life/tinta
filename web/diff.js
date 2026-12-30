@@ -6,6 +6,7 @@ export function parseUnifiedDiff(patch) {
   let oldLine = 0;
   let newLine = 0;
   // Lines still owed to the current hunk. Only they are content, even when they look like headers.
+  let named = false;
   let oldLeft = 0;
   let newLeft = 0;
   (patch || '').replace(/\n$/, '').split('\n').forEach((raw, line) => {
@@ -32,8 +33,11 @@ export function parseUnifiedDiff(patch) {
       newLine = Number(hunk[3]);
       newLeft = Number(hunk[4] ?? 1);
       rows.push({ type: 'hunk', text: raw, line });
-    } else if (raw.startsWith('diff --git ') || raw.startsWith('+++ ')) {
+    } else if (raw.startsWith('diff --git ')) {
+      named = true;
       rows.push({ type: 'file', text: raw });
+    } else if (raw.startsWith('+++ ')) {
+      if (!named) rows.push({ type: 'file', text: raw }); // "diff --git" has named the file already
     } else if (raw && !raw.startsWith('index ') && !raw.startsWith('--- ')) {
       // Mode changes, renames and "Binary files differ".
       rows.push({ type: 'meta', text: raw });
@@ -135,7 +139,8 @@ export function rowsToHtml(rows, pick = null) {
         .join('');
       out.push(`<div class="diff-line hunk"><span class="marker"></span><span class="code">${escapeHtml(row.text)}</span>${actions}</div>`);
     } else if (row.type === 'file' || row.type === 'meta') {
-      out.push(`<div class="diff-line file-header"><span class="marker"></span><span class="code">${escapeHtml(row.text)}</span></div>`);
+      const text = row.type === 'file' ? row.text.replace(/^diff --git a\/.* b\//, '') : row.text;
+      out.push(`<div class="diff-line ${row.type === 'file' ? 'file-header' : 'file-note'}"><span class="code">${escapeHtml(text)}</span></div>`);
     } else {
       const [picked, attrs] = lineAttrs(row, pick);
       const cls = row.type === 'ctx' ? '' : ` ${row.type}`;
