@@ -456,7 +456,7 @@ const tests = {
       });
     }
     assert.equal((await openHit('icon.svg')).text, 'needle', 'a file in preview shows its source');
-    await page.evaluate(() => { window.__tinta.state.groups.left.tabs.find((t) => t.rel === 'README.md').view = 'preview'; });
+    await page.evaluate(async () => { (await window.__tinta.openFile('README.md')).view = 'preview'; });
     assert.equal((await openHit('README.md')).text, 'needle');
 
     // The match moves when lines are added above it.
@@ -1579,6 +1579,185 @@ const tests = {
     await page.waitForFunction(() => document.querySelector('.compare-head h2.subject')?.textContent === 'Initial commit');
   },
 
+  async 'browsing shares one tab until a file is kept'(open) {
+    const page = await open(() => { for (const n of ['a', 'b', 'c', 'd']) window.__E2E__.files[`${n}.txt`] = `text ${n}`; });
+    const tabs = () => page.locator('.tab-chip').evaluateAll((all) => all.map((t) => `${t.querySelector('.tab-name').textContent}${t.classList.contains('preview') ? '?' : ''}`));
+    const row = (rel) => page.locator(`.tree-row[data-rel="${rel}"]`);
+    const shown = (rel) => page.waitForFunction((r) => document.querySelector('.tab-chip.active')?.dataset.tabId && window.__tinta.state.groups.left.tabs.some((t) => t.rel === r && t.id === document.querySelector('.tab-chip.active').dataset.tabId), rel);
+    const start = await tabs();
+    await row('a.txt').click();
+    await shown('a.txt');
+    await row('b.txt').click();
+    await shown('b.txt');
+    assert.deepEqual(await tabs(), [...start, 'b.txt?']);
+    // Typing keeps it, and so does a double-click in the list or on the tab.
+    await page.click('.cm-content');
+    await page.keyboard.type('x');
+    assert.deepEqual(await tabs(), [...start, 'b.txt']);
+    await row('c.txt').dblclick();
+    await shown('c.txt');
+    assert.deepEqual(await tabs(), [...start, 'b.txt', 'c.txt']);
+    await row('d.txt').click();
+    await shown('d.txt');
+    await page.locator('.tab-chip.active .tab-name').dblclick();
+    await row('a.txt').click();
+    await shown('a.txt');
+    assert.deepEqual(await tabs(), [...start, 'b.txt', 'c.txt', 'd.txt', 'a.txt?']);
+    // Going back returns to a file whose tab was reused.
+    await page.locator('.tree-row[data-rel="note.txt"]').click();
+    await shown('note.txt');
+    await runCommand(page, 'Go Back');
+    await shown('a.txt');
+  },
+
+  async 'the file list starts closed, remembers, and names its folder'(open) {
+    const page = await open(() => { window.__E2E__.files['docs/deep/one.md'] = '# one'; window.__E2E__.session = { openFiles: [], activeFile: null, expandedFolders: [] }; });
+    const rows = () => page.locator('.tree-row').evaluateAll((all) => all.map((r) => r.dataset.rel));
+    assert.ok(!(await rows()).some((rel) => rel.includes('/')), `folders start closed: ${await rows()}`);
+    await page.click('.tree-row[data-rel="docs"]');
+    await page.waitForSelector('.tree-row[data-rel="docs/deep"]');
+    await page.waitForFunction(() => window.__E2E__.calls.some((c) => c.cmd === 'save_state' && c.args.state.expandedFolders.includes('docs')));
+    // Opening a file from elsewhere shows where it is.
+    await page.evaluate(() => window.__tinta.openFile('docs/deep/one.md'));
+    await page.waitForSelector('.tree-row.selected[data-rel="docs/deep/one.md"]');
+    await page.click('[data-action="collapse-tree"]');
+    await page.waitForFunction(() => ![...document.querySelectorAll('.tree-row')].some((r) => r.dataset.rel.includes('/')));
+    assert.equal(await page.getAttribute('#open-folder-name', 'title'), '/ws');
+    // A long path loses its middle, never its end.
+    const placeOf = (platform, root) => page.evaluate(([p, r]) => {
+      const { state, handleAction } = window.__tinta;
+      const before = [state.platform, state.root, state.home];
+      Object.assign(state, { platform: p, root: r, home: '/Users/someone' });
+      handleAction('sidebar-tab', { dataset: { tab: 'files' } });
+      [state.platform, state.root, state.home] = before;
+      return document.querySelector('.folder-name .dir').textContent;
+    }, [platform, root]);
+    assert.match(await placeOf('macos', '/Users/someone/Work/clients/a rather long name/projects/editor'), /^~\/….*\/projects$/);
+    assert.match(await placeOf('windows', 'C:\\Users\\someone\\Work\\clients\\a rather long name\\projects\\editor'), /^C:\\….*\\projects$/);
+    await page.click('#open-folder-name');
+    await page.locator('.context-menu button', { hasText: 'Copy Path' }).waitFor();
+  },
+
+  async 'search takes the selection, stays current, and is stepped through'(open) {
+    const page = await open(() => { window.__E2E__.files['z.txt'] = 'needle last'; });
+    await page.evaluate(() => window.__tinta.openFile('note.txt'));
+    await page.locator('.cm-line', { hasText: 'needle' }).first().dblclick({ position: { x: 8, y: 6 } });
+    await page.keyboard.press(`${MOD}+Shift+f`);
+    assert.equal(await page.inputValue('#search-query'), 'needle');
+    await page.waitForSelector('.search-hit');
+    const hits = await page.locator('.search-hit').count();
+    // Asked for again from the search box, what was typed there stays.
+    await page.fill('#search-query', 'needl');
+    await page.keyboard.press(`${MOD}+Shift+f`);
+    assert.equal(await page.inputValue('#search-query'), 'needl');
+    await page.waitForFunction(() => document.querySelector('.search-hit mark')?.textContent === 'needl');
+    await page.keyboard.press('F4');
+    await page.waitForSelector('.search-hit.selected[data-index="0"]');
+    await page.keyboard.press('F4');
+    await page.waitForSelector('.search-hit.selected[data-index="1"]');
+    await page.keyboard.press('Shift+F4');
+    await page.keyboard.press('Shift+F4');
+    await page.waitForSelector(`.search-hit.selected[data-index="${hits - 1}"]`);
+    // Saving a file without the match takes it off the list.
+    await page.evaluate(() => window.__tinta.openFile('z.txt'));
+    await page.waitForFunction(() => document.querySelector('.cm-content').textContent.includes('needle last'));
+    await page.click('.cm-content');
+    await page.keyboard.press(`${MOD}+a`);
+    await page.keyboard.type('nothing');
+    await page.keyboard.press(`${MOD}+s`);
+    await page.waitForFunction((n) => document.querySelectorAll('.search-hit').length === n - 1, hits);
+  },
+
+  async 'replace all says what will change, and can leave files out'(open) {
+    const page = await open(() => { window.__E2E__.files['z.txt'] = 'needle needle'; });
+    await page.keyboard.press(`${MOD}+Shift+f`);
+    await page.fill('#search-query', 'needle');
+    await page.waitForSelector('.search-hit');
+    await page.fill('#search-replace', 'pin');
+    await page.click('[data-action="replace-all"]');
+    await page.waitForSelector('.replace-files');
+    const text = () => page.innerText('.modal-card p');
+    const all = await text();
+    assert.match(all, /^Replace \d+ matches of “needle” in \d+ files with “pin”\?$/);
+    await page.locator('.replace-files input[data-replace-rel="z.txt"]').uncheck();
+    assert.notEqual(await text(), all);
+    await button(page, 'Replace All').click();
+    await waitCall(page, 'workspace_replace');
+    assert.deepEqual((await called(page, 'workspace_replace'))[0].options.skip, ['z.txt']);
+  },
+
+  async 'saving asks for a place, starting in the current folder'(open) {
+    const page = await open((mac) => {
+      if (!mac) window.__E2E__.platform = 'linux'; // for the paths; Windows has its own test
+      window.__E2E__.saveTo = '/ws/src/kept.txt';
+      window.__E2E__.files['src/kept.txt'] = 'older';
+    }, process.platform === 'darwin');
+    await page.keyboard.press(`${MOD}+n`);
+    await page.waitForFunction(() => document.querySelector('.tab-chip.active')?.dataset.tabId && window.__tinta.state.groups.left.tabs.some((t) => t.note));
+    await page.click('.cm-content');
+    await page.keyboard.type('an idea');
+    await page.keyboard.press(`${MOD}+s`);
+    // The window has asked about replacing already.
+    await waitDisk(page, 'src/kept.txt', 'an idea');
+    const [first] = await called(page, 'pick_save_path');
+    assert.equal(first.dir, '/ws');
+    assert.ok(!first.name.includes('.'), 'the ending is up to what is typed');
+    await page.waitForFunction(() => document.querySelector('.tab-chip.active')?.textContent.includes('kept.txt'));
+    await page.waitForSelector('.tree-row.selected[data-rel="src/kept.txt"]');
+    // Save As starts beside the file, and cancelling changes nothing.
+    await page.evaluate(() => { window.__E2E__.saveTo = null; });
+    await page.keyboard.press(`${MOD}+Shift+s`);
+    await page.waitForFunction(() => window.__E2E__.calls.filter((c) => c.cmd === 'pick_save_path').length === 2);
+    const second = (await called(page, 'pick_save_path'))[1];
+    assert.deepEqual([second.dir, second.name], ['/ws/src', 'kept.txt']);
+    assert.equal(await page.locator('#prompt-input').count(), 0);
+    // Outside the folder a copy is written, and the tab stays what it was.
+    await page.evaluate(() => { window.__E2E__.saveTo = '/other/place/copy.txt'; });
+    await page.keyboard.press(`${MOD}+Shift+s`);
+    await page.getByText('Saved a copy to /other/place/copy.txt').waitFor();
+    const last = (await called(page, 'write_text_file')).at(-1);
+    assert.deepEqual([last.root, last.rel, last.text], ['/other/place', 'copy.txt', 'an idea']);
+    assert.match(await page.textContent('.tab-chip.active'), /kept\.txt/);
+    // A note named without an ending is plain text, and then it is Tinta that asks about replacing.
+    await page.evaluate(() => { window.__E2E__.saveTo = '/ws/src/kept'; });
+    await page.keyboard.press(`${MOD}+n`);
+    await page.waitForFunction(() => window.__tinta.state.groups.left.tabs.some((t) => t.note));
+    await page.click('.cm-content');
+    await page.keyboard.type('other');
+    await page.keyboard.press(`${MOD}+s`);
+    await button(page, 'Replace').click();
+    await waitDisk(page, 'src/kept.txt', 'other');
+  },
+
+  async 'saving asks for a place on Windows too'(open) {
+    const page = await open(() => { Object.assign(window.__E2E__, { platform: 'windows', root: 'C:\\Users\\sam\\ledger', saveTo: 'C:\\Users\\sam\\ledger\\src\\kept.txt' }); });
+    await runCommand(page, 'Save As…');
+    await page.waitForSelector('.tree-row.selected[data-rel="src/kept.txt"]');
+    await page.evaluate(() => { window.__E2E__.saveTo = 'D:\\copy.txt'; });
+    await runCommand(page, 'Save As…');
+    await page.getByText('Saved a copy to D:\\copy.txt').waitFor();
+    const asked = await called(page, 'pick_save_path');
+    assert.deepEqual(asked.map((a) => [a.dir, a.name]), [['C:\\Users\\sam\\ledger', 'note.txt'], ['C:\\Users\\sam\\ledger\\src', 'kept.txt']]);
+    const last = (await called(page, 'write_text_file')).at(-1);
+    assert.deepEqual([last.root, last.rel], ['D:\\', 'copy.txt']);
+  },
+
+  async 'the theme can go along with the system'(open) {
+    const page = await open();
+    await page.emulateMedia({ colorScheme: 'light' });
+    const theme = (want) => page.waitForFunction((t) => document.documentElement.dataset.theme === t, want);
+    await runCommand(page, 'Settings…');
+    await page.selectOption('[data-setting="theme"]', 'system');
+    await theme('light');
+    await page.emulateMedia({ colorScheme: 'dark' });
+    await theme('dark');
+    await page.selectOption('[data-setting="theme"]', 'light');
+    await theme('light');
+    await page.emulateMedia({ colorScheme: 'light' });
+    await page.emulateMedia({ colorScheme: 'dark' });
+    await theme('light');
+  },
+
   async 'history works from the keyboard'(open) {
     const page = await open();
     await page.click('.topbar [data-action="show-history"]');
@@ -2024,12 +2203,17 @@ export async function runRegressions(browser, url, errors) {
     for (let name = queue.shift(); name; name = queue.shift()) {
       const pages = [];
       try {
-        await tests[name](async (setup, arg) => {
+        const run = tests[name](async (setup, arg) => {
           const page = await openApp(browser, url, errors, setup, arg);
           pages.push(page);
           return page;
         });
+        // A page can wait for something that never comes.
+        let timer;
+        const limit = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('took more than 90 seconds')), 90000); });
+        await Promise.race([run, limit]).finally(() => clearTimeout(timer));
       } catch (err) {
+        console.error(`failed: ${name}: ${String(err).split('\n')[0]}`); // at once, as a full run takes a while
         failures.push(`${name}\n    ${String(err.stack || err).split('\n').slice(0, 9).join('\n    ')}`);
       }
       await Promise.all(pages.map((p) => p.context().close()));

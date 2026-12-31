@@ -43,6 +43,8 @@ pub struct Settings {
     /// Fraction of the editor area used by the left split group (0.2–0.8).
     pub split_ratio: Option<f32>,
     pub dark_override: Option<bool>,
+    /// Light or dark as the system is; `dark_override` is then only what was shown last.
+    pub theme_auto: Option<bool>,
     pub scroll_sync: Option<bool>,
     pub word_wrap: Option<bool>,
     pub minimap: Option<bool>,
@@ -77,6 +79,8 @@ pub struct Settings {
     pub root: Option<String>,
     /// True when tab lists were explicitly saved (including an intentionally empty session).
     pub session_saved: Option<bool>,
+    /// Workspace-relative folders that are open in the file list.
+    pub expanded_folders: Vec<String>,
     /// Per-tab view mode and diagram preset. Unknown/missing entries use defaults.
     pub tab_layouts: Vec<TabLayout>,
     /// Encoded native window placement (`position,size,scale,maximized,full_screen[,restore…]`).
@@ -93,6 +97,7 @@ impl Settings {
             sidebar_tab: self.sidebar_tab.clone(),
             split_ratio: self.split_ratio,
             dark_override: self.dark_override,
+            theme_auto: self.theme_auto,
             scroll_sync: self.scroll_sync,
             word_wrap: self.word_wrap,
             minimap: self.minimap,
@@ -129,6 +134,9 @@ impl Settings {
         }
         if let Some(v) = from.dark_override {
             self.dark_override = Some(v);
+        }
+        if let Some(v) = from.theme_auto {
+            self.theme_auto = Some(v);
         }
         if let Some(v) = from.scroll_sync {
             self.scroll_sync = Some(v);
@@ -191,6 +199,8 @@ impl Settings {
                 "sidebar_tab" => s.sidebar_tab = (!raw_val.is_empty()).then_some(raw_val),
                 "split_ratio" => s.split_ratio = val.parse::<f32>().ok().filter(|v| v.is_finite()),
                 "dark_override" => s.dark_override = parse_bool(&val),
+                "theme_auto" => s.theme_auto = parse_bool(&val),
+                "expanded_folder" if !raw_val.is_empty() => s.expanded_folders.push(raw_val),
                 "scroll_sync" => s.scroll_sync = parse_bool(&val),
                 "word_wrap" => s.word_wrap = parse_bool(&val),
                 "minimap" => s.minimap = parse_bool(&val),
@@ -302,6 +312,9 @@ impl Settings {
         if let Some(v) = self.dark_override {
             out.push_str(&format!("dark_override={v}\n"));
         }
+        if let Some(v) = self.theme_auto {
+            out.push_str(&format!("theme_auto={v}\n"));
+        }
         if let Some(v) = self.scroll_sync {
             out.push_str(&format!("scroll_sync={v}\n"));
         }
@@ -355,6 +368,9 @@ impl Settings {
         }
         if let Some(v) = &self.window_placement {
             out.push_str(&format!("window_placement={}\n", escape(v)));
+        }
+        for rel in &self.expanded_folders {
+            out.push_str(&format!("expanded_folder={}\n", escape(rel)));
         }
         for layout in &self.tab_layouts {
             let caret = layout.caret.map(|v| v.to_string()).unwrap_or_else(|| "-".to_string());
@@ -947,6 +963,7 @@ mod tests {
             sidebar_tab: Some("search".into()),
             split_ratio: Some(0.37),
             dark_override: Some(true),
+            theme_auto: Some(true),
             scroll_sync: Some(false),
             word_wrap: Some(true),
             minimap: Some(false),
@@ -969,6 +986,7 @@ mod tests {
             active_group: Some("right".into()),
             root: Some("/tmp/ws".into()),
             session_saved: Some(true),
+            expanded_folders: vec!["src".into(), "docs/a b=c".into()],
             tab_layouts: vec![
                 TabLayout {
                     rel: "src/main.rs".into(),

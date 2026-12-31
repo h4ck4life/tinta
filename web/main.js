@@ -95,7 +95,7 @@ const state = {
   treeTruncated: false, // there are more files than the tree lists
   trusted: true, // Git, language servers and formatters may run here
   treeFilter: '',
-  treeCollapsed: new Set(),
+  treeExpanded: new Set(), // folders shown open; the rest are closed
   treeSelected: null,
   dragging: null,
   groups: {
@@ -139,6 +139,7 @@ const state = {
     reportPath: null,
   },
   diagnostics: new Map(),
+  problemsClosed: new Set(), // files whose problems are folded away
   lspUnavailable: new Map(),
   lspOpen: new Set(),
   lspTokens: 1,
@@ -512,7 +513,7 @@ function makeNote({ id, number, text = '', eol = '\n' }) {
 const allNotes = () => [...allTabs(), ...notesWaiting.values()].filter((tab) => tab.note);
 
 /** Text that closing the tab would lose. */
-const hasUnkeptText = (tab) => isDirty(tab) || (!!tab.note && textLength(tab) > 0);
+const hasUnkeptText = (tab) => isDirty(tab) || (!!tab.note && textLength(tab) > 0 && tab.text !== tab.copied);
 
 /** The first line with something in it, to tell notes apart. */
 function noteSummary(tab) {
@@ -633,6 +634,7 @@ function setTabText(tab, text) {
 
 function onTabDocChanged(tab, changes) {
   tab.doc = tab.cmState.doc;
+  keepTab(tab);
   for (const place of [...places.back, ...places.forward]) {
     if (place.rel === tab.rel && place.pos <= changes.length) place.pos = changes.mapPos(place.pos);
   }
@@ -1144,6 +1146,7 @@ function applyDomSettings() {
   if (state.splitOpen) applySplitRatio();
   const toggleBtn = document.querySelector('[data-action="toggle-sidebar"]');
   toggleBtn?.classList.toggle('active', state.settings.sidebarOpen);
+  document.getElementById('project-title').title = state.root || '';
   document.getElementById('project-title').textContent = state.projectName ? `${state.projectName}${state.git?.isRepo && state.git.branch ? ' — ' + state.git.branch : ''}` : '';
 }
 
@@ -1162,6 +1165,7 @@ function wireGlobalEvents() {
     }
   }, true);
   document.addEventListener('submit', (ev) => ev.preventDefault());
+  document.addEventListener('dblclick', onDocumentDoubleClick);
   document.addEventListener('contextmenu', onDocumentContextMenu);
   document.addEventListener('input', onDocumentInput);
   document.addEventListener('change', onDocumentChange);
@@ -1281,11 +1285,11 @@ function handleDataClick(el, ev) {
     const isDir = el.dataset.dir === '1';
     state.treeSelected = rel;
     if (isDir) {
-      if (state.treeCollapsed.has(rel)) state.treeCollapsed.delete(rel);
-      else state.treeCollapsed.add(rel);
+      if (!state.treeExpanded.delete(rel)) state.treeExpanded.add(rel);
       renderSidebar();
+      scheduleSessionSave();
     } else {
-      openFile(rel);
+      openFile(rel, { preview: true });
       renderTreeRows();
     }
   } else if (kind === 'search-hit') {
@@ -1319,6 +1323,11 @@ function handleDataClick(el, ev) {
     openReview(null, { rev: line.hash, label: line.short, commit: { ...line, subject: line.summary } });
   } else if (kind === 'blame-row') {
     openAt(el.dataset.rel, Number(el.dataset.line));
+  } else if (kind === 'problem-file') {
+    const { rel } = el.dataset;
+    if (!state.problemsClosed.delete(rel)) state.problemsClosed.add(rel);
+    renderSidebar();
+    document.querySelector(`#sidebar-panel .search-file[data-rel="${CSS.escape(rel)}"]`)?.focus({ preventScroll: true });
   } else if (kind === 'problem-row') {
     openAt(el.dataset.rel, Number(el.dataset.line), Number(el.dataset.col));
   } else if (kind === 'coverage-row') {
@@ -1331,6 +1340,20 @@ function handleDataClick(el, ev) {
     closeContextMenu();
     checkoutBranch(el.dataset.branch);
   }
+}
+
+/** A second click keeps the file that the first one showed. */
+function onDocumentDoubleClick(ev) {
+  const chip = ev.target.closest('.tab-chip');
+  if (chip) {
+    keepTab(findTab(chip.dataset.tabId));
+    return;
+  }
+  const row = ev.target.closest('.tree-row[data-dir="0"], .search-hit');
+  if (!row || ev.target.closest('button')) return;
+  const tab = allTabs().find((t) => t.rel === row.dataset.rel);
+  if (tab) keepTab(tab);
+  else openFile(row.dataset.rel); // still being read
 }
 
 function onDocumentContextMenu(ev) {
@@ -1374,6 +1397,7 @@ function onDocumentContextMenu(ev) {
     const group = groupOfTab(tab);
     openContextMenu(
       [
+        ...(tab.preview ? [{ label: 'Keep Open', action: () => keepTab(tab) }] : []),
         { label: 'Close', shortcut: modKey('W'), action: () => closeTab(tab.id) },
         { label: 'Close Others', action: () => closeOtherTabs(tab.id) },
         { label: 'Close to the Right', action: () => closeTabsAfter(tab.id) },
@@ -1537,6 +1561,7 @@ async function refreshTree() {
     if (root !== state.root || (same && truncated === state.treeTruncated)) return;
     state.tree = entries;
     state.treeTruncated = truncated;
+    refreshSearchResults();
   } catch (err) {
     logError('Could not read the folder', err);
   }
@@ -1590,10 +1615,30 @@ function makeTab(rel, kind, options = {}) {
   };
 }
 
+/**
+ * Adds a tab. Files that are only looked at share one tab, so browsing does not pile them up:
+ * the one this tab takes the place of is returned, to be closed once this one shows.
+ */
+function addTab(group, tab, { preview }) {
+  const { tabs } = state.groups[group];
+  const old = preview && tabs.find((t) => t.preview && !isDirty(t));
+  tab.preview = !!preview;
+  tabs.splice(old ? tabs.indexOf(old) : tabs.length, 0, tab);
+  return old || null;
+}
+
+/** Keeps a tab that was only being looked at. */
+function keepTab(tab) {
+  if (!tab?.preview) return;
+  tab.preview = false;
+  renderTabStrips();
+}
+
 async function openFile(rel, options = {}) {
   if (!rel) return null;
   const existing = allTabs().find((t) => t.rel === rel);
   if (existing) {
+    if (!options.preview) existing.preview = false;
     const group = groupOfTab(existing);
     if (group) {
       activateTab(group, existing.id);
@@ -1611,12 +1656,13 @@ async function openFile(rel, options = {}) {
   try {
     if (kind === 'image') {
       // Metadata loads asynchronously; the tab appears immediately with a loading state.
-      state.groups[group].tabs.push(tab);
+      const replaced = addTab(group, tab, options);
       if (options.background) {
         loadImageTab(tab);
         return tab;
       }
       activateTab(group, tab.id);
+      if (replaced) closeTabImmediate(replaced.id);
       state.activeView = 'editor';
       renderMainView();
       loadImageTab(tab);
@@ -1638,6 +1684,7 @@ async function openFile(rel, options = {}) {
   if (root !== state.root) return null; // the workspace changed while reading
   const raced = allTabs().find((t) => t.rel === rel);
   if (raced) {
+    if (!options.preview) raced.preview = false;
     activateTab(groupOfTab(raced), raced.id);
     return raced;
   }
@@ -1647,13 +1694,14 @@ async function openFile(rel, options = {}) {
   } else if (options.scrollLine != null) {
     setPendingLine(tab, options.scrollLine);
   }
-  state.groups[group].tabs.push(tab);
+  const replaced = addTab(group, tab, options);
   if (options.background) {
     openLspDocument(tab);
     return tab;
   }
   const wasEditor = state.activeView === 'editor';
   activateTab(group, tab.id);
+  if (replaced) closeTabImmediate(replaced.id);
   if (!wasEditor) renderMainView();
   openLspDocument(tab);
   return tab;
@@ -1691,16 +1739,35 @@ async function loadImageTab(tab) {
 
 let openedRels = [];
 
-/** Remembers a file for Quick Open and selects it in the tree. */
+/** Remembers a file for Go to File and selects it in the tree. */
 function noteOpened(rel) {
   if (!rel || isNoteRel(rel)) return;
   openedRels = [rel, ...openedRels.filter((r) => r !== rel)].slice(0, 30);
   state.treeSelected = rel;
-  if (state.settings.sidebarTab !== 'files' || !document.getElementById('tree-list')) return;
-  let opened = false;
-  for (let dir = dirname(rel); dir; dir = dirname(dir)) opened = state.treeCollapsed.delete(dir) || opened;
-  if (opened) refreshTreeRows();
+  showTreeSelection();
+}
+
+/** Opens the folders around a file, and tells whether any was closed. */
+function expandTo(rel) {
+  const before = state.treeExpanded.size;
+  for (let dir = dirname(rel); dir; dir = dirname(dir)) state.treeExpanded.add(dir);
+  return state.treeExpanded.size > before;
+}
+
+/** Brings the selected file into view in the file list, when that is showing. */
+function showTreeSelection() {
+  const rel = state.treeSelected;
+  if (!rel || state.settings.sidebarTab !== 'files' || !document.getElementById('tree-list')) return;
+  if (expandTo(rel)) refreshTreeRows();
   revealTreeRow(rel);
+}
+
+function collapseTree() {
+  state.treeExpanded.clear();
+  state.treeSelected = null;
+  refreshTreeRows();
+  document.getElementById('tree-list')?.scrollTo(0, 0);
+  scheduleSessionSave();
 }
 
 // Where the cursor was before each jump, so it is easy to look something up and return.
@@ -1743,7 +1810,7 @@ async function returnTo(from, to) {
   }
   returning = true;
   try {
-    const tab = await openFile(place.rel);
+    const tab = await openFile(place.rel, { preview: true });
     if (!tab) return;
     if (here) to.push(here);
     const view = groupDom[groupOfTab(tab)]?.view;
@@ -1939,7 +2006,7 @@ function renderTabStrip(group) {
   setHtml(dom.strip, g.tabs
     .map((tab) => {
       const active = tab.id === g.activeId && state.activeGroup === group && state.activeView === 'editor';
-      return `<div class="tab-chip ${active ? 'active' : ''} ${isDirty(tab) ? 'dirty' : ''}" role="tab" aria-selected="${tab.id === g.activeId}" tabindex="${tab.id === g.activeId ? 0 : -1}" title="${escapeHtml(tab.note ? `${noteSummary(tab)}\nKept until you close it` : tab.rel)}" draggable="true" data-tab-id="${tab.id}">
+      return `<div class="tab-chip ${active ? 'active' : ''} ${isDirty(tab) ? 'dirty' : ''} ${tab.preview ? 'preview' : ''}" role="tab" aria-selected="${tab.id === g.activeId}" tabindex="${tab.id === g.activeId ? 0 : -1}" title="${escapeHtml(tab.note ? `${noteSummary(tab)}\nKept until you close it` : tab.preview ? `${tab.rel}\nThe next file you look at takes this tab. Double-click to keep it.` : tab.rel)}" draggable="true" data-tab-id="${tab.id}">
         ${fileIcon(tab.rel)}
         <span class="tab-name">${escapeHtml(tab.name)}</span>
         ${folders.has(tab.id) ? `<span class="tab-folder">${escapeHtml(folders.get(tab.id))}</span>` : ''}
@@ -2478,6 +2545,7 @@ function serializeSettings() {
     sidebarTab: state.settings.sidebarTab,
     splitRatio: state.settings.splitRatio,
     darkOverride: state.theme === 'dark',
+    themeAuto: state.settings.themeAuto,
     scrollSync: state.settings.scrollSync,
     wordWrap: state.settings.wordWrap,
     minimap: state.settings.minimap,
@@ -2495,6 +2563,7 @@ function serializeSettings() {
     coverageReport: state.coverage.reportPath || null,
     openFiles: left.tabs.map((t) => t.rel),
     activeFile: leftActive?.rel || null,
+    expandedFolders: [...state.treeExpanded].slice(0, 500),
     rightOpenFiles: right.tabs.map((t) => t.rel),
     rightActiveFile: rightActive?.rel || null,
     activeGroup: state.activeGroup,
@@ -2524,6 +2593,7 @@ async function saveSessionNow() {
 
 async function restoreSession(saved) {
   if (!saved) return;
+  state.treeExpanded = new Set(saved.expandedFolders || []);
   const layouts = new Map((saved.tabLayouts || []).map((l) => [l.rel, l]));
   if (state.launchOpenRel) {
     await openFile(state.launchOpenRel);
@@ -2580,10 +2650,16 @@ function applySettingsFromSaved(saved) {
   if (s.searchMaxHits === 200) s.searchMaxHits = 2000;
   if (saved.darkOverride != null) {
     state.theme = saved.darkOverride ? 'dark' : 'light';
-  } else {
-    state.theme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
   }
+  s.themeAuto = saved.themeAuto ?? saved.darkOverride == null;
+  if (s.themeAuto) state.theme = systemTheme();
 }
+
+const darkSystem = window.matchMedia('(prefers-color-scheme: dark)');
+const systemTheme = () => (darkSystem.matches ? 'dark' : 'light');
+darkSystem.addEventListener('change', () => {
+  if (state.settings.themeAuto && document.querySelector('.sidebar')) showTheme(systemTheme());
+});
 
 // ---------------------------------------------------------------------------
 // Sidebar rendering
@@ -2699,12 +2775,11 @@ function visibleTreeEntries() {
       .filter((e) => !e.isDir && e.rel.toLowerCase().includes(filter))
       .map((e) => ({ ...e, depth: 0 }));
   }
-  if (!state.treeCollapsed.size) return state.tree;
   const out = [];
   let hidden = null; // entries follow their folder, so one prefix is enough
   for (const entry of state.tree) {
     if (hidden && entry.rel.startsWith(hidden)) continue;
-    hidden = entry.isDir && state.treeCollapsed.has(entry.rel) ? `${entry.rel}/` : null;
+    hidden = entry.isDir && !state.treeExpanded.has(entry.rel) ? `${entry.rel}/` : null;
     out.push(entry);
   }
   return out;
@@ -2712,12 +2787,44 @@ function visibleTreeEntries() {
 
 const TREE_ROW_HEIGHT = 24; // matches .tree-row
 
+/** A path as people write it, with ~ for their own folder. */
+function shortPath(path) {
+  const { home } = state;
+  return home && (path === home || path.startsWith(`${home}/`)) ? `~${path.slice(home.length)}` : path;
+}
+
+/** Shows where the open folder is, leaving out folders in the middle when there is no room. */
+function fitFolderPath() {
+  const el = document.querySelector('.folder-name .dir');
+  if (!el) return;
+  const parts = shortPath(fullPath().parent(state.root)).split(/(?=[\\/])/);
+  el.textContent = parts.join('');
+  for (let skip = 1; el.scrollWidth > el.clientWidth && skip < parts.length - 1; skip++) {
+    el.textContent = `${parts[0]}${parts.at(-1)[0]}…${parts.slice(skip + 1).join('')}`;
+  }
+}
+
+function folderMenuItems() {
+  const recent = (state.recents.folders || []).map((f) => f.path ?? f).filter((path) => path !== state.root).slice(0, 5);
+  return [
+    { label: 'Copy Path', action: () => copyText(state.root) },
+    { label: state.isMac ? 'Reveal in Finder' : 'Reveal in File Manager', action: () => invoke('reveal_in_file_manager', { root: state.root, rel: '' }).catch((e) => logError(`Could not show it in ${state.isMac ? 'Finder' : 'the file manager'}`, e)) },
+    { separator: true },
+    { label: 'Open Folder…', action: () => handleAction('open-folder', document.body) },
+    ...recent.map((path) => ({ label: shortPath(path), action: () => openRecentFolder(path) })),
+  ];
+}
+
 function renderFilesPanel(panel) {
   const fileCount = state.tree.filter((e) => !e.isDir).length;
   const folderCount = state.tree.length - fileCount;
   const filtering = !!state.treeFilter.trim();
   state.treeEntries = visibleTreeEntries();
   panel.innerHTML = `
+    <div class="folder-row">
+      <button class="folder-name" id="open-folder-name" data-action="folder-menu" data-menu aria-haspopup="menu" title="${escapeHtml(state.root)}" aria-label="${escapeHtml(`Open folder: ${state.root}`)}"><strong>${escapeHtml(state.projectName || state.root)}</strong><span class="dir"></span></button>
+      <button class="icon-btn" data-action="collapse-tree" title="Collapse all folders" aria-label="Collapse all folders">${icon('collapse')}</button>
+    </div>
     <div class="panel-header">
       <input id="tree-filter" class="input grow" aria-label="Filter files" placeholder="Filter files" value="${escapeHtml(state.treeFilter)}" spellcheck="false" />
       <button class="icon-btn" data-action="new-file" title="New file" aria-label="New file">${icon('file-plus')}</button>
@@ -2727,7 +2834,7 @@ function renderFilesPanel(panel) {
     <div class="panel-scroll" id="tree-list" role="tree" aria-label="Files" tabindex="0"></div>
     <div class="panel-footer">
       ${state.treeTruncated
-        ? `<span class="tree-truncated" title="Files past this limit are not in the tree, Quick Open or search. Open a smaller folder to reach them.">First ${fileCount} files only</span>`
+        ? `<span class="tree-truncated" title="Files past this limit are not in the file list, Go to File or search. Open a smaller folder to reach them.">First ${fileCount} files only</span>`
         : `<span>${counted(fileCount, 'file')} · ${counted(folderCount, 'folder')}</span>`}
       <span id="tree-shown">${filtering ? `${state.treeEntries.length} shown` : ''}</span>
     </div>
@@ -2738,10 +2845,14 @@ function renderFilesPanel(panel) {
     const first = firstTreeRow(list);
     if (Math.abs(first - treeFirst) >= 8 || (first === 0 && treeFirst > 0)) renderTreeRows();
   }, { passive: true });
-  new ResizeObserver(renderTreeRows).observe(list); // a taller list has room for more rows
+  new ResizeObserver(() => {
+    renderTreeRows(); // a taller list has room for more rows
+    fitFolderPath();
+  }).observe(list);
   list.addEventListener('keydown', onTreeKeydown);
   wireTreeDrag(list);
   renderTreeRows();
+  fitFolderPath();
 }
 
 function refreshTreeRows() {
@@ -2769,7 +2880,7 @@ function renderTreeRows() {
   const last = Math.min(entries.length, first + Math.ceil((list.clientHeight || 800) / TREE_ROW_HEIGHT) + 30);
   const changed = new Map((state.git?.changes || []).map((c) => [c.rel, c.conflicted ? '!' : c.status[0] === '?' ? 'U' : c.status[0]]));
   const rows = entries.slice(first, last).map((entry) => {
-    const open = !state.treeCollapsed.has(entry.rel);
+    const open = state.treeExpanded.has(entry.rel);
     const selected = state.treeSelected === entry.rel;
     const glyph = entry.isDir
       ? `<span class="tree-chevron ${open ? 'open' : ''}">${icon('chevron')}</span>${icon(open ? 'folder-open' : 'folder', 'tint-folder')}`
@@ -2810,11 +2921,12 @@ function onTreeKeydown(ev) {
     state.treeSelected = next.rel;
     revealTreeRow(next.rel);
   };
-  const collapsed = entry && state.treeCollapsed.has(entry.rel);
+  const collapsed = entry && !state.treeExpanded.has(entry.rel);
   const toggle = () => {
-    if (collapsed) state.treeCollapsed.delete(entry.rel);
-    else state.treeCollapsed.add(entry.rel);
+    if (collapsed) state.treeExpanded.add(entry.rel);
+    else state.treeExpanded.delete(entry.rel);
     renderSidebar();
+    scheduleSessionSave();
   };
   const actions = {
     ArrowDown: () => select(at + 1),
@@ -2827,7 +2939,7 @@ function onTreeKeydown(ev) {
       else if (entry) select(entries.findIndex((e) => e.rel === dirname(entry.rel)));
     },
     Enter: () => entry && (entry.isDir ? toggle() : openFile(entry.rel)),
-    ' ': () => entry && (entry.isDir ? toggle() : openFile(entry.rel)),
+    ' ': () => entry && (entry.isDir ? toggle() : openFile(entry.rel, { preview: true })),
     F2: () => entry && promptRename(entry.rel),
     Delete: () => entry && confirmDelete(entry.rel),
     Backspace: () => entry && confirmDelete(entry.rel),
@@ -2896,6 +3008,7 @@ function updateOpenTabsAfterMove(from, to) {
   for (const place of [...places.back, ...places.forward]) {
     if (place.rel === from || place.rel.startsWith(from + '/')) place.rel = to + place.rel.slice(from.length);
   }
+  state.treeExpanded = new Set([...state.treeExpanded].map((dir) => (dir === from || dir.startsWith(`${from}/`) ? to + dir.slice(from.length) : dir)));
   for (const tab of allTabs()) {
     if (tab.rel !== from && !tab.rel.startsWith(from + '/')) continue;
     closeLspDocument(tab.rel);
@@ -2912,7 +3025,52 @@ function scheduleWorkspaceSearch() {
   scheduleWorkspaceSearch.timer = setTimeout(() => runWorkspaceSearch(), 280);
 }
 
-async function runWorkspaceSearch() {
+/** Searches all files, for the text that is selected if there is any. */
+function searchEverywhere() {
+  const s = state.search;
+  // From the search panel itself, what is typed there counts.
+  const view = state.activeView === 'editor' && !document.activeElement?.closest('.sidebar') ? activeEditorView() : null;
+  const range = view?.state.selection.main;
+  const text = range && !range.empty && range.to - range.from <= 200 ? view.state.sliceDoc(range.from, range.to) : '';
+  const wanted = text.trim() && !text.includes('\n') ? (s.regex ? text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : text) : s.query;
+  const other = wanted !== s.query;
+  s.query = wanted;
+  showSidebarTab('search', 'search-query');
+  document.getElementById('search-query')?.select();
+  if (other) runWorkspaceSearch();
+}
+
+/** Opens the next or previous search result, and starts over at the end. */
+function stepSearchHit(step) {
+  const { hits, selected, collapsed } = state.search;
+  if (!hits.length) {
+    toast('There are no search results to go through');
+    return;
+  }
+  const at = hits.indexOf(selected);
+  const index = at < 0 ? (step > 0 ? 0 : hits.length - 1) : (at + step + hits.length) % hits.length;
+  if (collapsed.delete(hits[index].rel)) renderSearchResults();
+  openSearchHit(index);
+  document.querySelector(`.search-hit[data-index="${index}"]`)?.scrollIntoView({ block: 'nearest' });
+}
+
+let searchAgain = null;
+
+/** Brings the results up to date after files changed, once the search panel is looked at. */
+function refreshSearchResults() {
+  const s = state.search;
+  if (!s.query || !(s.summary || s.pending)) return;
+  s.stale = true;
+  clearTimeout(searchAgain);
+  if (state.settings.sidebarTab !== 'search' || !state.settings.sidebarOpen) return;
+  searchAgain = setTimeout(() => {
+    if (s.pending) refreshSearchResults();
+    else if (s.stale) runWorkspaceSearch(true);
+  }, 400);
+}
+
+/** `quiet` keeps the present results on screen until the new ones are there. */
+async function runWorkspaceSearch(quiet = false) {
   const q = state.search.query;
   if (!q) {
     if (state.search.activeId != null) {
@@ -2924,18 +3082,18 @@ async function runWorkspaceSearch() {
     renderStatusBar();
     return;
   }
-  if (state.search.activeId != null && state.search.pending) {
+  if (state.search.activeId != null) {
     invoke('search_cancel', { id: state.search.activeId }).catch(() => {});
   }
   const gen = ++state.search.gen;
   state.search.activeId = gen;
-  state.search.pending = true;
-  state.search.cancelling = false;
-  state.search.error = null;
-  state.search.progress = null;
-  renderSearchResults();
-  renderStatusBar();
-  const progress = setInterval(async () => {
+  state.search.stale = false;
+  if (!quiet) {
+    Object.assign(state.search, { pending: true, cancelling: false, error: null, progress: null });
+    renderSearchResults();
+    renderStatusBar();
+  }
+  const progress = quiet ? null : setInterval(async () => {
     const now = await invoke('search_progress', { id: gen }).catch(() => null);
     if (gen !== state.search.gen || !state.search.pending || !now) return;
     state.search.progress = now;
@@ -2949,6 +3107,8 @@ async function runWorkspaceSearch() {
       options: searchOptions(),
     }).finally(() => clearInterval(progress));
     if (gen !== state.search.gen) return;
+    const was = state.search.selected;
+    state.search.selected = was && result.hits.find((h) => h.rel === was.rel && h.line === was.line && h.start === was.start);
     state.search.hits = result.hits;
     state.search.summary = result;
     state.search.pending = false;
@@ -2962,7 +3122,10 @@ async function runWorkspaceSearch() {
     state.search.activeId = null;
     state.search.error = whyText(err);
   }
+  const results = document.getElementById('search-results');
+  const focus = results && captureFocus(results);
   renderSearchResults();
+  restoreFocus(focus);
   renderStatusBar();
 }
 
@@ -2990,6 +3153,20 @@ function renderSearchPanel(panel) {
     <div id="search-results" class="panel-scroll"></div>
   `;
   renderSearchResults();
+  if (s.stale) refreshSearchResults();
+}
+
+let hitCharWidth = null;
+
+/** How wide a letter is in the results, which all have the same width there. */
+function monoCharWidth(results) {
+  const probe = document.createElement('span');
+  probe.className = 'search-hit-probe';
+  probe.textContent = '0'.repeat(40);
+  results.append(probe);
+  const width = probe.getBoundingClientRect().width / 40;
+  probe.remove();
+  return width || 7;
 }
 
 function renderSearchResults() {
@@ -3012,14 +3189,17 @@ function renderSearchResults() {
   if (!s.summary) return;
   const summary = s.summary;
   const matched = new Set(s.hits.map((hit) => hit.rel)).size;
-  const summaryLine = `${summary.hitsTruncated ? `First ${s.hits.length} results` : counted(s.hits.length, 'result')} in ${counted(matched, 'file')} · ${summary.filesScanned === summary.filesTotal ? `${summary.filesTotal} searched` : `${summary.filesScanned} of ${summary.filesTotal} searched`}${summary.filesTruncated ? ' (file limit reached)' : ''}${summary.cancelled ? ' · cancelled (partial results)' : ''}`;
+  // A search that ran to its end has looked at every file with text; the others have none.
+  const skipped = summary.hitsTruncated || summary.cancelled ? 0 : summary.filesTotal - summary.filesScanned;
+  const summaryLine = `${summary.hitsTruncated ? `First ${s.hits.length} results` : counted(s.hits.length, 'result')} in ${counted(matched, 'file')} · ${skipped ? `${summary.filesScanned.toLocaleString()} searched, ${skipped.toLocaleString()} skipped` : summary.filesScanned === summary.filesTotal ? `${summary.filesTotal} searched` : `${summary.filesScanned} of ${summary.filesTotal} searched`}${summary.filesTruncated ? ' (file limit reached)' : ''}${summary.cancelled ? ' · cancelled (partial results)' : ''}`;
   const groups = new Map();
   const indexes = new Map(s.hits.map((hit, i) => [hit, i]));
   for (const hit of s.hits) {
     if (!groups.has(hit.rel)) groups.set(hit.rel, []);
     groups.get(hit.rel).push(hit);
   }
-  let html = `<div class="search-summary"><span>${escapeHtml(summaryLine)}</span></div>`;
+  const room = Math.floor((results.clientWidth - 78) / (hitCharWidth ??= monoCharWidth(results)));
+  let html = `<div class="search-summary"><span ${skipped ? 'title="Images, fonts and other files without text, and files over 8 MB"' : ''}>${escapeHtml(summaryLine)}</span></div>`;
   if (!s.hits.length) {
     html += `<div class="empty-hint">No matches found</div>`;
   }
@@ -3029,7 +3209,7 @@ function renderSearchResults() {
     if (!open) continue;
     for (const hit of hits) {
       html += `<div class="search-hit ${hit === s.selected ? 'selected' : ''}" role="button" tabindex="0" data-click="search-hit" data-index="${indexes.get(hit)}" data-rel="${escapeHtml(rel)}" title="${escapeHtml(rel)}:${hit.line}:${hit.column}">
-        <div class="line-text"><span class="line-no">${hit.line}</span>${hitPreview(hit)}</div>
+        <div class="line-text"><span class="line-no">${hit.line}</span>${hitPreview(hit, room)}</div>
         ${s.replace ? `<button class="hit-replace" data-action="replace-hit" data-index="${indexes.get(hit)}" title="Replace this match">Replace</button>` : ''}
       </div>`;
     }
@@ -3038,10 +3218,12 @@ function renderSearchResults() {
 }
 
 /** The matched line with the match marked, cut so that the match is always in view. */
-function hitPreview({ lineText, start, end }) {
+/** The line of a result in `room` characters, starting late enough for the match itself to fit. */
+function hitPreview({ lineText, start, end }, room) {
   let from = Math.min(start, lineText.search(/\S|$/));
-  const cut = start - from > 28;
-  if (cut) from = start - 20;
+  const lead = Math.min(28, Math.max(2, room - (end - start) - 2));
+  const cut = start - from > lead;
+  if (cut) from = start - lead + 1;
   if (/[\uDC00-\uDFFF]/.test(lineText[from] || '')) from++;
   return `${cut ? '…' : ''}${escapeHtml(lineText.slice(from, start))}<mark>${escapeHtml(lineText.slice(start, end))}</mark>${escapeHtml(lineText.slice(end, end + 200))}`;
 }
@@ -3058,7 +3240,7 @@ async function openSearchHit(index) {
   state.search.selected = hit;
   for (const row of document.querySelectorAll('.search-hit')) row.classList.toggle('selected', Number(row.dataset.index) === index);
   const before = activeTab();
-  const tab = await openFile(hit.rel);
+  const tab = await openFile(hit.rel, { preview: true });
   if (!tab || state.search.selected !== hit) return;
   // The file may have changed since the search, so look for the matched line where it is now.
   const lines = tab.text.split('\n');
@@ -3213,23 +3395,29 @@ function renderProblemsPanel(panel) {
     for (const d of diags) groups.push({ rel, ...d });
   }
   groups.sort((a, b) => a.rel.localeCompare(b.rel) || (a.range?.start?.line ?? 0) - (b.range?.start?.line ?? 0));
+  const kinds = groups.reduce((n, d) => { n[d.severity === 'error' ? 0 : 1]++; return n; }, [0, 0]);
+  const files = Map.groupBy ? Map.groupBy(groups, (d) => d.rel) : groups.reduce((all, d) => all.set(d.rel, [...(all.get(d.rel) || []), d]), new Map());
+  const about = [kinds[0] && counted(kinds[0], 'error'), kinds[1] && counted(kinds[1], 'warning')].filter(Boolean).join(', ');
+  const row = (d) => {
+    const line = (d.range?.start?.line ?? 0) + 1;
+    const col = (d.range?.start?.character ?? 0) + 1;
+    return `<div class="problem-row" role="button" tabindex="0" data-click="problem-row" data-rel="${escapeHtml(d.rel)}" data-line="${line}" data-col="${col}">
+      <span class="sev-${escapeHtml(d.severity)}">${icon(d.severity === 'error' ? 'error' : 'problems')}</span>
+      <div class="grow"><div class="problem-msg">${escapeHtml(d.message)}</div>
+      <div class="problem-loc">Line ${line}${d.source ? ` · ${escapeHtml(d.source)}` : ''}</div></div>
+    </div>`;
+  };
   panel.innerHTML = `
-    <div class="search-summary">
-      <span>${groups.length} problem${groups.length === 1 ? '' : 's'}</span>
+    ${groups.length ? `<div class="search-summary">
+      <span>${about} in ${counted(files.size, 'file')}</span>
       <button class="icon-btn" data-action="clear-diagnostics" title="Clear list" aria-label="Clear list">${icon('close')}</button>
-    </div>
+    </div>` : ''}
     <div class="panel-scroll">
       ${groups.length ? '' : '<div class="empty-hint">No problems found.</div>'}
-      ${groups
-        .map((d) => {
-          const line = (d.range?.start?.line ?? 0) + 1;
-          const col = (d.range?.start?.character ?? 0) + 1;
-          return `<div class="problem-row" role="button" tabindex="0" data-click="problem-row" data-rel="${escapeHtml(d.rel)}" data-line="${line}" data-col="${col}">
-            <div class="problem-msg"><span class="sev-${escapeHtml(d.severity)}">${icon(d.severity === 'error' ? 'error' : 'problems')}</span> ${escapeHtml(d.message)}</div>
-            <div class="problem-loc">${escapeHtml(d.rel)}:${line}:${col}${d.source ? ` · ${escapeHtml(d.source)}` : ''}</div>
-          </div>`;
-        })
-        .join('')}
+      ${[...files].map(([rel, list]) => {
+        const open = !state.problemsClosed.has(rel);
+        return `<div class="search-file" role="button" tabindex="0" aria-expanded="${open}" data-click="problem-file" data-rel="${escapeHtml(rel)}"><span class="tree-chevron ${open ? 'open' : ''}">${icon('chevron')}</span>${fileIcon(rel)}<span class="path">${pathHtml(rel)}</span><span class="badge">${list.length}</span></div>${open ? list.map(row).join('') : ''}`;
+      }).join('')}
     </div>
   `;
 }
@@ -3361,7 +3549,7 @@ function applyDiagnosticsForTab(tab, view) {
 /** Opens a file at a one-based line and column. */
 async function openAt(rel, line, col = 1, len = 0) {
   const before = activeTab();
-  const tab = await openFile(rel);
+  const tab = await openFile(rel, { preview: true });
   if (tab) await revealInEditor(rel, line, col, len, tab === before);
 }
 
@@ -5164,7 +5352,7 @@ function shortcutGroups() {
       ['Zoom in / out', `${m('⌘+')} / ${m('⌘−')}`], ['Fit image / 100%', `${m('⌘0')} / ${m('⌘1')}`],
     ]],
     ['Find', [
-      ['Find', m('⌘F')], ['Replace', m('⌥⌘F')], ['Next / previous match', isMac ? '⌘G / ⇧⌘G' : 'F3 / Shift+F3'], ['Search in all files', m('⇧⌘F')],
+      ['Find', m('⌘F')], ['Replace', m('⌥⌘F')], ['Next / previous match', isMac ? '⌘G / ⇧⌘G' : 'F3 / Shift+F3'], ['Search in all files', m('⇧⌘F')], ['Next / previous result', `F4 / ${m('⇧F4')}`],
     ]],
     ['Move around', [
       ['Go to line', m('⌃G')], ['Symbol in file', m('⇧⌘O')], ['Symbol in workspace', m('⌘T')],
@@ -5222,7 +5410,7 @@ function filterShortcuts(query) {
 
 /** Each setting: how it is shown, and what has to happen when it changes. */
 const SETTINGS = {
-  theme: { get: () => state.theme, set: (value) => { if (value !== state.theme) toggleTheme(); } },
+  theme: { get: () => (state.settings.themeAuto ? 'system' : state.theme), set: setTheme },
   fontSize: { min: 8, max: 32, done: () => applyDomSettings() },
   minimap: { done: () => renderEditorGroups() },
   wordWrap: { done: () => applyEditorSettings() },
@@ -5277,7 +5465,7 @@ function renderSettingsOverlay() {
       </div>
       <div class="settings-scroll">
         ${group('Appearance', [
-          choice('theme', 'Theme', [['light', 'Light'], ['dark', 'Dark']]),
+          choice('theme', 'Theme', [['system', 'Match system'], ['light', 'Light'], ['dark', 'Dark']]),
           number('fontSize', 'Text size'),
           check('minimap', 'Minimap', 'A small overview of the file beside the text'),
         ])}
@@ -5536,10 +5724,13 @@ function commandItems() {
     { label: 'Increase Font Size', hint: modKey('+'), action: () => adjustFont(1) },
     { label: 'Decrease Font Size', hint: modKey('−'), action: () => adjustFont(-1) },
     { label: 'Reset Font Size', hint: modKey('0'), action: () => { state.settings.fontSize = 13; applyDomSettings(); scheduleSessionSave(); } },
-    { label: 'Quick Open', hint: modKey('P'), action: () => openQuickOpen() },
+    { label: 'Go to File…', path: 'Go to File (Quick Open)', hint: modKey('P'), action: () => openQuickOpen() },
     { label: 'Find in File', hint: modKey('F'), action: () => findInActive() },
     { label: 'Replace in File', hint: modKey('Alt+F'), action: () => findInActive(true) },
-    { label: 'Workspace Search', hint: modKey('Shift+F'), action: () => { state.settings.sidebarTab = 'search'; if (!state.settings.sidebarOpen) state.settings.sidebarOpen = true; applyDomSettings(); renderSidebar(); document.getElementById('search-query')?.focus(); } },
+    { label: 'Search in All Files…', path: 'Search in All Files (Workspace Search)', hint: modKey('Shift+F'), action: () => searchEverywhere() },
+    { label: 'Next Search Result', hint: 'F4', action: () => stepSearchHit(1) },
+    { label: 'Previous Search Result', hint: state.isMac ? '⇧F4' : 'Shift+F4', action: () => stepSearchHit(-1) },
+    { label: 'Collapse All Folders', action: () => collapseTree() },
     { label: 'Search Limits…', action: () => promptSearchLimits() },
     { label: 'Workspace Symbols', hint: modKey('T'), action: () => openWorkspaceSymbols() },
     { label: 'Go to Symbol in File…', hint: modKey('Shift+O'), action: () => openFileSymbols() },
@@ -5664,6 +5855,7 @@ function placeTab(id, to, index) {
   const tab = findTab(id);
   const from = groupOfTab(tab);
   if (!from) return;
+  tab.preview = false;
   const source = state.groups[from];
   const at = source.tabs.indexOf(tab);
   if (from === to) {
@@ -5955,7 +6147,8 @@ async function changeWorkspace(root, openRel) {
   Object.assign(state.search, { hits: [], summary: null, pending: false, error: null, activeId: null });
   state.lastReplace = { undoId: null, redoId: null };
   state.diagnostics.clear();
-  state.treeCollapsed.clear();
+  state.problemsClosed.clear();
+  state.treeExpanded.clear();
   state.treeSelected = null;
   state.treeFilter = '';
   state.activeGroup = 'left';
@@ -5976,6 +6169,7 @@ async function changeWorkspace(root, openRel) {
   places.back = [];
   places.forward = [];
   renderSidebar();
+  showTreeSelection();
   applyDomSettings();
   renderMainView();
   await restoreReplaceUndo();
@@ -6069,8 +6263,21 @@ async function handleAction(action, el, ev) {
       state.settings.sidebarTab = el.dataset.tab;
       state.coverage.popover = false;
       renderSidebar();
+      showTreeSelection();
       scheduleSessionSave();
       break;
+    case 'collapse-tree':
+      collapseTree();
+      break;
+    case 'folder-menu': {
+      if (state.contextMenu) {
+        closeContextMenu();
+        break;
+      }
+      const box = el.getBoundingClientRect();
+      openContextMenu(folderMenuItems(), box.left, box.bottom + 4);
+      break;
+    }
     case 'refresh-tree':
       refreshTree();
       break;
@@ -6527,7 +6734,7 @@ async function copyText(text) {
 
 async function chooseOpenFile() {
   try {
-    const path = await invoke('pick_file');
+    const path = await invoke('pick_file', { dir: state.root });
     if (!path) return;
     if (!(await openFullPath(path))) return;
     invoke('record_recent_file', { path }).then((r) => { if (r) state.recents = r; }).catch(() => {});
@@ -6538,7 +6745,7 @@ async function chooseOpenFile() {
 
 async function chooseOpenFolder() {
   try {
-    const path = await invoke('pick_folder');
+    const path = await invoke('pick_folder', { dir: fullPath().parent(state.root) });
     if (!path) return;
     if (!(await changeWorkspace(path, null))) return;
     invoke('record_recent_folder', { path }).then((r) => { if (r) state.recents = r; }).catch(() => {});
@@ -6583,6 +6790,7 @@ function promptNewFolder(dir) {
         if (dir && !raw.includes('/')) raw = joinRel(dir, raw);
         const rel = normalizeRelInput(raw);
         await invoke('create_folder', { root: state.root, rel });
+        expandTo(rel);
         await refreshTree();
       } catch (err) {
         logError('Could not create the folder', err);
@@ -6655,11 +6863,7 @@ function showInFiles(rel) {
   state.treeFilter = '';
   state.treeSelected = rel;
   // Expand ancestor folders.
-  let dir = dirname(rel);
-  while (dir) {
-    state.treeCollapsed.delete(dir);
-    dir = dirname(dir);
-  }
+  expandTo(rel);
   applyDomSettings();
   renderSidebar();
   revealTreeRow(rel);
@@ -6718,6 +6922,7 @@ async function writeTab(tab, options) {
       toast(`${rel} mixed two kinds of line endings. They are all ${eol === '\r\n' ? 'CRLF' : 'LF'} now.`, 'info', 7000);
     }
     if (!options.quiet) setStatus(`Saved ${rel}`);
+    refreshSearchResults();
     if (tab.name === '.editorconfig') refreshStyles();
     if (state.lspOpen.has(rel)) lspSend('lsp_save', { root: state.root, rel, text }).catch(() => {});
     scheduleSessionSave();
@@ -6798,8 +7003,57 @@ async function confirmDirty({ title = 'Save unsaved changes?', only = null } = {
 }
 
 /** Resolves true once the tab is saved under the name that is asked for. */
-function saveTabAs(tab) {
-  if (!tab || tab.kind === 'image') return Promise.resolve(false);
+let choosingPlace = false;
+
+/** Saves under another name or in another folder, chosen in the system's own window. */
+async function saveTabAs(tab) {
+  if (!tab || tab.kind === 'image' || choosingPlace) return false;
+  const { root } = state;
+  const at = fullPath();
+  const file = at.join(root, tab.rel);
+  let path;
+  choosingPlace = true;
+  try {
+    path = await invoke('pick_save_path', { dir: tab.note ? root : at.parent(file), name: tab.name });
+  } catch (err) {
+    console.warn('no save window', err);
+    return askWhereToSave(tab);
+  } finally {
+    choosingPlace = false;
+  }
+  if (!path || root !== state.root || !findTab(tab.id)) return false;
+  // A note is plain text unless its name says otherwise. The panel has not asked about that name.
+  const plain = tab.note && !at.name(path).includes('.');
+  if (plain) path += '.txt';
+  const rel = at.inside(root, path);
+  return rel == null ? saveCopy(tab, path, !plain) : saveAs(tab, rel, !plain);
+}
+
+/** Tabs hold files of the open folder, so elsewhere a copy is written and the tab stays as it is. */
+async function saveCopy(tab, path, replace) {
+  const root = fullPath().parent(path);
+  const rel = fullPath().name(path);
+  const { text, eol } = tab;
+  const write = (createNew) => invoke('write_text_file', { root, rel, text: toDiskText(text, eol), expectedMtime: null, createNew });
+  try {
+    await write(!replace).catch(async (err) => {
+      if (errMessage(err) !== 'already-exists') throw err;
+      if (!(await confirmReplace(shortPath(path)))) return Promise.reject(null);
+      return write(false);
+    });
+  } catch (err) {
+    if (!err) return false; // kept the file that was there
+    logError('Could not save the file', err);
+    return false;
+  }
+  if (tab.note) tab.copied = text;
+  const open = () => invoke('open_editor_window', { root, openRel: rel, secondary: true }).catch((err) => logError('Could not open a new window', err));
+  toast(`Saved a copy to ${shortPath(path)}`, 'info', 9000, { label: 'Open', fn: open });
+  return true;
+}
+
+/** For systems without a window to choose a place. */
+function askWhereToSave(tab) {
   return new Promise((settle) => openPrompt({
     title: 'Save As',
     message: 'Path in this workspace.',
@@ -6817,7 +7071,14 @@ function saveTabAs(tab) {
   }));
 }
 
-async function saveAs(tab, value) {
+const confirmReplace = (name) => ask({
+  title: 'Replace existing file?',
+  message: `${name} already exists. Replace it?`,
+  buttons: [{ label: 'Cancel', value: null }, { label: 'Replace', kind: 'danger', value: 'replace' }],
+});
+
+/** `replace` is on when replacing a file has been agreed to. */
+async function saveAs(tab, value, replace = false) {
   const rel = normalizeRelInput(value);
   if (rel === tab.rel) {
     return saveTab(tab);
@@ -6827,18 +7088,13 @@ async function saveAs(tab, value) {
   const write = (createNew) => invoke('write_text_file', { root: state.root, rel, text: toDiskText(text, eol), expectedMtime: null, createNew });
   let stat;
   try {
-    stat = await write(true);
+    stat = await write(!replace);
   } catch (err) {
     if (errMessage(err) !== 'already-exists') {
       logError('Could not save the file', err);
       return false;
     }
-    const answer = await ask({
-      title: 'Replace existing file?',
-      message: `${rel} already exists. Replace it?`,
-      buttons: [{ label: 'Cancel', value: null }, { label: 'Replace', kind: 'danger', value: 'replace' }],
-    });
-    if (answer !== 'replace') return false;
+    if (!(await confirmReplace(rel))) return false;
     try {
       stat = await write(false);
     } catch (e) {
@@ -6865,6 +7121,7 @@ async function saveAs(tab, value) {
   loadGitBase(tab);
   setStatus(`Saved ${rel}`);
   await refreshTree();
+  noteOpened(rel);
   await refreshGit();
   return true;
 }
@@ -6931,7 +7188,10 @@ function checkDisk() {
         if (root !== state.root || isDirty(tab) || tab.mtime !== mtime) continue;
         const changed = toEditorText(file.text) !== tab.text;
         adoptDiskText(tab, file);
-        if (changed) state.coverage.stale.add(tab.rel);
+        if (changed) {
+          state.coverage.stale.add(tab.rel);
+          refreshSearchResults();
+        }
       } catch {}
     }
     renderTabStrips();
@@ -7062,8 +7322,17 @@ function toggleSidebar() {
 }
 
 function toggleTheme() {
-  state.theme = state.theme === 'dark' ? 'light' : 'dark';
-  state.settings.darkOverride = state.theme === 'dark';
+  setTheme(state.theme === 'dark' ? 'light' : 'dark');
+}
+
+/** 'light', 'dark', or 'system' to go along with the computer. */
+function setTheme(name) {
+  state.settings.themeAuto = name === 'system';
+  showTheme(state.settings.themeAuto ? systemTheme() : name);
+}
+
+function showTheme(theme) {
+  state.theme = theme;
   applyDomSettings();
   if (state.settings.sidebarTab === 'scm') renderSidebar();
   renderEditorGroups();
@@ -7272,7 +7541,7 @@ async function loadCoverageReport(pick) {
   try {
     let path = null;
     if (pick) {
-      path = await invoke('pick_file');
+      path = await invoke('pick_file', { dir: state.root });
       if (!path) return;
     }
     const data = await invoke('coverage_load', { root: state.root, path });
@@ -7363,13 +7632,41 @@ async function replaceAllWorkspace() {
   // Replacing works on the files on disk, so unsaved text has to get there first.
   if (!(await confirmDirtyForReplace())) return;
   const opts = searchOptions();
+  const { root } = state;
+  // Looked up now, so what is shown is what will change.
+  setStatus('Counting matches…');
+  let found;
+  try {
+    found = await invoke('workspace_search', { id: Date.now(), root, query: s.query, options: { ...opts, maxHits: 5000 } });
+    if (found.error) throw found.error;
+  } catch (err) {
+    logError('Could not look for matches', err);
+    return;
+  }
+  if (root !== state.root) return;
+  setStatus('');
+  const counts = new Map();
+  for (const hit of found.hits) counts.set(hit.rel, (counts.get(hit.rel) || 0) + 1);
+  if (!counts.size) {
+    toast('There are no matches to replace');
+    return;
+  }
+  const skip = new Set();
+  const about = () => {
+    const files = [...counts].filter(([rel]) => !skip.has(rel));
+    const matches = files.reduce((n, [, count]) => n + count, 0);
+    const more = found.hitsTruncated ? 'more than ' : '';
+    return files.length ? `Replace ${more}${counted(matches, 'match').replace('matchs', 'matches')} of “${s.query}” in ${more}${counted(files.length, 'file')} with ${s.replace ? `“${s.replace}”` : 'nothing'}?` : 'No files are chosen.';
+  };
   showModal({
-    title: 'Replace in workspace?',
-    message: `Replace all matches of "${s.query}" with "${s.replace}" across workspace files.`,
+    title: 'Replace in all files?',
+    message: about(),
+    bodyHtml: `<div class="replace-files">${[...counts].map(([rel, count]) => `<label title="${escapeHtml(rel)}"><input type="checkbox" checked data-replace-rel="${escapeHtml(rel)}" /><span class="path">${pathHtml(rel)}</span><span class="badge">${count}</span></label>`).join('')}</div>${found.hitsTruncated ? '<p>There are more matches than can be listed. Files that are not listed change as well.</p>' : ''}`,
     buttons: [
       { label: 'Cancel', kind: 'secondary', action: () => closeModal() },
       { label: 'Replace All', kind: 'primary', action: async () => {
         closeModal();
+        opts.skip = [...skip];
         setStatus('Replacing…');
         try {
           const result = await invoke('workspace_replace', { root: state.root, query: s.query, replacement: s.replace, options: opts });
@@ -7387,6 +7684,14 @@ async function replaceAllWorkspace() {
         }
       } },
     ],
+  });
+  document.querySelector('.replace-files').addEventListener('change', (ev) => {
+    const { replaceRel } = ev.target.dataset;
+    if (ev.target.checked) skip.delete(replaceRel);
+    else skip.add(replaceRel);
+    const card = ev.target.closest('.modal-card');
+    card.querySelector('p').textContent = about();
+    card.querySelector('.modal-actions .primary').disabled = skip.size === counts.size;
   });
 }
 
@@ -8168,7 +8473,9 @@ const SHORTCUTS = {
   'Mod+Alt+Shift+f': () => formatTab(activeTab()),
   'Mod+Alt+f': () => findInActive(true),
   'Mod+f': () => findInActive(),
-  'Mod+Shift+f': () => showSidebarTab('search', 'search-query'),
+  'Mod+Shift+f': () => searchEverywhere(),
+  F4: () => stepSearchHit(1),
+  'Shift+F4': () => stepSearchHit(-1),
   'Mod+Shift+e': () => showSidebarTab('files', 'tree-list'),
   'Mod+Shift+m': () => showSidebarTab('problems'),
   'Mod+p': () => openQuickOpen(),
@@ -8318,6 +8625,7 @@ async function boot() {
 
     // Everything the first screen needs is asked for at once.
     const { root, windowId } = state;
+    const homeLoad = state.platform === 'windows' ? null : invoke('home_dir').catch(() => null);
     const treeLoad = invoke('list_tree', { root });
     const trustLoad = invoke('folder_trusted', { root });
     const gitLoad = invoke('git_status', { root });
@@ -8325,6 +8633,7 @@ async function boot() {
     const notesLoad = invoke('load_notes', { windowId });
     for (const load of [treeLoad, trustLoad, gitLoad, notesLoad]) load.catch(() => {}); // handled where they are awaited
     const loaded = await invoke('load_state', { windowId, root });
+    state.home = await homeLoad;
     await fonts;
     applySettingsFromSaved(loaded.settings);
     state.recents = { files: loaded.recentFiles || [], folders: loaded.recentFolders || [] };
@@ -8362,6 +8671,7 @@ async function boot() {
     placeOtherNotes();
     if (!allTabs().length) renderEditorGroups();
     await treeShown;
+    showTreeSelection();
     await restoreDrafts(draftsLoad);
     await Promise.all([restoreReplaceUndo(), refreshGit(gitLoad), startCoverage()]);
     renderStatusBar();
@@ -8385,6 +8695,7 @@ async function boot() {
       checkDisk();
       refreshTree();
       refreshStyles();
+      refreshSearchResults(); // files that are not open may have changed too
     });
     setInterval(() => {
       if (!state.coverage.reportPath || state.coverage.loading || document.hidden) return;

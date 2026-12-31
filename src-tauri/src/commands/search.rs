@@ -48,6 +48,8 @@ pub struct SearchOptions {
     pub exclude: String,
     pub max_files: Option<usize>,
     pub max_hits: Option<usize>,
+    /// Files left alone, by their exact path.
+    pub skip: std::collections::HashSet<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -176,17 +178,19 @@ fn compile_filter(pattern: &str) -> Option<Regex> {
 struct Filters {
     include: Vec<Regex>,
     exclude: Vec<Regex>,
+    skip: std::collections::HashSet<String>,
 }
 
 impl Filters {
     fn new(opts: &SearchOptions) -> Self {
         let compile = |raw: &str| split_patterns(raw).iter().filter_map(|p| compile_filter(p)).collect();
-        Filters { include: compile(&opts.include), exclude: compile(&opts.exclude) }
+        Filters { include: compile(&opts.include), exclude: compile(&opts.exclude), skip: opts.skip.clone() }
     }
 
     fn matches(&self, rel: &str) -> bool {
         (self.include.is_empty() || self.include.iter().any(|r| r.is_match(rel)))
             && !self.exclude.iter().any(|r| r.is_match(rel))
+            && !self.skip.contains(rel)
     }
 }
 
@@ -665,6 +669,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn replacing_leaves_chosen_files_alone() {
+        let root = temp_root("skip");
+        std::fs::write(root.join("a.txt"), "old").unwrap();
+        std::fs::write(root.join("b.txt"), "old old").unwrap();
+        let opts = SearchOptions { skip: ["a.txt".to_string()].into(), ..Default::default() };
+        let (result, _) = replace_impl_tracked(&root.to_string_lossy(), "old", "new", opts);
+        assert_eq!((result.files_changed, result.replacements), (1, 2));
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(root.join("b.txt")).unwrap(), "new new");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

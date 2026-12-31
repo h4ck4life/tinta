@@ -683,61 +683,108 @@ fn reveal_command(abs: &Path, is_dir: bool) -> (String, Vec<String>, String) {
     }
 }
 
-#[tauri::command(async)]
-pub fn pick_folder() -> Result<Option<String>, String> {
-    run_picker("folder")
+#[tauri::command]
+pub async fn pick_folder(window: tauri::WebviewWindow, dir: Option<String>) -> Result<Option<String>, String> {
+    pick(window, Pick::Folder, dir).await
 }
 
-#[tauri::command(async)]
-pub fn pick_file() -> Result<Option<String>, String> {
-    run_picker("file")
+#[tauri::command]
+pub async fn pick_file(window: tauri::WebviewWindow, dir: Option<String>) -> Result<Option<String>, String> {
+    pick(window, Pick::File, dir).await
 }
 
-fn run_picker(kind: &str) -> Result<Option<String>, String> {
-    let (program, args): (String, Vec<String>) = if cfg!(target_os = "macos") {
-        let script = if kind == "folder" {
-            "POSIX path of (choose folder with prompt \"Open folder in Tinta\")"
-        } else {
-            "POSIX path of (choose file with prompt \"Open file in Tinta\")"
-        };
-        ("osascript".into(), vec!["-e".into(), script.into()])
-    } else if cfg!(target_os = "windows") {
-        let (dialog, select) = if kind == "folder" {
-            ("New-Object System.Windows.Forms.FolderBrowserDialog", "$d.SelectedPath")
-        } else {
-            ("New-Object System.Windows.Forms.OpenFileDialog", "$d.FileName")
-        };
-        let script = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; $d = {dialog}; if ($d.ShowDialog() -eq 'OK') {{ {select} }} else {{ exit 1 }}"
-        );
-        ("powershell".into(), vec!["-NoProfile".into(), "-Command".into(), script])
-    } else {
-        let (zenity, kdialog) = if kind == "folder" {
-            ("--file-selection --directory", "--getexistingdirectory")
-        } else {
-            ("--file-selection", "--getopenfilename")
-        };
-        let script = format!(
-            "if command -v zenity >/dev/null 2>&1; then exec zenity {zenity}; elif command -v kdialog >/dev/null 2>&1; then exec kdialog {kdialog}; else echo 'no folder picker available (install zenity or kdialog)' >&2; exit 2; fi"
-        );
-        ("sh".into(), vec!["-c".into(), script])
+/// Asks where to save a file, starting with `name` in `dir`. The dialog asks before replacing one.
+#[tauri::command]
+pub async fn pick_save_path(window: tauri::WebviewWindow, dir: String, name: String) -> Result<Option<String>, String> {
+    pick(window, Pick::Save(name), Some(dir)).await
+}
+
+enum Pick {
+    Folder,
+    File,
+    Save(String),
+}
+
+/// Has the Mac's save panel show the ending of a name. Hidden, it would turn "a.md" into "a.md.txt".
+#[cfg(any(target_os = "macos", windows))]
+fn show_endings() {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_foundation::{NSUserDefaults, ns_string};
+        NSUserDefaults::standardUserDefaults().setBool_forKey(false, ns_string!("NSNavLastUserSetHideExtensionButtonState"));
+    }
+}
+
+/// A chosen path as the open folder is named: dialogs give `/tmp/a` for `/private/tmp/a`. A link
+/// itself keeps its name, and so does a file that does not exist yet.
+fn real_path(path: &Path) -> String {
+    match (path.parent(), path.file_name()) {
+        (Some(dir), Some(name)) => paths::canonicalize(dir).join(name).to_string_lossy().into_owned(),
+        _ => path.to_string_lossy().into_owned(),
+    }
+}
+
+/// Shows the system's own dialog, attached to the window that asks.
+#[cfg(any(target_os = "macos", windows))]
+async fn pick(window: tauri::WebviewWindow, what: Pick, dir: Option<String>) -> Result<Option<String>, String> {
+    let (send, receive) = std::sync::mpsc::channel();
+    let parent = window.clone();
+    // Dialogs are made on the main thread, and waited for elsewhere.
+    window
+        .run_on_main_thread(move || {
+            let mut dialog = rfd::AsyncFileDialog::new().set_parent(&parent);
+            if let Some(dir) = dir.map(paths::strip_verbatim_prefix).filter(|dir| dir.is_dir()) {
+                dialog = dialog.set_directory(dir);
+            }
+            let answer: std::pin::Pin<Box<dyn Future<Output = Option<rfd::FileHandle>> + Send>> = match what {
+                Pick::Folder => Box::pin(dialog.pick_folder()),
+                Pick::File => Box::pin(dialog.pick_file()),
+                Pick::Save(name) => {
+                    show_endings();
+                    Box::pin(dialog.set_file_name(name).save_file())
+                }
+            };
+            tauri::async_runtime::spawn(async move {
+                let _ = send.send(answer.await.map(|file| real_path(file.path())));
+            });
+        })
+        .map_err(|e| detailed("The window to choose a file could not be shown.", e))?;
+    tauri::async_runtime::spawn_blocking(move || receive.recv())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| "The window to choose a file could not be shown.".to_string())
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+async fn pick(_window: tauri::WebviewWindow, what: Pick, dir: Option<String>) -> Result<Option<String>, String> {
+    let (zenity, kdialog, name) = match what {
+        Pick::Folder => ("--file-selection --directory", "--getexistingdirectory", String::new()),
+        Pick::File => ("--file-selection", "--getopenfilename", String::new()),
+        Pick::Save(name) => ("--file-selection --save --confirm-overwrite", "--getsavefilename", name),
     };
-    let out = crate::proc::command(&program)
-        .args(&args)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| detailed("The window to choose a file could not be shown.", format!("{program}: {e}")))?;
+    let script = format!(
+        "if command -v zenity >/dev/null 2>&1; then exec zenity {zenity} --filename=\"$1\"; elif command -v kdialog >/dev/null 2>&1; then exec kdialog {kdialog} \"$1\"; else echo 'no folder picker available (install zenity or kdialog)' >&2; exit 2; fi"
+    );
+    let start = format!("{}/{name}", dir.unwrap_or_else(|| ".".into()));
+    let out = tauri::async_runtime::spawn_blocking(move || {
+        crate::proc::command("sh").args(["-c", &script, "sh", &start]).stdin(std::process::Stdio::null()).output()
+    })
+    .await
+    .map_err(|e| detailed("The window to choose a file could not be shown.", e))?
+    .map_err(|e| detailed("The window to choose a file could not be shown.", e))?;
     picked(out.status.success(), &String::from_utf8_lossy(&out.stdout), &String::from_utf8_lossy(&out.stderr))
 }
 
 /// The chosen path, or `None` when the dialog was cancelled.
+#[cfg(any(test, not(any(target_os = "macos", windows))))]
 fn picked(ok: bool, stdout: &str, stderr: &str) -> Result<Option<String>, String> {
     let (path, problem) = (stdout.trim(), stderr.trim());
     if ok {
-        return Ok((!path.is_empty()).then(|| path.to_string()));
+        return Ok((!path.is_empty()).then(|| real_path(Path::new(path))));
     }
-    // Cancelling fails too: silently, or on a Mac with error -128 in the language of the system.
-    if problem.is_empty() || problem.ends_with("(-128)") {
+    // Cancelling fails too, silently.
+    if problem.is_empty() {
         return Ok(None);
     }
     Err(detailed("The window to choose a file could not be shown.", problem))
@@ -796,10 +843,12 @@ mod tests {
 
     #[test]
     fn cancelling_a_file_dialog_is_not_an_error() {
-        assert_eq!(picked(true, "/a/b.txt\n", ""), Ok(Some("/a/b.txt".into())));
+        // Compared as paths, as Windows joins them with its own slash.
+        let chosen = picked(true, "/no such place/b.txt\n", "").unwrap().unwrap();
+        assert_eq!(Path::new(&chosen), Path::new("/no such place/b.txt"));
+        #[cfg(target_os = "macos")]
+        assert_eq!(real_path(Path::new("/tmp/new file.txt")), "/private/tmp/new file.txt");
         assert_eq!(picked(false, "", ""), Ok(None));
-        assert_eq!(picked(false, "", "15:59: execution error: User canceled. (-128)\n"), Ok(None));
-        assert_eq!(picked(false, "", "15:59: execution error: Von der Person abgebrochen. (-128)"), Ok(None));
         assert!(picked(false, "", "no display").unwrap_err().ends_with("\nDetails: no display"));
     }
 
