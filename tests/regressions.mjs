@@ -25,6 +25,31 @@ async function runCommand(page, name) {
   await page.keyboard.press('Enter');
 }
 
+/** One pull request on the pretend GitHub, with a comment on the second line of note.txt. */
+function withPull() {
+  const E2E = window.__E2E__;
+  const said = (id, body, more = {}) => ({ id, author: { login: 'ana' }, body, createdAt: new Date(Date.now() - 7200000).toISOString(), state: 'SUBMITTED', diffHunk: '', ...more });
+  const thread = (id, line, body, more = {}) => ({ id, path: 'note.txt', line, startLine: line, originalLine: line, diffSide: 'RIGHT', startDiffSide: null, subjectType: 'LINE', isResolved: false, isOutdated: false, viewerCanReply: true, viewerCanResolve: true, viewerCanUnresolve: true, comments: { nodes: [said(`${id}c`, body)] }, ...more });
+  E2E.patches = { 'note.txt': '--- a/note.txt\n+++ b/note.txt\n@@ -1,4 +1,5 @@\n one\n-two\n+TWO\n+extra\n three\n four\n' };
+  E2E.pulls = {
+    7: {
+      id: 'P7', number: 7, title: 'Add a <discount>', body: 'Why **it** matters.\n\n![shot](https://example.com/a.png)', url: 'https://github.com/team/app/pull/7', state: 'OPEN', isDraft: false,
+      createdAt: new Date(Date.now() - 86400000).toISOString(), author: { login: 'ana' }, viewer: 'me', viewerDidAuthor: false, reviewDecision: 'REVIEW_REQUIRED',
+      baseRefName: 'main', baseRefOid: 'b'.repeat(40), headRefName: 'discount', headRefOid: 'a'.repeat(40), headRepositoryOwner: { login: 'ana' }, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', mayMerge: true, methods: ['MERGE', 'SQUASH'], method: 'SQUASH',
+      comments: { totalCount: 1, nodes: [said('t1', 'Please <img src=x onerror=alert(1)> have a look')] },
+      reviews: { nodes: [{ id: 'r1', author: { login: 'bo' }, body: 'Not yet', state: 'CHANGES_REQUESTED', submittedAt: new Date().toISOString() }] },
+      threads: [thread('T1', 2, 'Is this *right*?'), thread('T2', null, 'Old one', { isOutdated: true, isResolved: true })],
+      checks: { state: 'FAILURE', contexts: { nodes: [{ __typename: 'CheckRun', name: 'build', status: 'COMPLETED', conclusion: 'FAILURE', detailsUrl: 'https://github.com/x' }] } },
+    },
+  };
+}
+
+async function openPull(page) {
+  await page.click('[data-action="sidebar-tab"][data-tab="scm"]');
+  await page.click('.pull-row[data-number="7"]');
+  await page.waitForSelector('.review-file[data-rel="note.txt"]');
+}
+
 const tests = {
   async 'CRLF files keep their line endings'(open) {
     const page = await open(() => { window.__E2E__.files['note.txt'] = 'a\r\nb\r\n'; });
@@ -1727,6 +1752,159 @@ const tests = {
     await page.keyboard.press(`${MOD}+s`);
     await button(page, 'Replace').click();
     await waitDisk(page, 'src/kept.txt', 'other');
+  },
+
+  async 'a pull request is read, commented on and reviewed'(open) {
+    const page = await open(withPull);
+    await openPull(page);
+    // The first page: what it is about, checks, and what was said.
+    const talk = await page.textContent('.pull-page');
+    for (const words of ['Why it matters.', 'Picture: shot', 'have a look', 'asked for changes', 'Not yet', '1 failed', 'Is this right?']) assert.ok(talk.includes(words), `${words} in: ${talk}`);
+    assert.equal(await page.locator('.pull-page img').count(), 0, 'nothing is fetched from elsewhere');
+    assert.equal(await page.textContent('.review-file[data-rel="note.txt"] .pull-count'), '1');
+    const fetched = (await called(page, 'pull_fetch'))[0];
+    assert.deepEqual([fetched.base, fetched.head], ['b'.repeat(40), 'a'.repeat(40)]);
+    const read = (await called(page, 'git_review')).at(-1);
+    assert.deepEqual([read.from, read.to], ['b'.repeat(40), 'a'.repeat(40)]);
+
+    // A comment stands below its line, on either layout.
+    await page.click('.review-file[data-rel="note.txt"]');
+    for (const mode of ['split', 'unified']) {
+      await page.click(`[data-action="diff-mode"][data-mode="${mode}"]`);
+      await page.waitForSelector('.diff-view .pull-thread[data-thread="T1"]');
+      assert.match(await page.evaluate(() => document.querySelector('.pull-thread[data-thread="T1"]').closest('.pull-note').previousElementSibling.textContent), /TWO/);
+    }
+    // A new one on several lines: press one, then another with Shift.
+    await page.click('.comment-ln[data-side="LEFT"][data-line="2"]');
+    await page.waitForSelector('#pull-writing:focus');
+    await page.keyboard.type('Two li');
+    await page.click('.comment-ln[data-side="RIGHT"][data-line="3"]', { modifiers: ['Shift'] });
+    await page.locator('.pull-writing .note', { hasText: 'Lines 2–3' }).waitFor();
+    assert.equal(await page.inputValue('#pull-writing'), 'Two li', 'what was typed stays');
+    await page.keyboard.type('nes');
+    await page.keyboard.press(`${MOD}+Enter`);
+    await page.locator('.unsent', { hasText: 'Two lines' }).waitFor();
+    // Dragging over the numbers does the same.
+    const [from, to] = await Promise.all([4, 5].map((n) => page.locator(`.comment-ln[data-side="RIGHT"][data-line="${n}"]`).boundingBox()));
+    await page.mouse.move(from.x + 10, from.y + 8);
+    await page.mouse.down();
+    await page.mouse.move(to.x + 10, to.y + 8, { steps: 3 });
+    await page.mouse.up();
+    await page.locator('.pull-writing .note', { hasText: 'Lines 4–5' }).waitFor();
+    await page.keyboard.press('Escape');
+    assert.equal(await page.locator('.pull-writing').count(), 0, 'an empty box goes away');
+    // A reply, changed and deleted, and back again.
+    await page.click('[data-action="pull-reply"][data-id="T1"]');
+    await page.keyboard.type('Yes');
+    await page.click('[data-action="pull-add"]');
+    await page.click('.pull-thread [data-action="pull-edit"]');
+    await page.fill('#pull-writing', 'Yes, it is');
+    await page.click('[data-action="pull-add"]');
+    await page.click('.pull-thread [data-action="pull-delete"]');
+    await page.waitForFunction(() => !document.querySelector('.pull-thread .unsent'));
+    await page.click('.toast button:has-text("Undo")');
+    await page.locator('.pull-thread .unsent', { hasText: 'Yes, it is' }).waitFor();
+    // Nothing has been sent, and everything is kept.
+    assert.equal((await called(page, 'pull_send_review')).length, 0);
+    assert.deepEqual(await page.evaluate(() => { const d = window.__E2E__.pullDrafts[7]; return [d.comments.length, d.replies.length]; }), [1, 1]);
+
+    await page.click('#pull-finish');
+    await page.waitForSelector('#pull-note');
+    await page.check('[data-pull-event="REQUEST_CHANGES"]');
+    await page.fill('#pull-note', 'Nearly there');
+    await page.keyboard.press(`${MOD}+Enter`);
+    await page.locator('.toast', { hasText: 'Changes requested' }).waitFor();
+    const [sent] = await called(page, 'pull_send_review');
+    assert.deepEqual([sent.event, sent.body, sent.head, sent.anyway], ['REQUEST_CHANGES', 'Nearly there', 'a'.repeat(40), false]);
+    assert.deepEqual(sent.comments, [{ path: 'note.txt', side: 'RIGHT', line: 3, startLine: 2, startSide: 'LEFT', body: 'Two lines' }]);
+    assert.deepEqual(sent.replies, [{ thread: 'T1', body: 'Yes, it is' }]);
+    await page.waitForFunction(() => !document.querySelector('.unsent') && window.__E2E__.pullDrafts[7] === null);
+  },
+
+  async 'a review outlives new commits and lost connections'(open) {
+    const page = await open(withPull);
+    await openPull(page);
+    await page.click('.review-file[data-rel="note.txt"]');
+    for (const [line, text] of [[3, 'About extra'], [2, 'About TWO']]) {
+      await page.click(`.comment-ln[data-side="RIGHT"][data-line="${line}"]`);
+      await page.keyboard.type(text);
+      await page.keyboard.press(`${MOD}+Enter`);
+      await page.locator('.unsent', { hasText: text }).waitFor();
+    }
+    const finish = async () => {
+      await page.click('#pull-finish:not([disabled])');
+      await page.waitForSelector('#pull-note');
+      await button(page, 'Send Review').click();
+    };
+    await page.evaluate(() => { window.__E2E__.pullFails = true; });
+    await finish();
+    await page.locator('.toast', { hasText: 'Your comments are kept' }).waitFor();
+    assert.equal(await page.locator('.unsent').count(), 2);
+    // Meanwhile the author changed one line and moved the other.
+    await page.evaluate(() => {
+      const E2E = window.__E2E__;
+      E2E.pullFails = false;
+      E2E.pullMoves = () => {
+        E2E.pulls[7].headRefOid = 'c'.repeat(40);
+        E2E.patches['note.txt'] = '--- a/note.txt\n+++ b/note.txt\n@@ -1,4 +1,6 @@\n one\n-two\n+Two\n+new\n+extra\n three\n four\n';
+      };
+    });
+    await finish();
+    await button(page, 'Show New Changes').click();
+    await page.getByText('This line has changed since').waitFor();
+    await page.waitForFunction(() => [...document.querySelectorAll('.diff-view .pull-note')].some((n) => n.textContent.includes('About extra') && n.previousElementSibling.textContent.includes('extra')));
+    await finish();
+    await page.locator('.toast', { hasText: 'Review sent' }).waitFor();
+    const sent = (await called(page, 'pull_send_review')).at(-1);
+    assert.equal(sent.head, 'c'.repeat(40));
+    assert.deepEqual(sent.comments.map((c) => [c.line, c.body]), [[4, 'About extra']]);
+    assert.match(sent.body, /About TWO/);
+  },
+
+  async 'a pull request is merged, and one is only commented on by its author'(open) {
+    const page = await open(withPull);
+    await page.evaluate(() => { window.__E2E__.pulls[7].viewerDidAuthor = true; });
+    await runCommand(page, 'Review Pull Request…');
+    await page.locator('.palette-row', { hasText: 'Add a <discount>' }).waitFor();
+    await page.fill('#palette-input', 'https://github.com/team/app/pull/7/files');
+    await page.locator('.palette-row', { hasText: 'Open #7' }).waitFor();
+    await page.keyboard.press('Enter');
+    await page.waitForSelector('#pull-finish');
+    // From the keyboard: on to the first file, and a comment on its first change.
+    await page.waitForSelector('.review-file');
+    await page.keyboard.press('j');
+    await page.waitForSelector('.comment-ln');
+    await page.keyboard.press('c');
+    await page.waitForSelector('#pull-writing:focus');
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('k');
+    await page.waitForSelector('.pull-page');
+    await page.click('#pull-finish');
+    await page.waitForSelector('#pull-note');
+    assert.equal(await page.locator('[data-pull-event]').count(), 0);
+    await button(page, 'Send Review').click();
+    await page.locator('#pull-problem', { hasText: 'Write a note first' }).waitFor();
+    await page.keyboard.press('Escape');
+    await page.click('#pull-merge');
+    await page.getByText('Some checks have failed').waitFor();
+    await button(page, 'Squash and Merge').click();
+    await page.locator('.pull-state', { hasText: 'Merged' }).waitFor();
+    const [merged] = await called(page, 'pull_merge');
+    assert.deepEqual([merged.method, merged.head], ['SQUASH', 'a'.repeat(40)]);
+    assert.equal(await page.locator('#pull-merge').count(), 0);
+  },
+
+  async 'pull requests stay out of the way without GitHub'(open) {
+    const page = await open();
+    await page.click('[data-action="sidebar-tab"][data-tab="scm"]');
+    await page.waitForFunction(() => window.__E2E__.calls.some((c) => c.cmd === 'pull_place'));
+    assert.equal(await page.locator('.pulls-title').count(), 0);
+    const other = await open(() => { window.__E2E__.pullProblem = { kind: 'signed-out', message: 'You are not signed in to github.com.' }; });
+    await other.click('[data-action="sidebar-tab"][data-tab="scm"]');
+    await other.locator('.pulls-hint', { hasText: 'gh auth login' }).waitFor();
+    await other.evaluate(() => { delete window.__E2E__.pullProblem; window.__E2E__.pulls = {}; });
+    await other.click('.pulls-hint [data-action="pulls-refresh"]');
+    await other.getByText('No open pull requests').waitFor();
   },
 
   async 'saving asks for a place on Windows too'(open) {

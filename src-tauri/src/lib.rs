@@ -37,6 +37,7 @@ use commands::git::{
     git_stage, git_stash, git_stash_drop, git_stash_files, git_stash_list, git_stash_restore, git_status, git_unstage, git_write_rebase_todo,
 };
 use commands::git_sync::{git_add_remote, git_cancel, git_fetch, git_force_push_preview, git_pull, git_push};
+use commands::pulls::{pull_detail, pull_fetch, pull_list, pull_load_draft, pull_merge, pull_place, pull_resolve, pull_save_draft, pull_send_review};
 use commands::lsp_cmds::{
     lsp_change, lsp_close, lsp_organize_imports, lsp_restart, lsp_code_actions, lsp_completion, lsp_definition, lsp_document_symbols,
     lsp_completion_resolve, lsp_formatting, lsp_hover, lsp_open, lsp_poll, lsp_prepare_rename, lsp_references, lsp_rename,
@@ -194,6 +195,15 @@ pub fn run() {
             git_force_push_preview,
             git_add_remote,
             git_cancel,
+            pull_detail,
+            pull_fetch,
+            pull_list,
+            pull_load_draft,
+            pull_merge,
+            pull_place,
+            pull_resolve,
+            pull_save_draft,
+            pull_send_review,
             git_merge,
             git_rebase,
             git_cherry_pick,

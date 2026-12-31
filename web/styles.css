@@ -1736,6 +1736,346 @@ kbd {
   color: var(--text-muted);
 }
 
+/* ---------------- Pull requests ---------------- */
+.pulls-title {
+  margin-top: 8px;
+}
+
+.pulls-title .link-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-weight: 600;
+  color: inherit;
+}
+
+.pulls-group {
+  padding: 6px 14px 2px;
+  font-size: var(--fs-s);
+  color: var(--text-muted);
+}
+
+.pulls-more {
+  margin: 2px 14px 8px;
+}
+
+.pulls-hint .scm-row {
+  margin-top: 10px;
+  flex-wrap: wrap;
+}
+
+.pull-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pull-bar .about {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-m);
+  color: var(--text-muted);
+}
+
+.pull-bar .commit-id {
+  font-family: var(--font-mono);
+  color: var(--text);
+}
+
+.pull-state {
+  flex: none;
+  padding: 1px 8px;
+  border-radius: 99px;
+  font-size: var(--fs-s);
+  font-weight: 600;
+  color: var(--text-muted);
+  background: var(--bg-active);
+}
+
+.pull-state.state-OPEN {
+  color: var(--diff-add-fg);
+  background: var(--diff-add-bg);
+}
+
+.pull-state.state-MERGED {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.pull-state.state-CLOSED {
+  color: var(--diff-del-fg);
+  background: var(--diff-del-bg);
+}
+
+.dot {
+  display: inline-block;
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-faint);
+}
+
+.dot-ok { background: var(--success); }
+.dot-bad { background: var(--danger); }
+.dot-wait { background: var(--warning); }
+
+.review-talk {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.pull-count {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 3px;
+  font-size: var(--fs-s);
+  color: var(--text-muted);
+}
+
+.pull-count .icon {
+  width: 12px;
+  height: 12px;
+}
+
+.comment-ln {
+  position: relative;
+  cursor: pointer;
+}
+
+.diff-line .comment-ln:hover {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.diff-line.noted {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+/* Comments stay in view while long lines scroll sideways. */
+.pull-note {
+  position: sticky;
+  left: 0;
+  width: 640px;
+  max-width: 100%;
+  padding: 6px 12px 10px 52px;
+  font-family: var(--font-ui);
+  white-space: normal;
+}
+
+.git-detail-scroll:has(.pull-note) {
+  container-type: inline-size;
+}
+
+@supports (width: 1cqi) {
+  .diff-view .pull-note {
+    width: min(720px, 100cqi);
+    max-width: none;
+  }
+}
+
+.pull-thread,
+.pull-writing,
+.pull-card,
+.pull-note > .unsent {
+  margin-top: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-l);
+  background: var(--bg-elev);
+}
+
+.pull-thread .pull-writing {
+  padding: 0;
+  border: none;
+  background: none;
+}
+
+.pull-thread.folded {
+  padding: 5px 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-m);
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.pull-about {
+  margin-bottom: 6px;
+  font-size: var(--fs-s);
+  color: var(--text-muted);
+}
+
+.pull-about[data-click] {
+  cursor: pointer;
+}
+
+.pull-comment + .pull-comment {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-soft);
+}
+
+.pull-comment .meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--fs-s);
+  color: var(--text-muted);
+}
+
+.pull-comment .meta b {
+  font-size: var(--fs-m);
+  color: var(--text);
+}
+
+.pull-comment .meta .link-btn {
+  margin-left: 8px;
+}
+
+.did-APPROVED { color: var(--success); }
+.did-CHANGES_REQUESTED { color: var(--danger); }
+
+.unsent > .meta {
+  color: var(--accent);
+}
+
+.pull-text {
+  margin-top: 4px;
+  font-size: var(--fs-l);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.pull-text > :first-child { margin-top: 0; }
+.pull-text > :last-child { margin-bottom: 0; }
+
+.pull-text :is(p, ul, ol, pre, blockquote, table, details) {
+  margin: 6px 0;
+}
+
+.pull-text :is(ul, ol) {
+  padding-left: 20px;
+}
+
+.pull-text li:has(> input[type="checkbox"]) {
+  margin-left: -20px;
+  list-style: none;
+}
+
+.pull-text :is(h1, h2, h3, h4) {
+  margin: 12px 0 4px;
+  font-size: var(--fs-l);
+}
+
+.pull-text a {
+  color: var(--accent);
+}
+
+.pull-text code {
+  padding: 1px 4px;
+  border-radius: var(--r-s);
+  font-family: var(--font-mono);
+  font-size: var(--fs-m);
+  background: var(--bg-input);
+}
+
+.pull-text pre {
+  padding: 8px 10px;
+  overflow: auto;
+  border-radius: var(--r-m);
+  background: var(--bg-input);
+}
+
+.pull-text pre code {
+  padding: 0;
+}
+
+.pull-text blockquote {
+  padding-left: 10px;
+  border-left: 3px solid var(--border);
+  color: var(--text-muted);
+}
+
+.pull-text :is(th, td) {
+  padding: 3px 8px;
+  border: 1px solid var(--border-soft);
+}
+
+.pull-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.pull-writing textarea,
+#pull-note {
+  width: 100%;
+  height: auto;
+  min-height: 70px;
+  padding: 7px 9px;
+  line-height: 1.5;
+  resize: vertical;
+}
+
+.pull-writing .scm-row {
+  margin-top: 8px;
+}
+
+.pull-page {
+  max-width: 760px;
+  padding: 10px 16px 32px;
+}
+
+.pull-page h3 {
+  margin: 22px 0 6px;
+  font-size: var(--fs-l);
+}
+
+.pull-place {
+  margin-top: 12px;
+}
+
+.pull-card summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.pull-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 6px;
+}
+
+.pull-check .name {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.pull-verdicts {
+  display: grid;
+  gap: 8px;
+  margin: 4px 0 12px;
+}
+
+.pull-verdicts label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 /* ---------------- Blame ---------------- */
 .blame-row .blame-meta {
   position: sticky;

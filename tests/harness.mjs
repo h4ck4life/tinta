@@ -525,6 +525,37 @@ export function mockInitScript(hostPlatform) {
         return null;
       case 'restore_windows':
         return [];
+      // A pretend GitHub: `E2E.pulls` is what it answers, by number.
+      case 'pull_place':
+        if (E2E.pullProblem) throw E2E.pullProblem;
+        return E2E.pulls ? { repo: { host: 'github.com', owner: 'team', name: 'app' }, remote: 'origin', prefix: '' } : null;
+      case 'pull_list': {
+        const rows = Object.values(E2E.pulls).filter((p) => p.state === 'OPEN').map((p) => ({ number: p.number, title: p.title, isDraft: p.isDraft, updatedAt: p.createdAt, author: p.author, reviewDecision: p.reviewDecision }));
+        const mine = rows.filter((row) => E2E.pulls[row.number].viewerDidAuthor);
+        return { viewer: 'me', waiting: rows.filter((row) => !mine.includes(row)), mine, open: rows, total: rows.length, parent: null };
+      }
+      case 'pull_detail':
+        if (!E2E.pulls[args.number]) throw { kind: 'missing', message: 'There is no pull request with this number.' };
+        return structuredClone(E2E.pulls[args.number]);
+      case 'pull_fetch':
+        return null;
+      case 'pull_load_draft':
+        return E2E.pullDrafts?.[args.number] ?? null;
+      case 'pull_save_draft':
+        (E2E.pullDrafts ??= {})[args.number] = structuredClone(args.draft);
+        return null;
+      case 'pull_send_review':
+        if (E2E.pullMoves && !args.anyway) {
+          E2E.pullMoves();
+          delete E2E.pullMoves;
+          throw { kind: 'moved', message: 'There are new commits since you started reading.' };
+        }
+        if (E2E.pullFails) throw { kind: 'offline', message: 'github.com cannot be reached.' };
+        return null;
+      case 'pull_resolve':
+      case 'pull_merge':
+        if (cmd === 'pull_merge') Object.values(E2E.pulls).find((p) => p.id === args.id).state = 'MERGED';
+        return null;
       case 'pick_save_path':
         if (E2E.saveTo === undefined) throw 'no window here';
         return E2E.saveTo;

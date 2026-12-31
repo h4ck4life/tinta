@@ -206,7 +206,17 @@ function lineAttrs(row, pick) {
   return [on ? ' picked' : '', ` data-patch-line="${row.line}" role="checkbox" aria-checked="${on}" tabindex="0"`];
 }
 
-export function rowsToHtml(rows, pick = null) {
+/** Where a comment on this line would go; pressing the number starts one. */
+function commentHtml(row, no, notes) {
+  const { side, line } = notes.point(row);
+  return `<span class="ln comment-ln" role="button" data-click="pull-line" data-side="${side}" data-line="${line}" title="Comment on this line. Drag to comment on several.">${no ?? ''}</span>`;
+}
+
+/**
+ * `notes` adds comments: `{ point(row), marked: Set<row>, after(row) }`, where `after` is the HTML
+ * that goes below a row.
+ */
+export function rowsToHtml(rows, pick = null, notes = null) {
   const out = [];
   for (const row of rows) {
     if (row.type === 'hunk') {
@@ -222,7 +232,8 @@ export function rowsToHtml(rows, pick = null) {
       const cls = row.type === 'ctx' ? '' : ` ${row.type}`;
       const marker = row.type === 'add' ? '+' : row.type === 'del' ? '-' : ' ';
       const no = row.newNo ?? row.oldNo ?? '';
-      out.push(`<div class="diff-line${cls}${picked}"${attrs}>${numberHtml(no, attrs ? 0 : row.newNo)}<span class="marker">${marker}</span><span class="code">${codeHtml(row)}</span></div>`);
+      out.push(`<div class="diff-line${cls}${picked}${notes?.marked.has(row) ? ' noted' : ''}"${attrs}>${notes ? commentHtml(row, no, notes) : numberHtml(no, attrs ? 0 : row.newNo)}<span class="marker">${marker}</span><span class="code">${codeHtml(row)}</span></div>`);
+      if (notes) out.push(notes.after(row));
     }
   }
   return out.join('');
@@ -255,17 +266,17 @@ export function pairRows(rows) {
   return out;
 }
 
-export function rowsToSplitHtml(rows, pick = null) {
+export function rowsToSplitHtml(rows, pick = null, notes = null) {
   const cell = (row, no) => {
     if (!row) return '<div class="diff-cell empty"></div>';
     const [picked, attrs] = lineAttrs(row, pick);
     const cls = row.type === 'ctx' ? '' : ` ${row.type}`;
     const marker = row.type === 'add' ? '+' : row.type === 'del' ? '-' : ' ';
-    return `<div class="diff-cell diff-line${cls}${picked}"${attrs}>${numberHtml(no, attrs ? 0 : row.newNo)}<span class="marker">${marker}</span><span class="code">${codeHtml(row)}</span></div>`;
+    return `<div class="diff-cell diff-line${cls}${picked}${notes?.marked.has(row) ? ' noted' : ''}"${attrs}>${notes ? commentHtml(row, no, notes) : numberHtml(no, attrs ? 0 : row.newNo)}<span class="marker">${marker}</span><span class="code">${codeHtml(row)}</span></div>`;
   };
   return pairRows(rows)
     .map((pair) => (pair.full
       ? rowsToHtml([pair.full], pick)
-      : `<div class="diff-pair">${cell(pair.left, pair.left?.oldNo)}${cell(pair.right, pair.right?.newNo)}</div>`))
+      : `<div class="diff-pair">${cell(pair.left, pair.left?.oldNo)}${cell(pair.right, pair.right?.newNo)}</div>${notes ? [...new Set([pair.left, pair.right])].map((row) => (row ? notes.after(row) : '')).join('') : ''}`))
     .join('');
 }

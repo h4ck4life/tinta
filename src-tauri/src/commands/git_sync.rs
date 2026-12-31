@@ -22,7 +22,7 @@ fn running() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, Arc<AtomicBool>
 }
 
 /// Runs a Git command that may use the network. `None` when it was cancelled.
-fn run_remote(root: &Path, args: &[String]) -> Option<Output> {
+pub(super) fn run_remote(root: &Path, args: &[String]) -> Option<Output> {
     if !crate::trust::is_trusted(root) {
         return Some(could_not_run("this folder is not trusted"));
     }
@@ -41,7 +41,7 @@ fn run_remote(root: &Path, args: &[String]) -> Option<Output> {
 
     let cancel = Arc::new(AtomicBool::new(false));
     running().insert(root.to_path_buf(), cancel.clone());
-    let result = command.spawn().map(|child| wait(child, &cancel)).unwrap_or_else(|e| Some(could_not_run(e)));
+    let result = command.spawn().map(|child| wait(child, &cancel, None)).unwrap_or_else(|e| Some(could_not_run(e)));
     let mut jobs = running();
     if jobs.get(root).is_some_and(|job| Arc::ptr_eq(job, &cancel)) {
         jobs.remove(root);
@@ -49,13 +49,15 @@ fn run_remote(root: &Path, args: &[String]) -> Option<Output> {
     result
 }
 
-fn wait(mut child: Child, cancel: &AtomicBool) -> Option<Output> {
+/// Waits for a command. `None` when it was cancelled, or took longer than `limit`.
+pub(super) fn wait(mut child: Child, cancel: &AtomicBool, limit: Option<Duration>) -> Option<Output> {
+    let since = Instant::now();
     let stdout = collect(child.stdout.take());
     let stderr = collect(child.stderr.take());
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if cancel.load(Ordering::Relaxed) => {
+            Ok(None) if cancel.load(Ordering::Relaxed) || limit.is_some_and(|limit| since.elapsed() > limit) => {
                 stop(&mut child);
                 return None;
             }
