@@ -185,7 +185,7 @@ jobs:
           body: |
             ## tinta ${{ github.ref_name }}
 
-            Native Rust/Tauri text editor with file tree, git working tree, Markdown/Mermaid diagrams and a diagram studio.
+            A fast, quiet text editor for code and Markdown.
 
             | Asset | Platform |
             | --- | --- |
