@@ -39,17 +39,11 @@ No AI, no telemetry, no terminal.
 
 **Completion** shows what each suggestion is, with its description.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/completion-dark.png">
-  <img src="assets/screenshots/completion-light.png" alt="Completion for a Rust value, listing its methods and fields beside a short description">
-</picture>
+<img src="assets/screenshots/completion-dark.png" alt="Completion for a Rust value, listing its methods and fields beside a short description, in dark mode">
 
 **Git changes** side by side, ready to stage piece by piece.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/git-dark.png">
-  <img src="assets/screenshots/git-light.png" alt="A changed file, before and after, beside the lists of staged and unstaged files">
-</picture>
+<img src="assets/screenshots/git-light.png" alt="A changed file, before and after, beside the lists of staged and unstaged files, in light mode">
 
 ## Shortcuts
 
