@@ -135,4 +135,4 @@ Releases are cut with `scripts/release.sh <version>`, which runs the checks and 
 
 ## License
 
-MIT. Tauri is MIT/Apache-2.0 licensed. The frontend uses CodeMirror (MIT), marked (MIT), DOMPurify (MPL-2.0/Apache-2.0), KaTeX (MIT) and Mermaid (MIT).
+MIT. Tauri is MIT/Apache-2.0 licensed. The frontend uses CodeMirror (MIT), marked (MIT), DOMPurify (MPL-2.0/Apache-2.0), KaTeX (MIT) and Mermaid (MIT). The Geist and Geist Mono fonts are licensed under the [SIL Open Font License](licenses/Geist-OFL.txt).

@@ -22,6 +22,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/tinta"
 chmod +x "$APP/Contents/MacOS/tinta"
 cp "$ROOT/assets/icon.icns" "$APP/Contents/Resources/icon.icns"
+cp "$ROOT/LICENSE" "$ROOT/licenses/Geist-OFL.txt" "$APP/Contents/Resources/"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
