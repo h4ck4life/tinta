@@ -754,6 +754,9 @@ const tests = {
     await openHover();
     await page.keyboard.press('Escape');
     await page.waitForFunction(() => !document.querySelector('.hover-card'));
+    // The pointer still rests on the word, which must not open it again.
+    await page.waitForTimeout(700);
+    assert.equal(await page.locator('.hover-card').count(), 0);
     await openHover();
     await page.keyboard.press(`${MOD}+1`);
     await page.waitForFunction(() => !document.querySelector('.hover-card'));

@@ -655,6 +655,7 @@ export function createTabState({ text, rel, wordWrap, indentWidth, useTabs, call
 
 const hoverSource = Facet.define();
 const readyHover = new WeakMap(); // content fetched for a hover opened from the keyboard
+const dismissed = new WeakSet(); // editors whose popovers were closed and the pointer has not moved since
 
 function hoverTooltipFor(view, pos, content) {
   const word = view.state.wordAt(pos);
@@ -669,7 +670,8 @@ const docsHover = hoverTooltip(
     const ready = readyHover.get(view);
     if (ready) return hoverTooltipFor(view, pos, ready);
     const [source] = view.state.facet(hoverSource);
-    return source ? source(view, pos).then((content) => (content ? hoverTooltipFor(view, pos, content) : null)) : null;
+    if (!source || dismissed.has(view)) return null;
+    return source(view, pos).then((content) => (content && !dismissed.has(view) ? hoverTooltipFor(view, pos, content) : null));
   },
   { hideOnChange: true, hoverTime: 450 },
 );
@@ -703,6 +705,7 @@ export function showSignature(view, pos, dom) {
 
 /** Closes hover and signature popovers. Returns whether there was anything to close. */
 export function closePopovers(view) {
+  dismissed.add(view);
   const open = hasHoverTooltips(view.state) || signatureShown(view.state);
   if (open) view.dispatch({ effects: [closeHoverTooltips, setSignature.of(null)] });
   return open;
@@ -712,6 +715,7 @@ function popovers(hover) {
   return [
     hover ? hoverSource.of(hover) : [],
     docsHover,
+    EditorView.domEventHandlers({ mousemove: (_event, view) => { dismissed.delete(view); } }),
     signatureField,
     EditorView.focusChangeEffect.of((_state, focusing) => (focusing ? null : setSignature.of(null))),
     // Stay inside the window and clear of the status bar.
