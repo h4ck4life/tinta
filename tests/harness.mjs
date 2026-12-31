@@ -173,6 +173,7 @@ export function mockInitScript(hostPlatform) {
     sidebarTab: 'files',
     splitRatio: 0.5,
     darkOverride: true,
+    expandedFolders: ['src', 'docs', 'assets', 'many'],
     scrollSync: true,
     wordWrap: false,
     minimap: null,
@@ -248,6 +249,8 @@ export function mockInitScript(hostPlatform) {
     switch (cmd) {
       case 'app_version':
         return '0.1.0';
+      case 'home_dir':
+        return '/Users/someone';
       case 'platform_name':
         return E2E.platform || (hostPlatform === 'darwin' ? 'macos' : 'windows');
       case 'launch_info':
@@ -522,6 +525,9 @@ export function mockInitScript(hostPlatform) {
         return null;
       case 'restore_windows':
         return [];
+      case 'pick_save_path':
+        if (E2E.saveTo === undefined) throw 'no window here';
+        return E2E.saveTo;
       case 'pick_file':
         return E2E.picked || null;
       case 'pick_folder':

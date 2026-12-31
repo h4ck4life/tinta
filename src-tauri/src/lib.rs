@@ -25,7 +25,7 @@ use commands::editor::{
 };
 use commands::fs::{
     copy_path, create_file, create_folder, delete_path, files_stat, launch_info,
-    list_tree, move_path, open_external, pick_file, pick_folder, read_media, read_text_file,
+    list_tree, move_path, open_external, pick_file, pick_folder, pick_save_path, read_media, read_text_file,
     rename_path, reveal_in_file_manager, write_text_file,
 };
 use commands::git::{
@@ -98,6 +98,12 @@ fn platform_name() -> String {
     std::env::consts::OS.to_string()
 }
 
+/// The user's own folder, which paths show as `~`.
+#[tauri::command]
+fn home_dir() -> Option<String> {
+    std::env::var("HOME").ok().filter(|home| home.len() > 1).map(|home| home.trim_end_matches('/').to_string())
+}
+
 pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(navigation_guard())
@@ -134,6 +140,7 @@ pub fn run() {
             app_version,
             frontend_log,
             platform_name,
+            home_dir,
             launch_info,
             trust::folder_trusted,
             trust::trust_folder,
@@ -151,6 +158,7 @@ pub fn run() {
             reveal_in_file_manager,
             pick_folder,
             pick_file,
+            pick_save_path,
             open_external,
             workspace_search,
             search_cancel,
