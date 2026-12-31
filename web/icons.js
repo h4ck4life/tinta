@@ -28,6 +28,8 @@ const ICONS = {
   blame: '<circle cx="8" cy="5.2" r="2.6"/><path d="M3 13.5c.3-2.6 2.3-4 5-4s4.7 1.4 5 4"/>',
   theme: '<circle cx="8" cy="8" r="5.5"/><path d="M8 2.5a5.5 5.5 0 0 1 0 11z" fill="currentColor"/>',
   commands: '<path d="m3 4.5 3.5 3.5L3 11.5M8 12h5"/>',
+  up: '<path d="M8 13V3.5M4 7.3l4-4 4 4"/>',
+  down: '<path d="M8 3v9.5M4 8.7l4 4 4-4"/>',
   chevron: '<path d="m6 4 4 4-4 4"/>',
   close: '<path d="m4.3 4.3 7.4 7.4M11.7 4.3l-7.4 7.4"/>',
   more: '<g fill="currentColor" stroke="none"><circle cx="3.5" cy="8" r="1.2"/><circle cx="8" cy="8" r="1.2"/><circle cx="12.5" cy="8" r="1.2"/></g>',

@@ -24,7 +24,7 @@
         "titleBarStyle": "Overlay",
         "hiddenTitle": true,
         "trafficLightPosition": { "x": 14, "y": 20 },
-        "backgroundColor": "#1b1c1d"
+        "backgroundColor": "#1f1d1a"
       }
     ],
     "security": {
