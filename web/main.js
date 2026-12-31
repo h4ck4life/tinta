@@ -1399,7 +1399,7 @@ function onDocumentContextMenu(ev) {
       { separator: true },
       { label: 'Copy Path', action: () => copyText(fullPath().join(state.root, rel)) },
       { label: 'Copy Relative Path', action: () => copyText(rel) },
-      { label: state.isMac ? 'Reveal in Finder' : 'Reveal in File Manager', action: () => invoke('reveal_in_file_manager', { root: state.root, rel }).catch((e) => logError(`Could not show it in ${state.isMac ? 'Finder' : 'the file manager'}`, e)) },
+      revealItem(rel),
       { label: 'Open in New Window', action: () => openInNewWindow(rel) },
     ];
     if (!isDir) {
@@ -1439,7 +1439,7 @@ function onDocumentContextMenu(ev) {
         { label: 'Copy Path', action: () => copyText(fullPath().join(state.root, tab.rel)) },
         { label: 'Copy Relative Path', action: () => copyText(tab.rel) },
         { label: 'Show in Files', action: () => showInFiles(tab.rel) },
-        { label: state.isMac ? 'Reveal in Finder' : 'Reveal in File Manager', action: () => invoke('reveal_in_file_manager', { root: state.root, rel: tab.rel }).catch((e) => logError(`Could not show it in ${state.isMac ? 'Finder' : 'the file manager'}`, e)) },
+        revealItem(tab.rel),
         { label: 'Open in New Window', action: () => openInNewWindow(tab.rel) },
         ]),
       ],
@@ -2841,11 +2841,20 @@ function fitFolderPath() {
   }
 }
 
+/** The menu item that shows a file, or the open folder for '', where the system keeps it. */
+function revealItem(rel) {
+  const place = state.isMac ? 'Finder' : state.platform === 'windows' ? 'File Explorer' : 'File Manager';
+  return {
+    label: `Reveal in ${place}`,
+    action: () => invoke('reveal_in_file_manager', { root: state.root, rel }).catch((e) => logError(`Could not show it in ${place}`, e)),
+  };
+}
+
 function folderMenuItems() {
   const recent = (state.recents.folders || []).map((f) => f.path ?? f).filter((path) => path !== state.root).slice(0, 5);
   return [
     { label: 'Copy Path', action: () => copyText(state.root) },
-    { label: state.isMac ? 'Reveal in Finder' : 'Reveal in File Manager', action: () => invoke('reveal_in_file_manager', { root: state.root, rel: '' }).catch((e) => logError(`Could not show it in ${state.isMac ? 'Finder' : 'the file manager'}`, e)) },
+    revealItem(''),
     { separator: true },
     { label: 'Open Folder…', action: () => handleAction('open-folder', document.body) },
     ...recent.map((path) => ({ label: shortPath(path), action: () => openRecentFolder(path) })),

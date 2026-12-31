@@ -1671,6 +1671,9 @@ const tests = {
     assert.match(await placeOf('windows', 'C:\\Users\\someone\\Work\\clients\\a rather long name\\projects\\editor'), /^C:\\….*\\projects$/);
     await page.click('#open-folder-name');
     await page.locator('.context-menu button', { hasText: 'Copy Path' }).waitFor();
+    await page.locator('.context-menu button', { hasText: 'Reveal in' }).click();
+    await waitCall(page, 'reveal_in_file_manager');
+    assert.deepEqual((await called(page, 'reveal_in_file_manager'))[0], { root: '/ws', rel: '' });
   },
 
   async 'search takes the selection, stays current, and is stepped through'(open) {
