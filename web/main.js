@@ -7579,7 +7579,14 @@ function onQuitCancelled() {
   scheduleDraftSave();
 }
 
+/** Settles once the two main fonts are ready, so the first screen is not drawn twice. Never holds it up for long. */
+function fontsReady() {
+  const fonts = ['Geist Variable', 'Geist Mono Variable'].map((name) => document.fonts.load(`13px "${name}"`, 'a'));
+  return Promise.race([Promise.allSettled(fonts), new Promise((done) => { setTimeout(done, 200); })]);
+}
+
 async function boot() {
+  const fonts = fontsReady();
   try {
     const bootInfo = window.__TINTA_BOOT__ || null;
     const [info, platform, version] = await Promise.all([
@@ -7604,6 +7611,7 @@ async function boot() {
     const draftsLoad = invoke('load_drafts', { windowId, root }).catch(() => null);
     for (const load of [treeLoad, trustLoad, gitLoad]) load.catch(() => {}); // handled where they are awaited
     const loaded = await invoke('load_state', { windowId, root });
+    await fonts;
     applySettingsFromSaved(loaded.settings);
     state.recents = { files: loaded.recentFiles || [], folders: loaded.recentFolders || [] };
     state.windowPlacement = loaded.settings?.windowPlacement || null;
