@@ -1283,7 +1283,7 @@ kbd {
   flex-direction: column;
   align-items: stretch;
   gap: 8px;
-  padding: 8px 8px 12px 12px;
+  padding: 10px 8px 12px 14px;
 }
 
 .commit-head .subject {
@@ -1671,15 +1671,81 @@ kbd {
   color: var(--text-muted);
 }
 
+.commit-top {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.commit-subject {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  padding-top: 2px;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.commit-id {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-family: var(--font-mono);
+  cursor: pointer;
+}
+
+.commit-id:hover {
+  color: var(--accent);
+}
+
 .commit-body {
-  max-height: 22vh;
+  max-width: 760px;
+  max-height: 38vh;
   margin-top: 6px;
   overflow: auto;
   font-size: var(--fs-l);
-  line-height: 1.5;
-  white-space: pre-wrap;
+  line-height: 1.55;
   overflow-wrap: anywhere;
   user-select: text;
+}
+
+.commit-body > * { margin: 0 0 8px; }
+.commit-body > :last-child { margin-bottom: 0; }
+
+.commit-body ul,
+.commit-body ol {
+  padding-left: 20px;
+}
+
+.commit-body li + li { margin-top: 3px; }
+
+.commit-body code,
+.commit-body pre {
+  font-family: var(--font-mono);
+  font-size: var(--fs-m);
+}
+
+.commit-body code {
+  padding: 1px 4px;
+  border-radius: var(--r-s);
+  background: var(--bg-active);
+}
+
+.commit-body pre {
+  overflow: auto;
+  padding: 8px 10px;
+  border-radius: var(--r-m);
+  background: var(--bg-input);
+}
+
+.commit-body .trailers {
+  color: var(--text-muted);
+  font-size: var(--fs-s);
 }
 
 .commit-head .commit-body {
@@ -1783,17 +1849,26 @@ kbd {
   right: 30px;
   display: flex;
   align-items: center;
-  height: 26px;
+  height: 30px;
+}
+
+/* Below the name, as its icon has a column of its own. */
+.sidebar .pull-row {
+  padding-left: 33px;
+}
+
+.sidebar .pulls-none {
+  padding: 2px 14px 8px 39px;
 }
 
 .pulls-group {
-  padding: 6px 14px 2px;
+  padding: 6px 14px 2px 39px;
   font-size: var(--fs-s);
   color: var(--text-muted);
 }
 
 .pulls-more {
-  margin: 2px 14px 8px;
+  margin: 2px 14px 8px 39px;
 }
 
 .pulls-hint .scm-row {
@@ -2192,6 +2267,15 @@ kbd {
   color: var(--text);
 }
 
+/* In the history the message is what one looks for, so it gets a second line. */
+[data-click="history-row"] .subject {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-height: 1.4;
+  white-space: normal;
+}
+
 .commit-row .meta {
   color: var(--text-muted);
   font-size: var(--fs-s);
@@ -2523,27 +2607,48 @@ kbd {
 }
 
 .scm-list {
-  padding-top: 6px;
+  padding-top: 8px;
 }
 
+/* What there is to commit, and then where to go from here. */
 .nav-rows {
-  padding: 6px 0 10px;
+  margin-top: 8px;
+  padding: 8px 0 10px;
+  border-top: 1px solid var(--border-soft);
+}
+
+.nav-row,
+.clean-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  height: 30px;
+  margin: 0 6px;
+  padding: 0 8px;
+  font-size: var(--fs-l);
 }
 
 .nav-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
   width: calc(100% - 12px);
-  height: 26px;
-  margin: 0 6px;
-  padding: 0 8px;
   border: 0;
   border-radius: var(--r-m);
   background: none;
   color: var(--text);
-  font-size: var(--fs-l);
   text-align: left;
+}
+
+.nav-row > .icon,
+.clean-row > .icon {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.clean-row {
+  color: var(--text-muted);
+}
+
+.clean-row > .icon {
+  color: var(--success);
 }
 
 .nav-row:hover {
@@ -2559,9 +2664,80 @@ kbd {
   transform: rotate(90deg);
 }
 
-.sync-line:first-letter {
+.sync-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+  padding: 0 6px 0 14px;
+  color: var(--text-muted);
+  font-size: var(--fs-s);
+}
+
+.sync-row + .panel-scroll,
+.scm-sync + .panel-scroll {
+  margin-top: 8px;
+  border-top: 1px solid var(--border-soft);
+}
+
+.sync-row .grow {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sync-line::first-letter {
   text-transform: uppercase;
 }
+
+.soft-btn {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px 0 7px;
+  border: 0;
+  border-radius: var(--r-m);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: var(--fs-m);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.soft-btn:hover {
+  filter: brightness(1.12);
+}
+
+.soft-btn:disabled {
+  opacity: 0.5;
+}
+
+.soft-btn .icon {
+  width: 12px;
+  height: 12px;
+}
+
+.spin-box {
+  display: flex;
+  justify-content: center;
+  width: 26px;
+}
+
+.spin-box .spinner {
+  width: 12px;
+  height: 12px;
+  margin: 0;
+}
+
+/* Offered once it takes a while, and never under a finger that has just pressed Push. */
+.late {
+  animation: appear 0.2s 0.7s both;
+}
+
+@keyframes appear { from { visibility: hidden; opacity: 0; } }
 
 .scm-sync {
   padding: 0 14px;

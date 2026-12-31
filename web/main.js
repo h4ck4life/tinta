@@ -48,6 +48,8 @@ import { parseUnifiedDiff, buildUnifiedDiff, codeHtml, rowsToHtml, rowsToSplitHt
 import { colorLines, colorRows } from './diff-color.js';
 import { commentToSafeHtml, renderMarkdownTo, renderMermaidTo, markdownToSafeHtml, scrollToAnchor } from './preview.js';
 import * as pulls from './pulls.js';
+import { commitBodyHtml } from './commit.js';
+import { morph } from './morph.js';
 import {
   fullPaths,
   applyChanges, branchName, branchNameProblem, detectEol, editsToChanges, hasConflictMarkers, hasMixedEol, lineChanges, minimalChange, positionToOffset, rebaseChanges, resolveRel, tidyChanges,
@@ -1590,7 +1592,7 @@ function wireSidebarGrip() {
 // Workspace and files
 // ---------------------------------------------------------------------------
 
-async function refreshTree() {
+async function refreshTree(draw = true) {
   const { root } = state;
   try {
     const { entries, truncated } = await invoke('list_tree', { root });
@@ -1602,7 +1604,7 @@ async function refreshTree() {
   } catch (err) {
     logError('Could not read the folder', err);
   }
-  renderSidebar();
+  if (draw) renderSidebar();
 }
 
 /** @returns {any} */
@@ -2764,7 +2766,8 @@ function renderSidebar() {
   if (!sidebar) return;
   const focus = captureFocus(sidebar);
   const oldScroll = sidebar.querySelector('.panel-scroll');
-  const keep = sidebar.dataset.tab === state.settings.sidebarTab ? oldScroll?.scrollTop || 0 : 0;
+  const otherTab = sidebar.dataset.tab !== state.settings.sidebarTab;
+  const keep = otherTab ? 0 : oldScroll?.scrollTop || 0;
   sidebar.dataset.tab = state.settings.sidebarTab;
   document.getElementById('app').classList.toggle('scm-open', state.settings.sidebarOpen && state.settings.sidebarTab === 'scm');
   const treeFocused = document.activeElement?.id === 'tree-list';
@@ -2773,16 +2776,16 @@ function renderSidebar() {
   const tab = state.settings.sidebarTab;
   const sideTab = (id, name, glyph, count = 0) => `
       <button class="side-tab ${tab === id ? 'active' : ''}" role="tab" aria-selected="${tab === id}" data-action="sidebar-tab" data-tab="${id}" title="${name}" aria-label="${name}${count ? `, ${count}` : ''}">${icon(glyph)}${countBadge(count)}</button>`;
-  sidebar.innerHTML = `
-    <div class="side-tabs" role="tablist" aria-label="Sidebar">
+  if (!document.getElementById('sidebar-panel')) {
+    sidebar.innerHTML = '<div class="side-tabs" role="tablist" aria-label="Sidebar"></div><div class="panel" id="sidebar-panel"></div>';
+  }
+  morph(sidebar.firstElementChild, `
       ${sideTab('files', 'Files', 'files')}
       ${sideTab('search', 'Search', 'search')}
       ${sideTab('scm', 'Git', 'git', scmCount)}
-      ${sideTab('problems', 'Problems', 'problems', diag.total)}
-    </div>
-    <div class="panel" id="sidebar-panel"></div>
-  `;
+      ${sideTab('problems', 'Problems', 'problems', diag.total)}`);
   const panel = document.getElementById('sidebar-panel');
+  if (otherTab) panel.replaceChildren();
   if (tab === 'files') renderFilesPanel(panel);
   else if (tab === 'search') renderSearchPanel(panel);
   else if (tab === 'scm') renderScmPanel(panel);
@@ -2877,7 +2880,7 @@ const MENU_ARROW = `<span class="menu-arrow">${icon('chevron')}</span>`;
 function renderFilesPanel(panel) {
   const filtering = !!state.treeFilter.trim();
   state.treeEntries = visibleTreeEntries();
-  panel.innerHTML = `
+  morph(panel, `
     <div class="folder-row">
       <button class="folder-name" id="open-folder-name" data-action="folder-menu" data-menu aria-haspopup="menu" title="${escapeHtml(state.root)}" aria-label="${escapeHtml(`Open folder: ${state.root}`)}"><strong>${escapeHtml(state.projectName || state.root)}</strong>${MENU_ARROW}<span class="dir"></span></button>
       <button class="icon-btn" data-action="new-file" title="New file" aria-label="New file">${icon('plus')}</button>
@@ -2886,13 +2889,22 @@ function renderFilesPanel(panel) {
     <div class="panel-header">
       <input id="tree-filter" class="input grow" aria-label="Filter files" placeholder="Filter files" value="${escapeHtml(state.treeFilter)}" spellcheck="false" />
     </div>
-    <div class="panel-scroll" id="tree-list" role="tree" aria-label="Files" tabindex="0"></div>
+    <div class="panel-scroll" id="tree-list" role="tree" aria-label="Files" tabindex="0" data-keep></div>
     <div class="panel-footer">
       ${state.treeTruncated ? `<span class="tree-truncated" title="Files past this limit are not in the file list, Go to File or search. Open a smaller folder to reach them.">First ${state.tree.filter((e) => !e.isDir).length} files only</span>` : ''}
       <span id="tree-shown">${filtering ? `${state.treeEntries.length} shown` : ''}</span>
     </div>
-  `;
+  `);
   const list = panel.querySelector('#tree-list');
+  if (!wiredLists.has(list)) wireTree(list);
+  renderTreeRows();
+  fitFolderPath();
+}
+
+const wiredLists = new WeakSet();
+
+function wireTree(list) {
+  wiredLists.add(list);
   list.addEventListener('scroll', () => {
     // Near the top there are fewer spare rows, so arriving there always draws the first ones.
     const first = firstTreeRow(list);
@@ -2904,8 +2916,6 @@ function renderFilesPanel(panel) {
   }).observe(list);
   list.addEventListener('keydown', onTreeKeydown);
   wireTreeDrag(list);
-  renderTreeRows();
-  fitFolderPath();
 }
 
 function refreshTreeRows() {
@@ -3186,7 +3196,7 @@ const narrowed = (s) => !!(s.include.trim() || s.exclude.trim());
 
 function renderSearchPanel(panel) {
   const s = state.search;
-  panel.innerHTML = `
+  morph(panel, `
     <div class="panel-header search-form">
       <div class="field">
         <input id="search-query" class="input full" aria-label="Search" placeholder="Search in files" value="${escapeHtml(s.query)}" spellcheck="false" />
@@ -3202,8 +3212,8 @@ function renderSearchPanel(panel) {
       <input id="search-include" class="input wide" aria-label="Files to include" placeholder="Only in, such as *.rs, src/**" value="${escapeHtml(s.include)}" spellcheck="false" />
       <input id="search-exclude" class="input wide" aria-label="Files to exclude" placeholder="Not in" value="${escapeHtml(s.exclude)}" spellcheck="false" />` : ''}
     </div>
-    <div id="search-results" class="panel-scroll"></div>
-  `;
+    <div id="search-results" class="panel-scroll" data-keep></div>
+  `);
   renderSearchResults();
   if (s.stale) refreshSearchResults();
 }
@@ -3341,45 +3351,48 @@ function timeAgo(ms) {
   return minutes < 60 * 48 ? 'yesterday' : `${Math.floor(minutes / 60 / 24)} days ago`;
 }
 
-/** The line under the buttons: what is running, or how this branch relates to the server. */
+/** How this branch relates to the server. */
 function syncLineHtml(g) {
-  if (state.gitRemote) {
-    return `<span class="grow">${state.gitCancelling ? 'Cancelling' : escapeHtml(state.gitBusy)}…</span>
-      <button class="link-btn" data-action="git-cancel" ${state.gitCancelling ? 'disabled' : ''}>Cancel</button>`;
-  }
-  if (g.hasRemote === false) return '<span class="grow">No remote yet</span><button class="link-btn" data-action="add-remote">Add…</button>';
-  if (g.detached) return '<span class="grow">Not on a branch</span>';
-  if (g.upstreamGone) return `<span class="grow">${escapeHtml(g.upstream)} was deleted on the server</span>`;
-  if (!g.upstream) return '<span class="grow">This branch is only on this computer</span>';
+  if (g.hasRemote === false) return 'No remote yet';
+  if (g.detached) return 'Not on a branch';
+  if (g.upstreamGone) return `${escapeHtml(g.upstream)} was deleted on the server`;
+  if (!g.upstream) return 'Only on this computer';
   const { ahead = 0, behind = 0 } = g;
   // Only worth a word when the names differ.
   const follows = g.upstream.slice(g.upstream.indexOf('/') + 1) === g.branch ? '' : `Follows ${g.upstream}`;
   const standing = ahead && behind ? `Also ${ahead} to push` : ahead || behind || !g.lastFetch ? '' : 'Up to date';
   const checked = g.lastFetch ? `checked <span id="fetched-ago">${timeAgo(g.lastFetch)}</span>` : 'not checked yet';
-  const line = [escapeHtml(follows), standing, checked].filter(Boolean).join(' · ');
-  return `<span class="grow sync-line" title="${escapeHtml(`Compared with ${g.upstream} when it was last checked`)}">${line}</span>`;
+  return [escapeHtml(follows), standing, checked].filter(Boolean).join(' · ');
 }
 
 const unpublished = (g) => !!g.hasRemote && !g.detached && (!g.upstream || !!g.upstreamGone);
 
 /** The one button for the server: what makes sense now. The menu has all of them. */
 function syncButtonHtml(g) {
-  if (g.hasRemote === false && !state.gitRemote) return ''; // the line below offers to add one
-  const [action, label, title, count] = unpublished(g) ? ['push', 'Publish', 'Put this branch on the server']
-    : g.behind ? ['pull', 'Pull', `Pull (${PULL_MODES[state.settings.pullMode] || 'fast-forward only'})`, g.behind]
-      : g.ahead ? ['push', 'Push', 'Send your commits to the server', g.ahead]
-        : ['fetch', '', 'Check the server for news'];
-  const busy = state.gitRemote ? '<span class="spinner"></span>' : '';
-  return `<button id="git-sync" class="${label ? 'btn' : 'icon-btn'}" data-action="git-${action}" title="${title}" ${label ? '' : `aria-label="${title}"`} ${state.gitBusy ? 'disabled' : ''}>${busy || (label ? '' : icon('refresh'))}${label}${count ? ` <span class="count">${count}</span>` : ''}</button>`;
+  if (g.hasRemote === false) return '<button class="soft-btn" data-action="add-remote">Add…</button>';
+  const [action, glyph, label, title, count] = unpublished(g) ? ['push', 'up', 'Publish', 'Put this branch on the server']
+    : g.behind ? ['pull', 'down', 'Pull', `Pull (${PULL_MODES[state.settings.pullMode] || 'fast-forward only'})`, g.behind]
+      : g.ahead ? ['push', 'up', 'Push', 'Send your commits to the server', g.ahead]
+        : ['fetch', 'refresh', '', 'Check the server for news'];
+  return `<button id="git-sync" class="${label ? 'soft-btn' : 'icon-btn'}" data-action="git-${action}" title="${title}" ${label ? '' : `aria-label="${title}"`} ${state.gitBusy ? 'disabled' : ''}>${icon(glyph)}${label}${count ? ` ${count}` : ''}</button>`;
 }
 
-const navRowHtml = (action, label) => `<button class="nav-row" data-action="${action}"><span class="grow">${label}</span><span class="nav-arrow">${icon('chevron')}</span></button>`;
+/** One line of a fixed height, so that nothing moves while Git talks to the server. */
+function syncRowHtml(g) {
+  if (state.gitRemote) {
+    return `<div class="sync-row" role="status"><span class="grow">${state.gitCancelling ? 'Cancelling' : escapeHtml(state.gitBusy)}…</span>
+      <button class="link-btn late" data-action="git-cancel" ${state.gitCancelling ? 'disabled' : ''}>Cancel</button><span class="spin-box"><span class="spinner"></span></span></div>`;
+  }
+  return `<div class="sync-row"><span class="grow sync-line" ${g.upstream ? `title="${escapeHtml(`Compared with ${g.upstream} when it was last checked`)}"` : ''}>${syncLineHtml(g)}</span>${syncButtonHtml(g)}</div>`;
+}
+
+const navRowHtml = (action, glyph, label) => `<button class="nav-row" data-action="${action}">${icon(glyph)}<span class="grow">${label}</span></button>`;
 
 function changeRowHtml(entry, staged) {
   const shown = state.activeView === 'changes' && state.diff?.rel === entry.rel && state.diffStaged === staged;
   return `
   <div class="change-row ${shown ? 'selected' : ''}" role="button" tabindex="0" data-click="change-row" data-rel="${escapeHtml(entry.rel)}" data-staged="${staged ? '1' : '0'}" title="${escapeHtml(entry.rel)}">
-    <span class="status status-${escapeHtml((entry.status || 'M')[0])}">${escapeHtml((entry.status || 'M')[0])}</span>
+    ${entry.status?.[0] === '?' ? '<span class="status status-A" title="New file">U</span>' : `<span class="status status-${escapeHtml((entry.status || 'M')[0])}">${escapeHtml((entry.status || 'M')[0])}</span>`}
     <span class="rel">${pathHtml(entry.rel)}</span>
     <span class="row-actions">
       ${staged
@@ -3392,11 +3405,11 @@ function changeRowHtml(entry, staged) {
 function renderScmPanel(panel) {
   const index = state.git;
   if (!state.trusted) {
-    panel.innerHTML = `<div class="empty-hint">Git is off because this folder is not trusted.<br><br><button class="btn" data-action="trust-folder">Trust Folder…</button></div>`;
+    morph(panel, `<div class="empty-hint">Git is off because this folder is not trusted.<br><br><button class="btn" data-action="trust-folder">Trust Folder…</button></div>`);
     return;
   }
   if (!index || !index.isRepo) {
-    panel.innerHTML = `<div class="empty-hint">This folder is not a Git repository.<br><br>Open a repository folder to see changes, branches and history.</div>`;
+    morph(panel, `<div class="empty-hint">This folder is not a Git repository.<br><br>Open a repository folder to see changes, branches and history.</div>`);
     return;
   }
   const g = index;
@@ -3423,21 +3436,20 @@ function renderScmPanel(panel) {
   const clean = !g.staged.length && !g.unstaged.length && !g.conflicts.length;
   // Nothing to commit, no box for it; words already written stay in sight.
   const committing = !clean || op || state.commitAmend || state.commitMessage.trim();
-  panel.innerHTML = `
+  morph(panel, `
     <div class="folder-row">
       <button class="folder-name" id="branch-button" data-action="pick-branch" title="Switch branch" aria-label="${escapeHtml(`Current branch: ${g.branch || 'none'}. Switch branch`)}" ${state.gitBusy ? 'disabled' : ''}><strong>${escapeHtml(g.branch || 'No branch')}</strong>${MENU_ARROW}</button>
-      ${syncButtonHtml(g)}
       <button class="icon-btn" data-action="git-more" data-menu aria-haspopup="menu" title="More Git actions" aria-label="More Git actions">${icon('more')}</button>
     </div>
-    <div class="scm-sync">${syncLineHtml(g)}</div>
+    ${syncRowHtml(g)}
     ${state.settings.pushOptions ? `<div class="scm-sync"><button class="link-btn grow" data-action="push-options" title="Used for every push. Click to change.">Push options: ${escapeHtml(state.settings.pushOptions)}</button><button class="link-btn" data-action="clear-push-options">Clear</button></div>` : ''}
     ${opBanner}
     <div class="panel-scroll scm-list">
       ${conflicts}${staged}${unstaged}
-      ${clean ? '<div class="empty-hint">No changes</div>' : ''}
+      ${clean ? `<div class="clean-row">${icon('check')}No changes</div>` : ''}
       <div class="nav-rows">
-        ${navRowHtml('show-review', 'Review this branch')}
-        ${navRowHtml('show-history', 'History')}
+        ${navRowHtml('show-review', 'review', 'Review this branch')}
+        ${navRowHtml('show-history', 'history', 'History')}
         ${pullsHtml()}
       </div>
     </div>
@@ -3449,7 +3461,7 @@ function renderScmPanel(panel) {
         <button class="btn primary" data-action="git-commit" ${state.gitBusy || (!g.staged.length && !state.commitAmend) ? 'disabled' : ''}>Commit${g.staged.length ? ` ${counted(g.staged.length, 'file')}` : ''}</button>
       </div>
     </div>` : ''}
-  `;
+  `);
   loadPulls();
 }
 
@@ -3471,7 +3483,7 @@ function renderProblemsPanel(panel) {
       <div class="problem-loc">Line ${line}${d.source ? ` · ${escapeHtml(d.source)}` : ''}</div></div>
     </div>`;
   };
-  panel.innerHTML = `
+  morph(panel, `
     ${groups.length ? `<div class="search-summary">
       <span>${about} in ${counted(files.size, 'file')}</span>
       <button class="icon-btn" data-action="clear-diagnostics" title="Clear list" aria-label="Clear list">${icon('close')}</button>
@@ -3483,7 +3495,7 @@ function renderProblemsPanel(panel) {
         return `<div class="search-file" role="button" tabindex="0" aria-expanded="${open}" data-click="problem-file" data-rel="${escapeHtml(rel)}"><span class="tree-chevron ${open ? 'open' : ''}">${icon('chevron')}</span>${fileIcon(rel)}<span class="path">${pathHtml(rel)}</span><span class="badge">${list.length}</span></div>${open ? list.map(row).join('') : ''}`;
       }).join('')}
     </div>
-  `;
+  `);
 }
 
 // ---------------------------------------------------------------------------
@@ -3583,7 +3595,10 @@ function renderStatusBar() {
       right += `<span class="status-item">${escapeHtml(languageLabel(tab.rel))}</span>`;
     }
   }
-  setHtml(bar, `${left}<span class="status-spacer"></span>${right}`);
+  const html = `${left}<span class="status-spacer"></span>${right}`;
+  if (shownHtml.get(bar) === html) return;
+  shownHtml.set(bar, html);
+  morph(bar, html);
 }
 
 function coverageSummary() {
@@ -3650,6 +3665,14 @@ function markShownChange() {
   }
 }
 
+/** What the right side of a view shows, or null when it has no name. */
+function shownPage() {
+  if (state.activeView === 'review') return `${state.review?.number ?? ''} ${state.review?.rel ?? ''}`;
+  if (state.activeView === 'history') return `${state.history.detail?.commit.hash ?? ''} ${state.history.fileSelected ?? ''}`;
+  if (state.activeView === 'changes') return `${state.diff?.rel ?? ''} ${state.diffStaged}`;
+  return null;
+}
+
 function renderMainView() {
   const editorRoot = document.getElementById('editor-groups');
   const viewRoot = document.getElementById('view-root');
@@ -3667,12 +3690,15 @@ function renderMainView() {
   renderTabStrips();
   viewRoot.style.display = 'flex';
   const focus = captureFocus(viewRoot);
-  const listAt = viewRoot.dataset.view === state.activeView ? viewRoot.querySelector('.git-list .panel-scroll')?.scrollTop : 0;
+  const sameView = viewRoot.dataset.view === state.activeView;
+  const listAt = sameView ? viewRoot.querySelector('.git-list .panel-scroll')?.scrollTop : 0;
   viewRoot.dataset.view = state.activeView;
-  // The same file drawn again, with a comment more or less, stays where it is.
-  const page = state.activeView === 'review' ? `${state.review?.number ?? ''} ${state.review?.rel ?? ''}` : null;
+  // The same page drawn again stays where it is, and another one starts at the top.
+  const page = shownPage();
   const pane = page != null && viewRoot.dataset.page === page ? viewRoot.querySelector('.git-detail-scroll') : null;
   const paneAt = pane && [pane.scrollLeft, pane.scrollTop];
+  if (!sameView) viewRoot.replaceChildren();
+  else if (!pane) viewRoot.querySelector('.git-detail')?.replaceChildren();
   if (page == null) delete viewRoot.dataset.page;
   else viewRoot.dataset.page = page;
   if (state.activeView === 'changes') renderChangesView(viewRoot);
@@ -3781,7 +3807,7 @@ function renderChangesView(root) {
   } else {
     detail = `<div class="empty-hint">Select a changed file to view its diff.</div>`;
   }
-  root.innerHTML = `
+  morph(root, `
     <div class="git-workspace">
       <div class="git-header">
         <h2>${state.diff ? pathHtml(state.diff.rel) : 'Changes'}</h2>
@@ -3798,7 +3824,7 @@ function renderChangesView(root) {
         </div>
       </div>
     </div>
-  `;
+  `);
   renderPickedBar();
   if (!state.diff && !state.diffAutoTried) {
     const first = g.conflicts[0] || g.unstaged[0] || g.staged[0];
@@ -3851,9 +3877,17 @@ function formatDate(iso) {
   return d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
 }
 
+/** Side by side or in one column, for the menus of views with a diff. */
+function diffModeItems() {
+  const item = (mode, label) => ({ label, checked: state.diffMode === mode, action: () => { state.diffMode = mode; renderMainView(); } });
+  return [item('split', 'Side by Side'), item('unified', 'Unified')];
+}
+
 function commitMenuItems(commit) {
   const { root } = state;
   return [
+    ...diffModeItems(),
+    { separator: true },
     { label: 'New Branch Here…', action: () => createBranch(commit.hash) },
     { separator: true },
     { label: 'Review This Commit', action: () => openReview(null, commitSide(commit)) },
@@ -3871,9 +3905,8 @@ function renderHistoryView(root) {
   const h = state.history;
   const query = h.query || '';
   const commits = h.commits || [];
-  const selected = commits.find((c) => c.hash === h.selectedHash);
   let detailHtml = '';
-  if (selected && h.detail) {
+  if (h.selectedHash && h.detail) {
     const c = h.detail.commit;
     const files = h.detail.files || [];
     const fileChips = files
@@ -3881,25 +3914,23 @@ function renderHistoryView(root) {
       .join('');
     detailHtml = `
       <div class="git-header commit-head">
-        <div class="scm-row">
-          <strong class="subject">${escapeHtml(c.subject)}</strong>
-          ${diffModeToggle()}
+        <div class="commit-top">
+          <h3 class="commit-subject">${escapeHtml(c.subject)}</h3>
           <button class="btn" data-action="review-commit" title="Go through this commit file by file">Review</button>
-          <button class="btn" data-action="copy-commit-full" data-hash="${escapeHtml(c.hash)}" title="Copy the full commit ID">Copy ID</button>
           <button class="icon-btn" data-action="commit-more" data-hash="${escapeHtml(c.hash)}" data-menu title="More actions" aria-label="More actions for this commit">${icon('more')}</button>
         </div>
-        <div class="meta">${escapeHtml(c.author)} &lt;${escapeHtml(c.email)}&gt; · ${escapeHtml(formatDate(c.date))} · ${escapeHtml(c.short)}${c.refs ? ` · ${escapeHtml(c.refs)}` : ''}</div>
-        ${h.detail.body ? `<div class="commit-body">${escapeHtml(h.detail.body)}</div>` : ''}
+        <div class="meta"><span title="${escapeHtml(c.email)}">${escapeHtml(c.author)}</span> · ${escapeHtml(formatDate(c.date))} · <button class="commit-id" data-action="copy-commit-full" data-hash="${escapeHtml(c.hash)}" title="Copy the full commit ID">${escapeHtml(c.short)}</button>${c.refs ? ` · ${escapeHtml(c.refs)}` : ''}</div>
+        ${h.detail.body ? `<div class="commit-body">${commitBodyHtml(h.detail.body)}</div>` : ''}
         ${files.length ? `<div class="scm-row commit-files">${fileChips}</div>` : '<div class="meta">No files changed.</div>'}
       </div>
       <div class="git-detail-scroll">
         ${h.fileSelected ? diffHtml(diffRows(h.filePatch || '', h.fileSelected)) : diffHtml(diffRows(h.detail.patch || ''))}
       </div>
     `;
-  } else {
+  } else if (!h.loading && !h.selectedHash) {
     detailHtml = `<div class="empty-hint">Select a commit to view its message and diff.</div>`;
   }
-  root.innerHTML = `
+  morph(root, `
     <div class="git-workspace">
       <div class="git-header">
         <h2>History</h2>
@@ -3918,7 +3949,7 @@ function renderHistoryView(root) {
             ${!h.loading && !commits.length ? `<div class="empty-hint">${query ? 'No commits match every search term.' : 'No commits yet.'}</div>` : ''}
             ${commits
               .map(
-                (c) => `<div class="list-row commit-row ${c.hash === h.selectedHash ? 'selected' : ''}" role="button" tabindex="0" data-click="history-row" data-hash="${escapeHtml(c.hash)}">
+                (c) => `<div class="list-row commit-row ${c.hash === h.selectedHash ? 'selected' : ''}" role="button" tabindex="0" data-click="history-row" data-hash="${escapeHtml(c.hash)}" title="${escapeHtml(c.subject)}">
                   <div class="subject">${highlightTerms(c.subject, query)}</div>
                   <div class="meta">${escapeHtml(c.short)} · ${escapeHtml(c.author)} · ${escapeHtml(formatDate(c.date))}${c.refs ? ` · ${escapeHtml(c.refs)}` : ''}</div>
                 </div>`,
@@ -3930,7 +3961,7 @@ function renderHistoryView(root) {
         <div class="git-detail">${detailHtml}</div>
       </div>
     </div>
-  `;
+  `);
 }
 
 function renderBlameView(root) {
@@ -4053,11 +4084,9 @@ function reviewDetailHtml(r) {
 /** How to show the changes, and what is not needed all the time. */
 function reviewMenuItems() {
   const { review: r } = state;
-  const show = (mode, label) => ({ label, checked: state.diffMode === mode, action: () => { state.diffMode = mode; renderMainView(); } });
   return [
     ...(r.rel == null ? [] : [
-      show('split', 'Side by Side'),
-      show('unified', 'Unified'),
+      ...diffModeItems(),
       { separator: true },
       { label: 'Ignore Spacing', checked: !!r.space, action: () => handleAction('review-space', document.body) },
       { separator: true },
@@ -4086,14 +4115,14 @@ function renderReviewView(root) {
   const below = !r.number ? '' : `<div class="pull-about">${r.pull ? pulls.pullAbout(pullUi(r), r.pull) : r.error ? '' : 'Loading from GitHub…'}</div>`;
   const about = !r.number && commit ? `<div class="review-about">
       <div class="meta">${escapeHtml(commit.author || '')} · ${escapeHtml(formatDate(commit.date))} · ${escapeHtml(commit.short || r.to.label)}</div>
-      ${r.body ? `<div class="commit-body">${escapeHtml(r.body)}</div>` : ''}
+      ${r.body ? `<div class="commit-body">${commitBodyHtml(r.body)}</div>` : ''}
     </div>` : '';
   const oneRow = (hash, label, meta, on) => `<div class="list-row review-commit ${on ? 'selected' : ''}" role="button" tabindex="0" data-click="review-one" data-hash="${escapeHtml(hash)}" title="${escapeHtml(label)}"><div class="subject">${escapeHtml(label)}</div>${meta ? `<div class="meta">${escapeHtml(meta)}</div>` : ''}</div>`;
   const commits = (r.from || r.whole) && log.length ? `
       <div class="section-title">Commits <span class="note">${log.length === 200 ? '200+' : log.length}</span></div>
       ${r.whole ? oneRow('', 'All changes together', '', false) : ''}
       ${log.map((c) => oneRow(c.hash, c.subject, `${c.short} · ${c.author} · ${formatDate(c.date)}`, !r.from && c.hash === r.to.rev)).join('')}` : '';
-  root.innerHTML = `
+  morph(root, `
     <div class="git-workspace">
       <div class="git-header compare-head review-top">
         ${r.number ? `<div class="grow pull-head">${heading}${below}</div>` : `${heading}<span class="grow"></span>`}
@@ -4113,11 +4142,11 @@ function renderReviewView(root) {
         <div class="git-detail">${reviewDetailHtml(r)}</div>
       </div>
     </div>
-  `;
+  `);
 }
 
 /** Reads Git status and redraws only when it changed, so the poll never disturbs the sidebar. */
-async function refreshGit(load = null) {
+async function refreshGit(load = null, draw = true) {
   const { root } = state;
   let changed = false;
   try {
@@ -4131,6 +4160,7 @@ async function refreshGit(load = null) {
   if (!changed) return;
   if (state.activeView === 'review' && !state.gitBusy && !state.review.to.rev) reloadReview();
   loadGitBases();
+  if (!draw) return;
   renderSidebar();
   applyDomSettings();
   renderStatusBar();
@@ -4205,55 +4235,78 @@ const GIT_PROGRESS = {
   'Interactive rebase failed': 'Rebasing', 'Stage failed': 'Staging', 'Unstage failed': 'Unstaging', 'Stash failed': 'Stashing',
 };
 
-function runGitAction(context, fn, options = {}) {
+let gitRun = Promise.resolve();
+// Pressed for one file after another, faster than Git takes for each.
+const GIT_IN_TURN = new Set(['Stage failed', 'Unstage failed']);
+
+/**
+ * Runs one Git command. Everything it may have changed is read again before anything is drawn, so
+ * the window goes from "Pushing…" to the result in one step.
+ */
+async function runGitAction(context, fn, options = {}) {
+  while (state.gitBusy && !state.gitRemote && GIT_IN_TURN.has(context)) await gitRun;
   if (state.gitBusy) {
     toast('Git is still working. Try again when it is done.', 'error');
-    return Promise.resolve(null);
+    return null;
   }
   state.gitBusy = GIT_PROGRESS[context] || 'Working';
   state.gitRemote = options.remote || null;
   state.gitCancelling = false;
   state.status = { message: '', kind: 'info' };
   retryGit = null;
+  const drawBusy = () => {
+    renderSidebar();
+    renderStatusBar();
+  };
+  // What is done in a blink needs no announcement.
+  const soon = options.remote ? drawBusy() : setTimeout(drawBusy, 200);
+  let finished;
+  gitRun = new Promise((resolve) => { finished = resolve; });
+  let result = null;
+  let failure = null;
+  try {
+    if (options.remote) await stopAutoFetch();
+    result = await fn();
+  } catch (err) {
+    failure = err;
+  }
+  try {
+    await Promise.all([refreshGit(null, false), checkDisk(), options.keepTree ? null : refreshTree(false)]);
+    loadGitBases();
+    refreshStyles();
+  } catch (err) {
+    console.warn('refresh after a Git command failed', err);
+  }
+  clearTimeout(soon);
+  state.gitBusy = null;
+  state.gitRemote = null;
+  finished();
+  if (failure?.cancelled) setStatus(context.replace(/ failed$/, ' cancelled'));
+  else if (failure) {
+    retryGit = options.retry || (() => runGitAction(context, fn, options));
+    logError(context, failure);
+  } else setStatus(result?.output ? result.output.split('\n')[0].slice(0, 160) : `${context.replace(/ failed$/i, '')} done`);
+  applyDomSettings();
   renderSidebar();
   renderStatusBar();
-  return (async () => {
-    try {
-      if (options.remote) await stopAutoFetch();
-      const result = await fn();
-      setStatus(result?.output ? result.output.split('\n')[0].slice(0, 160) : `${context.replace(/ failed$/i, '')} done`);
-      return result;
-    } catch (err) {
-      if (err?.cancelled) {
-        setStatus(context.replace(/ failed$/, ' cancelled'));
-        return null;
-      }
-      retryGit = options.retry || (() => runGitAction(context, fn, options));
-      logError(context, err);
-      return null;
-    } finally {
-      state.gitBusy = null;
-      state.gitRemote = null;
-      await refreshGit();
-      await checkDisk();
-      loadGitBases();
-      refreshStyles();
-      if (!options.keepTree) await refreshTree();
-      if (state.activeView === 'changes' && state.diff) {
-        const { rel } = state.diff;
-        const still = state.git?.changes?.find((c) => c.rel === rel && (state.diffStaged ? c.staged : c.unstaged));
-        const other = state.git?.changes?.find((c) => c.rel === rel && !c.conflicted);
-        if (still) await openChangeDiff(rel, state.diffStaged, true);
-        else if (other) await openChangeDiff(rel, other.staged, true);
-        else state.diff = null;
-      }
-      if (state.activeView === 'history') loadHistory();
-      else if (state.activeView === 'review') reloadReview();
-      else if (state.activeView !== 'editor') renderMainView();
-      renderSidebar();
-      renderStatusBar();
-    }
-  })();
+  if (options.remote) loadPulls(true, true);
+  await refreshGitViews();
+  return failure ? null : result;
+}
+
+/** Brings the view that is open in line with what Git says now. */
+async function refreshGitViews() {
+  if (state.activeView === 'changes' && state.diff) {
+    const { rel } = state.diff;
+    const still = state.git?.changes?.find((c) => c.rel === rel && (state.diffStaged ? c.staged : c.unstaged));
+    const other = state.git?.changes?.find((c) => c.rel === rel && !c.conflicted);
+    if (still) await openChangeDiff(rel, state.diffStaged, true);
+    else if (other) await openChangeDiff(rel, other.staged, true);
+    else state.diff = null;
+  }
+  if (state.activeView === 'history') loadHistory();
+  else if (state.activeView === 'review') reloadReview();
+  else if (state.activeView !== 'editor') renderMainView();
 }
 
 /** Staging marks a conflict as resolved, so make sure the markers are really gone. */
@@ -4886,9 +4939,8 @@ async function loadMoreHistory() {
 }
 
 async function selectHistoryCommit(hash) {
+  // What was shown stays until the new commit is there, so nothing blinks in between.
   state.history.selectedHash = hash;
-  state.history.fileSelected = null;
-  state.history.detail = null;
   renderMainView();
   await loadCommitDetail(hash);
   if (state.history.selectedHash !== hash) return;
@@ -4901,6 +4953,7 @@ async function loadCommitDetail(hash) {
     const detail = await invoke('git_commit_detail', { root: state.root, hash });
     if (state.history.selectedHash !== hash) return;
     state.history.detail = detail;
+    state.history.fileSelected = null;
   } catch (err) {
     logError('Could not load the commit', err);
   }
@@ -4908,7 +4961,7 @@ async function loadCommitDetail(hash) {
 
 async function selectHistoryFile(rel) {
   const hash = state.history.selectedHash;
-  if (!hash) return;
+  if (!hash || state.history.detail?.commit.hash !== hash) return;
   if (state.history.fileSelected === rel) {
     state.history.fileSelected = null; // pressed again: all files
     renderMainView();
@@ -5131,13 +5184,15 @@ const pullAgo = (iso) => timeAgo(new Date(iso).getTime());
 const pullUi = (r) => ({ markdown: commentToSafeHtml, ago: pullAgo, draft: r.draft, unfolded: r.unfolded });
 
 /** Asks for the list, unless it was asked for a moment ago. */
-async function loadPulls(force = false) {
+/** `quiet` keeps the refresh button as it is, for when nobody asked. */
+async function loadPulls(force = false, quiet = !force) {
   const { root, pulls: p } = state;
   if (p.loading || !state.git?.isRepo || !state.trusted || (!force && Date.now() - p.at < PULLS_FRESH)) return;
   p.loading = true;
+  p.asked = !quiet;
   p.at = Date.now();
   const drawn = () => root === state.root && state.settings.sidebarTab === 'scm' && renderSidebar();
-  if (force) drawn();
+  if (!quiet) drawn();
   try {
     if (!p.place || force) p.place = await invoke('pull_place', { root });
     if (p.place) {
@@ -5160,10 +5215,10 @@ async function loadPulls(force = false) {
 }
 
 function pullsHtml() {
-  const { place, groups, problem, loading, folded, total } = state.pulls;
+  const { place, groups, problem, loading, asked, folded, total } = state.pulls;
   if (!place && !problem) return ''; // not from GitHub, or not known yet
-  const again = loading ? '<span class="spinner"></span>' : `<button class="icon-btn" data-action="pulls-refresh" title="Refresh" aria-label="Refresh pull requests">${icon('refresh')}</button>`;
-  const head = `<div class="pulls-title"><button class="nav-row" data-action="pulls-fold" aria-expanded="${!folded}"><span>Pull requests</span>${total ? `<span class="badge">${total}</span>` : ''}<span class="grow"></span><span class="nav-arrow">${icon('chevron')}</span></button>${folded ? '' : `<span class="pulls-again">${again}</span>`}</div>`;
+  const again = loading && asked ? '<span class="spinner"></span>' : `<button class="icon-btn" data-action="pulls-refresh" title="Refresh" aria-label="Refresh pull requests">${icon('refresh')}</button>`;
+  const head = `<div class="pulls-title"><button class="nav-row" data-action="pulls-fold" aria-expanded="${!folded}">${icon('pull')}<span>Pull requests</span>${total ? `<span class="badge">${total}</span>` : ''}<span class="grow"></span><span class="nav-arrow">${icon('chevron')}</span></button>${folded ? '' : `<span class="pulls-again">${again}</span>`}</div>`;
   if (folded) return head;
   if (problem) {
     const { why } = explain(problem);
@@ -5176,7 +5231,7 @@ function pullsHtml() {
   if (!groups) return head;
   const most = 10;
   const shown = state.activeView === 'review' ? state.review?.number : null;
-  return `${head}${groups.length ? '' : '<div class="empty-hint">No open pull requests</div>'}${groups.map(([name, rows]) => `
+  return `${head}${groups.length ? '' : '<div class="empty-hint pulls-none">No open pull requests</div>'}${groups.map(([name, rows]) => `
     ${groups.length > 1 || name !== 'Others' ? `<div class="pulls-group">${name}</div>` : ''}${rows.slice(0, most).map((row) => pulls.pullRowHtml(row, row.number === shown, pullAgo)).join('')}
     ${rows.length > most || (name === 'Others' && total > 50) ? '<button class="link-btn pulls-more" data-action="pulls-all">Show all…</button>' : ''}`).join('')}`;
 }
@@ -6977,13 +7032,8 @@ async function handleAction(action, el, ev) {
       resolveConflict(el.dataset.rel, el.dataset.choice);
       break;
     case 'commit-more': {
-      if (state.contextMenu) {
-        closeContextMenu();
-        break;
-      }
       const commit = state.history.commits.find((c) => c.hash === el.dataset.hash) || state.history.detail?.commit;
-      const box = el.getBoundingClientRect();
-      if (commit) openContextMenu(commitMenuItems(commit), box.left, box.bottom + 4);
+      if (commit) toggleMenu(el, () => commitMenuItems(commit));
       break;
     }
     case 'git-more':
@@ -9353,6 +9403,7 @@ async function boot() {
       refreshGit();
       checkDisk();
       fetchQuietly();
+      if (state.settings.sidebarOpen && state.settings.sidebarTab === 'scm') loadPulls();
       const ago = document.getElementById('fetched-ago');
       if (ago && state.git?.lastFetch) ago.textContent = timeAgo(state.git.lastFetch);
     }, 4500);
