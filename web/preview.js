@@ -57,7 +57,7 @@ async function drawDiagram(code, theme) {
       startOnLoad: false,
       securityLevel: 'strict',
       theme: theme === 'dark' ? 'dark' : 'neutral',
-      fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+      fontFamily: '"Geist Variable", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
       flowchart: { useMaxWidth: true, htmlLabels: true },
     });
   }
