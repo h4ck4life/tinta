@@ -7639,8 +7639,8 @@ async function boot() {
     state.windowId = bootInfo?.windowId || 'main';
     state.root = info.root;
     state.launchOpenRel = info.openRel || null;
-    state.projectName = fullPath().name(state.root);
     state.platform = platform;
+    state.projectName = fullPath().name(state.root);
     state.isMac = platform === 'macos';
     state.modLabel = state.isMac ? '⌘' : 'Ctrl+';
     state.version = version;

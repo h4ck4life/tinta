@@ -248,9 +248,9 @@ export function mockInitScript(hostPlatform) {
       case 'app_version':
         return '0.1.0';
       case 'platform_name':
-        return hostPlatform === 'darwin' ? 'macos' : 'windows';
+        return E2E.platform || (hostPlatform === 'darwin' ? 'macos' : 'windows');
       case 'launch_info':
-        return { root: '/ws', openRel: E2E.noLaunchFile ? null : 'note.txt', readOnly: false };
+        return { root: E2E.root || '/ws', openRel: E2E.noLaunchFile ? null : 'note.txt', readOnly: false };
       case 'load_state':
         return {
           settings: { ...settings, ...E2E.session, root: args.root || '/ws' },
@@ -498,6 +498,7 @@ export function mockInitScript(hostPlatform) {
       case 'restore_windows':
         return [];
       case 'pick_file':
+        return E2E.picked || null;
       case 'pick_folder':
         return null;
       case 'open_editor_window':
