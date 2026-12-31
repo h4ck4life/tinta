@@ -1348,7 +1348,7 @@ function onDocumentContextMenu(ev) {
       items.push(
         { separator: true },
         { label: 'Compare with Previous (HEAD)', action: () => compareFileWithHead(rel) },
-        { label: 'Compare with Specific Revision…', action: () => promptCompareWith(rel) },
+        { label: 'Compare with Branch, Tag or Commit…', action: () => promptCompareWith(rel) },
         { label: 'Search Commits for File…', action: () => openFileHistory(rel) },
         { label: 'Blame File', action: () => loadBlame(rel) },
       );
@@ -3984,6 +3984,46 @@ function pickBranch(title, branches, action) {
 
 const otherBranches = () => (state.git?.branches || []).filter((b) => !b.current).map((b) => b.name);
 
+/**
+ * A list to find a branch, tag or commit in. `commits` adds those that changed one file, or 'all'.
+ * What is typed works too, for the likes of HEAD~3.
+ */
+async function pickRevision(title, { commits = null, current = false }, action) {
+  const { root } = state;
+  if (!state.git?.isRepo) {
+    toast('This folder has no Git repository');
+    return;
+  }
+  const history = !commits ? []
+    : commits === 'all' ? invoke('git_history', { root, query: null, skip: 0, limit: 100 }).then((h) => h.commits)
+      : invoke('git_file_history', { root, rel: commits, limit: 100 });
+  const [log, remotes, tags] = await Promise.all([
+    history,
+    invoke('git_remote_branches', { root }),
+    invoke('git_tags', { root }),
+  ].map((load) => Promise.resolve(load).catch(() => [])));
+  if (root !== state.root) return;
+  const early = 6;
+  const older = log.length > early ? ' · type to find older ones' : '';
+  const named = (group, hint) => (name) => ({ group, label: name, hint, path: name, action: () => action(name, name) });
+  const branches = (state.git?.branches || []).filter((b) => current || !b.current);
+  openPalette('revisions', [
+    ...log.map((c, i) => ({
+      group: (commits === 'all' ? 'Latest commits' : 'Commits that changed this file') + older,
+      early: i < early,
+      label: c.subject,
+      detail: `${c.short} · ${c.author}`,
+      hint: formatDate(c.date),
+      path: `${c.subject} ${c.hash} ${c.author} ${formatDate(c.date)}`,
+      action: () => action(c.hash, c.short),
+    })),
+    ...branches.map((b) => named('Branches', b.current ? 'current branch' : 'branch')(b.name)),
+    ...remotes.map(named('Branches', 'on the server')),
+    ...tags.map(named('Tags', 'tag')),
+  ], title);
+  state.palette.typed = (rev) => ({ label: `Use “${rev}”`, hint: 'branch, tag or commit', action: () => action(rev, rev) });
+}
+
 async function checkoutRemoteBranch() {
   const names = await invoke('git_remote_branches', { root: state.root }).catch(() => []);
   pickBranch('Check out a remote branch…', names, (branch) =>
@@ -4032,15 +4072,8 @@ function deleteBranch() {
 }
 
 function promptInteractiveRebase() {
-  openPrompt({
-    title: 'Interactive rebase',
-    message: 'Rework the commits after this branch or commit. You can edit the list before anything runs.',
-    placeholder: 'main or HEAD~3',
-    onOk: async (value) => {
-      const onto = value.trim();
-      if (!onto) return;
-      if (await runGitAction('Interactive rebase failed', () => invoke('git_rebase_interactive', { root: state.root, onto }))) showRebaseTodo();
-    },
+  pickRevision('Rework the commits after…', { commits: 'all' }, async (onto) => {
+    if (await runGitAction('Interactive rebase failed', () => invoke('git_rebase_interactive', { root: state.root, onto }))) showRebaseTodo();
   });
 }
 
@@ -4203,33 +4236,13 @@ async function openStash(root, { hash, message }) {
 }
 
 function promptMergeBranch() {
-  openPrompt({
-    title: 'Merge branch',
-    message: 'Merge another branch into the current branch.',
-    value: '',
-    placeholder: 'branch-name',
-    onOk: async (value) => {
-      const name = value.trim();
-      if (!name) return;
-      closePrompt();
-      await runGitAction('Merge failed', () => invoke('git_merge', { root: state.root, branch: name }));
-    },
-  });
+  pickRevision(`Merge into ${state.git?.branch || 'the current branch'}…`, {}, (branch) =>
+    runGitAction('Merge failed', () => invoke('git_merge', { root: state.root, branch })));
 }
 
 function promptRebaseBranch() {
-  openPrompt({
-    title: 'Rebase onto branch',
-    message: 'Replay current commits onto another branch or revision.',
-    value: '',
-    placeholder: 'main',
-    onOk: async (value) => {
-      const name = value.trim();
-      if (!name) return;
-      closePrompt();
-      await runGitAction('Rebase failed', () => invoke('git_rebase', { root: state.root, onto: name }));
-    },
-  });
+  pickRevision(`Rebase ${state.git?.branch || 'the current branch'} onto…`, {}, (onto) =>
+    runGitAction('Rebase failed', () => invoke('git_rebase', { root: state.root, onto })));
 }
 
 function fetchGit() {
@@ -4469,23 +4482,25 @@ async function loadBlame(rel) {
 
 function promptCompareWith(rel) {
   if (!rel) return;
-  openPrompt({
-    title: 'Compare with…',
-    message: `A branch, tag or commit to compare ${rel} with.`,
-    placeholder: 'main, v1.2 or a commit ID',
-    onOk: async (value) => {
-      if (value.trim()) await compareFileWithHead(rel, value.trim());
-    },
-  });
+  pickRevision(`Compare ${basename(rel)} with…`, { commits: rel, current: true }, (rev, label) => compareFileWithHead(rel, rev, label));
 }
 
-async function compareFileWithHead(rel, rev = 'HEAD') {
+async function compareFileWithHead(rel, rev = 'HEAD', label = rev) {
+  const { root } = state;
   try {
-    if (rev !== 'HEAD' && !(await invoke('git_rev_parse', { root: state.root, rev }))) throw new Error(`There is no branch or commit called ${rev}.`);
-    const oldText = await invoke('git_file_at_rev', { root: state.root, rev, rel });
-    const current = await invoke('read_text_file', { root: state.root, rel });
-    const diff = buildUnifiedDiff(oldText ?? '', current.text, `${rev}:${rel}`, rel);
-    state.compare = { rel, oldLabel: rev, newLabel: 'Working', rows: diff.rows, empty: diff.empty };
+    const hash = await invoke('git_rev_parse', { root, rev });
+    if (!hash) throw new Error(rev === 'HEAD' ? 'This repository has no commits yet.' : `There is no branch, tag or commit called ${rev}.`);
+    const oldText = await invoke('git_file_at_rev', { root, rev: hash, rel });
+    let rows;
+    if (oldText == null || state.git?.unstaged.some((c) => c.rel === rel && c.status === '??')) {
+      // Git does not compare files it does not follow.
+      const current = await invoke('read_text_file', { root, rel });
+      ({ rows } = buildUnifiedDiff(oldText ?? '', current.text, `${label}:${rel}`, rel));
+    } else {
+      rows = parseUnifiedDiff(await invoke('git_diff_range', { root, from: hash, to: null, rel }));
+    }
+    if (root !== state.root) return;
+    state.compare = { rel, oldLabel: label, newLabel: 'Working', rows, empty: !rows.length };
     state.activeView = 'compare';
     renderMainView();
   } catch (err) {
@@ -4996,6 +5011,13 @@ function openPalette(kind, items, placeholder) {
 }
 
 function paletteScore(kind, query, item) {
+  if (kind === 'revisions') {
+    // Letters scattered over a commit message mean nothing, so whole pieces must match. A name wins.
+    const text = item.path.toLowerCase();
+    const wanted = query.toLowerCase();
+    if (!wanted.split(/\s+/).every((piece) => text.includes(piece))) return -1;
+    return text === wanted ? 2 : text.startsWith(wanted) ? 1 : 0;
+  }
   const whole = fuzzyScore(query, item.path || item.label || '');
   if (kind === 'tabs') return Math.max(whole, fuzzyScore(query, item.name) + 100 * (fuzzyScore(query, item.name) >= 0));
   if (kind !== 'files') return Math.max(whole, item.hint ? fuzzyScore(query, `${item.label} ${item.hint}`) - 20 : -1);
@@ -5015,13 +5037,14 @@ function updatePaletteRows(resetSelection = false) {
     if (at) q = at[1];
   }
   if (!q) {
-    p.rows = p.items;
+    p.rows = p.items.filter((item) => item.early !== false);
   } else {
     p.rows = p.items
       .map((item) => ({ item, score: paletteScore(p.kind, q, item) }))
       .filter((x) => x.score >= 0)
       .sort((a, b) => b.score - a.score)
       .map((x) => x.item);
+    if (p.typed) p.rows = [...p.rows.slice(0, PALETTE_SHOWN - 1), p.typed(q)];
   }
   if (resetSelection) p.selected = 0;
   else p.selected = Math.min(p.selected, Math.max(0, p.rows.length - 1));
@@ -5050,7 +5073,7 @@ function updatePaletteList() {
   }
   list.innerHTML = p.rows
     .slice(0, PALETTE_SHOWN)
-    .map((row, i) => `<div class="palette-row ${i === p.selected ? 'selected' : ''}" id="palette-option-${i}" role="option" aria-selected="${i === p.selected}" data-action="palette-pick" data-index="${i}">
+    .map((row, i, rows) => `${row.group && !p.query.trim() && row.group !== rows[i - 1]?.group ? `<div class="palette-group" role="presentation">${escapeHtml(row.group)}</div>` : ''}<div class="palette-row ${i === p.selected ? 'selected' : ''}" id="palette-option-${i}" role="option" aria-selected="${i === p.selected}" data-action="palette-pick" data-index="${i}">
       ${row.icon || ''}<span class="label">${escapeHtml(row.label)}${row.detail ? ` <span class="detail">${escapeHtml(row.detail)}</span>` : ''}</span>
       ${row.hint ? `<span class="hint">${escapeHtml(row.hint)}</span>` : ''}
       ${row.closeId ? `<button class="tab-close" data-action="close-listed-tab" data-tab-id="${row.closeId}" title="Close (${modKey('W')})" aria-label="Close ${escapeHtml(row.label)}" tabindex="-1">${icon('close')}</button>` : ''}
@@ -5059,6 +5082,7 @@ function updatePaletteList() {
   const selectedEl = list.querySelector('.palette-row.selected');
   document.getElementById('palette-input')?.setAttribute('aria-activedescendant', selectedEl?.id || '');
   selectedEl?.scrollIntoView({ block: 'nearest' });
+  if (p.selected === 0) list.scrollTop = 0; // the heading above it shows as well
 }
 
 function pickPaletteRow(index) {
@@ -5150,7 +5174,7 @@ function commandItems() {
     { label: 'New Branch…', action: () => createBranch() },
     ...gitMenuItems().filter((item) => !item.separator),
     { label: 'Compare Active File with Previous (HEAD)', action: () => { const t = activeFile(); if (t) compareFileWithHead(t.rel); } },
-    { label: 'Compare Active File with Specific Revision…', action: () => { const t = activeFile(); if (t) promptCompareWith(t.rel); } },
+    { label: 'Compare Active File with Branch, Tag or Commit…', action: () => { const t = activeFile(); if (t) promptCompareWith(t.rel); } },
     { label: 'Search Commits for Active File…', action: () => { const t = activeFile(); if (t) openFileHistory(t.rel); } },
     { label: 'Format Document', hint: state.isMac ? '⇧⌥F' : 'Shift+Alt+F', action: () => formatTab(activeTab()) },
     { label: 'Trigger Completion', hint: 'Ctrl+Space', action: () => { const dom = groupDom[state.activeGroup]; if (dom?.view) startCompletion(dom.view); } },
@@ -7562,7 +7586,7 @@ function onGlobalKeydown(ev) {
       return;
     }
     if (key === 'Enter') {
-      pickPaletteRow(palette.selected);
+      if (!ev.repeat) pickPaletteRow(palette.selected); // held down, it would run on into the next list
       ev.preventDefault();
       return;
     }

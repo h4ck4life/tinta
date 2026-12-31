@@ -270,6 +270,36 @@ const tests = {
     assert.deepEqual([now, later], [0, 0]);
   },
 
+  async 'a branch, tag or commit is picked from a list'(open) {
+    const page = await open();
+    const rows = () => page.locator('.palette-row .label').allTextContents().then((all) => all.map((t) => t.trim()));
+    await runCommand(page, 'Compare Active File with Branch, Tag or Commit…');
+    await page.waitForSelector('.palette-group');
+    assert.deepEqual(await page.locator('.palette-group').allTextContents(), ['Commits that changed this file', 'Branches', 'Tags']);
+    assert.deepEqual(await rows(), ['Initial commit aaaaaaa · Alice', 'Second feature bbbbbbb · Bob', 'main', 'feature', 'origin/topic', 'v1.2', 'v1.1']);
+    // Author, message and ID all find a commit; the best match for a name comes first.
+    await page.fill('#palette-input', 'bob second');
+    assert.deepEqual(await rows(), ['Second feature bbbbbbb · Bob', 'Use “bob second”']);
+    await page.fill('#palette-input', 'feature');
+    assert.equal((await rows())[0], 'feature');
+    await page.fill('#palette-input', 'bbbbbbbbb');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => window.__tinta.state.activeView === 'compare');
+    assert.equal((await called(page, 'git_diff_range')).at(-1).from, 'b'.repeat(40));
+    assert.equal(await page.locator('#view-root .diff-cell.add').count(), 1, 'only the changed line is marked');
+    assert.equal(await page.evaluate(() => window.__tinta.state.compare.oldLabel), 'bbbbbbb');
+    await page.keyboard.press('Escape');
+    // Merging offers every branch but the current one.
+    await page.click('[data-action="sidebar-tab"][data-tab="scm"]');
+    await page.click('[data-action="git-more"]');
+    await page.locator('.context-menu button', { hasText: 'Merge Branch' }).click();
+    await page.waitForSelector('.palette-group');
+    assert.deepEqual(await rows(), ['feature', 'origin/topic', 'v1.2', 'v1.1']);
+    await page.keyboard.press('Enter');
+    await waitCall(page, 'git_merge');
+    assert.equal((await called(page, 'git_merge'))[0].branch, 'feature');
+  },
+
   async 'quitting waits for unsaved work'(open) {
     const page = await open();
     await waitCall(page, 'guard_quit');
@@ -1222,7 +1252,7 @@ const tests = {
     await waitCall(page, 'git_checkout_remote');
     await page.waitForFunction(() => !window.__tinta.state.gitBusy);
     await choose('Interactive Rebase');
-    await page.fill('#prompt-input', 'HEAD~2');
+    await page.fill('#palette-input', 'HEAD~2');
     await page.keyboard.press('Enter');
     await page.waitForSelector('#rebase-todo-input');
     assert.equal((await called(page, 'git_rebase_interactive'))[0].onto, 'HEAD~2');

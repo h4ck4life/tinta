@@ -2138,6 +2138,17 @@ button.status-item:hover {
   text-align: right;
 }
 
+.palette-group {
+  padding: 10px 10px 4px;
+  color: var(--text-muted);
+  font-size: var(--fs-s);
+  font-weight: 600;
+}
+
+.palette-group:first-child {
+  padding-top: 6px;
+}
+
 .palette-empty {
   padding: 18px;
   text-align: center;

@@ -29,7 +29,7 @@ use commands::fs::{
     rename_path, reveal_in_file_manager, write_text_file,
 };
 use commands::git::{
-    git_discard_all, git_apply_lines, git_head_message, git_resolve_conflict, git_remote_branches, git_checkout_remote, git_rename_branch, git_delete_branch, git_rebase_interactive, git_skip,
+    git_discard_all, git_apply_lines, git_head_message, git_resolve_conflict, git_remote_branches, git_tags, git_checkout_remote, git_rename_branch, git_delete_branch, git_rebase_interactive, git_skip,
     git_abort, git_blame, git_checkout, git_cherry_pick, git_commit,
     git_commit_detail, git_commit_file_diff, git_continue, git_create_branch, git_diff,
     git_diff_range, git_discard, git_file_at_rev, git_file_history, git_history,
@@ -200,6 +200,7 @@ pub fn run() {
             git_head_message,
             git_resolve_conflict,
             git_remote_branches,
+            git_tags,
             git_checkout_remote,
             git_rename_branch,
             git_delete_branch,

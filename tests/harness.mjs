@@ -370,6 +370,8 @@ export function mockInitScript(hostPlatform) {
         return 'Previous message';
       case 'git_remote_branches':
         return ['origin/topic'];
+      case 'git_tags':
+        return ['v1.2', 'v1.1'];
       case 'git_commit':
         return { ok: true, output: '[main abc1234] committed' };
       case 'git_history': {
@@ -408,7 +410,7 @@ export function mockInitScript(hostPlatform) {
       case 'git_file_history':
         return E2E.commits;
       case 'git_rev_parse':
-        return 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+        return (E2E.commits.find((c) => c.hash.startsWith(args.rev)) || E2E.commits[0]).hash;
       case 'git_rebase_todo':
         return ['pick aaaaaaa Initial commit'];
       case 'git_write_rebase_todo':
