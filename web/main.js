@@ -4786,7 +4786,7 @@ function shortcutGroups() {
       ['Select next occurrence', m('⌘D')], ['Add cursor above / below', `${m('⌥⌘↑')} / ${m('⌥⌘↓')}`], ['Format document', m('⇧⌥F')],
     ]],
     ['Code', [
-      ['Go to definition', 'F12'], ['Find references', m('⇧F12')], ['Rename symbol', 'F2'], ['Code actions', m('⌘.')],
+      ['Go to definition', 'F12'], ['Find references', m('⇧F12')], ['Rename symbol', 'F2'], ['Suggest fixes', m('⌘.')],
       ['Suggestions', 'Ctrl+Space'], ['Show hover', m('⌘I')],
     ]],
     ['App', [
@@ -5187,7 +5187,7 @@ function commandItems() {
     { label: 'Next Problem', hint: 'F8', action: () => goToProblem(1) },
     { label: 'Previous Problem', hint: state.isMac ? '⇧F8' : 'Shift+F8', action: () => goToProblem(-1) },
     { label: 'Rename Symbol', hint: 'F2', action: () => renameSymbol() },
-    { label: 'Code Actions…', hint: modKey('.'), action: () => requestCodeActions() },
+    { label: 'Suggest Fixes…', path: 'Suggest Fixes (Code Actions)', hint: modKey('.'), action: () => requestCodeActions() },
     { label: 'Source Actions…', action: () => requestCodeActions('lsp_code_actions', true) },
     { label: 'Organize Imports', action: () => requestCodeActions('lsp_organize_imports') },
     { label: 'Restart Language Server', action: () => restartLsp(lspLanguage(activeTab()?.rel || '')) },
@@ -7465,7 +7465,7 @@ async function requestCodeActions(command = 'lsp_code_actions', sourceOnly = fal
         label: a.title,
         hint: a.preferred ? 'preferred' : a.kind || '',
         action: () => applyLspFileEdits(a.edits, basis),
-      })), 'Code actions…');
+      })), 'Suggested fixes…');
     }
   } catch (err) {
     logError('Could not load the suggested fixes', err);

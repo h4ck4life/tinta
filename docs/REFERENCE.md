@@ -19,7 +19,7 @@ macOS shortcuts shown. Windows uses `Ctrl` instead of `⌘`.
 | `F12` / `⇧F12` / `F2` | Go to definition / find references / rename |
 | `⌃−` / `⌃⇧−` | Back / forward after a jump (`Alt+←` / `Alt+→` on Windows) |
 | `⌥F3` / `⇧⌥F3` | Next / previous change since the last staged version |
-| `F8` / `⌘.` / `⇧⌥F` | Next problem / code actions / format |
+| `F8` / `⌘.` / `⇧⌥F` | Next problem / suggest fixes / format |
 | `Ctrl+Space` | Trigger completion |
 | `⌘/` / `⇧⌘K` | Toggle line comment / delete line |
 | `⌘+` / `⌘−` / `⌘0` / `⌘1` | Image zoom in/out / fit / 100% (text tabs: `⌘+`/`⌘−`/`⌘0` font size, `⌘1` switches tab) |

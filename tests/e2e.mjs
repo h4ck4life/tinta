@@ -334,6 +334,7 @@ async function testWorkflows(browser, url, errors) {
   await page.keyboard.press(`${MOD}+Shift+P`);
   await page.waitForSelector('#palette-input');
   await page.fill('#palette-input', 'Code Actions');
+  assert.match(await page.textContent('.palette-row.selected .label'), /Suggest Fixes/, 'its usual name finds it as well');
   await page.waitForSelector('.palette-row');
   await page.keyboard.press('Enter');
   await page.waitForSelector('.palette-row');
