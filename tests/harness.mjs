@@ -328,7 +328,19 @@ export function mockInitScript(hostPlatform) {
         return E2E.untrusted ? { ...gitStatus(), isRepo: false, staged: [], unstaged: [], conflicts: [], branches: [] } : gitStatus();
       case 'git_diff':
         return 'diff --git a/note.txt b/note.txt\n--- a/note.txt\n+++ b/note.txt\n@@ -1,2 +1,2 @@\n alpha\n-needle here\n+needle changed\n';
+      case 'git_default_base':
+        return E2E.noBase ? null : 'origin/main';
+      case 'git_review': {
+        if (args.from === 'nowhere') throw 'There is no branch, tag or commit called nowhere.';
+        const files = [
+          { rel: 'note.txt', oldRel: null, status: 'M', added: 1, removed: 1 },
+          { rel: 'src/moved.js', oldRel: 'src/old.js', status: 'R', added: 2, removed: 1 },
+          { rel: 'fresh.txt', oldRel: null, status: '?', added: 2, removed: 0 },
+        ];
+        return { base: 'f'.repeat(40), head: args.to, body: args.from ? '' : 'Why it was done.', files: args.from ? files : files.slice(0, 1), commits: args.from ? E2E.commits : E2E.commits.filter((c) => c.hash === args.to) };
+      }
       case 'git_diff_range':
+        if (E2E.patches?.[args.rel]) return E2E.patches[args.rel];
         return '--- a/note.txt\n+++ b/note.txt\n@@ -1 +1 @@\n-old\n+new\n';
       case 'git_apply_lines':
       case 'git_discard_all':
@@ -383,6 +395,7 @@ export function mockInitScript(hostPlatform) {
         const commit = E2E.commits.find((c) => c.hash === args.hash) || E2E.commits[0];
         return {
           commit,
+          body: 'Why it was done.',
           patch: 'diff --git a/note.txt b/note.txt\n--- a/note.txt\n+++ b/note.txt\n@@ -1 +1 @@\n-old\n+new\n',
           files: [{ rel: 'note.txt', oldRel: null, status: 'M', staged: true, unstaged: false, conflicted: false }],
         };
@@ -406,9 +419,9 @@ export function mockInitScript(hostPlatform) {
         return { ok: true, output: '' };
       case 'git_file_at_rev':
         if (args.rev === '') return E2E.gitBase?.[args.rel] ?? null;
-        return 'alpha\nold line\n';
+        return E2E.missingAt?.includes(args.rev) ? null : 'alpha\nold line\n';
       case 'git_file_history':
-        return E2E.commits;
+        return E2E.commits.slice(args.rev ? E2E.commits.findIndex((c) => c.hash === args.rev) : 0, args.limit);
       case 'git_rev_parse':
         return (E2E.commits.find((c) => c.hash.startsWith(args.rev)) || E2E.commits[0]).hash;
       case 'git_rebase_todo':

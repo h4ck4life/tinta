@@ -287,7 +287,41 @@ const tests = {
     await page.waitForFunction(() => window.__tinta.state.activeView === 'compare');
     assert.equal((await called(page, 'git_diff_range')).at(-1).from, 'b'.repeat(40));
     assert.equal(await page.locator('#view-root .diff-cell.add').count(), 1, 'only the changed line is marked');
-    assert.equal(await page.evaluate(() => window.__tinta.state.compare.oldLabel), 'bbbbbbb');
+    // Both sides can be changed, stepped through and swapped.
+    const side = (name) => page.locator(`#compare-${name}`).innerText().then((t) => t.trim().replace(/\s+/g, ' '));
+    const last = async () => { const { from, to, reverse } = (await called(page, 'git_diff_range')).at(-1); return [from[0], to?.[0] ?? null, !!reverse]; };
+    const sides = async (from, to) => {
+      await page.waitForFunction(([a, b]) => { const c = window.__tinta.state.compare; return c.from.label === a && c.to.label === b; }, [from, to]);
+      await page.waitForFunction((a) => document.querySelector('#compare-from')?.textContent.includes(a), from);
+    };
+    assert.deepEqual([await side('from'), await side('to')], ['bbbbbbb Second feature', 'Working copy']);
+    assert.equal(await page.locator('#view-root .file-header').count(), 0, 'the file is named once');
+    assert.equal(await page.locator('#compare-older').isDisabled(), true);
+    await page.click('#compare-newer');
+    await sides('aaaaaaa', 'Working copy');
+    assert.equal(await page.locator('#compare-newer').isDisabled(), true);
+    await page.click('#compare-to');
+    assert.equal((await rows())[0], 'Working copy');
+    await page.locator('.palette-row', { hasText: 'Second feature' }).click();
+    await sides('aaaaaaa', 'bbbbbbb');
+    assert.deepEqual(await last(), ['a', 'b', false]);
+    await page.click('#compare-from');
+    assert.match(await page.textContent('.palette-row.selected'), /Initial commit/, 'starts on the version shown');
+    await page.keyboard.press('Escape');
+    await page.click('#compare-to');
+    await page.locator('.palette-row', { hasText: 'Working copy' }).click();
+    await sides('aaaaaaa', 'Working copy');
+    await page.focus('#compare-swap');
+    await page.keyboard.press('Enter');
+    await sides('Working copy', 'aaaaaaa');
+    assert.deepEqual(await last(), ['a', null, true]);
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'compare-swap', 'the keyboard stays on the button');
+    // A version without the file says so.
+    await page.evaluate(() => { window.__E2E__.missingAt = ['b'.repeat(40)]; });
+    await page.click('#compare-older');
+    await sides('aaaaaaa', 'aaaaaaa');
+    await page.click('#compare-older');
+    await page.getByText('This file does not exist in bbbbbbb.').waitFor();
     await page.keyboard.press('Escape');
     // Merging offers every branch but the current one.
     await page.click('[data-action="sidebar-tab"][data-tab="scm"]');
@@ -1438,6 +1472,111 @@ const tests = {
     await page.evaluate(() => { const s = window.__E2E__.status; window.__E2E__.status = { ...s, staged: [s.unstaged[0]], unstaged: [s.unstaged[1]] }; });
     await page.keyboard.press('Enter');
     await page.waitForFunction(() => document.activeElement?.dataset.action === 'stage-file' && document.activeElement.dataset.rel === 'b.txt');
+  },
+
+  async 'a branch is reviewed file by file'(open) {
+    const page = await open(() => {
+      const lines = Array.from({ length: 80 }, (_, i) => ` line ${i}`);
+      const patch = `diff --git a/src/old.js b/src/moved.js\nsimilarity index 90%\nrename from src/old.js\nrename to src/moved.js\n@@ -1,82 +1,83 @@\n-const total = one(a);\n+const total = two(a);\n${lines.join('\n')}\n+const last = 1;\n end\n`;
+      window.__E2E__.patches = { 'src/moved.js': patch };
+      window.__E2E__.files['src/moved.js'] = 'const total = two(a);\n';
+    });
+    await runCommand(page, 'Review Branch');
+    const shown = (rel) => page.waitForFunction((want) => window.__tinta.state.review?.patch && document.querySelector('.review-file.selected')?.dataset.rel === want && document.querySelector('.review-head h2')?.title === want, rel);
+    await shown('note.txt');
+    const first = (await called(page, 'git_review')).at(-1);
+    assert.deepEqual([first.from, first.to ?? null], ['origin/main', null], 'from where the branch split, up to the files on disk');
+    assert.match(await page.innerText('#view-root .section-title'), /3 files\s*\+5\s*−2\s*0 viewed/);
+    // The keys work at once: next file, next change, viewed.
+    await page.keyboard.press('j');
+    await shown('src/moved.js');
+    assert.equal((await called(page, 'git_diff_range')).find((c) => c.rel === 'src/moved.js').oldRel, 'src/old.js');
+    assert.equal(await page.innerText('.file-note'), 'Moved from src/old.js');
+    assert.deepEqual(await page.locator('.diff-line .word').allTextContents(), ['one', 'two']);
+    assert.ok(await page.locator('.diff-line.add .code span:not(.word)').count() > 0, 'code has its colors');
+    await page.keyboard.press('n');
+    await page.waitForSelector('.at-change');
+    await page.keyboard.press('n');
+    await page.waitForFunction(() => document.querySelector('.at-change')?.textContent.includes('const last'));
+    assert.ok(await page.evaluate(() => document.querySelector('#view-root .git-detail-scroll').scrollTop > 200));
+    await page.keyboard.press('n');
+    await shown('fresh.txt');
+    await page.keyboard.press('k');
+    await shown('src/moved.js');
+    await page.keyboard.press('v');
+    await shown('fresh.txt');
+    assert.match(await page.innerText('#view-root .section-title'), /1 viewed/);
+    assert.equal(await page.getAttribute('.review-file[data-rel="src/moved.js"] .viewed-box', 'aria-checked'), 'true');
+    // A file that changes after it was viewed is to be viewed again.
+    await page.evaluate(() => { const p = window.__E2E__.patches; p['src/moved.js'] = p['src/moved.js'].replace('last = 1', 'last = 2'); });
+    await page.click('[data-action="review-refresh"]');
+    await page.click('.review-file[data-rel="src/moved.js"]');
+    await shown('src/moved.js');
+    await page.waitForFunction(() => /0 viewed/.test(document.querySelector('#view-root .section-title').textContent));
+    // Spacing can be left out.
+    await page.click('#review-space');
+    await page.waitForFunction(() => window.__E2E__.calls.some((c) => c.cmd === 'git_diff_range' && c.args.ignoreSpace));
+    // One commit alone, and back.
+    await page.locator('.review-commit', { hasText: 'Second feature' }).click();
+    await page.getByText('Why it was done.').waitFor();
+    assert.equal((await called(page, 'git_review')).at(-1).from ?? null, null);
+    await page.click('[data-action="review-whole"]');
+    await shown('src/moved.js');
+    // Another starting point.
+    await page.click('#compare-from');
+    await page.fill('#palette-input', 'nowhere');
+    await page.keyboard.press('Enter');
+    await page.getByText('There is no branch, tag or commit called nowhere.').waitFor();
+    await page.click('#compare-from');
+    await page.locator('.palette-row .label', { hasText: /^feature/ }).click();
+    await shown('note.txt');
+    assert.equal((await called(page, 'git_review')).at(-1).from, 'feature');
+    // A line leads to the file, and the review is still there after.
+    await page.keyboard.press('j');
+    await shown('src/moved.js');
+    await page.locator('.diff-line.add .ln').first().click();
+    await page.waitForFunction(() => window.__tinta.state.activeView === 'editor');
+    await page.waitForFunction(() => document.querySelector('.tab-chip.active')?.textContent.includes('moved.js'));
+    // Looking at a commit elsewhere does not lose the review.
+    await runCommand(page, 'Show History');
+    await page.click('[data-action="review-commit"]');
+    await page.waitForSelector('.review-about');
+    await runCommand(page, 'Review Branch');
+    await shown('src/moved.js');
+    assert.equal(await page.locator('.review-about').count(), 0);
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => window.__tinta.state.activeView === 'editor');
+  },
+
+  async 'a very long diff is drawn in part'(open) {
+    const page = await open(() => {
+      const lines = Array.from({ length: 9000 }, (_, i) => `+line ${i}`);
+      window.__E2E__.patches = { 'note.txt': `diff --git a/note.txt b/note.txt\n@@ -0,0 +1,9000 @@\n${lines.join('\n')}\n` };
+    });
+    await runCommand(page, 'Review Branch');
+    await page.waitForSelector('[data-action="diff-show-all"]');
+    assert.equal(await page.locator('.diff-view > *').count(), 1500);
+    await page.click('[data-action="diff-show-all"]');
+    await page.waitForFunction(() => document.querySelectorAll('.diff-view > *').length === 9001);
+  },
+
+  async 'a commit shows its message, and one or all of its files'(open) {
+    const page = await open();
+    await page.click('[data-action="show-history"]');
+    await page.getByText('Why it was done.').waitFor();
+    assert.equal(await page.locator('#view-root .file-header').count(), 1);
+    await page.click('[data-click="history-file"]');
+    await page.waitForFunction(() => document.querySelector('[data-click="history-file"]').getAttribute('aria-pressed') === 'true' && !document.querySelector('#view-root .file-header'));
+    await page.click('[data-click="history-file"]');
+    await page.waitForSelector('#view-root .file-header');
+    await page.click('[data-action="review-commit"]');
+    await page.waitForFunction(() => window.__tinta.state.activeView === 'review' && document.querySelector('.review-file'));
+    // Who changed a line leads to that commit too.
+    await page.keyboard.press('Escape');
+    await runCommand(page, 'Blame Active File');
+    assert.match(await page.innerText('button.blame-meta'), /Initial commit\s+Alice/);
+    await page.click('button.blame-meta');
+    await page.waitForFunction(() => document.querySelector('.compare-head h2.subject')?.textContent === 'Initial commit');
   },
 
   async 'history works from the keyboard'(open) {

@@ -227,6 +227,8 @@ pub struct GitHistory {
 #[serde(rename_all = "camelCase")]
 pub struct GitCommitDetail {
     pub commit: GitCommit,
+    /// The message below its first line.
+    pub body: String,
     pub patch: String,
     pub files: Vec<GitChange>,
 }
@@ -929,55 +931,160 @@ pub fn git_commit_detail(root: String, hash: String) -> Result<GitCommitDetail, 
         .next()
         .and_then(parse_commit_record)
         .unwrap_or_default();
-    let patch = git_stdout(&root_path, &["show", "--no-color", "--format=", &hash]).unwrap_or_default();
+    let body = git_stdout(&root_path, &["show", "-s", "--format=%b", &hash]).unwrap_or_default().trim().to_string();
+    let base = commit_base(&root_path, &hash);
+    let diff = |extra: &[&str]| {
+        let mut args = DIFF.to_vec();
+        args.push("-M");
+        args.extend(extra);
+        args.extend([base.as_str(), hash.as_str()]);
+        git_stdout(&root_path, &args).unwrap_or_default()
+    };
+    let files = parse_name_status(&diff(&["--name-status", "-z"]), &repo_prefix(&root_path));
+    Ok(GitCommitDetail { commit, body, patch: diff(&[]), files })
+}
+
+/// What a commit is compared with: its (first) parent, or nothing at all for the first commit.
+fn commit_base(root: &Path, hash: &str) -> String {
+    const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    git_stdout(root, &["rev-parse", "--verify", "-q", "--end-of-options", &format!("{hash}^1")])
+        .map_or_else(|| EMPTY_TREE.to_string(), |out| out.trim().to_string())
+}
+
+/// Reads `--name-status -z`.
+fn parse_name_status(text: &str, prefix: &str) -> Vec<GitChange> {
     let mut files = Vec::new();
+    let mut parts = text.split('\0');
+    while let Some(status) = parts.next().filter(|s| !s.is_empty()) {
+        let Some(first) = parts.next() else { break };
+        let moved = status.starts_with(['R', 'C']);
+        let (old, new) = if moved { (Some(first), parts.next().unwrap_or(first)) } else { (None, first) };
+        files.push(GitChange {
+            rel: relative_to_prefix(new, prefix),
+            old_rel: old.map(|path| relative_to_prefix(path, prefix)),
+            status: status[..1].to_string(),
+            staged: true,
+            unstaged: false,
+            conflicted: false,
+        });
+    }
+    files
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewFile {
+    pub rel: String,
+    pub old_rel: Option<String>,
+    pub status: String,
+    /// Lines added and removed; none for a binary file.
+    pub added: Option<usize>,
+    pub removed: Option<usize>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Review {
+    /// Where the two sides split, which is what `to` is compared with.
+    pub base: String,
+    /// The commit of `to`, when it is not the files on disk.
+    pub head: Option<String>,
+    /// The message below its first line, when one commit is reviewed.
+    pub body: String,
+    pub files: Vec<ReviewFile>,
+    pub commits: Vec<GitCommit>,
+}
+
+/// Everything `to` (the files on disk when omitted) brings since it split from `from`.
+/// Without `from`, only what the commit `to` itself changed.
+#[tauri::command(async)]
+pub fn git_review(root: String, from: Option<String>, to: Option<String>) -> Result<Review, String> {
+    let root_path = paths::canonicalize(&root);
+    let commit = |rev: &str| {
+        git_stdout(&root_path, &["rev-parse", "--verify", "-q", "--end-of-options", &format!("{rev}^{{commit}}")])
+            .map(|out| out.trim().to_string())
+            .ok_or_else(|| format!("There is no branch, tag or commit called {rev}."))
+    };
+    let head = to.as_deref().map(commit).transpose()?;
+    let tip = match &head {
+        Some(hash) => hash.clone(),
+        None => commit("HEAD")?,
+    };
+    // Histories that never met have no such point; then the two are compared as they are.
+    let base = match &from {
+        Some(from) => {
+            let start = commit(from)?;
+            git_stdout(&root_path, &["merge-base", &start, &tip]).map_or(start, |out| out.trim().to_string())
+        }
+        None => commit_base(&root_path, &tip),
+    };
+    let diff = |kind: &str| -> Result<String, String> {
+        let mut args = DIFF.to_vec();
+        args.extend(["-M", "-z", kind, base.as_str()]);
+        args.extend(head.as_deref());
+        git_stdout(&root_path, &args).ok_or_else(|| "Git could not compare them.".to_string())
+    };
     let prefix = repo_prefix(&root_path);
-    if let Some(names) = git_stdout(
-        &root_path,
-        &["diff-tree", "--no-commit-id", "--name-status", "-M", "-r", "-z", "--root", &hash],
-    ) {
-        let parts: Vec<&str> = names.split('\0').filter(|s| !s.is_empty()).collect();
-        let mut i = 0;
-        while i < parts.len() {
-            let status = parts[i];
-            if status.starts_with('R') || status.starts_with('C') {
-                if i + 2 < parts.len() {
-                    files.push(GitChange {
-                        rel: relative_to_prefix(parts[i + 2], &prefix),
-                        old_rel: Some(relative_to_prefix(parts[i + 1], &prefix)),
-                        status: status.chars().next().unwrap_or('M').to_string(),
-                        staged: true,
-                        unstaged: false,
-                        conflicted: false,
-                    });
-                }
-                i += 3;
-            } else {
-                if i + 1 < parts.len() {
-                    files.push(GitChange {
-                        rel: relative_to_prefix(parts[i + 1], &prefix),
-                        old_rel: None,
-                        status: status.chars().next().unwrap_or('M').to_string(),
-                        staged: true,
-                        unstaged: false,
-                        conflicted: false,
-                    });
-                }
-                i += 2;
-            }
+    let counts = parse_numstat(&diff("--numstat")?);
+    let mut files: Vec<ReviewFile> = parse_name_status(&diff("--name-status")?, &prefix)
+        .into_iter()
+        .zip(counts)
+        .map(|(c, (added, removed))| ReviewFile { rel: c.rel, old_rel: c.old_rel, status: c.status, added, removed })
+        .collect();
+    if head.is_none() {
+        // Git leaves out new files it does not follow yet.
+        let new = git_stdout(&root_path, &["ls-files", "--others", "--exclude-standard", "-z"]).unwrap_or_default();
+        for rel in new.split('\0').filter(|rel| !rel.is_empty() && !rel.ends_with('/')) {
+            let path = root_path.join(rel);
+            let small = path.metadata().is_ok_and(|m| m.len() < 4_000_000);
+            let lines = if small { std::fs::read_to_string(&path).ok().filter(|t| !t.contains('\0')).map(|t| t.lines().count()) } else { None };
+            files.push(ReviewFile { rel: rel.to_string(), old_rel: None, status: "?".into(), added: lines, removed: lines.map(|_| 0) });
+        }
+        files.sort_by(|a, b| a.rel.cmp(&b.rel));
+    }
+    let range = if from.is_some() { format!("{base}..{tip}") } else { tip.clone() };
+    let body = if from.is_some() { None } else { git_stdout(&root_path, &["show", "-s", "--format=%b", &tip]) };
+    let commits = git_stdout(&root_path, &["log", LOG_FORMAT, if from.is_some() { "-n200" } else { "-n1" }, &range])
+        .unwrap_or_default()
+        .lines()
+        .filter_map(parse_commit_record)
+        .collect();
+    Ok(Review { base, head, body: body.unwrap_or_default().trim().to_string(), files, commits })
+}
+
+/// Reads `--numstat -z`, which lists the same files in the same order as `--name-status`.
+fn parse_numstat(text: &str) -> Vec<(Option<usize>, Option<usize>)> {
+    let mut counts = Vec::new();
+    let mut parts = text.split('\0');
+    while let Some(entry) = parts.next().filter(|s| !s.is_empty()) {
+        let mut fields = entry.splitn(3, '\t');
+        let mut number = || fields.next().and_then(|n| n.parse().ok());
+        counts.push((number(), number()));
+        // A moved file has no name here; its old and new names follow.
+        if fields.next().is_none_or(str::is_empty) {
+            parts.next();
+            parts.next();
         }
     }
-    Ok(GitCommitDetail { commit, patch, files })
+    counts
+}
+
+/// The branch that others start from, to compare the current one with.
+#[tauri::command(async)]
+pub fn git_default_base(root: String) -> Option<String> {
+    let root_path = paths::canonicalize(&root);
+    let exists = |name: &str| git_stdout(&root_path, &["rev-parse", "--verify", "-q", "--end-of-options", &format!("{name}^{{commit}}")]).is_some();
+    git_stdout(&root_path, &["symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"])
+        .map(|out| out.trim().to_string())
+        .into_iter()
+        .chain(["origin/main", "origin/master", "main", "master"].map(String::from))
+        .find(|name| exists(name))
 }
 
 #[tauri::command(async)]
-pub fn git_commit_file_diff(root: String, hash: String, rel: String) -> Result<String, GitFailure> {
-    let root_path = paths::canonicalize(&root);
-    let out = run_git(&root_path, &["show", "--no-color", "--format=", &hash, "--", &rel]);
-    if !out.status.success() {
-        return Err(GitFailure::from_output("Could not load file diff", &out));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+pub fn git_commit_file_diff(root: String, hash: String, rel: String, old_rel: Option<String>) -> Result<String, GitFailure> {
+    let base = commit_base(&paths::canonicalize(&root), &hash);
+    git_diff_range(root, base, Some(hash), Some(rel), None, old_rel, None)
 }
 
 #[tauri::command(async)]
@@ -998,10 +1105,10 @@ pub fn git_file_at_rev(root: String, rev: String, rel: String) -> Result<Option<
 }
 
 #[tauri::command(async)]
-pub fn git_file_history(root: String, rel: String, limit: Option<usize>) -> Vec<GitCommit> {
+pub fn git_file_history(root: String, rel: String, limit: Option<usize>, rev: Option<String>) -> Vec<GitCommit> {
     let root_path = paths::canonicalize(&root);
     let n = format!("-n{}", limit.unwrap_or(100));
-    let out = run_git(&root_path, &["log", LOG_FORMAT, &n, "--", &rel]);
+    let out = run_git(&root_path, &["log", LOG_FORMAT, &n, "--end-of-options", rev.as_deref().unwrap_or("HEAD"), "--", &rel]);
     if !out.status.success() {
         return Vec::new();
     }
@@ -1022,8 +1129,11 @@ pub fn git_blame(root: String, rel: String) -> Result<Vec<BlameLine>, GitFailure
     let mut author = String::new();
     let mut timestamp: i64 = 0;
     let mut summary = String::new();
+    // Git describes a commit once, at the first of its lines.
+    let mut known: std::collections::HashMap<String, (String, i64, String)> = std::collections::HashMap::new();
     for line in text.lines() {
         if let Some(content) = line.strip_prefix('\t') {
+            known.entry(hash.clone()).or_insert_with(|| (author.clone(), timestamp, summary.clone()));
             let date = format_unix_date(timestamp);
             result.push(BlameLine {
                 line: final_line,
@@ -1042,9 +1152,7 @@ pub fn git_blame(root: String, rel: String) -> Result<Vec<BlameLine>, GitFailure
             hash = first.to_string();
             let _orig = parts.next();
             final_line = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
-            author.clear();
-            timestamp = 0;
-            summary.clear();
+            (author, timestamp, summary) = known.get(&hash).cloned().unwrap_or_default();
         } else if let Some(rest) = line.strip_prefix("author ") {
             author = rest.to_string();
         } else if let Some(rest) = line.strip_prefix("author-time ") {
@@ -1348,15 +1456,26 @@ pub fn git_rev_parse(root: String, rev: String) -> Option<String> {
 }
 
 /// Diffs two revisions (or a revision against the working tree when `to` is omitted).
+/// `reverse` shows how to get from the second back to the first.
 #[tauri::command(async)]
 pub fn git_diff_range(
     root: String,
     from: String,
     to: Option<String>,
     rel: Option<String>,
+    reverse: Option<bool>,
+    old_rel: Option<String>,
+    ignore_space: Option<bool>,
 ) -> Result<String, GitFailure> {
     let root_path = paths::canonicalize(&root);
     let mut args = DIFF.to_vec();
+    args.push("-M");
+    if reverse == Some(true) {
+        args.push("-R");
+    }
+    if ignore_space == Some(true) {
+        args.extend(["-w", "--ignore-blank-lines"]);
+    }
     args.push(&from);
     if let Some(to) = to.as_deref() {
         if !to.is_empty() {
@@ -1367,6 +1486,7 @@ pub fn git_diff_range(
         if !rel.is_empty() {
             args.push("--");
             args.push(rel);
+            args.extend(old_rel.as_deref()); // both names, or a moved file looks new
         }
     }
     let out = run_git(&root_path, &args);
@@ -1403,6 +1523,103 @@ mod tests {
             let _ = Command::new("git").arg("-C").arg(&dir).args(["config", k, v]).status();
         }
         dir
+    }
+
+    #[test]
+    fn a_branch_is_reviewed_from_where_it_split() {
+        let repo = temp_repo("review");
+        let r = repo.to_string_lossy().into_owned();
+        let git = |args: &[&str]| assert!(run_git(&repo, args).status.success(), "{args:?}");
+        let write = |name: &str, text: &str| std::fs::write(repo.join(name), text).unwrap();
+        let long = "a line\nof text\nthat stays\nthe same\n";
+        write("keep.txt", "one\ntwo\n");
+        write("old.txt", long);
+        write("gone.txt", "bye\n");
+        git(&["add", "."]);
+        git(&["commit", "-qm", "first"]);
+        let first = git_rev_parse(r.clone(), "HEAD".into()).unwrap();
+        git(&["checkout", "-qb", "topic"]);
+        git(&["mv", "old.txt", "new.txt"]);
+        git(&["rm", "-q", "gone.txt"]);
+        write("keep.txt", "one\n2\nthree\n");
+        std::fs::write(repo.join("logo.bin"), [0u8, 159, 1, 2]).unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "change things", "-m", "Because they were old.\n\nAnd dusty."]);
+        git(&["checkout", "-q", "main"]);
+        write("main.txt", "only on main\n");
+        git(&["add", "."]);
+        git(&["commit", "-qm", "main moves on"]);
+
+        let list = |review: &Review| -> Vec<String> {
+            review.files.iter().map(|f| format!("{} {} {:?} {:?}", f.status, f.rel, f.added, f.removed)).collect()
+        };
+        let review = git_review(r.clone(), Some("main".into()), Some("topic".into())).unwrap();
+        assert_eq!(review.base, first);
+        assert_eq!(review.commits.iter().map(|c| c.subject.as_str()).collect::<Vec<_>>(), ["change things"]);
+        let expected = ["D gone.txt Some(0) Some(1)", "M keep.txt Some(2) Some(1)", "A logo.bin None None", "R new.txt Some(0) Some(0)"];
+        assert_eq!(list(&review), expected);
+        assert_eq!(review.files[3].old_rel.as_deref(), Some("old.txt"));
+        assert!(git_review(r.clone(), Some("nowhere".into()), None).unwrap_err().contains("nowhere"));
+        assert_eq!(git_default_base(r.clone()).as_deref(), Some("main"));
+
+        // One commit alone, even the first.
+        let review = git_review(r.clone(), None, Some("topic".into())).unwrap();
+        assert_eq!((review.files.len(), review.commits.len(), review.body.as_str()), (4, 1, "Because they were old.\n\nAnd dusty."));
+        assert_eq!(git_review(r.clone(), None, Some(first.clone())).unwrap().files.len(), 3);
+
+        // A commit has its whole message, and a moved file is shown as moved.
+        let topic = git_rev_parse(r.clone(), "topic".into()).unwrap();
+        let detail = git_commit_detail(r.clone(), topic.clone()).unwrap();
+        assert_eq!(detail.body, "Because they were old.\n\nAnd dusty.");
+        assert!(git_commit_file_diff(r.clone(), topic, "new.txt".into(), Some("old.txt".into())).unwrap().contains("rename from old.txt"));
+        assert_eq!(git_commit_detail(r.clone(), first).unwrap().files.len(), 3, "the first commit adds everything");
+
+        // A merge brings what the other branch changed.
+        git(&["merge", "-q", "--no-edit", "topic"]);
+        let merge = git_commit_detail(r.clone(), git_rev_parse(r.clone(), "HEAD".into()).unwrap()).unwrap();
+        assert_eq!(merge.files.len(), 4);
+        assert!(merge.patch.contains("+three"));
+
+        // The files on disk count new ones too.
+        write("fresh.txt", "a\nb\n");
+        write("keep.txt", "one\n  2\nthree\n");
+        let review = git_review(r.clone(), Some("main".into()), None).unwrap();
+        assert_eq!(list(&review), ["? fresh.txt Some(2) Some(0)", "M keep.txt Some(1) Some(1)"]);
+        let quiet = git_diff_range(r.clone(), "main".into(), None, Some("keep.txt".into()), None, None, Some(true)).unwrap();
+        assert!(!quiet.contains("+  2"), "only the spacing changed");
+
+        // Each line knows its author and day, not just the first one of a commit.
+        let blame = git_blame(r.clone(), "new.txt".into()).unwrap();
+        assert_eq!(blame.len(), 4);
+        assert!(blame.iter().all(|l| l.author == "Tinta Test" && l.summary == "first" && !l.date.starts_with("1970")), "{blame:?}");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn versions_of_a_file_compare_both_ways() {
+        let repo = temp_repo("versions");
+        let r = repo.to_string_lossy().into_owned();
+        let commit = |name: &str, text: &str| {
+            std::fs::write(repo.join(name), text).unwrap();
+            git_stage(r.clone(), vec![name.into()]).unwrap();
+            git_commit(r.clone(), text.trim().into(), false).unwrap();
+            git_rev_parse(r.clone(), "HEAD".into()).unwrap()
+        };
+        let one = commit("a.txt", "one\n");
+        let other = commit("b.txt", "other\n");
+        commit("a.txt", "two\n");
+        std::fs::write(repo.join("a.txt"), "three\n").unwrap();
+        let changed = |from: &str, to: Option<&str>, reverse| -> Vec<String> {
+            let patch = git_diff_range(r.clone(), from.into(), to.map(Into::into), Some("a.txt".into()), reverse, None, None).unwrap();
+            patch.lines().skip_while(|l| !l.starts_with("@@")).skip(1).map(Into::into).collect()
+        };
+        assert_eq!(changed(&one, None, None), ["-one", "+three"]);
+        assert_eq!(changed(&one, None, Some(true)), ["-three", "+one"]);
+        assert_eq!(changed(&one, Some("HEAD"), None), ["-one", "+two"]);
+        let subjects = |rev: Option<String>| -> Vec<String> { git_file_history(r.clone(), "a.txt".into(), None, rev).into_iter().map(|c| c.subject).collect() };
+        assert_eq!(subjects(None), ["two", "one"]);
+        assert_eq!(subjects(Some(other)), ["one"], "as seen from a commit that left the file alone");
+        let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[test]

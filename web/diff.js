@@ -1,4 +1,79 @@
 // Unified diff parsing and a small line diff for "compare with previous" views.
+import { lineChanges } from './text.js';
+
+/** Git's notes about a file, in plain words. Those that say nothing more become empty. */
+function plainNote(raw) {
+  if (raw.startsWith('new file mode')) return 'New file';
+  if (raw.startsWith('deleted file mode')) return 'Deleted file';
+  if (/^(similarity index|dissimilarity index|rename to|copy to|old mode) /.test(raw)) return '';
+  if (/^(Binary files .* differ|GIT binary patch)$/.test(raw)) return 'Not a text file, so there are no lines to show';
+  if (raw.startsWith('new mode ')) return raw.endsWith('755') ? 'Can now be run as a program' : 'Can no longer be run as a program';
+  return raw.replace(/^rename from /, 'Moved from ').replace(/^copy from /, 'Copied from ');
+}
+
+/** The runs of removed lines with the added lines that take their place. */
+export function changeRuns(rows) {
+  const runs = [];
+  let run = null;
+  for (const row of rows) {
+    if (row.type !== 'del' && row.type !== 'add') run = null;
+    else {
+      if (!run || (row.type === 'del' && run.adds.length)) runs.push((run = { dels: [], adds: [] }));
+      run[row.type === 'del' ? 'dels' : 'adds'].push(row);
+    }
+  }
+  return runs;
+}
+
+/** What differs between two lines, as `[[from, to]]` for each; null when they have little in common. */
+export function wordChanges(before, after) {
+  if (before === after || before.length + after.length > 4000) return null;
+  const split = (text) => text.match(/[\p{L}\p{N}_]+|\s+|[^\p{L}\p{N}_\s]/gu) || [];
+  const a = split(before);
+  const b = split(after);
+  const ends = (words) => words.reduce((all, word) => [...all, all.at(-1) + word.length], [0]);
+  const [endsA, endsB] = [ends(a), ends(b)];
+  const old = [];
+  const now = [];
+  let shift = 0; // how much further words are along in `before`
+  for (const { from, to, removed } of lineChanges(a.join('\n'), b.join('\n'))) {
+    const at = from + shift;
+    if (removed) old.push([endsA[at], endsA[at + removed]]);
+    if (to > from) now.push([endsB[from], endsB[to]]);
+    shift += removed - (to - from);
+  }
+  const letters = (text) => text.replace(/\s/g, '').length;
+  const changed = (text, ranges) => ranges.reduce((sum, [from, to]) => sum + letters(text.slice(from, to)), 0);
+  const kept = Math.min(letters(before) - changed(before, old), letters(after) - changed(after, now));
+  return kept * 2.5 < Math.max(letters(before), letters(after)) ? null : [old, now];
+}
+
+export const LONG_LINE = 2000; // characters; only generated files go further, and nobody reads those
+
+/** The text of a row with its colors. */
+export function codeHtml({ text, marks = [], words = [] }) {
+  if (text.length > LONG_LINE) return `${escapeHtml(text.slice(0, LONG_LINE))}<span class="long-line"> … ${(text.length - LONG_LINE).toLocaleString()} more characters</span>`;
+  if (!marks.length && !words.length) return escapeHtml(text);
+  const cuts = [...new Set([0, text.length, ...marks.flatMap(([a, b]) => [a, b]), ...words.flat()])].sort((x, y) => x - y);
+  let out = '';
+  let m = 0;
+  let w = 0;
+  const byStart = [...marks].sort((x, y) => x[0] - y[0]);
+  for (let i = 0; i + 1 < cuts.length; i++) {
+    const [from, to] = [cuts[i], cuts[i + 1]];
+    while (m < byStart.length && byStart[m][1] <= from) m++;
+    while (w < words.length && words[w][1] <= from) w++;
+    const cls = [byStart[m]?.[0] <= from ? byStart[m][2] : '', words[w]?.[0] <= from ? 'word' : ''].filter(Boolean).join(' ');
+    const piece = escapeHtml(text.slice(from, to));
+    out += cls ? `<span class="${cls}">${piece}</span>` : piece;
+  }
+  return out;
+}
+
+/** The number of a line; where the line still exists, pressing it opens the file there. */
+function numberHtml(no, opens) {
+  return opens ? `<span class="ln" data-click="diff-line" data-line="${opens}" title="Open the file here">${no ?? ''}</span>` : `<span class="ln">${no ?? ''}</span>`;
+}
 
 /** Rows keep `line`, their index in the patch, so single lines can be staged. */
 export function parseUnifiedDiff(patch) {
@@ -35,12 +110,13 @@ export function parseUnifiedDiff(patch) {
       rows.push({ type: 'hunk', text: raw, line });
     } else if (raw.startsWith('diff --git ')) {
       named = true;
-      rows.push({ type: 'file', text: raw });
+      rows.push({ type: 'file', text: raw, rel: raw.replace(/^diff --git a\/.* b\//, '') });
     } else if (raw.startsWith('+++ ')) {
       if (!named) rows.push({ type: 'file', text: raw }); // "diff --git" has named the file already
     } else if (raw && !raw.startsWith('index ') && !raw.startsWith('--- ')) {
       // Mode changes, renames and "Binary files differ".
-      rows.push({ type: 'meta', text: raw });
+      const text = plainNote(raw);
+      if (text) rows.push({ type: 'meta', text });
     }
   });
   return rows;
@@ -140,13 +216,13 @@ export function rowsToHtml(rows, pick = null) {
       out.push(`<div class="diff-line hunk"><span class="marker"></span><span class="code">${escapeHtml(row.text)}</span>${actions}</div>`);
     } else if (row.type === 'file' || row.type === 'meta') {
       const text = row.type === 'file' ? row.text.replace(/^diff --git a\/.* b\//, '') : row.text;
-      out.push(`<div class="diff-line ${row.type === 'file' ? 'file-header' : 'file-note'}"><span class="code">${escapeHtml(text)}</span></div>`);
+      out.push(`<div class="diff-line ${row.type === 'file' ? 'file-header' : 'file-note'}"${row.rel ? ` data-rel="${escapeHtml(row.rel)}"` : ''}><span class="code">${escapeHtml(text)}</span></div>`);
     } else {
       const [picked, attrs] = lineAttrs(row, pick);
       const cls = row.type === 'ctx' ? '' : ` ${row.type}`;
       const marker = row.type === 'add' ? '+' : row.type === 'del' ? '-' : ' ';
       const no = row.newNo ?? row.oldNo ?? '';
-      out.push(`<div class="diff-line${cls}${picked}"${attrs}><span class="ln">${no}</span><span class="marker">${marker}</span><span class="code">${escapeHtml(row.text)}</span></div>`);
+      out.push(`<div class="diff-line${cls}${picked}"${attrs}>${numberHtml(no, attrs ? 0 : row.newNo)}<span class="marker">${marker}</span><span class="code">${codeHtml(row)}</span></div>`);
     }
   }
   return out.join('');
@@ -185,7 +261,7 @@ export function rowsToSplitHtml(rows, pick = null) {
     const [picked, attrs] = lineAttrs(row, pick);
     const cls = row.type === 'ctx' ? '' : ` ${row.type}`;
     const marker = row.type === 'add' ? '+' : row.type === 'del' ? '-' : ' ';
-    return `<div class="diff-cell diff-line${cls}${picked}"${attrs}><span class="ln">${no ?? ''}</span><span class="marker">${marker}</span><span class="code">${escapeHtml(row.text)}</span></div>`;
+    return `<div class="diff-cell diff-line${cls}${picked}"${attrs}>${numberHtml(no, attrs ? 0 : row.newNo)}<span class="marker">${marker}</span><span class="code">${codeHtml(row)}</span></div>`;
   };
   return pairRows(rows)
     .map((pair) => (pair.full

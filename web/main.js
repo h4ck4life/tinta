@@ -44,7 +44,8 @@ import {
 } from './editor.js';
 import { setReplaceOpen } from './find-bar.js';
 import { scrollRoom, textFits } from './surface.js';
-import { parseUnifiedDiff, buildUnifiedDiff, rowsToHtml, rowsToSplitHtml, escapeHtml } from './diff.js';
+import { parseUnifiedDiff, buildUnifiedDiff, codeHtml, rowsToHtml, rowsToSplitHtml, escapeHtml } from './diff.js';
+import { colorLines, colorRows } from './diff-color.js';
 import { renderMarkdownTo, renderMermaidTo, markdownToSafeHtml, scrollToAnchor } from './preview.js';
 import {
   fullPaths,
@@ -115,7 +116,6 @@ const state = {
   diffPicked: new Set(), // patch line numbers chosen in the Changes view
   diffAnchor: null,
   diffMode: 'split',
-  diffAllText: null,
   history: {
     query: '',
     commits: [],
@@ -123,12 +123,12 @@ const state = {
     detail: null,
     hasMore: false,
     loading: false,
-    compare: null,
-    comparePatch: '',
+    file: null, // set while the list is the history of one file
     fileSelected: null,
   },
   blame: null,
   compare: null,
+  review: null,
   coverage: {
     data: null,
     visible: true,
@@ -1007,7 +1007,7 @@ function createShell() {
       <div class="sidebar-grip" id="sidebar-grip"></div>
       <main class="main-pane" id="main-pane">
         <div id="editor-groups"></div>
-        <div id="view-root" style="display:none"></div>
+        <div id="view-root" tabindex="-1" style="display:none"></div>
       </main>
     </div>
     <div class="statusbar" id="statusbar"></div>
@@ -1308,6 +1308,15 @@ function handleDataClick(el, ev) {
     selectHistoryCommit(el.dataset.hash);
   } else if (kind === 'history-file') {
     selectHistoryFile(el.dataset.rel);
+  } else if (kind === 'review-file') {
+    showReviewFile(el.dataset.rel);
+  } else if (kind === 'review-one') {
+    reviewOnly(el.dataset.hash);
+  } else if (kind === 'diff-line') {
+    if (!window.getSelection()?.toString()) openAt(diffLineFile(el), Number(el.dataset.line));
+  } else if (kind === 'blame-commit') {
+    const line = state.blame.lines.find((l) => l.hash === el.dataset.hash);
+    openReview(null, { rev: line.hash, label: line.short, commit: { ...line, subject: line.summary } });
   } else if (kind === 'blame-row') {
     openAt(el.dataset.rel, Number(el.dataset.line));
   } else if (kind === 'problem-row') {
@@ -3175,6 +3184,7 @@ function renderScmPanel(panel) {
           ${remoteButton('pull', 'Pull', `Pull (${PULL_MODES[state.settings.pullMode] || 'fast-forward only'})`, g.behind ? `↓${g.behind}` : '')}
           ${unpublished ? remoteButton('push', 'Publish', 'Put this branch on the server') : remoteButton('push', 'Push', 'Push', g.ahead ? `↑${g.ahead}` : '')}
         </span>
+        <button class="icon-btn" data-action="show-review" title="Review this branch" aria-label="Review this branch">${icon('review')}</button>
         <button class="icon-btn" data-action="show-history" title="History" aria-label="History">${icon('history')}</button>
         <button class="icon-btn" data-action="show-blame" title="Blame the open file" aria-label="Blame the open file">${icon('blame')}</button>
       </div>
@@ -3382,7 +3392,7 @@ async function revealInEditor(rel, line, col = 1, len = 0, remember = true) {
 
 /** Marks the file in the Git panel whose changes are on screen. */
 function markShownChange() {
-  for (const row of document.querySelectorAll('.change-row')) {
+  for (const row of document.querySelectorAll('.change-row:not(.review-file)')) {
     const { rel, staged } = row.dataset;
     row.classList.toggle('selected', state.activeView === 'changes' && state.diff?.rel === rel && state.diffStaged === (staged === '1'));
   }
@@ -3405,10 +3415,14 @@ function renderMainView() {
   renderTabStrips();
   viewRoot.style.display = 'flex';
   const focus = captureFocus(viewRoot);
+  const listAt = viewRoot.dataset.view === state.activeView ? viewRoot.querySelector('.git-list .panel-scroll')?.scrollTop : 0;
+  viewRoot.dataset.view = state.activeView;
   if (state.activeView === 'changes') renderChangesView(viewRoot);
   else if (state.activeView === 'history') renderHistoryView(viewRoot);
   else if (state.activeView === 'blame') renderBlameView(viewRoot);
   else if (state.activeView === 'compare' && state.compare) renderCompareView(viewRoot);
+  else if (state.activeView === 'review' && state.review) renderReviewView(viewRoot);
+  if (listAt) viewRoot.querySelector('.git-list .panel-scroll')?.scrollTo(0, listAt);
   restoreFocus(focus);
   renderStatusBar();
   markShownChange();
@@ -3424,7 +3438,7 @@ function showChangesView() {
 
 function showHistoryView() {
   state.activeView = 'history';
-  state.history.compare = null;
+  state.history.file = null;
   state.history.fileSelected = null;
   renderMainView();
   loadHistory();
@@ -3445,11 +3459,36 @@ function changesListHtml(g) {
   return html;
 }
 
-function diffHtml(rows, pick = null) {
-  return state.diffMode === 'split'
-    ? `<div class="diff-view diff-split">${rowsToSplitHtml(rows, pick)}</div>`
-    : `<div class="diff-view">${rowsToHtml(rows, pick)}</div>`;
+const MAX_DIFF_ROWS = 1500; // more take long to draw, and are seldom read
+const wholeDiffs = new WeakSet(); // rows asked for in full
+const patchRows = new Map(); // the colored rows of the patches shown last
+
+/** The rows of a patch. `rel` is the file when the patch is about one, whose name the heading shows. */
+function diffRows(patch, rel = '') {
+  const key = `${rel}\n${patch}`;
+  let rows = patchRows.get(key);
+  if (!rows) {
+    rows = parseUnifiedDiff(patch);
+    if (rel) rows = rows.filter((row) => row.type !== 'file');
+    colorRows(rows, rel);
+  }
+  patchRows.delete(key);
+  patchRows.set(key, rows);
+  if (patchRows.size > 12) patchRows.delete(patchRows.keys().next().value);
+  return rows;
 }
+
+function diffHtml(rows, pick = null) {
+  const cut = rows.length > MAX_DIFF_ROWS * 1.25 && !wholeDiffs.has(rows);
+  const shown = cut ? rows.slice(0, MAX_DIFF_ROWS) : rows;
+  shownRows = rows;
+  const rest = cut ? `<div class="diff-rest"><button class="btn" data-action="diff-show-all">Show ${(rows.length - MAX_DIFF_ROWS).toLocaleString()} more lines</button></div>` : '';
+  return (state.diffMode === 'split'
+    ? `<div class="diff-view diff-split">${rowsToSplitHtml(shown, pick)}</div>`
+    : `<div class="diff-view">${rowsToHtml(shown, pick)}</div>`) + rest;
+}
+
+let shownRows = null;
 
 /** Lines can be picked unless the file is new, binary or in conflict. */
 function diffPicker() {
@@ -3478,7 +3517,7 @@ function renderChangesView(root) {
     } else if (state.diff.error) {
       detail = `<div class="empty-hint" style="color:var(--danger)">${escapeHtml(state.diff.error)}</div>`;
     } else {
-      detail = diffHtml(parseUnifiedDiff(state.diff.patch || '').filter((row) => row.type !== 'file'), diffPicker()) // the header names the file;
+      detail = diffHtml(diffRows(state.diff.patch || '', state.diff.rel), diffPicker());
     }
   } else {
     detail = `<div class="empty-hint">Select a changed file to view its diff.</div>`;
@@ -3558,8 +3597,8 @@ function commitMenuItems(commit) {
   return [
     { label: 'New Branch Here…', action: () => createBranch(commit.hash) },
     { separator: true },
-    { label: 'Compare with Working Tree', action: () => compareHistoryCommit('working') },
-    { label: 'Compare with HEAD', action: () => compareHistoryCommit('head') },
+    { label: 'Review This Commit', action: () => openReview(null, commitSide(commit)) },
+    { label: 'Review Everything Since', action: () => openReview(commitSide(commit)) },
     { separator: true },
     { label: 'Cherry-pick Commit', action: () => runGitAction('Cherry-pick failed', () => invoke('git_cherry_pick', { root, hash: commit.hash })) },
     { label: 'Revert Commit', action: () => runGitAction('Revert failed', () => invoke('git_revert', { root, hash: commit.hash })) },
@@ -3575,38 +3614,27 @@ function renderHistoryView(root) {
   const commits = h.commits || [];
   const selected = commits.find((c) => c.hash === h.selectedHash);
   let detailHtml = '';
-  if (h.compare) {
-    detailHtml = `
-      <div class="git-header">
-        <strong>${escapeHtml(h.compare.label || 'Compare')}</strong>
-        <span class="grow"></span>
-        ${diffModeToggle()}
-        <button class="btn" data-action="clear-history-compare">Back to commit</button>
-      </div>
-      <div class="git-detail-scroll">
-        ${h.compare.loading ? '<div class="empty-hint">Loading comparison…</div>' : diffHtml(parseUnifiedDiff(h.compare.patch || ''))}
-      </div>
-    `;
-  } else if (selected && h.detail) {
+  if (selected && h.detail) {
     const c = h.detail.commit;
     const files = h.detail.files || [];
     const fileChips = files
-      .map((f) => `<button class="btn small ${h.fileSelected === f.rel ? 'selected' : ''}" data-click="history-file" data-rel="${escapeHtml(f.rel)}"><span class="status-${escapeHtml((f.status || 'M')[0])}">${escapeHtml((f.status || 'M')[0])}</span> ${escapeHtml(f.rel)}</button>`)
+      .map((f) => `<button class="btn small ${h.fileSelected === f.rel ? 'selected' : ''}" data-click="history-file" data-rel="${escapeHtml(f.rel)}" aria-pressed="${h.fileSelected === f.rel}" title="${h.fileSelected === f.rel ? 'Show all files' : 'Show only this file'}"><span class="status-${escapeHtml((f.status || 'M')[0])}">${escapeHtml((f.status || 'M')[0])}</span> ${escapeHtml(f.rel)}</button>`)
       .join('');
     detailHtml = `
       <div class="git-header commit-head">
         <div class="scm-row">
           <strong class="subject">${escapeHtml(c.subject)}</strong>
           ${diffModeToggle()}
-          <button class="btn" data-action="compare-history-working" title="Compare with the files as they are now">Compare</button>
+          <button class="btn" data-action="review-commit" title="Go through this commit file by file">Review</button>
           <button class="btn" data-action="copy-commit-full" data-hash="${escapeHtml(c.hash)}" title="Copy the full commit ID">Copy ID</button>
           <button class="icon-btn" data-action="commit-more" data-hash="${escapeHtml(c.hash)}" data-menu title="More actions" aria-label="More actions for this commit">${icon('more')}</button>
         </div>
         <div class="meta">${escapeHtml(c.author)} &lt;${escapeHtml(c.email)}&gt; · ${escapeHtml(formatDate(c.date))} · ${escapeHtml(c.short)}${c.refs ? ` · ${escapeHtml(c.refs)}` : ''}</div>
-        ${files.length ? `<div class="scm-row">${fileChips}</div>` : ''}
+        ${h.detail.body ? `<div class="commit-body">${escapeHtml(h.detail.body)}</div>` : ''}
+        ${files.length ? `<div class="scm-row commit-files">${fileChips}</div>` : '<div class="meta">No files changed.</div>'}
       </div>
       <div class="git-detail-scroll">
-        ${diffHtml(parseUnifiedDiff((h.fileSelected ? h.filePatch : h.detail.patch) || ''))}
+        ${h.fileSelected ? diffHtml(diffRows(h.filePatch || '', h.fileSelected)) : diffHtml(diffRows(h.detail.patch || ''))}
       </div>
     `;
   } else {
@@ -3616,7 +3644,7 @@ function renderHistoryView(root) {
     <div class="git-workspace">
       <div class="git-header">
         <h2>History</h2>
-        <span class="note">${escapeHtml(state.git?.branch || '')}</span>
+        <span class="note">${escapeHtml(h.file || state.git?.branch || '')}</span>
         <span class="grow"></span>
         <button class="icon-btn" data-action="refresh-history" title="Refresh" aria-label="Refresh">${icon('refresh')}</button>
         <button class="icon-btn" data-action="close-view" title="Close" aria-label="Close">${icon('close')}</button>
@@ -3656,42 +3684,151 @@ function renderBlameView(root) {
   if (b.loading) body = '<div class="empty-hint">Loading blame…</div>';
   else if (b.error) body = `<div class="empty-hint" style="color:var(--danger)">${escapeHtml(b.error)}</div>`;
   else {
+    const rows = (b.rows ??= colorLines(b.lines.map((line) => line.code), b.rel));
     body = b.lines
-      .map(
-        (line) => `<div class="blame-row diff-line" role="button" tabindex="0" data-click="blame-row" data-rel="${escapeHtml(b.rel)}" data-line="${line.line}" data-hash="${escapeHtml(line.hash)}" data-short="${escapeHtml(line.short)}" style="cursor:pointer">
-          <span class="ln" style="width:42px">${line.line}</span>
-          <span class="blame-meta" style="width:230px;min-width:230px;padding:0 6px;color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--font-ui);font-size:11px">${escapeHtml(line.short)} ${escapeHtml(line.author)} ${escapeHtml(line.date)}</span>
-          <span class="code" style="color:var(--text)">${escapeHtml(line.code)}</span>
-        </div>`,
-      )
+      .map((line, i) => {
+        const saved = !/^0+$/.test(line.hash);
+        const first = line.hash !== b.lines[i - 1]?.hash; // said once for lines that came together
+        const about = !first ? '' : saved
+          ? `<button class="blame-meta" data-click="blame-commit" data-hash="${escapeHtml(line.hash)}" title="${escapeHtml(`${line.summary}\n${line.author} · ${formatDate(line.date)} · ${line.short}`)}"><span class="subject">${escapeHtml(line.summary)}</span><span>${escapeHtml(line.author)}</span><span>${escapeHtml(formatDate(line.date))}</span></button>`
+          : '<span class="blame-meta">Not committed yet</span>';
+        return `<div class="blame-row diff-line ${first ? 'first' : ''}" data-hash="${escapeHtml(line.hash)}" data-short="${escapeHtml(line.short)}">
+          ${about || '<span class="blame-meta"></span>'}
+          <span class="ln" data-click="blame-row" data-rel="${escapeHtml(b.rel)}" data-line="${line.line}" title="Open the file here">${line.line}</span>
+          <span class="code">${codeHtml(rows[i])}</span>
+        </div>`;
+      })
       .join('');
   }
   root.innerHTML = `
     <div class="git-workspace">
       <div class="git-header">
-        <h2>Blame · ${escapeHtml(b.rel)}</h2>
+        <h2>Blame</h2>
+        <span class="note">${escapeHtml(b.rel)}</span>
         <span class="grow"></span>
-        <button class="btn" data-action="show-history">History</button>
+        <button class="btn" data-action="blame-history" title="Every commit that changed this file">History</button>
         <button class="icon-btn" data-action="close-view" title="Close" aria-label="Close">${icon('close')}</button>
       </div>
-      <div class="git-detail-scroll"><div class="diff-view" style="width:100%">${body}</div></div>
+      <div class="git-detail-scroll"><div class="diff-view blame-view">${body}</div></div>
     </div>
   `;
 }
 
+const WORKING_COPY = 'Working copy';
+
+function compareSide(name, side = state.compare[name], action = 'compare-pick') {
+  const about = side.commit ? `${side.commit.subject}\n${side.commit.author} · ${formatDate(side.commit.date)}\n` : '';
+  const what = name === 'from' ? 'Compare from' : 'Compare to';
+  return `<button class="btn compare-side" id="compare-${name}" data-action="${action}" data-side="${name}" title="${escapeHtml(`${about}Choose another version`)}" aria-label="${escapeHtml(`${what}: ${side.label}`)}" aria-haspopup="dialog">
+    <span class="${side.commit ? 'commit-id' : ''}">${escapeHtml(side.label)}</span>${side.commit ? `<span class="subject">${escapeHtml(side.commit.subject)}</span>` : ''}${icon('chevron')}
+  </button>`;
+}
+
 function renderCompareView(root) {
-  const cmp = state.compare;
+  const { rel, rows, note, older, newer } = state.compare;
+  const step = (id, commit, label) => `<button class="icon-btn ${id}" id="compare-${id}" data-action="compare-step" data-step="${id}" ${commit ? '' : 'disabled'} title="${escapeHtml(commit ? `${label}: ${commit.subject}` : `${label}: none`)}" aria-label="${label}">${icon('chevron')}</button>`;
   root.innerHTML = `
     <div class="git-workspace">
-      <div class="git-header">
-        <h2>Compare · ${escapeHtml(cmp.rel)}</h2>
-        <span class="note">${escapeHtml(cmp.oldLabel)} → ${escapeHtml(cmp.newLabel)}</span>
+      <div class="git-header compare-head">
+        <h2 title="${escapeHtml(rel)}">${escapeHtml(basename(rel))}</h2>
+        <div class="compare-sides">
+          ${step('older', older, 'Older version')}
+          ${compareSide('from')}
+          ${step('newer', newer, 'Newer version')}
+          <button class="icon-btn" id="compare-swap" data-action="compare-swap" title="Swap the two sides" aria-label="Swap the two sides">${icon('replace')}</button>
+          ${compareSide('to')}
+        </div>
         <span class="grow"></span>
         ${diffModeToggle()}
         <button class="icon-btn" data-action="close-view" title="Close" aria-label="Close">${icon('close')}</button>
       </div>
       <div class="git-detail-scroll">
-        ${cmp.empty ? '<div class="empty-hint">No differences.</div>' : diffHtml(cmp.rows)}
+        ${note ? `<div class="compare-note">${escapeHtml(note)}</div>` : ''}
+        ${rows.length ? diffHtml(rows) : note ? '' : '<div class="empty-hint">No differences.</div>'}
+      </div>
+    </div>
+  `;
+}
+
+const countsHtml = ({ added, removed }) => (added == null ? '' : `<span class="counts">${added ? `<span class="added">+${added.toLocaleString()}</span>` : ''}${removed ? `<span class="removed">−${removed.toLocaleString()}</span>` : ''}</span>`);
+
+const STATUS_WORDS = { A: 'New', '?': 'New', D: 'Deleted', R: 'Moved', C: 'Copied', M: 'Changed', T: 'Changed' };
+
+function reviewFileHtml(file) {
+  const { rel, viewed } = state.review;
+  const done = viewed.has(file.rel);
+  const path = escapeHtml(file.rel);
+  const letter = file.status === '?' ? 'A' : escapeHtml(file.status);
+  return `<div class="change-row review-file ${file.rel === rel ? 'selected' : ''} ${done ? 'viewed' : ''}" role="button" tabindex="0" data-click="review-file" data-rel="${path}" title="${path}">
+    <span class="status status-${letter}" title="${STATUS_WORDS[file.status] || ''}">${letter}</span>
+    <span class="rel">${pathHtml(file.rel)}</span>
+    ${countsHtml(file)}
+    <button class="viewed-box" role="checkbox" aria-checked="${done}" data-action="review-viewed" data-rel="${path}" title="${done ? 'Viewed' : 'Mark as viewed'}" aria-label="Viewed: ${path}"></button>
+  </div>`;
+}
+
+function reviewDetailHtml(r) {
+  if (r.loading) return '<div class="empty-hint">Loading…</div>';
+  if (r.error) return `<div class="empty-hint">${escapeHtml(r.error)}</div>`;
+  const file = r.files.find((f) => f.rel === r.rel);
+  if (!file) return `<div class="empty-hint">${r.from ? `Nothing has changed since ${escapeHtml(r.from.label)}.` : 'This commit changes no files.'}</div>`;
+  const rows = r.patch ? diffRows(r.patch, file.rel) : [];
+  const body = r.patch == null ? '<div class="empty-hint">Could not load this.</div>'
+    : rows.length ? diffHtml(rows)
+      : `<div class="empty-hint">${r.space ? 'Only the spacing changed.' : 'There are no lines to show.'}</div>`;
+  const path = escapeHtml(file.rel);
+  return `
+    <div class="git-header review-head">
+      <h2 title="${path}">${pathHtml(file.rel)}</h2>
+      ${countsHtml(file)}
+      <span class="grow"></span>
+      ${file.status === 'D' ? '' : `<button class="btn" data-action="review-open" data-rel="${path}">Open File</button>`}
+      <button class="btn" id="review-viewed" data-action="review-viewed" data-rel="${path}" aria-pressed="${r.viewed.has(file.rel)}" title="Mark as viewed and go on (V)">${r.viewed.has(file.rel) ? 'Viewed' : 'Mark Viewed'}</button>
+    </div>
+    <div class="git-detail-scroll">${body}</div>`;
+}
+
+function renderReviewView(root) {
+  const { review: r } = state;
+  const sum = (key) => r.files.reduce((n, f) => n + (f[key] || 0), 0);
+  const seen = r.files.filter((f) => r.viewed.has(f.rel)).length;
+  const log = (r.whole || r).commits;
+  const commit = r.from ? null : r.commits[0] || r.to.commit;
+  const heading = r.from
+    ? `<h2>Review</h2>
+        <div class="compare-sides">
+          ${compareSide('from', r.from, 'review-pick')}
+          <span class="note">to</span>
+          ${compareSide('to', r.to, 'review-pick')}
+        </div>`
+    : `${r.whole ? '<button class="btn" data-action="review-whole">All Changes</button>' : ''}<h2 class="subject" title="${escapeHtml(commit?.subject || '')}">${escapeHtml(commit?.subject || r.to.label)}</h2>`;
+  const about = commit ? `<div class="review-about">
+      <div class="meta">${escapeHtml(commit.author || '')} · ${escapeHtml(formatDate(commit.date))} · ${escapeHtml(commit.short || r.to.label)}</div>
+      ${r.body ? `<div class="commit-body">${escapeHtml(r.body)}</div>` : ''}
+    </div>` : '';
+  const oneRow = (hash, label, meta, on) => `<div class="list-row review-commit ${on ? 'selected' : ''}" role="button" tabindex="0" data-click="review-one" data-hash="${escapeHtml(hash)}" title="${escapeHtml(label)}"><div class="subject">${escapeHtml(label)}</div>${meta ? `<div class="meta">${escapeHtml(meta)}</div>` : ''}</div>`;
+  const commits = (r.from || r.whole) && log.length ? `
+      <div class="section-title">Commits <span class="note">${log.length === 200 ? '200+' : log.length}</span></div>
+      ${r.whole ? oneRow('', 'All changes together', '', false) : ''}
+      ${log.map((c) => oneRow(c.hash, c.subject, `${c.short} · ${c.author} · ${formatDate(c.date)}`, !r.from && c.hash === r.to.rev)).join('')}` : '';
+  root.innerHTML = `
+    <div class="git-workspace">
+      <div class="git-header compare-head">
+        ${heading}
+        <span class="grow"></span>
+        <button class="btn" id="review-space" data-action="review-space" aria-pressed="${r.space}" title="Leave out changes that are only spaces or empty lines">Ignore Spacing</button>
+        ${diffModeToggle()}
+        <button class="icon-btn" data-action="review-refresh" title="Refresh" aria-label="Refresh">${icon('refresh')}</button>
+        <button class="icon-btn" data-action="close-view" title="Close" aria-label="Close">${icon('close')}</button>
+      </div>
+      ${about}
+      <div class="git-body">
+        <div class="git-list"><div class="panel-scroll">
+          ${r.files.length ? `<div class="section-title">${counted(r.files.length, 'file')} ${countsHtml({ added: sum('added'), removed: sum('removed') })}<span class="grow"></span><span class="note">${seen} viewed</span></div>` : ''}
+          ${r.files.map(reviewFileHtml).join('')}
+          ${commits}
+        </div></div>
+        <div class="git-detail">${reviewDetailHtml(r)}</div>
       </div>
     </div>
   `;
@@ -3710,6 +3847,7 @@ async function refreshGit(load = null) {
     console.warn('git status failed', err);
   }
   if (!changed) return;
+  if (state.activeView === 'review' && !state.gitBusy && !state.review.to.rev) reloadReview();
   loadGitBases();
   renderSidebar();
   applyDomSettings();
@@ -3753,8 +3891,12 @@ function scheduleChangeMarkers() {
   }, 200);
 }
 
-/** Moves to the next or previous block of lines that differ from Git. */
+/** Moves to the next or previous block of lines that differ from Git, or changed block of a diff. */
 function goToChange(step) {
+  if (state.activeView !== 'editor') {
+    goToDiffChange(step);
+    return;
+  }
   const tab = activeTab();
   const blocks = tab?.cmState ? changesOf(tab) : [];
   if (!blocks.length) {
@@ -3824,6 +3966,7 @@ function runGitAction(context, fn, options = {}) {
         else state.diff = null;
       }
       if (state.activeView === 'history') loadHistory();
+      else if (state.activeView === 'review') reloadReview();
       else if (state.activeView !== 'editor') renderMainView();
       renderSidebar();
       renderStatusBar();
@@ -3986,9 +4129,12 @@ const otherBranches = () => (state.git?.branches || []).filter((b) => !b.current
 
 /**
  * A list to find a branch, tag or commit in. `commits` adds those that changed one file, or 'all'.
- * What is typed works too, for the likes of HEAD~3.
+ * What is typed works too, for the likes of HEAD~3. `working` offers the file on disk, and `chosen` is
+ * the ID or name to start on.
  */
-async function pickRevision(title, { commits = null, current = false }, action) {
+const HISTORY_LIMIT = 500;
+
+async function pickRevision(title, { commits = null, current = false, working = false, chosen = null }, action) {
   const { root } = state;
   if (!state.git?.isRepo) {
     toast('This folder has no Git repository');
@@ -3996,7 +4142,7 @@ async function pickRevision(title, { commits = null, current = false }, action) 
   }
   const history = !commits ? []
     : commits === 'all' ? invoke('git_history', { root, query: null, skip: 0, limit: 100 }).then((h) => h.commits)
-      : invoke('git_file_history', { root, rel: commits, limit: 100 });
+      : invoke('git_file_history', { root, rel: commits, limit: HISTORY_LIMIT });
   const [log, remotes, tags] = await Promise.all([
     history,
     invoke('git_remote_branches', { root }),
@@ -4005,9 +4151,10 @@ async function pickRevision(title, { commits = null, current = false }, action) 
   if (root !== state.root) return;
   const early = 6;
   const older = log.length > early ? ' · type to find older ones' : '';
-  const named = (group, hint) => (name) => ({ group, label: name, hint, path: name, action: () => action(name, name) });
+  const named = (group, hint) => (name) => ({ group, label: name, hint, path: name, rev: name, action: () => action(name, name) });
   const branches = (state.git?.branches || []).filter((b) => current || !b.current);
   openPalette('revisions', [
+    ...(working ? [{ label: WORKING_COPY, hint: 'the file as it is saved now', path: WORKING_COPY, action: () => action(null) }] : []),
     ...log.map((c, i) => ({
       group: (commits === 'all' ? 'Latest commits' : 'Commits that changed this file') + older,
       early: i < early,
@@ -4015,13 +4162,19 @@ async function pickRevision(title, { commits = null, current = false }, action) 
       detail: `${c.short} · ${c.author}`,
       hint: formatDate(c.date),
       path: `${c.subject} ${c.hash} ${c.author} ${formatDate(c.date)}`,
-      action: () => action(c.hash, c.short),
+      rev: c.hash,
+      action: () => action(c.hash, c.short, c),
     })),
     ...branches.map((b) => named('Branches', b.current ? 'current branch' : 'branch')(b.name)),
     ...remotes.map(named('Branches', 'on the server')),
     ...tags.map(named('Tags', 'tag')),
   ], title);
   state.palette.typed = (rev) => ({ label: `Use “${rev}”`, hint: 'branch, tag or commit', action: () => action(rev, rev) });
+  const at = chosen ? state.palette.rows.findIndex((row) => row.rev === chosen) : -1;
+  if (at > 0) {
+    state.palette.selected = at;
+    updatePaletteList();
+  }
 }
 
 async function checkoutRemoteBranch() {
@@ -4377,7 +4530,6 @@ async function loadHistory(debounce = false) {
     if (state.history.selectedHash && !result.commits.some((c) => c.hash === state.history.selectedHash)) {
       state.history.selectedHash = null;
       state.history.detail = null;
-      state.history.compare = null;
       state.history.fileSelected = null;
     }
     if (!state.history.selectedHash && result.commits.length) {
@@ -4413,12 +4565,13 @@ async function loadMoreHistory() {
 
 async function selectHistoryCommit(hash) {
   state.history.selectedHash = hash;
-  state.history.compare = null;
   state.history.fileSelected = null;
   state.history.detail = null;
   renderMainView();
   await loadCommitDetail(hash);
-  renderMainView();
+  if (state.history.selectedHash !== hash) return;
+  if (hasFile(state.history.file)) await selectHistoryFile(state.history.file);
+  else renderMainView();
 }
 
 async function loadCommitDetail(hash) {
@@ -4434,30 +4587,223 @@ async function loadCommitDetail(hash) {
 async function selectHistoryFile(rel) {
   const hash = state.history.selectedHash;
   if (!hash) return;
-  state.history.fileSelected = rel;
+  if (state.history.fileSelected === rel) {
+    state.history.fileSelected = null; // pressed again: all files
+    renderMainView();
+    return;
+  }
+  const { oldRel } = state.history.detail?.files.find((f) => f.rel === rel) || {};
   try {
-    state.history.filePatch = await invoke('git_commit_file_diff', { root: state.root, hash, rel });
+    const patch = await invoke('git_commit_file_diff', { root: state.root, hash, rel, oldRel });
+    if (state.history.selectedHash !== hash) return;
+    state.history.filePatch = patch;
+    state.history.fileSelected = rel;
   } catch (err) {
     logError('Could not load the changes', err);
   }
   renderMainView();
 }
 
-async function compareHistoryCommit(mode) {
-  const hash = state.history.selectedHash;
-  if (!hash) return;
-  const label = mode === 'working' ? `${hash.slice(0, 7)} → Working Tree` : `${hash.slice(0, 7)} → HEAD`;
-  state.history.compare = { mode, label, patch: '', loading: true };
-  renderMainView();
-  try {
-    const patch = await invoke('git_diff_range', { root: state.root, from: hash, to: mode === 'head' ? 'HEAD' : null, rel: null });
-    if (state.history.compare?.label !== label) return;
-    state.history.compare = { mode, label, patch, loading: false };
-  } catch (err) {
-    logError('Could not compare', err);
-    state.history.compare = null;
+const hasFile = (rel) => !!rel && !!state.history.detail?.files.some((f) => f.rel === rel);
+const commitSide = (commit) => ({ rev: commit.hash, label: commit.short, commit });
+
+// Reviewing: everything one side brings since it split from the other, file by file.
+
+let reviewRun = 0;
+
+/** The review of more than one commit that was open last, with its marks. */
+const branchReview = () => (state.review?.from ? state.review : state.review?.whole || state.review?.earlier);
+
+/** Goes back to the review that was open, or starts one of this branch. */
+async function showReview() {
+  if (!state.git?.isRepo) {
+    toast('This folder has no Git repository');
+    return;
   }
+  const { root } = state;
+  const open = branchReview();
+  if (open?.branch === state.git.branch) {
+    state.review = open;
+    state.activeView = 'review';
+    await reloadReview();
+    return;
+  }
+  const base = await invoke('git_default_base', { root }).catch(() => null);
+  if (root !== state.root) return;
+  if (base) await openReview({ rev: base, label: base });
+  else pickReviewSide('from');
+}
+
+/** `from` is null for one commit alone; `whole` is then the review it was picked from, if any. */
+async function openReview(from, to = workingSide, whole = null) {
+  state.review = {
+    from, to, whole, earlier: from ? null : branchReview(), branch: state.git?.branch, files: [], commits: [], body: '', base: '', head: null, rel: null,
+    patches: new Map(), viewed: new Map(), space: !!state.review?.space, loading: true, error: null,
+  };
+  state.activeView = 'review';
   renderMainView();
+  document.getElementById('view-root').focus({ preventScroll: true }); // for the single keys
+  await reloadReview();
+}
+
+async function reloadReview() {
+  const { root, review: r } = state;
+  if (!r) return;
+  const run = ++reviewRun;
+  const current = () => run === reviewRun && root === state.root && state.review === r;
+  try {
+    const found = await invoke('git_review', { root, from: r.from?.rev ?? null, to: r.to.rev });
+    if (!current()) return;
+    Object.assign(r, found, { loading: false, error: null });
+    r.patches.clear();
+  } catch (err) {
+    if (!current()) return;
+    Object.assign(r, { files: [], commits: [], loading: false, error: typeof err === 'string' ? err : 'Could not load the changes.' });
+    if (typeof err !== 'string') logError('Could not load the changes', err);
+  }
+  if (r.files.some((f) => f.rel === r.rel)) await showReviewFile(r.rel, true);
+  else await showReviewFile(r.files[0]?.rel ?? null);
+}
+
+/** The patch of one file, or null when it cannot be read. */
+async function reviewPatch(r, file) {
+  const { root } = state;
+  const { patches } = r;
+  if (!patches.has(file.rel)) {
+    const load = file.status === '?'
+      ? invoke('git_diff', { root, rel: file.rel, staged: false })
+      : invoke('git_diff_range', { root, from: r.base, to: r.head, rel: file.rel, reverse: null, oldRel: file.oldRel, ignoreSpace: r.space });
+    patches.set(file.rel, load.catch((err) => {
+      patches.delete(file.rel);
+      logError('Could not load the changes', err);
+      return null;
+    }));
+  }
+  return patches.get(file.rel);
+}
+
+/** `stay` keeps the place in the file, for a refresh. */
+async function showReviewFile(rel, stay = false) {
+  const { review: r } = state;
+  const file = r.files.find((f) => f.rel === rel);
+  const at = stay ? document.querySelector('#view-root .git-detail-scroll')?.scrollTop : 0;
+  r.rel = rel;
+  if (!file) {
+    r.patch = '';
+    if (state.activeView === 'review') renderMainView();
+    return;
+  }
+  const { space } = r;
+  const patch = await reviewPatch(r, file);
+  if (state.review !== r || r.rel !== rel || r.space !== space) return;
+  r.patch = patch;
+  // What was viewed has changed since.
+  if (!space && patch != null && r.viewed.has(rel) && r.viewed.get(rel) !== patch) r.viewed.delete(rel);
+  if (state.activeView !== 'review') return;
+  renderMainView();
+  document.querySelector('#view-root .git-detail-scroll')?.scrollTo(0, at || 0);
+  document.querySelector('.review-file.selected')?.scrollIntoView({ block: 'nearest' });
+  const next = r.files[r.files.indexOf(file) + 1];
+  if (next) reviewPatch(r, next); // ready before it is asked for
+}
+
+function stepReviewFile(step) {
+  const { files, rel } = state.review;
+  const next = files[files.findIndex((f) => f.rel === rel) + step];
+  if (next) return showReviewFile(next.rel);
+  toast(step > 0 ? 'That was the last file' : 'This is the first file');
+  return null;
+}
+
+/** Marks a file as viewed, and goes on to the next one that is not. */
+async function toggleViewed(rel) {
+  const { review: r } = state;
+  const at = r.files.findIndex((f) => f.rel === rel);
+  if (at < 0) return;
+  if (r.viewed.delete(rel)) {
+    renderMainView();
+    return;
+  }
+  // Remember the patch with its spacing, whatever is shown now, to notice later changes.
+  const patch = await reviewPatch(r.space ? { ...r, space: false, patches: new Map() } : r, r.files[at]);
+  if (state.review !== r || patch == null) return;
+  r.viewed.set(rel, patch);
+  const next = r.rel === rel && [...r.files.slice(at + 1), ...r.files.slice(0, at)].find((f) => !r.viewed.has(f.rel));
+  if (next) await showReviewFile(next.rel);
+  else renderMainView();
+}
+
+function pickReviewSide(name) {
+  const whole = state.review?.from ? state.review : null;
+  const other = name === 'from' ? whole?.to || workingSide : whole?.from;
+  const options = { commits: 'all', current: true, working: name === 'to', chosen: whole?.[name].rev };
+  pickRevision(name === 'from' ? 'Review everything since…' : 'Review up to…', options, (rev, label, commit) => {
+    const side = rev ? { rev, label, commit } : workingSide;
+    openReview(name === 'from' ? side : other, name === 'from' ? other : side);
+  });
+}
+
+/** One commit of the review; the rest is a click away. */
+function reviewOnly(hash) {
+  const whole = state.review.whole || state.review;
+  if (!hash) {
+    state.review = whole;
+    renderMainView();
+    return;
+  }
+  const commit = whole.commits.find((c) => c.hash === hash);
+  if (commit) openReview(null, commitSide(commit), whole);
+}
+
+const VIEW_KEYS = {
+  n: () => goToDiffChange(1),
+  p: () => goToDiffChange(-1),
+  j: () => stepReviewFile(1),
+  k: () => stepReviewFile(-1),
+  v: () => state.review.rel && toggleViewed(state.review.rel),
+};
+
+/** Goes to the next or previous changed block of the diff on screen, and on to the next file of a review. */
+async function goToDiffChange(step) {
+  const starts = () => {
+    let inside = false;
+    return [...document.querySelectorAll('#view-root .diff-view > *')].filter((row) => {
+      const changed = row.matches('.add, .del') || !!row.querySelector('.add, .del');
+      const first = changed && !inside;
+      inside = changed;
+      return first;
+    });
+  };
+  const show = (row) => {
+    const pane = row?.closest('.git-detail-scroll');
+    if (!pane) return false;
+    document.querySelector('#view-root .at-change')?.classList.remove('at-change');
+    row.classList.add('at-change');
+    pane.scrollTop += row.getBoundingClientRect().top - pane.getBoundingClientRect().top - pane.clientHeight / 4;
+    return true;
+  };
+  const pane = document.querySelector('#view-root .git-detail-scroll');
+  if (!pane) return;
+  const rows = starts();
+  const { top, bottom } = pane.getBoundingClientRect();
+  const y = (row) => row.getBoundingClientRect().top;
+  const marked = rows.findIndex((row) => row.classList.contains('at-change') && y(row) >= top - 1 && y(row) < bottom);
+  // Without a mark in view, start from what is on screen.
+  const next = marked >= 0 ? rows[marked + step] : step > 0 ? rows.find((row) => y(row) >= top - 1) : rows.findLast((row) => y(row) < top);
+  if (show(next)) return;
+  if (state.activeView === 'review') {
+    const { rel } = state.review;
+    await stepReviewFile(step);
+    if (state.review.rel !== rel) show(starts().at(step > 0 ? 0 : -1));
+  } else toast(step > 0 ? 'That was the last change' : 'This is the first change');
+}
+
+/** The file a line of a diff belongs to. */
+function diffLineFile(el) {
+  let row = el.closest('.diff-view > *');
+  while (row && !row.dataset.rel) row = row.previousElementSibling;
+  if (row) return row.dataset.rel;
+  return { changes: state.diff, compare: state.compare, review: state.review }[state.activeView]?.rel ?? state.history.fileSelected;
 }
 
 async function loadBlame(rel) {
@@ -4482,25 +4828,56 @@ async function loadBlame(rel) {
 
 function promptCompareWith(rel) {
   if (!rel) return;
-  pickRevision(`Compare ${basename(rel)} with…`, { commits: rel, current: true }, (rev, label) => compareFileWithHead(rel, rev, label));
+  pickRevision(`Compare ${basename(rel)} with…`, { commits: rel, current: true }, (rev, label, commit) => compareFile(rel, { rev, label, commit }));
 }
 
-async function compareFileWithHead(rel, rev = 'HEAD', label = rev) {
+const compareFileWithHead = (rel) => compareFile(rel, { rev: 'HEAD', label: 'HEAD' });
+
+/** Each side is `{ rev, label, commit }`; without a `rev` it is the file on disk. */
+const workingSide = { rev: null, label: WORKING_COPY };
+let compareRun = 0;
+
+async function compareFile(rel, from, to = workingSide) {
   const { root } = state;
+  const run = ++compareRun;
+  const opening = state.activeView !== 'compare';
   try {
-    const hash = await invoke('git_rev_parse', { root, rev });
-    if (!hash) throw new Error(rev === 'HEAD' ? 'This repository has no commits yet.' : `There is no branch, tag or commit called ${rev}.`);
-    const oldText = await invoke('git_file_at_rev', { root, rev: hash, rel });
-    let rows;
-    if (oldText == null || state.git?.unstaged.some((c) => c.rel === rel && c.status === '??')) {
+    const load = async (side) => {
+      if (!side.rev) return { ...side, text: await invoke('read_text_file', { root, rel }).then((file) => file.text, () => null) };
+      const hash = await invoke('git_rev_parse', { root, rev: side.rev });
+      if (!hash) throw new Error(side.rev === 'HEAD' ? 'This repository has no commits yet.' : `There is no branch, tag or commit called ${side.rev}.`);
+      return { ...side, hash, text: await invoke('git_file_at_rev', { root, rev: hash, rel }) };
+    };
+    const [a, b, log] = await Promise.all([load(from), load(to), invoke('git_file_history', { root, rel, limit: HISTORY_LIMIT })]);
+    const onDisk = !a.hash || !b.hash;
+    let rows = [];
+    if (a.text == null || b.text == null || (onDisk && state.git?.unstaged.some((c) => c.rel === rel && c.status === '??'))) {
       // Git does not compare files it does not follow.
-      const current = await invoke('read_text_file', { root, rel });
-      ({ rows } = buildUnifiedDiff(oldText ?? '', current.text, `${label}:${rel}`, rel));
-    } else {
-      rows = parseUnifiedDiff(await invoke('git_diff_range', { root, from: hash, to: null, rel }));
+      ({ rows } = buildUnifiedDiff(a.text ?? '', b.text ?? '', a.label, b.label));
+    } else if (a.hash !== b.hash) {
+      // Git takes the file on disk as the newer one, so the other way round is asked for in reverse.
+      const reverse = !a.hash;
+      rows = parseUnifiedDiff(await invoke('git_diff_range', { root, from: reverse ? b.hash : a.hash, to: reverse ? null : b.hash || null, rel, reverse }));
     }
-    if (root !== state.root) return;
-    state.compare = { rel, oldLabel: label, newLabel: 'Working', rows, empty: !rows.length };
+    // Where the left side stands among the commits that changed the file.
+    let at = a.hash ? log.findIndex((c) => c.hash === a.hash) : -1;
+    if (a.hash && at < 0) {
+      const [last] = await invoke('git_file_history', { root, rel, limit: 1, rev: a.hash });
+      at = last ? log.findIndex((c) => c.hash === last.hash) : -2;
+      if (at < 0) at = -2; // on another branch, or before the file existed
+    }
+    if (run !== compareRun || root !== state.root || (!opening && state.activeView !== 'compare')) return;
+    const missing = [a, b].filter((side) => side.text == null).map((side) => side.label);
+    const side = ({ rev, label, commit }) => ({ rev, label, commit });
+    state.compare = {
+      rel,
+      from: side(a),
+      to: side(b),
+      rows: colorRows(rows.filter((row) => row.type !== 'file'), rel), // the heading names it
+      note: missing.length ? `This file does not exist in ${[...new Set(missing)].join(' or ')}.` : '',
+      older: at === -2 ? null : log[at + 1],
+      newer: at > 0 ? log[at - 1] : null,
+    };
     state.activeView = 'compare';
     renderMainView();
   } catch (err) {
@@ -4508,22 +4885,34 @@ async function compareFileWithHead(rel, rev = 'HEAD', label = rev) {
   }
 }
 
+function pickCompareSide(name) {
+  const { rel, from, to } = state.compare;
+  const other = name === 'from' ? to : from;
+  const options = { commits: rel, current: true, working: !!other.rev, chosen: state.compare[name].rev };
+  pickRevision(name === 'from' ? 'Compare from…' : 'Compare to…', options, (rev, label, commit) => {
+    const side = rev ? { rev, label, commit } : workingSide;
+    compareFile(rel, name === 'from' ? side : other, name === 'from' ? other : side);
+  });
+}
+
+function stepCompare(direction) {
+  const { rel, to, [direction]: commit } = state.compare;
+  if (commit) compareFile(rel, { rev: commit.hash, label: commit.short, commit }, to);
+}
+
 async function openFileHistory(rel) {
   try {
-    const commits = await invoke('git_file_history', { root: state.root, rel, limit: 100 });
+    const commits = await invoke('git_file_history', { root: state.root, rel, limit: HISTORY_LIMIT });
     state.activeView = 'history';
     state.history.query = '';
     state.history.commits = commits;
     state.history.hasMore = false;
     state.history.selectedHash = commits[0]?.hash || null;
     state.history.detail = null;
-    state.history.compare = null;
-    state.history.fileSelected = rel;
+    state.history.file = rel;
+    state.history.fileSelected = null;
     renderMainView();
-    if (commits[0]) {
-      await loadCommitDetail(commits[0].hash);
-      await selectHistoryFile(rel);
-    }
+    if (commits[0]) await selectHistoryCommit(commits[0].hash);
   } catch (err) {
     logError('Could not load the file history', err);
   }
@@ -4788,6 +5177,9 @@ function shortcutGroups() {
     ['Code', [
       ['Go to definition', 'F12'], ['Find references', m('⇧F12')], ['Rename symbol', 'F2'], ['Suggest fixes', m('⌘.')],
       ['Suggestions', 'Ctrl+Space'], ['Show hover', m('⌘I')],
+    ]],
+    ['Review', [
+      ['Next / previous change', 'N / P'], ['Next / previous file', 'J / K'], ['Mark file as viewed', 'V'],
     ]],
     ['App', [
       ['All commands', `${m('⇧⌘P')} / F1`], ['Settings', m('⌘,')], ['Commit staged changes', m('⌘⏎')],
@@ -5162,6 +5554,8 @@ function commandItems() {
     { label: 'Show Changes', action: () => showChangesView() },
     { label: 'Refresh Git Status', action: () => refreshGitAndView() },
     { label: 'Show History', action: () => showHistoryView() },
+    { label: 'Review Branch', action: () => showReview() },
+    { label: 'Review Changes Since…', action: () => pickReviewSide('from') },
     { label: 'Blame Active File', action: () => loadBlame() },
     { label: 'Stage All Changes', action: () => stageAll() },
     { label: 'Unstage All Changes', action: () => unstageAll() },
@@ -5551,9 +5945,10 @@ async function changeWorkspace(root, openRel) {
   state.diff = null;
   state.commitMessage = '';
   state.commitAmend = false;
-  state.history = { query: '', commits: [], selectedHash: null, detail: null, hasMore: false, loading: false, compare: null, fileSelected: null };
+  state.history = { query: '', commits: [], selectedHash: null, detail: null, hasMore: false, loading: false, file: null, fileSelected: null };
   state.blame = null;
   state.compare = null;
+  state.review = null;
   state.coverage = { data: null, visible: true, popover: false, stale: new Set(), loading: false, error: null, reportPath: null };
   state.settings.coverageReport = null;
   state.search.gen++;
@@ -5855,22 +6250,59 @@ async function handleAction(action, el, ev) {
     case 'show-blame':
       loadBlame();
       break;
+    case 'blame-history':
+      openFileHistory(state.blame.rel);
+      break;
     case 'refresh-history':
       loadHistory();
       break;
     case 'history-more':
       loadMoreHistory();
       break;
-    case 'clear-history-compare':
-      state.history.compare = null;
+    case 'compare-pick':
+      pickCompareSide(el.dataset.side);
+      break;
+    case 'compare-step':
+      stepCompare(el.dataset.step);
+      break;
+    case 'compare-swap':
+      compareFile(state.compare.rel, state.compare.to, state.compare.from);
+      break;
+    case 'review-commit':
+      if (state.history.detail) openReview(null, commitSide(state.history.detail.commit));
+      break;
+    case 'show-review':
+      showReview();
+      break;
+    case 'review-pick':
+      pickReviewSide(el.dataset.side);
+      break;
+    case 'review-refresh':
+      reloadReview();
+      break;
+    case 'review-space':
+      state.review.space = !state.review.space;
+      state.review.patches.clear();
+      showReviewFile(state.review.rel);
+      break;
+    case 'review-viewed':
+      toggleViewed(el.dataset.rel);
+      break;
+    case 'review-whole':
+      state.review = state.review.whole;
       renderMainView();
       break;
-    case 'compare-history-working':
-      compareHistoryCommit('working');
+    case 'review-open':
+      openFile(el.dataset.rel);
       break;
-    case 'compare-history-head':
-      compareHistoryCommit('head');
+    case 'diff-show-all': {
+      const pane = el.closest('.git-detail-scroll');
+      const at = pane?.scrollTop || 0;
+      wholeDiffs.add(shownRows);
+      renderMainView();
+      document.querySelector('#view-root .git-detail-scroll')?.scrollTo(0, at);
       break;
+    }
     case 'copy-commit-full':
       copyText(el.dataset.hash);
       break;
@@ -7636,6 +8068,14 @@ function onGlobalKeydown(ev) {
     }
   }
   if (state.shortcutsOpen || state.settingsOpen || state.gitError) return; // these cover the editor
+  if (state.activeView !== 'editor' && !ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && !ev.target.closest?.('.sidebar, input, textarea, select, .context-menu')) {
+    const run = VIEW_KEYS[lower];
+    if (run && (lower === 'n' || lower === 'p' || state.activeView === 'review')) {
+      ev.preventDefault();
+      run();
+      return;
+    }
+  }
   // Rows that act like buttons answer to the keyboard as well.
   if ((key === 'ArrowDown' || key === 'ArrowUp') && !ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey) {
     // Move through the rows of a result list; Down from the search box enters it.
