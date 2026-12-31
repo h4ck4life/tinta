@@ -29,6 +29,7 @@ Or download it from the [releases page](https://github.com/h4ck4life/tinta/relea
 ## What it does
 
 - **Edit**: tabs, split view, multiple cursors, and drafts that survive a crash.
+- **Jot**: notes that need no file, and are still there tomorrow.
 - **Find**: any file, symbol or text in the folder, and replace with undo.
 - **Understand code**: completion, errors, go to definition and rename, through language servers.
 - **Use Git**: stage by line, commit, branch, pull, push, and resolve conflicts.
@@ -50,6 +51,7 @@ No AI, no telemetry, no terminal.
 | macOS | Windows | |
 | --- | --- | --- |
 | `⌘P` | `Ctrl+P` | Go to a file |
+| `⌘N` | `Ctrl+N` | New note |
 | `⇧⌘P` | `Ctrl+Shift+P` | All commands |
 | `⇧⌘F` | `Ctrl+Shift+F` | Search in the folder |
 | `⌃Tab` | `Ctrl+Tab` | Last used file |

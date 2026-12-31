@@ -13,11 +13,13 @@ async function testScrollStability(browser, url, errors) {
     files['README.md'] = Array.from({ length: 200 }, (_, i) => (i % 7 ? `para ${i}\n` : `# Head ${i}\n`)).join('\n');
   });
   const editorTop = () => page.evaluate(() => document.querySelector('.cm-scroller').scrollTop);
-  const caretVisible = () => page.evaluate(() => {
+  // The caret is drawn in the next frame, which can take a while on a busy machine.
+  const caretVisible = () => page.waitForFunction(() => {
     const caret = document.querySelector('.cm-cursor-primary').getBoundingClientRect();
     const pane = document.querySelector('.cm-scroller').getBoundingClientRect();
+    window.__caret = `caret ${caret.top} to ${caret.bottom}, pane ${pane.top} to ${pane.bottom}`;
     return caret.top >= pane.top && caret.bottom <= pane.bottom;
-  });
+  }).catch(async () => assert.fail(`caret stays in view after typing: ${await page.evaluate(() => window.__caret)}`));
   // Scrolls to the middle of the file and puts the caret there with a real click.
   const editMiddle = async () => {
     await page.evaluate(() => {
@@ -31,8 +33,8 @@ async function testScrollStability(browser, url, errors) {
     for (const text of ['abc', ' def']) {
       await page.keyboard.type(text);
       await page.waitForTimeout(450); // outlast the preview debounce
+      await caretVisible();
       assert.ok(Math.abs((await editorTop()) - top) <= 2, 'editor stays put after typing');
-      assert.ok(await caretVisible(), 'caret stays in view after typing');
     }
     return top;
   };
@@ -54,7 +56,8 @@ async function testScrollStability(browser, url, errors) {
   const map = await page.locator('[data-minimap="left"]').boundingBox();
   await page.mouse.click(map.x + 30, map.y + 2);
   await page.waitForFunction(() => document.querySelector('.cm-scroller').scrollTop === 0);
-  await page.waitForFunction(() => new DOMMatrix(getComputedStyle(document.querySelector('.minimap-thumb')).transform).f === 0);
+  await page.waitForFunction(() => new DOMMatrix(getComputedStyle(document.querySelector('.minimap-thumb')).transform).f === 0)
+    .catch(async () => assert.fail(`the minimap thumb goes to the top: thumb at ${await thumbTop()}, editor at ${await editorTop()}`));
   await page.evaluate((top) => (document.querySelector('.cm-scroller').scrollTop = top), rustTop);
   await scrolledTo(rustTop, 'the editor scrolls back');
 
@@ -331,6 +334,7 @@ async function testWorkflows(browser, url, errors) {
   await page.keyboard.press(`${MOD}+Shift+P`);
   await page.waitForSelector('#palette-input');
   await page.fill('#palette-input', 'Code Actions');
+  assert.match(await page.textContent('.palette-row.selected .label'), /Suggest Fixes/, 'its usual name finds it as well');
   await page.waitForSelector('.palette-row');
   await page.keyboard.press('Enter');
   await page.waitForSelector('.palette-row');

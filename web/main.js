@@ -413,7 +413,7 @@ function textLength(tab) {
 }
 
 function isDirty(tab) {
-  if (!tab || tab.kind === 'image') return false;
+  if (!tab || tab.kind === 'image' || tab.note) return false; // notes are kept without being saved
   // Most edits change the length, which is known without building the whole text.
   if (tab.eol !== tab.savedEol || textLength(tab) !== tab.savedText.length) return true;
   return tab.text !== tab.savedText;
@@ -430,6 +430,7 @@ function markDirty(tab) {
     clearTimeout(autosaveTimer);
     autosaveTimer = setTimeout(autoSaveAll, 1000);
   }
+  if (tab.note) scheduleNoteSave();
   scheduleDraftSave();
   scheduleSessionSave();
 }
@@ -486,6 +487,129 @@ async function restoreDrafts(load = invoke('load_drafts', { windowId: state.wind
   if (before) activateTab(groupOfTab(before), before.id);
   draftsLoaded = true;
   if (restored) toast(`Restored unsaved changes in ${restored} file${restored === 1 ? '' : 's'}`, 'info', 7000);
+}
+
+// Notes are tabs without a file, to jot something down. They come back every time Tinta opens, in
+// whichever folder, until their tab is closed. Nothing asks about them when the app closes.
+const NOTE_PREFIX = 'untitled:';
+const notesWaiting = new Map(); // by rel, until the session says where they go
+let noteTimer = null;
+let noteDue = 0;
+let noteWrite = Promise.resolve();
+let noteTrouble = false;
+
+const isNoteRel = (rel) => rel.startsWith(NOTE_PREFIX);
+
+function makeNote({ id, number, text = '', eol = '\n' }) {
+  const tab = makeTab(NOTE_PREFIX + id, 'text');
+  tab.name = `Untitled ${number}`;
+  tab.note = { id, number, stored: null };
+  tab.text = text;
+  tab.eol = tab.savedEol = eol;
+  return tab;
+}
+
+const allNotes = () => [...allTabs(), ...notesWaiting.values()].filter((tab) => tab.note);
+
+/** Text that closing the tab would lose. */
+const hasUnkeptText = (tab) => isDirty(tab) || (!!tab.note && textLength(tab) > 0);
+
+/** The first line with something in it, to tell notes apart. */
+function noteSummary(tab) {
+  return /\S.*/.exec(tab.text.slice(0, 2000))?.[0].trim().slice(0, 80) || 'Empty note';
+}
+
+function newNote(group = state.activeGroup, from = {}) {
+  const used = new Set(allNotes().map((tab) => tab.note.number));
+  let number = 1;
+  while (used.has(number)) number++;
+  const tab = makeNote({ id: crypto.randomUUID(), number, ...from });
+  state.groups[group === 'right' && state.splitOpen ? 'right' : 'left'].tabs.push(tab);
+  activateTab(groupOfTab(tab), tab.id);
+  scheduleNoteSave();
+  focusActiveEditor();
+  return tab;
+}
+
+function scheduleNoteSave() {
+  clearTimeout(noteTimer);
+  noteDue ||= Date.now() + 3000;
+  noteTimer = setTimeout(() => saveNotesNow(), Math.min(700, Math.max(0, noteDue - Date.now())));
+}
+
+/** Writes the notes that changed. Resolves false when one of them could not be kept. */
+function saveNotesNow() {
+  clearTimeout(noteTimer);
+  noteDue = 0;
+  noteWrite = noteWrite.then(async () => {
+    let ok = true;
+    for (const tab of allNotes()) {
+      const { note } = tab;
+      const { id, number } = note;
+      const data = { id, window: state.windowId, number, text: tab.text, eol: tab.eol };
+      const json = JSON.stringify(data);
+      if (json === note.stored) continue;
+      try {
+        await invoke('save_note', { note: data });
+        note.stored = json;
+      } catch (err) {
+        ok = false;
+        if (!noteTrouble) logError(`Could not keep ${tab.name}`, err);
+      }
+    }
+    noteTrouble = !ok;
+    return ok;
+  });
+  return noteWrite;
+}
+
+function forgetNote({ id }) {
+  noteWrite = noteWrite.then(() => invoke('delete_note', { id })).catch((err) => console.warn('note not deleted', err));
+}
+
+async function loadNotes(load) {
+  try {
+    const used = new Set();
+    for (const note of await load) {
+      let { number } = note;
+      while (used.has(number)) number++; // a note from another window can have the same one
+      used.add(number);
+      const tab = makeNote({ ...note, number });
+      // A note from a window that is gone is written again, as this window's.
+      if (note.window === state.windowId) tab.note.stored = JSON.stringify({ id: note.id, window: note.window, number, text: note.text, eol: note.eol });
+      notesWaiting.set(tab.rel, tab);
+    }
+  } catch (err) {
+    logError('Could not read your notes', err);
+  }
+}
+
+function placeNote(rel, group, options) {
+  const tab = notesWaiting.get(rel);
+  if (!tab) return null; // closed since
+  notesWaiting.delete(rel);
+  if (options.caret != null && !tab.cmState) tab.pendingCaret = options.caret;
+  state.groups[group].tabs.push(tab);
+  if (!options.background) activateTab(group, tab.id);
+  return tab;
+}
+
+/** Shows the notes the session of this folder does not know about after the other tabs. */
+function placeOtherNotes() {
+  if (!notesWaiting.size) return;
+  const { left } = state.groups;
+  for (const rel of [...notesWaiting.keys()]) placeNote(rel, 'left', { background: true });
+  if (!findTab(left.activeId)) left.activeId = left.tabs[0].id;
+  renderEditorGroups();
+  scheduleNoteSave();
+}
+
+/** The active tab when it has a file, for what only makes sense with one. */
+function activeFile() {
+  const tab = activeTab();
+  if (!tab?.note) return tab;
+  toast('Save this note as a file first');
+  return null;
 }
 
 /** Changes a tab's document whether or not it is on screen, as one step that can be undone. */
@@ -591,6 +715,7 @@ function createStateForTab(tab) {
   tab.cmState = createTabState({
     text: tab.text,
     rel: tab.rel,
+    label: tab.name,
     wordWrap: state.settings.wordWrap,
     ...indentOf(tab),
     callbacks,
@@ -905,6 +1030,8 @@ function buildEditorGroups() {
     section.innerHTML = `
       <div class="tab-bar">
         <div class="tab-strip" role="tablist" aria-label="Open files" data-tabstrip="${group}"></div>
+        <button class="icon-btn new-note" data-action="new-note" title="New note (${modKey('N')})" aria-label="New note">${icon('plus')}</button>
+        <span class="tab-bar-space"></span>
         <button class="tab-list-button" data-action="open-tab-list" hidden></button>
       </div>
       <div class="tab-toolbar" data-toolbar="${group}" style="display:none"></div>
@@ -1049,6 +1176,15 @@ function wireGlobalEvents() {
       state.coverage.popover = false;
       renderOverlays();
     }
+  });
+  // Clicking beside a search popup closes it, as Escape does.
+  document.addEventListener('mousedown', (ev) => {
+    const beside = ev.button === 0 && ev.target.dataset?.overlayBackdrop;
+    if (beside === 'palette') state.palette = null;
+    else if (beside === 'shortcuts') state.shortcutsOpen = false;
+    else return;
+    ev.preventDefault(); // the focus goes back to where it was
+    renderOverlays();
   });
   // The back and forward buttons of a mouse.
   document.addEventListener('mouseup', (ev) => {
@@ -1212,7 +1348,7 @@ function onDocumentContextMenu(ev) {
       items.push(
         { separator: true },
         { label: 'Compare with Previous (HEAD)', action: () => compareFileWithHead(rel) },
-        { label: 'Compare with Specific Revision…', action: () => promptCompareWith(rel) },
+        { label: 'Compare with Branch, Tag or Commit…', action: () => promptCompareWith(rel) },
         { label: 'Search Commits for File…', action: () => openFileHistory(rel) },
         { label: 'Blame File', action: () => loadBlame(rel) },
       );
@@ -1239,12 +1375,14 @@ function onDocumentContextMenu(ev) {
         { label: 'Save As…', shortcut: modKey('Shift+S'), action: () => saveTabAs(tab) },
         { separator: true },
         { label: 'Move to Other Pane', action: () => { activateTab(group, tab.id); moveTabToOtherGroup(); } },
+        ...(tab.note ? [] : [
         { separator: true },
         { label: 'Copy Path', action: () => copyText(fullPath().join(state.root, tab.rel)) },
         { label: 'Copy Relative Path', action: () => copyText(tab.rel) },
         { label: 'Show in Files', action: () => showInFiles(tab.rel) },
         { label: state.isMac ? 'Reveal in Finder' : 'Reveal in File Manager', action: () => invoke('reveal_in_file_manager', { root: state.root, rel: tab.rel }).catch((e) => logError(`Could not show it in ${state.isMac ? 'Finder' : 'the file manager'}`, e)) },
         { label: 'Open in New Window', action: () => openInNewWindow(tab.rel) },
+        ]),
       ],
       ev.clientX,
       ev.clientY,
@@ -1396,23 +1534,9 @@ async function refreshTree() {
   renderSidebar();
 }
 
-async function openFile(rel, options = {}) {
-  if (!rel) return null;
-  const existing = allTabs().find((t) => t.rel === rel);
-  if (existing) {
-    const group = groupOfTab(existing);
-    if (group) {
-      activateTab(group, existing.id);
-      state.activeView = 'editor';
-      renderMainView();
-    }
-    return existing;
-  }
-  let group = options.group || (state.activeGroup === 'right' && state.splitOpen ? 'right' : 'left');
-  if (group === 'right' && !state.splitOpen) group = 'left';
-  const kind = tabKindFor(rel);
-  /** @type {any} */
-  const tab = {
+/** @returns {any} */
+function makeTab(rel, kind, options = {}) {
+  return {
     id: newTabId(),
     rel,
     name: basename(rel),
@@ -1455,6 +1579,25 @@ async function openFile(rel, options = {}) {
     previewScroll: options.previewScroll ?? null,
     pendingFolds: options.collapsedFolds || null,
   };
+}
+
+async function openFile(rel, options = {}) {
+  if (!rel) return null;
+  const existing = allTabs().find((t) => t.rel === rel);
+  if (existing) {
+    const group = groupOfTab(existing);
+    if (group) {
+      activateTab(group, existing.id);
+      state.activeView = 'editor';
+      renderMainView();
+    }
+    return existing;
+  }
+  let group = options.group || (state.activeGroup === 'right' && state.splitOpen ? 'right' : 'left');
+  if (group === 'right' && !state.splitOpen) group = 'left';
+  if (isNoteRel(rel)) return placeNote(rel, group, options);
+  const kind = tabKindFor(rel);
+  const tab = makeTab(rel, kind, options);
   const root = state.root;
   try {
     if (kind === 'image') {
@@ -1541,7 +1684,7 @@ let openedRels = [];
 
 /** Remembers a file for Quick Open and selects it in the tree. */
 function noteOpened(rel) {
-  if (!rel) return;
+  if (!rel || isNoteRel(rel)) return;
   openedRels = [rel, ...openedRels.filter((r) => r !== rel)].slice(0, 30);
   state.treeSelected = rel;
   if (state.settings.sidebarTab !== 'files' || !document.getElementById('tree-list')) return;
@@ -1787,7 +1930,7 @@ function renderTabStrip(group) {
   setHtml(dom.strip, g.tabs
     .map((tab) => {
       const active = tab.id === g.activeId && state.activeGroup === group && state.activeView === 'editor';
-      return `<div class="tab-chip ${active ? 'active' : ''} ${isDirty(tab) ? 'dirty' : ''}" role="tab" aria-selected="${tab.id === g.activeId}" tabindex="${tab.id === g.activeId ? 0 : -1}" title="${escapeHtml(tab.rel)}" draggable="true" data-tab-id="${tab.id}">
+      return `<div class="tab-chip ${active ? 'active' : ''} ${isDirty(tab) ? 'dirty' : ''}" role="tab" aria-selected="${tab.id === g.activeId}" tabindex="${tab.id === g.activeId ? 0 : -1}" title="${escapeHtml(tab.note ? `${noteSummary(tab)}\nKept until you close it` : tab.rel)}" draggable="true" data-tab-id="${tab.id}">
         ${fileIcon(tab.rel)}
         <span class="tab-name">${escapeHtml(tab.name)}</span>
         ${folders.has(tab.id) ? `<span class="tab-folder">${escapeHtml(folders.get(tab.id))}</span>` : ''}
@@ -1855,6 +1998,7 @@ function renderTabStrip(group) {
 /** Tabs can be dragged to another place, also in the other pane. */
 function wireTabDrag(group) {
   const { strip } = groupDom[group];
+  const bar = strip.parentElement;
   const clear = () => document.querySelectorAll('.drop-before, .drop-after').forEach((el) => el.classList.remove('drop-before', 'drop-after'));
   // The place among the tabs that the pointer is at, and the tab to mark for it.
   const placeAt = (x) => {
@@ -1865,6 +2009,9 @@ function wireTabDrag(group) {
     });
     return at < 0 ? { index: chips.length, mark: chips.at(-1), side: 'drop-after' } : { index: at, mark: chips[at], side: 'drop-before' };
   };
+  bar.addEventListener('dblclick', (ev) => {
+    if (!ev.target.closest('.tab-chip, button')) newNote(group);
+  });
   strip.addEventListener('dragstart', (ev) => {
     const id = ev.target.closest?.('.tab-chip')?.dataset.tabId;
     if (!id) return;
@@ -1876,7 +2023,7 @@ function wireTabDrag(group) {
     state.draggingTab = null;
     clear();
   });
-  strip.addEventListener('dragover', (ev) => {
+  bar.addEventListener('dragover', (ev) => {
     if (!state.draggingTab) return;
     ev.preventDefault();
     ev.dataTransfer.dropEffect = 'move';
@@ -1884,10 +2031,10 @@ function wireTabDrag(group) {
     const { mark, side } = placeAt(ev.clientX);
     mark?.classList.add(side);
   });
-  strip.addEventListener('dragleave', (ev) => {
-    if (!strip.contains(ev.relatedTarget)) clear();
+  bar.addEventListener('dragleave', (ev) => {
+    if (!bar.contains(ev.relatedTarget)) clear();
   });
-  strip.addEventListener('drop', (ev) => {
+  bar.addEventListener('drop', (ev) => {
     if (!state.draggingTab) return;
     ev.preventDefault();
     const id = state.draggingTab;
@@ -2247,8 +2394,12 @@ function drawMinimapForGroup(group) {
 /** Clicking or dragging scrolls the editor; the cursor and focus stay where they are. */
 function wireMinimap(group) {
   const dom = groupDom[group];
+  // Typing scrolls to the cursor in the next frame, which would undo a jump made before it.
+  // Reading the layout lets that happen now.
+  const settle = () => dom.view.elementAtHeight(0);
   const scrollTo = (ev) => {
     if (!minimapVisible(dom)) return;
+    settle();
     const m = minimapMetrics(dom);
     const y = ev.clientY - dom.minimap.getBoundingClientRect().top;
     dom.scrollDriver = 'editor';
@@ -2269,6 +2420,7 @@ function wireMinimap(group) {
     if (!dom.view) return;
     ev.preventDefault();
     dom.scrollDriver = 'editor';
+    settle();
     dom.view.scrollDOM.scrollTop += ev.deltaY;
   }, { passive: false });
   new ResizeObserver(() => scheduleMinimap()).observe(dom.minimap);
@@ -2384,7 +2536,7 @@ async function restoreSession(saved) {
       previewScroll: layout?.previewScroll,
       collapsedFolds: layout?.collapsedFolds,
     });
-    if (tab && layout?.caret != null && tab.kind !== 'image') tab.pendingCaret = layout.caret;
+    if (tab && layout?.caret != null && tab.kind !== 'image' && !tab.cmState) tab.pendingCaret = layout.caret;
   };
   // Read every file at once and draw only the ones in front; the others wait until they are shown.
   const restoreGroup = async (group, rels, activeRel) => {
@@ -2573,8 +2725,11 @@ function renderFilesPanel(panel) {
   `;
   const list = panel.querySelector('#tree-list');
   list.addEventListener('scroll', () => {
-    if (Math.abs(firstTreeRow(list) - treeFirst) >= 8) renderTreeRows();
+    // Near the top there are fewer spare rows, so arriving there always draws the first ones.
+    const first = firstTreeRow(list);
+    if (Math.abs(first - treeFirst) >= 8 || (first === 0 && treeFirst > 0)) renderTreeRows();
   }, { passive: true });
+  new ResizeObserver(renderTreeRows).observe(list); // a taller list has room for more rows
   list.addEventListener('keydown', onTreeKeydown);
   wireTreeDrag(list);
   renderTreeRows();
@@ -3084,7 +3239,8 @@ function renderWelcome(el) {
     <div class="welcome-actions">
       ${start('open-folder', 'folder', 'Open folder', '')}
       ${start('open-file', 'file', 'Open file', modKey('O'))}
-      ${start('new-file', 'file-plus', 'New file', modKey('N'))}
+      ${start('new-note', 'plus', 'New note', modKey('N'))}
+      ${start('new-file', 'file-plus', 'New file', modKey('Alt+N'))}
       ${start('command-palette', 'commands', 'All commands', modKey('Shift+P'))}
       ${start('show-settings', 'config', 'Settings', modKey(','))}
       ${start('show-shortcuts', 'keyboard', 'Keyboard shortcuts', '')}
@@ -3828,6 +3984,46 @@ function pickBranch(title, branches, action) {
 
 const otherBranches = () => (state.git?.branches || []).filter((b) => !b.current).map((b) => b.name);
 
+/**
+ * A list to find a branch, tag or commit in. `commits` adds those that changed one file, or 'all'.
+ * What is typed works too, for the likes of HEAD~3.
+ */
+async function pickRevision(title, { commits = null, current = false }, action) {
+  const { root } = state;
+  if (!state.git?.isRepo) {
+    toast('This folder has no Git repository');
+    return;
+  }
+  const history = !commits ? []
+    : commits === 'all' ? invoke('git_history', { root, query: null, skip: 0, limit: 100 }).then((h) => h.commits)
+      : invoke('git_file_history', { root, rel: commits, limit: 100 });
+  const [log, remotes, tags] = await Promise.all([
+    history,
+    invoke('git_remote_branches', { root }),
+    invoke('git_tags', { root }),
+  ].map((load) => Promise.resolve(load).catch(() => [])));
+  if (root !== state.root) return;
+  const early = 6;
+  const older = log.length > early ? ' · type to find older ones' : '';
+  const named = (group, hint) => (name) => ({ group, label: name, hint, path: name, action: () => action(name, name) });
+  const branches = (state.git?.branches || []).filter((b) => current || !b.current);
+  openPalette('revisions', [
+    ...log.map((c, i) => ({
+      group: (commits === 'all' ? 'Latest commits' : 'Commits that changed this file') + older,
+      early: i < early,
+      label: c.subject,
+      detail: `${c.short} · ${c.author}`,
+      hint: formatDate(c.date),
+      path: `${c.subject} ${c.hash} ${c.author} ${formatDate(c.date)}`,
+      action: () => action(c.hash, c.short),
+    })),
+    ...branches.map((b) => named('Branches', b.current ? 'current branch' : 'branch')(b.name)),
+    ...remotes.map(named('Branches', 'on the server')),
+    ...tags.map(named('Tags', 'tag')),
+  ], title);
+  state.palette.typed = (rev) => ({ label: `Use “${rev}”`, hint: 'branch, tag or commit', action: () => action(rev, rev) });
+}
+
 async function checkoutRemoteBranch() {
   const names = await invoke('git_remote_branches', { root: state.root }).catch(() => []);
   pickBranch('Check out a remote branch…', names, (branch) =>
@@ -3876,15 +4072,8 @@ function deleteBranch() {
 }
 
 function promptInteractiveRebase() {
-  openPrompt({
-    title: 'Interactive rebase',
-    message: 'Rework the commits after this branch or commit. You can edit the list before anything runs.',
-    placeholder: 'main or HEAD~3',
-    onOk: async (value) => {
-      const onto = value.trim();
-      if (!onto) return;
-      if (await runGitAction('Interactive rebase failed', () => invoke('git_rebase_interactive', { root: state.root, onto }))) showRebaseTodo();
-    },
+  pickRevision('Rework the commits after…', { commits: 'all' }, async (onto) => {
+    if (await runGitAction('Interactive rebase failed', () => invoke('git_rebase_interactive', { root: state.root, onto }))) showRebaseTodo();
   });
 }
 
@@ -4047,33 +4236,13 @@ async function openStash(root, { hash, message }) {
 }
 
 function promptMergeBranch() {
-  openPrompt({
-    title: 'Merge branch',
-    message: 'Merge another branch into the current branch.',
-    value: '',
-    placeholder: 'branch-name',
-    onOk: async (value) => {
-      const name = value.trim();
-      if (!name) return;
-      closePrompt();
-      await runGitAction('Merge failed', () => invoke('git_merge', { root: state.root, branch: name }));
-    },
-  });
+  pickRevision(`Merge into ${state.git?.branch || 'the current branch'}…`, {}, (branch) =>
+    runGitAction('Merge failed', () => invoke('git_merge', { root: state.root, branch })));
 }
 
 function promptRebaseBranch() {
-  openPrompt({
-    title: 'Rebase onto branch',
-    message: 'Replay current commits onto another branch or revision.',
-    value: '',
-    placeholder: 'main',
-    onOk: async (value) => {
-      const name = value.trim();
-      if (!name) return;
-      closePrompt();
-      await runGitAction('Rebase failed', () => invoke('git_rebase', { root: state.root, onto: name }));
-    },
-  });
+  pickRevision(`Rebase ${state.git?.branch || 'the current branch'} onto…`, {}, (onto) =>
+    runGitAction('Rebase failed', () => invoke('git_rebase', { root: state.root, onto })));
 }
 
 function fetchGit() {
@@ -4293,7 +4462,7 @@ async function compareHistoryCommit(mode) {
 
 async function loadBlame(rel) {
   const target = rel || activeTab()?.rel;
-  if (!target) {
+  if (!target || isNoteRel(target)) {
     toast('Open a file first to see who changed each line', 'error');
     return;
   }
@@ -4313,23 +4482,25 @@ async function loadBlame(rel) {
 
 function promptCompareWith(rel) {
   if (!rel) return;
-  openPrompt({
-    title: 'Compare with…',
-    message: `A branch, tag or commit to compare ${rel} with.`,
-    placeholder: 'main, v1.2 or a commit ID',
-    onOk: async (value) => {
-      if (value.trim()) await compareFileWithHead(rel, value.trim());
-    },
-  });
+  pickRevision(`Compare ${basename(rel)} with…`, { commits: rel, current: true }, (rev, label) => compareFileWithHead(rel, rev, label));
 }
 
-async function compareFileWithHead(rel, rev = 'HEAD') {
+async function compareFileWithHead(rel, rev = 'HEAD', label = rev) {
+  const { root } = state;
   try {
-    if (rev !== 'HEAD' && !(await invoke('git_rev_parse', { root: state.root, rev }))) throw new Error(`There is no branch or commit called ${rev}.`);
-    const oldText = await invoke('git_file_at_rev', { root: state.root, rev, rel });
-    const current = await invoke('read_text_file', { root: state.root, rel });
-    const diff = buildUnifiedDiff(oldText ?? '', current.text, `${rev}:${rel}`, rel);
-    state.compare = { rel, oldLabel: rev, newLabel: 'Working', rows: diff.rows, empty: diff.empty };
+    const hash = await invoke('git_rev_parse', { root, rev });
+    if (!hash) throw new Error(rev === 'HEAD' ? 'This repository has no commits yet.' : `There is no branch, tag or commit called ${rev}.`);
+    const oldText = await invoke('git_file_at_rev', { root, rev: hash, rel });
+    let rows;
+    if (oldText == null || state.git?.unstaged.some((c) => c.rel === rel && c.status === '??')) {
+      // Git does not compare files it does not follow.
+      const current = await invoke('read_text_file', { root, rel });
+      ({ rows } = buildUnifiedDiff(oldText ?? '', current.text, `${label}:${rel}`, rel));
+    } else {
+      rows = parseUnifiedDiff(await invoke('git_diff_range', { root, from: hash, to: null, rel }));
+    }
+    if (root !== state.root) return;
+    state.compare = { rel, oldLabel: label, newLabel: 'Working', rows, empty: !rows.length };
     state.activeView = 'compare';
     renderMainView();
   } catch (err) {
@@ -4366,8 +4537,10 @@ async function openFileHistory(rel) {
  * Asks for a line of text. `bodyHtml` can add `data-prompt-field` controls, whose values start
  * as `fields`; `check` reports on the text as it is typed: `{ problem, note, ready }`.
  */
-function openPrompt({ title, message = '', value = '', placeholder = '', okLabel = 'OK', bodyHtml = '', fields = {}, check = null, onOk }) {
-  state.prompt = { title, message, value, placeholder, okLabel, bodyHtml, fields, check, onOk };
+function openPrompt({ title, message = '', value = '', placeholder = '', okLabel = 'OK', bodyHtml = '', fields = {}, check = null, onOk, onCancel = null }) {
+  const previous = state.prompt;
+  state.prompt = { title, message, value, placeholder, okLabel, bodyHtml, fields, check, onOk, onCancel };
+  previous?.onCancel?.();
   renderOverlays();
 }
 
@@ -4383,8 +4556,10 @@ function updatePromptCheck() {
 }
 
 function closePrompt() {
+  const prompt = state.prompt;
   state.prompt = null;
   renderOverlays();
+  prompt?.onCancel?.();
 }
 
 /** A `passive` question gives way when its window is closed. */
@@ -4591,7 +4766,7 @@ function shortcutGroups() {
   const m = (k) => (isMac ? k : k.replaceAll('⌃', 'Ctrl+').replaceAll('⌘', 'Ctrl+').replaceAll('⌥', 'Alt+').replaceAll('⇧', 'Shift+'));
   return [
     ['Files', [
-      ['Go to file', m('⌘P')], ['Open file', m('⌘O')], ['New file', m('⌘N')], ['New window', m('⇧⌘N')],
+      ['Go to file', m('⌘P')], ['Open file', m('⌘O')], ['New note', m('⌘N')], ['New file', m('⌥⌘N')], ['New window', m('⇧⌘N')],
       ['Save', m('⌘S')], ['Save as', m('⇧⌘S')], ['Save all', m('⌥⌘S')],
     ]],
     ['Tabs and layout', [
@@ -4611,7 +4786,7 @@ function shortcutGroups() {
       ['Select next occurrence', m('⌘D')], ['Add cursor above / below', `${m('⌥⌘↑')} / ${m('⌥⌘↓')}`], ['Format document', m('⇧⌥F')],
     ]],
     ['Code', [
-      ['Go to definition', 'F12'], ['Find references', m('⇧F12')], ['Rename symbol', 'F2'], ['Code actions', m('⌘.')],
+      ['Go to definition', 'F12'], ['Find references', m('⇧F12')], ['Rename symbol', 'F2'], ['Suggest fixes', m('⌘.')],
       ['Suggestions', 'Ctrl+Space'], ['Show hover', m('⌘I')],
     ]],
     ['App', [
@@ -4836,6 +5011,13 @@ function openPalette(kind, items, placeholder) {
 }
 
 function paletteScore(kind, query, item) {
+  if (kind === 'revisions') {
+    // Letters scattered over a commit message mean nothing, so whole pieces must match. A name wins.
+    const text = item.path.toLowerCase();
+    const wanted = query.toLowerCase();
+    if (!wanted.split(/\s+/).every((piece) => text.includes(piece))) return -1;
+    return text === wanted ? 2 : text.startsWith(wanted) ? 1 : 0;
+  }
   const whole = fuzzyScore(query, item.path || item.label || '');
   if (kind === 'tabs') return Math.max(whole, fuzzyScore(query, item.name) + 100 * (fuzzyScore(query, item.name) >= 0));
   if (kind !== 'files') return Math.max(whole, item.hint ? fuzzyScore(query, `${item.label} ${item.hint}`) - 20 : -1);
@@ -4855,16 +5037,28 @@ function updatePaletteRows(resetSelection = false) {
     if (at) q = at[1];
   }
   if (!q) {
-    p.rows = p.items;
+    p.rows = p.items.filter((item) => item.early !== false);
   } else {
     p.rows = p.items
       .map((item) => ({ item, score: paletteScore(p.kind, q, item) }))
       .filter((x) => x.score >= 0)
       .sort((a, b) => b.score - a.score)
       .map((x) => x.item);
+    if (p.typed) p.rows = [...p.rows.slice(0, PALETTE_SHOWN - 1), p.typed(q)];
   }
   if (resetSelection) p.selected = 0;
   else p.selected = Math.min(p.selected, Math.max(0, p.rows.length - 1));
+  updatePaletteList();
+}
+
+const PALETTE_SHOWN = 200;
+
+/** Moves the selection; past either end it carries on from the other. */
+function stepPalette(by) {
+  const p = state.palette;
+  const count = Math.min(PALETTE_SHOWN, p.rows.length);
+  if (!count) return;
+  p.selected = (p.selected + by + count) % count;
   updatePaletteList();
 }
 
@@ -4878,8 +5072,8 @@ function updatePaletteList() {
     return;
   }
   list.innerHTML = p.rows
-    .slice(0, 200)
-    .map((row, i) => `<div class="palette-row ${i === p.selected ? 'selected' : ''}" id="palette-option-${i}" role="option" aria-selected="${i === p.selected}" data-action="palette-pick" data-index="${i}">
+    .slice(0, PALETTE_SHOWN)
+    .map((row, i, rows) => `${row.group && !p.query.trim() && row.group !== rows[i - 1]?.group ? `<div class="palette-group" role="presentation">${escapeHtml(row.group)}</div>` : ''}<div class="palette-row ${i === p.selected ? 'selected' : ''}" id="palette-option-${i}" role="option" aria-selected="${i === p.selected}" data-action="palette-pick" data-index="${i}">
       ${row.icon || ''}<span class="label">${escapeHtml(row.label)}${row.detail ? ` <span class="detail">${escapeHtml(row.detail)}</span>` : ''}</span>
       ${row.hint ? `<span class="hint">${escapeHtml(row.hint)}</span>` : ''}
       ${row.closeId ? `<button class="tab-close" data-action="close-listed-tab" data-tab-id="${row.closeId}" title="Close (${modKey('W')})" aria-label="Close ${escapeHtml(row.label)}" tabindex="-1">${icon('close')}</button>` : ''}
@@ -4888,6 +5082,7 @@ function updatePaletteList() {
   const selectedEl = list.querySelector('.palette-row.selected');
   document.getElementById('palette-input')?.setAttribute('aria-activedescendant', selectedEl?.id || '');
   selectedEl?.scrollIntoView({ block: 'nearest' });
+  if (p.selected === 0) list.scrollTop = 0; // the heading above it shows as well
 }
 
 function pickPaletteRow(index) {
@@ -4905,7 +5100,8 @@ function commandItems() {
     { label: 'Open Folder…', action: () => chooseOpenFolder() },
     { label: 'Open Recent…', action: () => openRecent() },
     ...(state.trusted ? [] : [{ label: 'Trust This Folder…', action: () => askTrust(true) }]),
-    { label: 'New File…', hint: modKey('N'), action: () => promptNewFile('') },
+    { label: 'New Note', hint: modKey('N'), action: () => newNote() },
+    { label: 'New File…', hint: modKey('Alt+N'), action: () => promptNewFile('') },
     { label: 'New Folder…', action: () => promptNewFolder('') },
     { label: 'Save', hint: modKey('S'), action: () => { const t = activeTab(); if (t) saveTab(t); } },
     { label: 'Save As…', hint: modKey('Shift+S'), action: () => { const t = activeTab(); if (t) saveTabAs(t); } },
@@ -4914,7 +5110,7 @@ function commandItems() {
     { label: 'Duplicate File…', action: () => duplicateFile() },
     { label: 'Close Tab', hint: modKey('W'), action: () => { const t = activeTab(); if (t) closeTab(t.id); } },
     { label: 'Reopen Closed Tab', hint: modKey('Shift+T'), action: () => reopenClosedTab() },
-    { label: 'Open in New Window', action: () => { const t = activeTab(); if (t) openInNewWindow(t.rel); } },
+    { label: 'Open in New Window', action: () => { const t = activeFile(); if (t) openInNewWindow(t.rel); } },
     { label: 'New Window', hint: modKey('Shift+N'), action: () => openInNewWindow(null) },
     { label: 'Close Other Tabs', action: () => { const t = activeTab(); if (t) closeOtherTabs(t.id); } },
     { label: 'Close Saved Tabs', action: () => closeSavedTabs(state.activeGroup) },
@@ -4977,9 +5173,9 @@ function commandItems() {
     { label: 'Toggle Automatic Fetch', action: toggleAutoFetch },
     { label: 'New Branch…', action: () => createBranch() },
     ...gitMenuItems().filter((item) => !item.separator),
-    { label: 'Compare Active File with Previous (HEAD)', action: () => { const t = activeTab(); if (t) compareFileWithHead(t.rel); } },
-    { label: 'Compare Active File with Specific Revision…', action: () => promptCompareWith(activeTab()?.rel) },
-    { label: 'Search Commits for Active File…', action: () => { const t = activeTab(); if (t) openFileHistory(t.rel); } },
+    { label: 'Compare Active File with Previous (HEAD)', action: () => { const t = activeFile(); if (t) compareFileWithHead(t.rel); } },
+    { label: 'Compare Active File with Branch, Tag or Commit…', action: () => { const t = activeFile(); if (t) promptCompareWith(t.rel); } },
+    { label: 'Search Commits for Active File…', action: () => { const t = activeFile(); if (t) openFileHistory(t.rel); } },
     { label: 'Format Document', hint: state.isMac ? '⇧⌥F' : 'Shift+Alt+F', action: () => formatTab(activeTab()) },
     { label: 'Trigger Completion', hint: 'Ctrl+Space', action: () => { const dom = groupDom[state.activeGroup]; if (dom?.view) startCompletion(dom.view); } },
     { label: 'Show Hover', hint: modKey('I'), action: () => requestHoverAtCursor() },
@@ -4991,7 +5187,7 @@ function commandItems() {
     { label: 'Next Problem', hint: 'F8', action: () => goToProblem(1) },
     { label: 'Previous Problem', hint: state.isMac ? '⇧F8' : 'Shift+F8', action: () => goToProblem(-1) },
     { label: 'Rename Symbol', hint: 'F2', action: () => renameSymbol() },
-    { label: 'Code Actions…', hint: modKey('.'), action: () => requestCodeActions() },
+    { label: 'Suggest Fixes…', path: 'Suggest Fixes (Code Actions)', hint: modKey('.'), action: () => requestCodeActions() },
     { label: 'Source Actions…', action: () => requestCodeActions('lsp_code_actions', true) },
     { label: 'Organize Imports', action: () => requestCodeActions('lsp_organize_imports') },
     { label: 'Restart Language Server', action: () => restartLsp(lspLanguage(activeTab()?.rel || '')) },
@@ -5020,7 +5216,7 @@ function openRecent() {
 }
 
 async function reloadActiveFile() {
-  const tab = activeTab();
+  const tab = activeFile();
   if (!tab) return;
   if (tab.kind === 'image') {
     loadImageTab(tab);
@@ -5037,7 +5233,7 @@ async function reloadActiveFile() {
   await reloadTabFromDisk(tab);
 }
 
-function duplicateFile(rel = activeTab()?.rel) {
+function duplicateFile(rel = activeFile()?.rel) {
   if (!rel) return;
   const name = basename(rel);
   const dot = name.lastIndexOf('.');
@@ -5125,11 +5321,11 @@ function openTabItems() {
   return tabsByUse().map((tab) => ({
     label: tab.name,
     name: tab.name,
-    path: tab.rel,
-    detail: dirname(tab.rel),
+    path: tab.note ? `${tab.name} ${noteSummary(tab)}` : tab.rel,
+    detail: tab.note ? noteSummary(tab) : dirname(tab.rel),
     icon: fileIcon(tab.rel),
     hint: [isDirty(tab) && 'unsaved', state.splitOpen && `${groupOfTab(tab)} pane`].filter(Boolean).join(' · '),
-    closeId: isDirty(tab) ? null : tab.id,
+    closeId: hasUnkeptText(tab) ? null : tab.id,
     action: () => {
       const group = groupOfTab(findTab(tab.id));
       if (!group) return;
@@ -5337,6 +5533,9 @@ async function changeWorkspace(root, openRel) {
   await saveDraftsNow();
   // Typing goes on while those are written.
   if (!discardDrafts && allTabs().some(isDirty)) return changeWorkspace(root, openRel);
+  await saveNotesNow();
+  // Notes belong to the window, so they come along to the other folder.
+  for (const tab of allTabs()) if (tab.note) notesWaiting.set(tab.rel, tab);
   for (const tab of allTabs()) closeLspDocument(tab.rel);
   invoke('lsp_shutdown', { root: state.root }).catch(() => {});
   if (state.search.activeId != null) invoke('search_cancel', { id: state.search.activeId }).catch(() => {});
@@ -5377,6 +5576,7 @@ async function changeWorkspace(root, openRel) {
   discardDrafts = false;
   const saved = await invoke('load_state', { windowId: state.windowId, root }).catch(() => null);
   await restoreSession(saved?.settings && { ...saved.settings, windowPlacement: null });
+  placeOtherNotes();
   await restoreDrafts();
   places.back = [];
   places.forward = [];
@@ -5478,6 +5678,9 @@ async function handleAction(action, el, ev) {
       break;
     case 'refresh-tree':
       refreshTree();
+      break;
+    case 'new-note':
+      newNote(el.closest('.editor-group')?.dataset.group);
       break;
     case 'new-file':
       promptNewFile(currentDirContext());
@@ -6036,6 +6239,7 @@ async function saveTab(tab, options = {}) {
     toast('Images cannot be edited in Tinta', 'error');
     return false;
   }
+  if (tab.note) return saveTabAs(tab);
   // One save at a time per file, so an older version can never land on top of a newer one.
   const run = (tab.saving || Promise.resolve()).then(() => prepareToSave(tab, tab.style, options.auto)).then(() => writeTab(tab, options));
   tab.saving = run.catch(() => {});
@@ -6142,11 +6346,11 @@ async function saveAll() {
 
 /** Resolves true once unsaved work is saved or the user chose to drop it, false if they cancelled. */
 async function confirmDirty({ title = 'Save unsaved changes?', only = null } = {}) {
-  const dirty = (only || allTabs()).filter(isDirty);
+  const dirty = only ? only.filter(hasUnkeptText) : allTabs().filter(isDirty);
   if (!dirty.length) return true;
   const answer = await ask({
     title,
-    message: `${dirty.length === 1 ? `${dirty[0].name} has` : `${dirty.length} files have`} unsaved changes${dirty.length === 1 ? '.' : `: ${dirty.map((t) => t.name).join(', ')}`}`,
+    message: `${dirty.length === 1 ? `${dirty[0].name} has` : `${dirty.length} tabs have`} ${dirty.every((t) => t.note) ? 'text that is not saved in a file' : 'unsaved changes'}${dirty.length === 1 ? '.' : `: ${dirty.map((t) => t.name).join(', ')}`}`,
     buttons: [
       { label: 'Cancel', value: null },
       { label: "Don't Save", kind: 'danger', value: 'discard' },
@@ -6161,62 +6365,76 @@ async function confirmDirty({ title = 'Save unsaved changes?', only = null } = {
   return true;
 }
 
+/** Resolves true once the tab is saved under the name that is asked for. */
 function saveTabAs(tab) {
-  if (!tab || tab.kind === 'image') return;
-  openPrompt({
+  if (!tab || tab.kind === 'image') return Promise.resolve(false);
+  return new Promise((settle) => openPrompt({
     title: 'Save As',
     message: 'Path in this workspace.',
-    value: tab.rel,
+    value: tab.note ? `${tab.name}.txt` : tab.rel,
+    okLabel: 'Save',
+    onCancel: () => settle(false),
     onOk: async (value) => {
-      const rel = normalizeRelInput(value);
-      if (rel === tab.rel) {
-        await saveTab(tab);
-        return;
-      }
-      await prepareToSave(tab, await loadStyle(state.root, rel));
-      const { text, eol } = tab;
-      const write = (createNew) => invoke('write_text_file', { root: state.root, rel, text: toDiskText(text, eol), expectedMtime: null, createNew });
-      let stat;
       try {
-        stat = await write(true);
+        settle(await saveAs(tab, value));
       } catch (err) {
-        if (errMessage(err) !== 'already-exists') {
-          logError('Could not save the file', err);
-          return;
-        }
-        const answer = await ask({
-          title: 'Replace existing file?',
-          message: `${rel} already exists. Replace it?`,
-          buttons: [{ label: 'Cancel', value: null }, { label: 'Replace', kind: 'danger', value: 'replace' }],
-        });
-        if (answer !== 'replace') return;
-        try {
-          stat = await write(false);
-        } catch (e) {
-          logError('Could not save the file', e);
-          return;
-        }
+        settle(false);
+        throw err;
       }
-      // The replaced file may be open too; this tab now stands for it.
-      const other = allTabs().find((t) => t !== tab && t.rel === rel);
-      if (other) closeTabImmediate(other.id);
-      closeLspDocument(tab.rel);
-      retargetTab(tab, rel);
-      tab.savedText = text;
-      tab.savedEol = eol;
-      tab.mtime = stat.mtime;
-      tab.conflict = false;
-      tab.dirty = false;
-      markDirty(tab);
-      openLspDocument(tab);
-      renderEditorGroups();
-      refreshStyles();
-      loadGitBase(tab);
-      setStatus(`Saved ${rel}`);
-      await refreshTree();
-      await refreshGit();
     },
-  });
+  }));
+}
+
+async function saveAs(tab, value) {
+  const rel = normalizeRelInput(value);
+  if (rel === tab.rel) {
+    return saveTab(tab);
+  }
+  await prepareToSave(tab, await loadStyle(state.root, rel));
+  const { text, eol } = tab;
+  const write = (createNew) => invoke('write_text_file', { root: state.root, rel, text: toDiskText(text, eol), expectedMtime: null, createNew });
+  let stat;
+  try {
+    stat = await write(true);
+  } catch (err) {
+    if (errMessage(err) !== 'already-exists') {
+      logError('Could not save the file', err);
+      return false;
+    }
+    const answer = await ask({
+      title: 'Replace existing file?',
+      message: `${rel} already exists. Replace it?`,
+      buttons: [{ label: 'Cancel', value: null }, { label: 'Replace', kind: 'danger', value: 'replace' }],
+    });
+    if (answer !== 'replace') return false;
+    try {
+      stat = await write(false);
+    } catch (e) {
+      logError('Could not save the file', e);
+      return false;
+    }
+  }
+  // The replaced file may be open too; this tab now stands for it.
+  const other = allTabs().find((t) => t !== tab && t.rel === rel);
+  if (other) closeTabImmediate(other.id);
+  if (tab.note) forgetNote(tab.note);
+  tab.note = null;
+  closeLspDocument(tab.rel);
+  retargetTab(tab, rel);
+  tab.savedText = text;
+  tab.savedEol = eol;
+  tab.mtime = stat.mtime;
+  tab.conflict = false;
+  tab.dirty = false;
+  markDirty(tab);
+  openLspDocument(tab);
+  renderEditorGroups();
+  refreshStyles();
+  loadGitBase(tab);
+  setStatus(`Saved ${rel}`);
+  await refreshTree();
+  await refreshGit();
+  return true;
 }
 
 /** Points an open tab at another path, keeping its text, cursor and undo history. */
@@ -6224,10 +6442,11 @@ function retargetTab(tab, rel) {
   tab.rel = rel;
   tab.name = basename(rel);
   const kind = tabKindFor(rel);
-  if (kind === tab.kind || kind === 'image' || tab.kind === 'image') return;
+  if (kind === 'image' || tab.kind === 'image') return;
+  if (tab.cmState) updateTab(tab, { effects: languageEffects(rel) });
+  if (kind === tab.kind) return;
   tab.kind = kind;
   tab.view = 'source';
-  if (tab.cmState) updateTab(tab, { effects: languageEffects(rel) });
 }
 
 async function reloadTabFromDisk(tab) {
@@ -6298,6 +6517,7 @@ function closeTabImmediate(id) {
   const g = state.groups[group];
   const idx = g.tabs.findIndex((t) => t.id === id);
   g.tabs.splice(idx, 1);
+  if (tab.note) forgetNote(tab.note);
   if (g.activeId === id) {
     const next = g.tabs[idx] || g.tabs[idx - 1] || null;
     g.activeId = next?.id || null;
@@ -6329,8 +6549,10 @@ async function closeTab(id) {
 }
 
 function pushClosedTab(tab) {
+  if (tab.note && !textLength(tab)) return;
   state.closedTabs.push({
     rel: tab.rel,
+    note: tab.note ? { text: tab.text, eol: tab.eol } : null,
     // Saved text is read again from the file, which may be newer by then.
     unsaved: isDirty(tab) ? { text: tab.text, eol: tab.eol, mtime: tab.mtime } : null,
     view: tab.view,
@@ -6345,7 +6567,11 @@ async function reopenClosedTab() {
     toast('No closed tabs to reopen');
     return;
   }
-  const { rel, view, caret, unsaved } = snapshot;
+  const { rel, view, caret, unsaved, note } = snapshot;
+  if (note) {
+    newNote(state.activeGroup, note);
+    return;
+  }
   if (allTabs().some((t) => t.rel === rel)) {
     await openFile(rel);
     return;
@@ -6378,7 +6604,7 @@ function closeTabsAfter(id) {
 }
 
 function closeSavedTabs(group) {
-  closeTabs(state.groups[group].tabs.filter((t) => !isDirty(t)));
+  closeTabs(state.groups[group].tabs.filter((t) => !hasUnkeptText(t)));
 }
 
 function closeAllTabs(group) {
@@ -7239,7 +7465,7 @@ async function requestCodeActions(command = 'lsp_code_actions', sourceOnly = fal
         label: a.title,
         hint: a.preferred ? 'preferred' : a.kind || '',
         action: () => applyLspFileEdits(a.edits, basis),
-      })), 'Code actions…');
+      })), 'Suggested fixes…');
     }
   } catch (err) {
     logError('Could not load the suggested fixes', err);
@@ -7345,8 +7571,7 @@ function onGlobalKeydown(ev) {
   if (key === 'Tab' && !ev.metaKey && !ev.ctrlKey && trapTab(ev)) return;
   if (palette) {
     if (key === 'Tab' && palette.held) {
-      palette.selected = (palette.selected + (ev.shiftKey ? -1 : 1) + palette.rows.length) % Math.max(1, palette.rows.length);
-      updatePaletteList();
+      stepPalette(ev.shiftKey ? -1 : 1);
       ev.preventDefault();
       return;
     }
@@ -7355,20 +7580,13 @@ function onGlobalKeydown(ev) {
       ev.preventDefault();
       return;
     }
-    if (key === 'ArrowDown') {
-      palette.selected = Math.min(palette.rows.length - 1, palette.selected + 1);
-      updatePaletteList();
-      ev.preventDefault();
-      return;
-    }
-    if (key === 'ArrowUp') {
-      palette.selected = Math.max(0, palette.selected - 1);
-      updatePaletteList();
+    if (key === 'ArrowDown' || key === 'ArrowUp') {
+      stepPalette(key === 'ArrowDown' ? 1 : -1);
       ev.preventDefault();
       return;
     }
     if (key === 'Enter') {
-      pickPaletteRow(palette.selected);
+      if (!ev.repeat) pickPaletteRow(palette.selected); // held down, it would run on into the next list
       ev.preventDefault();
       return;
     }
@@ -7517,7 +7735,8 @@ const SHORTCUTS = {
   'Mod+Shift+p': () => openCommandPalette(),
   'Mod+o': () => chooseOpenFile(),
   'Mod+Shift+o': () => openFileSymbols(),
-  'Mod+n': () => promptNewFile(''),
+  'Mod+n': () => newNote(),
+  'Mod+Alt+n': () => promptNewFile(''),
   'Mod+Shift+n': () => openInNewWindow(null),
   'Mod+s': withTab((tab) => saveTab(tab)),
   'Mod+Shift+s': withTab((tab) => saveTabAs(tab)),
@@ -7598,8 +7817,13 @@ async function prepareToClose() {
   const safe = await confirmDirty();
   if (!safe) return false;
   discardDrafts = safe === 'discard';
-  await Promise.all([saveSessionNow().catch(() => {}), saveDraftsNow()]);
-  return true;
+  const [kept] = await Promise.all([saveNotesNow(), saveSessionNow().catch(() => {}), saveDraftsNow()]);
+  if (kept) return true;
+  return !!(await ask({
+    title: 'Your notes could not be kept',
+    message: 'Closing now loses what you last wrote in them. Save them as files, or free some disk space, and try again.',
+    buttons: [{ label: 'Cancel', value: null }, { label: 'Close Anyway', kind: 'danger', value: 'close' }],
+  }));
 }
 
 async function onCloseRequested(ev) {
@@ -7658,7 +7882,8 @@ async function boot() {
     const trustLoad = invoke('folder_trusted', { root });
     const gitLoad = invoke('git_status', { root });
     const draftsLoad = invoke('load_drafts', { windowId, root }).catch(() => null);
-    for (const load of [treeLoad, trustLoad, gitLoad]) load.catch(() => {}); // handled where they are awaited
+    const notesLoad = invoke('load_notes', { windowId });
+    for (const load of [treeLoad, trustLoad, gitLoad, notesLoad]) load.catch(() => {}); // handled where they are awaited
     const loaded = await invoke('load_state', { windowId, root });
     await fonts;
     applySettingsFromSaved(loaded.settings);
@@ -7692,7 +7917,9 @@ async function boot() {
       renderSidebar();
     });
     treeShown.catch(() => {});
+    await loadNotes(notesLoad);
     await restoreSession(loaded.settings);
+    placeOtherNotes();
     if (!allTabs().length) renderEditorGroups();
     await treeShown;
     await restoreDrafts(draftsLoad);

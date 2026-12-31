@@ -29,7 +29,7 @@ use commands::fs::{
     rename_path, reveal_in_file_manager, write_text_file,
 };
 use commands::git::{
-    git_discard_all, git_apply_lines, git_head_message, git_resolve_conflict, git_remote_branches, git_checkout_remote, git_rename_branch, git_delete_branch, git_rebase_interactive, git_skip,
+    git_discard_all, git_apply_lines, git_head_message, git_resolve_conflict, git_remote_branches, git_tags, git_checkout_remote, git_rename_branch, git_delete_branch, git_rebase_interactive, git_skip,
     git_abort, git_blame, git_checkout, git_cherry_pick, git_commit,
     git_commit_detail, git_commit_file_diff, git_continue, git_create_branch, git_diff,
     git_diff_range, git_discard, git_file_at_rev, git_file_history, git_history,
@@ -47,7 +47,7 @@ use commands::search::{
     workspace_search, SearchState,
 };
 use commands::settings_cmds::{
-    clear_recents, load_drafts, load_state, save_drafts, record_recent_file, record_recent_folder,
+    clear_recents, delete_note, load_drafts, load_notes, load_state, save_drafts, save_note, record_recent_file, record_recent_folder,
     save_state,
 };
 use commands::window_cmds::{
@@ -200,6 +200,7 @@ pub fn run() {
             git_head_message,
             git_resolve_conflict,
             git_remote_branches,
+            git_tags,
             git_checkout_remote,
             git_rename_branch,
             git_delete_branch,
@@ -208,6 +209,9 @@ pub fn run() {
             load_state,
             save_state,
             save_drafts,
+            save_note,
+            delete_note,
+            load_notes,
             load_drafts,
             record_recent_file,
             record_recent_folder,

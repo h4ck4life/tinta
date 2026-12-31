@@ -107,6 +107,199 @@ const tests = {
     await button(next, 'Overwrite').waitFor();
   },
 
+  async 'notes open with one click, and come back until they are closed'(open) {
+    const page = await open();
+    const names = (p) => p.locator('.tab-chip .tab-name').allTextContents();
+    const files = await names(page);
+    await page.click('.new-note');
+    await page.keyboard.type('buy milk');
+    const space = await page.locator('.tab-bar-space').first().boundingBox();
+    await page.mouse.dblclick(space.x + space.width / 2, space.y + space.height / 2);
+    await page.waitForFunction(() => document.querySelectorAll('.tab-chip').length >= 3);
+    await page.keyboard.press(`${MOD}+n`);
+    await page.keyboard.type('call Sam');
+    assert.deepEqual((await names(page)).slice(files.length), ['Untitled 1', 'Untitled 2', 'Untitled 3']);
+    // Quitting asks nothing, and keeps all three.
+    await waitCall(page, 'guard_quit');
+    await page.evaluate(() => window.__E2E__.emit('tinta-quit'));
+    await page.waitForFunction(() => window.__E2E__.calls.some((c) => c.cmd === 'answer_quit' && c.args.ready));
+    const [notes, session] = await page.evaluate(() => [window.__E2E__.notes, window.__E2E__.calls.findLast((c) => c.cmd === 'save_state').args.state]);
+    assert.deepEqual(Object.values(notes).map((n) => n.text).sort(), ['', 'buy milk', 'call Sam']);
+
+    const next = await open(([kept, saved]) => {
+      window.__TINTA_BOOT__ = { windowId: 'main', root: '/ws' };
+      window.__E2E__.notes = kept;
+      window.__E2E__.session = saved;
+    }, [notes, session]);
+    assert.deepEqual((await names(next)).slice(-3), ['Untitled 1', 'Untitled 2', 'Untitled 3']);
+    assert.equal(await next.locator('.tab-chip[aria-selected="true"] .tab-name').textContent(), 'Untitled 3');
+    assert.equal(await next.locator('.cm-content').textContent(), 'call Sam');
+    // An empty note closes at once; one with text asks first.
+    const close = (name) => next.locator('.tab-chip', { hasText: name }).locator('.tab-close').click();
+    await next.locator('.tab-chip', { hasText: 'Untitled 2' }).click();
+    await close('Untitled 2');
+    await next.waitForFunction(() => Object.keys(window.__E2E__.notes).length === 2);
+    await next.locator('.tab-chip', { hasText: 'Untitled 1' }).click();
+    await close('Untitled 1');
+    await button(next, 'Cancel').click();
+    assert.equal(await next.evaluate(() => Object.keys(window.__E2E__.notes).length), 2);
+    await close('Untitled 1');
+    await button(next, "Don't Save").click();
+    await next.waitForFunction(() => Object.keys(window.__E2E__.notes).length === 1);
+    // Closed by mistake: it comes back, and is kept again.
+    await next.keyboard.press(`${MOD}+Shift+t`);
+    await next.waitForFunction(() => Object.values(window.__E2E__.notes).some((n) => n.text === 'buy milk'));
+  },
+
+  async 'a note can be saved as a file, and follows to another folder'(open) {
+    const page = await open();
+    await page.click('.new-note');
+    await page.keyboard.type('fn main() {}');
+    await page.waitForFunction(() => Object.values(window.__E2E__.notes)[0]?.text === 'fn main() {}');
+    await page.keyboard.press(`${MOD}+s`);
+    await page.fill('#prompt-input', 'src/idea.rs');
+    await page.click('[data-action="prompt-ok"]');
+    await page.waitForFunction(() => window.__E2E__.files['src/idea.rs'] && !Object.keys(window.__E2E__.notes).length);
+    assert.ok((await disk(page, 'src/idea.rs')).startsWith('fn main() {}'));
+    await page.locator('.tab-chip.active', { hasText: 'idea.rs' }).waitFor();
+    await page.waitForFunction(() => document.querySelector('.cm-line span')); // it is Rust now, and colored
+    await page.click('.new-note');
+    await page.keyboard.type('stays with me');
+    // Cancelling the name keeps the note a note.
+    await page.keyboard.press(`${MOD}+s`);
+    await page.click('[data-action="prompt-cancel"]');
+    await page.evaluate(() => { window.__E2E__.pickedFolder = '/other'; });
+    await page.click('.topbar [data-action="open-folder"]');
+    await page.waitForFunction(() => window.__tinta.state.root !== '/ws');
+    await page.locator('.tab-chip', { hasText: 'Untitled 1' }).waitFor();
+    assert.ok(await page.evaluate(() => window.__tinta.state.groups.left.tabs.some((t) => t.note && t.text === 'stays with me')));
+  },
+
+  async 'closing warns when a note cannot be kept'(open) {
+    const page = await open();
+    await waitCall(page, 'guard_quit');
+    await page.evaluate(() => { window.__E2E__.notesFail = true; });
+    await page.click('.new-note');
+    await page.keyboard.type('important');
+    await page.evaluate(() => window.__E2E__.emit('tinta-quit'));
+    await page.getByText('Your notes could not be kept').waitFor();
+    await button(page, 'Cancel').click();
+    await page.waitForFunction(() => window.__E2E__.calls.some((c) => c.cmd === 'answer_quit' && !c.args.ready));
+  },
+
+  async 'the file list has no gap after scrolling back, or when it grows'(open) {
+    const page = await open(() => {
+      for (let i = 0; i < 300; i++) window.__E2E__.files[`many/file_${String(i).padStart(3, '0')}.txt`] = 'x';
+    });
+    const gaps = () => page.evaluate(() => {
+      const list = document.getElementById('tree-list').getBoundingClientRect();
+      const rows = [...document.querySelectorAll('#tree-list .tree-row')].map((el) => el.getBoundingClientRect());
+      return { above: rows[0].top - list.top, below: list.bottom - rows.at(-1).bottom };
+    });
+    // The rows follow in the scroll event, two frames later at most.
+    const scrollTo = (row) => page.evaluate((top) => new Promise((done) => {
+      const list = document.getElementById('tree-list');
+      const drawn = () => requestAnimationFrame(() => requestAnimationFrame(done));
+      if (list.scrollTop === top) return drawn();
+      list.addEventListener('scroll', drawn, { once: true });
+      list.scrollTop = top;
+    }), row * 24);
+    for (const from of [13, 16, 19, 25, 60]) {
+      for (const row of [150, from + 8, from]) await scrollTo(row); // each of these draws the rows again
+      for (const to of [from - 5, 3, 0]) {
+        await scrollTo(to);
+        const { above, below } = await gaps();
+        assert.ok(above <= 0 || to === 0 && above < 8, `rows are drawn from the top after ${from} to ${to}: ${above}`);
+        assert.ok(below <= 0, `rows are drawn to the bottom after ${from} to ${to}: ${below}`);
+      }
+    }
+    await page.setViewportSize({ width: 1180, height: 1700 });
+    await page.waitForTimeout(100);
+    assert.ok((await gaps()).below <= 0, 'a taller window is filled');
+  },
+
+  async 'search popups close with a click beside them, and arrows go round'(open) {
+    const page = await open(() => {
+      for (let i = 0; i < 260; i++) window.__E2E__.files[`many/file_${String(i).padStart(3, '0')}.txt`] = 'x';
+    });
+    await page.click('.cm-content');
+    const at = () => page.evaluate(() => [...document.querySelectorAll('.palette-row')].findIndex((row) => row.classList.contains('selected')));
+    for (const keys of [`${MOD}+p`, 'F1', `${MOD}+Shift+a`, `${MOD}+t`]) {
+      await page.keyboard.press(keys);
+      await page.waitForSelector('.palette-card');
+      const count = await page.locator('.palette-row').count();
+      if (count) {
+        await page.keyboard.press('ArrowUp');
+        assert.equal(await at(), count - 1, `${keys}: up from the first row goes to the last`);
+        await page.keyboard.press('ArrowDown');
+        assert.equal(await at(), 0, `${keys}: down from the last row goes to the first`);
+      } else {
+        await page.keyboard.press('ArrowUp');
+      }
+      await page.click('.palette-input');
+      assert.equal(await page.locator('.palette-card').count(), 1, `${keys}: a click inside keeps it open`);
+      await page.mouse.click(40, 600);
+      assert.equal(await page.locator('.palette-card').count(), 0, `${keys}: a click beside it closes it`);
+      assert.ok(await page.evaluate(() => !!document.activeElement.closest('.cm-editor')), `${keys}: typing goes to the file again`);
+    }
+    await runCommand(page, 'Help: Keyboard Shortcuts');
+    await page.waitForSelector('.shortcuts-card');
+    await page.mouse.click(20, 600);
+    assert.equal(await page.locator('.shortcuts-card').count(), 0);
+  },
+
+  async 'a jump in the minimap right after typing stays where it went'(open) {
+    const page = await open(() => {
+      window.__E2E__.files['note.txt'] = Array.from({ length: 400 }, (_, i) => `line ${i}`).join('\n');
+    });
+    await page.evaluate(() => { const s = document.querySelector('.cm-scroller'); s.scrollTop = s.scrollHeight / 2; });
+    await page.waitForTimeout(200);
+    await page.mouse.click(600, 400);
+    await page.keyboard.type('a');
+    const [now, later] = await page.evaluate(async () => {
+      const scroller = document.querySelector('.cm-scroller');
+      const map = document.querySelector('[data-minimap="left"]');
+      const { left, top } = map.getBoundingClientRect();
+      document.execCommand('insertText', false, 'b');
+      await Promise.resolve(); // the editor takes the text in, and has not drawn a frame yet
+      for (const type of ['mousedown', 'mouseup']) map.dispatchEvent(new MouseEvent(type, { bubbles: true, button: 0, clientX: left + 30, clientY: top + 2 }));
+      const at = scroller.scrollTop;
+      await new Promise((done) => setTimeout(done, 300));
+      return [at, scroller.scrollTop];
+    });
+    assert.deepEqual([now, later], [0, 0]);
+  },
+
+  async 'a branch, tag or commit is picked from a list'(open) {
+    const page = await open();
+    const rows = () => page.locator('.palette-row .label').allTextContents().then((all) => all.map((t) => t.trim()));
+    await runCommand(page, 'Compare Active File with Branch, Tag or Commit…');
+    await page.waitForSelector('.palette-group');
+    assert.deepEqual(await page.locator('.palette-group').allTextContents(), ['Commits that changed this file', 'Branches', 'Tags']);
+    assert.deepEqual(await rows(), ['Initial commit aaaaaaa · Alice', 'Second feature bbbbbbb · Bob', 'main', 'feature', 'origin/topic', 'v1.2', 'v1.1']);
+    // Author, message and ID all find a commit; the best match for a name comes first.
+    await page.fill('#palette-input', 'bob second');
+    assert.deepEqual(await rows(), ['Second feature bbbbbbb · Bob', 'Use “bob second”']);
+    await page.fill('#palette-input', 'feature');
+    assert.equal((await rows())[0], 'feature');
+    await page.fill('#palette-input', 'bbbbbbbbb');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => window.__tinta.state.activeView === 'compare');
+    assert.equal((await called(page, 'git_diff_range')).at(-1).from, 'b'.repeat(40));
+    assert.equal(await page.locator('#view-root .diff-cell.add').count(), 1, 'only the changed line is marked');
+    assert.equal(await page.evaluate(() => window.__tinta.state.compare.oldLabel), 'bbbbbbb');
+    await page.keyboard.press('Escape');
+    // Merging offers every branch but the current one.
+    await page.click('[data-action="sidebar-tab"][data-tab="scm"]');
+    await page.click('[data-action="git-more"]');
+    await page.locator('.context-menu button', { hasText: 'Merge Branch' }).click();
+    await page.waitForSelector('.palette-group');
+    assert.deepEqual(await rows(), ['feature', 'origin/topic', 'v1.2', 'v1.1']);
+    await page.keyboard.press('Enter');
+    await waitCall(page, 'git_merge');
+    assert.equal((await called(page, 'git_merge'))[0].branch, 'feature');
+  },
+
   async 'quitting waits for unsaved work'(open) {
     const page = await open();
     await waitCall(page, 'guard_quit');
@@ -1059,7 +1252,7 @@ const tests = {
     await waitCall(page, 'git_checkout_remote');
     await page.waitForFunction(() => !window.__tinta.state.gitBusy);
     await choose('Interactive Rebase');
-    await page.fill('#prompt-input', 'HEAD~2');
+    await page.fill('#palette-input', 'HEAD~2');
     await page.keyboard.press('Enter');
     await page.waitForSelector('#rebase-todo-input');
     assert.equal((await called(page, 'git_rebase_interactive'))[0].onto, 'HEAD~2');

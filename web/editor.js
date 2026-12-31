@@ -527,7 +527,7 @@ export function revealRange(view, from, to, center) {
   });
 }
 
-export function createTabState({ text, rel, wordWrap, indentWidth, useTabs, callbacks, coverageComp }) {
+export function createTabState({ text, rel, label, wordWrap, indentWidth, useTabs, callbacks, coverageComp }) {
   const extensions = [
     lineNumbers({
       formatNumber: (n) => String(n),
@@ -591,7 +591,7 @@ export function createTabState({ text, rel, wordWrap, indentWidth, useTabs, call
       ],
       maxRenderedOptions: 80,
     }),
-    EditorView.contentAttributes.of({ 'aria-label': `Editor, ${rel}` }),
+    EditorView.contentAttributes.of({ 'aria-label': `Editor, ${label || rel}` }),
     popovers(callbacks.hover),
     flashPlugin,
     keymap.of([

@@ -1115,6 +1115,16 @@ pub fn git_remote_branches(root: String) -> Vec<String> {
     .collect()
 }
 
+/// Tags, newest first.
+#[tauri::command(async)]
+pub fn git_tags(root: String) -> Vec<String> {
+    git_stdout(&paths::canonicalize(&root), &["for-each-ref", "--sort=-creatordate", "--format=%(refname:lstrip=2)", "refs/tags"])
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
 /// Checks out the local branch for a remote one, creating it with tracking when needed.
 #[tauri::command(async)]
 pub fn git_checkout_remote(root: String, branch: String) -> Result<GitActionResult, GitFailure> {
@@ -1393,6 +1403,23 @@ mod tests {
             let _ = Command::new("git").arg("-C").arg(&dir).args(["config", k, v]).status();
         }
         dir
+    }
+
+    #[test]
+    fn tags_are_listed_by_name() {
+        let repo = temp_repo("tags");
+        let r = repo.to_string_lossy().into_owned();
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        git_stage(r.clone(), vec!["a.txt".into()]).unwrap();
+        git_commit(r.clone(), "first".into(), false).unwrap();
+        assert!(git_tags(r.clone()).is_empty());
+        for tag in ["v1.0", "release/two"] {
+            assert!(run_git(&repo, &["tag", tag]).status.success());
+        }
+        let mut tags = git_tags(r);
+        tags.sort();
+        assert_eq!(tags, ["release/two", "v1.0"]);
+        let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[test]

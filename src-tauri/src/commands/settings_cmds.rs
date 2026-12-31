@@ -123,6 +123,73 @@ pub fn load_drafts(window_id: String, root: String) -> Vec<serde_json::Value> {
         .unwrap_or_default()
 }
 
+/// Notes are tabs without a file. Each one is a file of its own beside the settings, so windows, and
+/// copies of Tinta running side by side, never write over each other's.
+#[derive(Clone, Debug, PartialEq, Serialize, serde::Deserialize)]
+pub struct Note {
+    pub id: String,
+    pub window: String,
+    pub number: u32,
+    pub text: String,
+    pub eol: String,
+}
+
+fn notes_dir() -> Option<std::path::PathBuf> {
+    Some(settings::default_path()?.with_file_name("notes"))
+}
+
+fn note_path(dir: &std::path::Path, id: &str) -> Result<std::path::PathBuf, String> {
+    let plain = !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    if plain { Ok(dir.join(format!("{id}.json"))) } else { Err("This note has a name Tinta did not give it.".into()) }
+}
+
+fn write_note(dir: &std::path::Path, note: &Note) -> Result<(), String> {
+    let path = note_path(dir, &note.id)?;
+    std::fs::create_dir_all(dir).map_err(|e| crate::explain::why(&e))?;
+    let json = serde_json::to_vec(note).map_err(|e| e.to_string())?;
+    crate::commands::fs::write_atomic(&path, &json).map_err(|e| crate::explain::why(&e))
+}
+
+/// The notes of one window. The main window also takes in those of windows that are gone.
+fn read_notes(dir: &std::path::Path, window_id: &str, windows: &[String]) -> Result<Vec<Note>, String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(crate::explain::why(&e)),
+    };
+    let mut notes: Vec<Note> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .filter_map(|path| serde_json::from_slice(&std::fs::read(path).ok()?).ok())
+        .filter(|note: &Note| note.window == window_id || (window_id == "main" && !windows.contains(&note.window)))
+        .collect();
+    notes.sort_by(|a, b| a.number.cmp(&b.number).then_with(|| a.id.cmp(&b.id)));
+    Ok(notes)
+}
+
+#[tauri::command(async)]
+pub fn save_note(note: Note) -> Result<(), String> {
+    write_note(&notes_dir().ok_or("There is no settings folder to keep notes in.")?, &note)
+}
+
+#[tauri::command(async)]
+pub fn delete_note(id: String) -> Result<(), String> {
+    let Some(dir) = notes_dir() else { return Ok(()) };
+    match std::fs::remove_file(note_path(&dir, &id)?) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(crate::explain::why(&e)),
+        _ => Ok(()),
+    }
+}
+
+#[tauri::command(async)]
+pub fn load_notes(window_id: String) -> Result<Vec<Note>, String> {
+    let (Some(dir), Some(state_path)) = (notes_dir(), settings::default_path()) else { return Ok(Vec::new()) };
+    let registry = settings::WindowRegistry::load(&settings::windows_path(&state_path));
+    let windows: Vec<String> = registry.windows.into_iter().map(|w| w.id).collect();
+    read_notes(&dir, &window_id, &windows)
+}
+
 #[tauri::command]
 pub fn record_recent_file(path: String) -> RecentLists {
     let Some(state_path) = settings::default_path() else {
@@ -153,6 +220,27 @@ pub fn clear_recents() -> RecentLists {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notes_are_kept_apart_and_never_lost_with_their_window() {
+        let dir = std::env::temp_dir().join(format!("tinta-notes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let note = |id: &str, window: &str, number| Note { id: id.into(), window: window.into(), number, text: format!("text of {id}\n"), eol: "\n".into() };
+        assert_eq!(read_notes(&dir, "main", &[]).unwrap(), vec![]);
+        let all = [note("b2", "main", 2), note("a1", "main", 1), note("c3", "win-2", 1), note("d4", "closed", 3)];
+        for n in &all {
+            write_note(&dir, n).unwrap();
+        }
+        std::fs::write(dir.join("broken.json"), "{").unwrap();
+        let ids = |window: &str| -> Vec<String> { read_notes(&dir, window, &["win-2".into()]).unwrap().into_iter().map(|n| n.id).collect() };
+        assert_eq!(ids("main"), ["a1", "b2", "d4"]);
+        assert_eq!(ids("win-2"), ["c3"]);
+        assert_eq!(read_notes(&dir, "win-2", &["win-2".into()]).unwrap()[0], all[2]);
+        for id in ["", "../state", "a/b", "a.b"] {
+            assert!(note_path(&dir, id).is_err(), "{id}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn merged_settings_apply_saved_prefs_over_session() {

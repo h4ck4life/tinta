@@ -224,7 +224,7 @@ select.input {
   height: var(--topbar-h);
   min-height: var(--topbar-h);
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) minmax(0, 320px) minmax(0, 1fr);
+  grid-template-columns: auto minmax(0, 1fr) minmax(0, 240px) auto;
   align-items: center;
   gap: 8px;
   padding: 0 8px;
@@ -670,7 +670,7 @@ kbd {
 }
 
 .tab-strip {
-  flex: 1;
+  flex: 0 1 auto;
   min-width: 0;
   scroll-padding-inline: 28px;
   height: var(--tab-h);
@@ -685,6 +685,15 @@ kbd {
 
 .tab-strip::-webkit-scrollbar {
   display: none;
+}
+
+.tab-bar .new-note {
+  margin: 6px 4px 2px; /* level with the tab names */
+}
+
+/* Double-clicking here opens a note, as the button does. */
+.tab-bar-space {
+  flex: 1;
 }
 
 /* Tabs fade out at an edge that has more behind it. */
@@ -915,11 +924,6 @@ kbd {
 .editor-pane .cm-cursor {
   margin-left: -1px;
   border-left: 2px solid var(--accent) !important;
-}
-
-/* Solid for a while, then a short fade. Typing starts it over, so the cursor stays solid. */
-.editor-pane .cm-cursorLayer {
-  animation-timing-function: cubic-bezier(0.9, 0, 0.7, 1) !important;
 }
 
 /* Guides and the current line are drawn as images, so the color of a line stays free for coverage. */
@@ -2132,6 +2136,17 @@ button.status-item:hover {
   flex-shrink: 0;
   max-width: 45%;
   text-align: right;
+}
+
+.palette-group {
+  padding: 10px 10px 4px;
+  color: var(--text-muted);
+  font-size: var(--fs-s);
+  font-weight: 600;
+}
+
+.palette-group:first-child {
+  padding-top: 6px;
 }
 
 .palette-empty {
