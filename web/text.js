@@ -273,3 +273,25 @@ export function lineChanges(before, after) {
   }
   return blocks.reverse().map((block) => ({ from: start + block.y, to: start + block.toY, removed: block.toX - block.x }));
 }
+
+/** Full paths, which on Windows have backslashes, a drive and no upper or lower case. Paths inside the open folder always have slashes. */
+export function fullPaths(windows) {
+  const slashes = (path) => (windows ? path.replaceAll('\\', '/') : path);
+  const native = (path) => (windows ? path.replaceAll('/', '\\') : path);
+  const trim = (path) => slashes(path).replace(/\/+$/, '');
+  const same = (path) => (windows ? path.toLowerCase() : path);
+  return {
+    /** The last part: a file's or folder's own name. */
+    name: (path) => trim(path).split('/').pop() || path,
+    parent(path) {
+      const dir = trim(path).split('/').slice(0, -1).join('/');
+      return native(!dir || /^[a-z]:$/i.test(dir) ? `${dir}/` : dir);
+    },
+    /** The path inside `root`, or null when it is elsewhere. */
+    inside(root, path) {
+      const start = `${trim(root)}/`;
+      return same(slashes(path)).startsWith(same(start)) ? slashes(path).slice(start.length) : null;
+    },
+    join: (root, rel) => native(`${trim(root)}/${rel}`),
+  };
+}

@@ -476,6 +476,51 @@ const tests = {
     assert.equal(await card.locator('details').getAttribute('open'), null);
   },
 
+  async 'a folder on Windows goes by its name'(open) {
+    const page = await open(() => { Object.assign(window.__E2E__, { platform: 'windows', root: 'C:\\Users\\sam\\ledger' }); });
+    assert.match(await page.textContent('#project-title'), /^ledger\b/);
+    // A file of this folder opens in it.
+    await page.evaluate(() => { window.__E2E__.picked = 'c:\\users\\sam\\ledger\\src\\main.rs'; });
+    await page.keyboard.press('Control+o');
+    await page.locator('.tab-chip.active', { hasText: 'main.rs' }).waitFor();
+    assert.match(await page.textContent('#project-title'), /^ledger\b/);
+  },
+
+  async 'Windows gets its window buttons in the top bar'(open) {
+    const page = await open(() => { Object.defineProperty(navigator, 'userAgent', { value: 'Windows NT 10.0' }); });
+    const buttons = page.locator('#window-buttons button');
+    assert.equal(await buttons.count(), 3);
+    const [bar, last] = await Promise.all([page.locator('#window-buttons').boundingBox(), page.locator('.topbar-actions .icon-btn').last().boundingBox()]);
+    assert.ok(last.x + last.width <= bar.x && bar.x + bar.width === 1180, 'they cover nothing');
+    // They work under a dialog too, and leave the focus where it was.
+    await page.click('.cm-content');
+    await page.click('.window-minimize');
+    assert.ok(await page.evaluate(() => document.activeElement.classList.contains('cm-content')));
+    await page.keyboard.press(`${MOD}+,`);
+    await page.click('.window-toggle_maximize');
+    await page.click('.window-close');
+    for (const cmd of ['minimize', 'toggle_maximize', 'close']) assert.equal((await called(page, `plugin:window|${cmd}`)).length, 1, cmd);
+    assert.equal(await buttons.nth(1).getAttribute('aria-label'), 'Maximize');
+    await page.evaluate(() => { window.__E2E__.maximized = true; window.dispatchEvent(new Event('resize')); });
+    await page.locator('#window-buttons [aria-label="Restore"]').waitFor();
+    // A tap on the bar is not a drag; moving while pressed is, and a double-click maximizes.
+    await page.keyboard.press('Escape');
+    await page.locator('#settings-page, .settings-page, .overlay-backdrop').first().waitFor({ state: 'detached' });
+    const title = await page.locator('#project-title').boundingBox();
+    const [x, y] = [title.x + 5, title.y + title.height / 2];
+    const drags = async () => (await called(page, 'plugin:window|start_dragging')).length;
+    await page.mouse.click(x, y);
+    await page.mouse.move(x + 40, y);
+    assert.equal(await drags(), 0);
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x + 30, y + 10, { steps: 5 });
+    await page.mouse.up();
+    assert.equal(await drags(), 1);
+    await page.mouse.dblclick(x, y);
+    assert.equal((await called(page, 'plugin:window|toggle_maximize')).length, 2);
+  },
+
   async 'completions say what each entry is'(open) {
     const page = await open(() => {
       window.__E2E__.localCompletions = [{ label: 'total', kind: 'word', detail: '×2' }, { label: 'tpl', kind: 'snippet', template: 'x' }];

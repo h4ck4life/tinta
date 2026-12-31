@@ -46,6 +46,7 @@ import {
 import { parseUnifiedDiff, buildUnifiedDiff, rowsToHtml, rowsToSplitHtml, escapeHtml } from './diff.js';
 import { renderMarkdownTo, renderMermaidTo, markdownToSafeHtml, scrollToAnchor } from './preview.js';
 import {
+  fullPaths,
   applyChanges, branchName, branchNameProblem, detectEol, editsToChanges, hasConflictMarkers, hasMixedEol, lineChanges, minimalChange, positionToOffset, rebaseChanges, resolveRel, tidyChanges,
   toCodeMirrorSnippet, toDiskText, toEditorText,
 } from './text.js';
@@ -310,6 +311,8 @@ const counted = (n, noun) => `${n} ${noun}${n === 1 ? '' : 's'}`;
 function basename(rel) {
   return rel.split('/').pop() || rel;
 }
+
+const fullPath = () => fullPaths(state.platform === 'windows');
 
 function dirname(rel) {
   const idx = rel.lastIndexOf('/');
@@ -1197,7 +1200,7 @@ function onDocumentContextMenu(ev) {
       ...(isDir ? [] : [{ label: 'Duplicate…', action: () => duplicateFile(rel) }]),
       { label: 'Delete (Trash)', danger: true, action: () => confirmDelete(rel) },
       { separator: true },
-      { label: 'Copy Path', action: () => copyText(`${state.root}/${rel}`) },
+      { label: 'Copy Path', action: () => copyText(fullPath().join(state.root, rel)) },
       { label: 'Copy Relative Path', action: () => copyText(rel) },
       { label: state.isMac ? 'Reveal in Finder' : 'Reveal in File Manager', action: () => invoke('reveal_in_file_manager', { root: state.root, rel }).catch((e) => logError(`Could not show it in ${state.isMac ? 'Finder' : 'the file manager'}`, e)) },
       { label: 'Open in New Window', action: () => openInNewWindow(rel) },
@@ -1234,7 +1237,7 @@ function onDocumentContextMenu(ev) {
         { separator: true },
         { label: 'Move to Other Pane', action: () => { activateTab(group, tab.id); moveTabToOtherGroup(); } },
         { separator: true },
-        { label: 'Copy Path', action: () => copyText(`${state.root}/${tab.rel}`) },
+        { label: 'Copy Path', action: () => copyText(fullPath().join(state.root, tab.rel)) },
         { label: 'Copy Relative Path', action: () => copyText(tab.rel) },
         { label: 'Show in Files', action: () => showInFiles(tab.rel) },
         { label: state.isMac ? 'Reveal in Finder' : 'Reveal in File Manager', action: () => invoke('reveal_in_file_manager', { root: state.root, rel: tab.rel }).catch((e) => logError(`Could not show it in ${state.isMac ? 'Finder' : 'the file manager'}`, e)) },
@@ -3083,13 +3086,13 @@ function renderWelcome(el) {
       <div class="welcome-card">
         <h3>Recent folders</h3>
         ${recents.folders.length
-          ? recents.folders.slice(0, 8).map((p) => `<div class="recent-item" role="button" tabindex="0" data-click="recent-folder" data-path="${escapeHtml(p)}"><span>${escapeHtml(basename(p.replace(/\/+$/, '')) || p)}</span><span class="path">${escapeHtml(p)}</span></div>`).join('')
+          ? recents.folders.slice(0, 8).map((p) => `<div class="recent-item" role="button" tabindex="0" data-click="recent-folder" data-path="${escapeHtml(p)}"><span>${escapeHtml(fullPath().name(p))}</span><span class="path">${escapeHtml(p)}</span></div>`).join('')
           : '<div class="empty-hint">No recent folders yet.</div>'}
       </div>
       <div class="welcome-card">
         <h3>Recent files</h3>
         ${recents.files.length
-          ? recents.files.slice(0, 8).map((p) => `<div class="recent-item" role="button" tabindex="0" data-click="recent-file" data-path="${escapeHtml(p)}"><span>${escapeHtml(basename(p))}</span><span class="path">${escapeHtml(p)}</span></div>`).join('')
+          ? recents.files.slice(0, 8).map((p) => `<div class="recent-item" role="button" tabindex="0" data-click="recent-file" data-path="${escapeHtml(p)}"><span>${escapeHtml(fullPath().name(p))}</span><span class="path">${escapeHtml(p)}</span></div>`).join('')
           : '<div class="empty-hint">No recent files yet.</div>'}
       </div>
     </div>
@@ -5005,7 +5008,7 @@ function commandItems() {
 
 function openRecent() {
   const { folders, files } = state.recents;
-  const row = (path, hint, open) => ({ label: basename(path.replace(/\/+$/, '')) || path, detail: path, hint, action: () => open(path) });
+  const row = (path, hint, open) => ({ label: fullPath().name(path), detail: path, hint, action: () => open(path) });
   openPalette('recent', [...folders.map((p) => row(p, 'folder', openRecentFolder)), ...files.map((p) => row(p, 'file', openRecentFile))], 'Open recent…');
 }
 
@@ -5157,8 +5160,7 @@ function closeListedTab(id) {
 
 /** Files opened lately, newest first, without the one on screen. */
 function recentRels() {
-  const inside = `${state.root}/`;
-  const recent = state.recents.files.filter((path) => path.startsWith(inside)).map((path) => path.slice(inside.length));
+  const recent = state.recents.files.map((path) => fullPath().inside(state.root, path)).filter(Boolean);
   return [...new Set([...openedRels, ...recent])].filter((rel) => rel !== activeTab()?.rel);
 }
 
@@ -5283,16 +5285,16 @@ function showAbout() {
   });
 }
 
+/** Opens a file of this folder in place, and any other together with the folder it is in. */
+async function openFullPath(path) {
+  const rel = fullPath().inside(state.root, path);
+  if (rel == null) return changeWorkspace(fullPath().parent(path), fullPath().name(path));
+  await openFile(rel);
+  return true;
+}
+
 async function openRecentFile(path) {
-  const parent = path.replace(/\\/g, '/').split('/').slice(0, -1).join('/') || '/';
-  const name = path.replace(/\\/g, '/').split('/').pop() || path;
-  if (path.startsWith(`${state.root}/`)) {
-    await openFile(path.slice(state.root.length + 1));
-  } else if (parent !== state.root) {
-    if (!(await changeWorkspace(parent, name))) return;
-  } else {
-    await openFile(name);
-  }
+  if (!(await openFullPath(path))) return;
   invoke('record_recent_file', { path }).catch(() => {});
 }
 
@@ -5360,7 +5362,7 @@ async function changeWorkspace(root, openRel) {
   draftsLoaded = false;
   clearTimeout(draftTimer);
   state.root = root;
-  state.projectName = basename(root.replace(/\/+$/, '')) || root;
+  state.projectName = fullPath().name(root);
   previewImages.clear();
   state.tree = tree.entries;
   state.treeTruncated = tree.truncated;
@@ -5885,15 +5887,7 @@ async function chooseOpenFile() {
   try {
     const path = await invoke('pick_file');
     if (!path) return;
-    const normalized = path.replace(/\\/g, '/');
-    const idx = normalized.lastIndexOf('/');
-    const parent = idx > 0 ? normalized.slice(0, idx) : '/';
-    const name = normalized.slice(idx + 1);
-    if (normalized.startsWith(`${state.root}/`)) {
-      await openFile(normalized.slice(state.root.length + 1));
-    } else if (!(await changeWorkspace(parent, name))) {
-      return;
-    }
+    if (!(await openFullPath(path))) return;
     invoke('record_recent_file', { path }).then((r) => { if (r) state.recents = r; }).catch(() => {});
   } catch (err) {
     logError('Could not open the file', err);
@@ -7645,8 +7639,8 @@ async function boot() {
     state.windowId = bootInfo?.windowId || 'main';
     state.root = info.root;
     state.launchOpenRel = info.openRel || null;
-    state.projectName = basename(state.root.replace(/\/+$/, '')) || state.root;
     state.platform = platform;
+    state.projectName = fullPath().name(state.root);
     state.isMac = platform === 'macos';
     state.modLabel = state.isMac ? '⌘' : 'Ctrl+';
     state.version = version;
