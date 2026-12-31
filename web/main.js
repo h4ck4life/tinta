@@ -2800,7 +2800,7 @@ function fitFolderPath() {
   const parts = shortPath(fullPath().parent(state.root)).split(/(?=[\\/])/);
   el.textContent = parts.join('');
   for (let skip = 1; el.scrollWidth > el.clientWidth && skip < parts.length - 1; skip++) {
-    el.textContent = `${parts[0]}/…${parts.slice(skip + 1).join('')}`;
+    el.textContent = `${parts[0]}${parts.at(-1)[0]}…${parts.slice(skip + 1).join('')}`;
   }
 }
 

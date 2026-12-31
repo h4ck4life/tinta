@@ -1624,12 +1624,16 @@ const tests = {
     await page.waitForFunction(() => ![...document.querySelectorAll('.tree-row')].some((r) => r.dataset.rel.includes('/')));
     assert.equal(await page.getAttribute('#open-folder-name', 'title'), '/ws');
     // A long path loses its middle, never its end.
-    await page.evaluate(() => {
-      window.__tinta.state.root = '/Users/someone/Work/clients/a rather long name/projects/editor';
-      window.__tinta.handleAction('sidebar-tab', { dataset: { tab: 'files' } });
-    });
-    assert.match(await page.textContent('.folder-name .dir'), /^~\/….*\/projects$/);
-    await page.evaluate(() => { window.__tinta.state.root = '/ws'; });
+    const placeOf = (platform, root) => page.evaluate(([p, r]) => {
+      const { state, handleAction } = window.__tinta;
+      const before = [state.platform, state.root, state.home];
+      Object.assign(state, { platform: p, root: r, home: '/Users/someone' });
+      handleAction('sidebar-tab', { dataset: { tab: 'files' } });
+      [state.platform, state.root, state.home] = before;
+      return document.querySelector('.folder-name .dir').textContent;
+    }, [platform, root]);
+    assert.match(await placeOf('macos', '/Users/someone/Work/clients/a rather long name/projects/editor'), /^~\/….*\/projects$/);
+    assert.match(await placeOf('windows', 'C:\\Users\\someone\\Work\\clients\\a rather long name\\projects\\editor'), /^C:\\….*\\projects$/);
     await page.click('#open-folder-name');
     await page.locator('.context-menu button', { hasText: 'Copy Path' }).waitFor();
   },
@@ -1683,7 +1687,11 @@ const tests = {
   },
 
   async 'saving asks for a place, starting in the current folder'(open) {
-    const page = await open(() => { window.__E2E__.saveTo = '/ws/src/kept.txt'; window.__E2E__.files['src/kept.txt'] = 'older'; });
+    const page = await open((mac) => {
+      if (!mac) window.__E2E__.platform = 'linux'; // for the paths; Windows has its own test
+      window.__E2E__.saveTo = '/ws/src/kept.txt';
+      window.__E2E__.files['src/kept.txt'] = 'older';
+    }, process.platform === 'darwin');
     await page.keyboard.press(`${MOD}+n`);
     await page.waitForFunction(() => document.querySelector('.tab-chip.active')?.dataset.tabId && window.__tinta.state.groups.left.tabs.some((t) => t.note));
     await page.click('.cm-content');
@@ -1719,6 +1727,19 @@ const tests = {
     await page.keyboard.press(`${MOD}+s`);
     await button(page, 'Replace').click();
     await waitDisk(page, 'src/kept.txt', 'other');
+  },
+
+  async 'saving asks for a place on Windows too'(open) {
+    const page = await open(() => { Object.assign(window.__E2E__, { platform: 'windows', root: 'C:\\Users\\sam\\ledger', saveTo: 'C:\\Users\\sam\\ledger\\src\\kept.txt' }); });
+    await runCommand(page, 'Save As…');
+    await page.waitForSelector('.tree-row.selected[data-rel="src/kept.txt"]');
+    await page.evaluate(() => { window.__E2E__.saveTo = 'D:\\copy.txt'; });
+    await runCommand(page, 'Save As…');
+    await page.getByText('Saved a copy to D:\\copy.txt').waitFor();
+    const asked = await called(page, 'pick_save_path');
+    assert.deepEqual(asked.map((a) => [a.dir, a.name]), [['C:\\Users\\sam\\ledger', 'note.txt'], ['C:\\Users\\sam\\ledger\\src', 'kept.txt']]);
+    const last = (await called(page, 'write_text_file')).at(-1);
+    assert.deepEqual([last.root, last.rel], ['D:\\', 'copy.txt']);
   },
 
   async 'the theme can go along with the system'(open) {
