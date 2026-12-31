@@ -476,6 +476,16 @@ const tests = {
     assert.equal(await card.locator('details').getAttribute('open'), null);
   },
 
+  async 'a folder on Windows goes by its name'(open) {
+    const page = await open(() => { Object.assign(window.__E2E__, { platform: 'windows', root: 'C:\\Users\\sam\\ledger' }); });
+    assert.match(await page.textContent('#project-title'), /^ledger\b/);
+    // A file of this folder opens in it.
+    await page.evaluate(() => { window.__E2E__.picked = 'c:\\users\\sam\\ledger\\src\\main.rs'; });
+    await page.keyboard.press('Control+o');
+    await page.locator('.tab-chip.active', { hasText: 'main.rs' }).waitFor();
+    assert.match(await page.textContent('#project-title'), /^ledger\b/);
+  },
+
   async 'Windows gets its window buttons in the top bar'(open) {
     const page = await open(() => { Object.defineProperty(navigator, 'userAgent', { value: 'Windows NT 10.0' }); });
     const buttons = page.locator('#window-buttons button');
