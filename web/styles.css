@@ -7,6 +7,7 @@
   --font-ui: "Geist Variable", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
   --font-mono: "Geist Mono Variable", "SF Mono", "JetBrains Mono", Menlo, Consolas, "Liberation Mono", monospace;
   --font-size-editor: 13px;
+  --line-editor: 21px;
   --sidebar-w: 264px;
   --topbar-h: 38px;
   --status-h: 24px;
@@ -30,18 +31,18 @@
 /* Set on <html> so cards mounted on <body> (hover, signature) inherit the theme too. */
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --bg: #1b1c1d;
-  --bg-elev: #282a2b;
-  --bg-panel: #222425;
-  --bg-input: #191a1b;
-  --bg-hover: #2e3132;
-  --bg-active: #383b3c;
-  --border: #36393a;
-  --border-soft: #2c2e2f;
-  --text: #e4e2dd;
-  --text-muted: #a6a59f;
-  --text-faint: #979690;
-  --shadow: 0 12px 32px rgba(0, 0, 0, 0.4);
+  --bg: #1f1d1a;
+  --bg-elev: #2d2a26;
+  --bg-panel: #262320;
+  --bg-input: #1b1916;
+  --bg-hover: #34302b;
+  --bg-active: #403b35;
+  --border: #3d3832;
+  --border-soft: #322e29;
+  --text: #e9e3d9;
+  --text-muted: #ada69a;
+  --text-faint: #9e978b;
+  --shadow: 0 12px 32px rgba(12, 8, 4, 0.42);
   --diff-add-bg: rgba(125, 175, 125, 0.15);
   --diff-add-fg: #aacfa6;
   --diff-del-bg: rgba(205, 115, 105, 0.15);
@@ -51,19 +52,23 @@
   --cov-partial: rgba(220, 193, 138, 0.15);
   --cov-uncovered: rgba(205, 115, 105, 0.15);
   --selection: rgba(141, 184, 210, 0.25);
-  --syn-keyword: #c3a6d8;
-  --syn-string: #a9c9a0;
-  --syn-number: #dba27f;
-  --syn-comment: #8f8f88;
+  --same-word: rgba(141, 184, 210, 0.15);
+  --current-line: rgba(255, 236, 210, 0.032);
+  --guide: rgba(255, 236, 210, 0.075);
+  --guide-active: rgba(255, 236, 210, 0.22);
+  --syn-keyword: #cba8cf;
+  --syn-string: #b1c79a;
+  --syn-number: #e0a57d;
+  --syn-comment: #9b9387;
   --syn-function: #8db8d2;
-  --syn-type: #dcc18a;
+  --syn-type: #dfc089;
   --syn-tag: #dc9a94;
-  --syn-attr: #dcc18a;
-  --syn-property: #93c4c6;
-  --syn-variable: #e4e2dd;
+  --syn-attr: #dfc089;
+  --syn-property: #9bc4bd;
+  --syn-variable: #e9e3d9;
   --syn-heading: #8db8d2;
-  --syn-link: #93c4c6;
-  --syn-punctuation: #a6a59f;
+  --syn-link: #9bc4bd;
+  --syn-punctuation: #ada69a;
   --accent-fill: #3a6f91;
   --tint-blue: #8db8d2;
   --tint-yellow: #dcc18a;
@@ -75,22 +80,22 @@
 
 :root[data-theme="light"] {
   color-scheme: light;
-  --bg: #fdfcfa;
-  --bg-elev: #fffefc;
-  --bg-panel: #f3f0eb;
-  --bg-input: #fffefc;
-  --bg-hover: #e9e5de;
-  --bg-active: #e0dbd2;
-  --border: #dcd7ce;
-  --border-soft: #e8e4dc;
-  --text: #2a2c2e;
-  --text-muted: #5d605d;
-  --text-faint: #666864;
+  --bg: #fdfbf6;
+  --bg-elev: #fffdf9;
+  --bg-panel: #f5f0e8;
+  --bg-input: #fffdf9;
+  --bg-hover: #ebe4d9;
+  --bg-active: #e2d9cb;
+  --border: #ded5c7;
+  --border-soft: #eae3d8;
+  --text: #2f2b26;
+  --text-muted: #605a51;
+  --text-faint: #696258;
   --danger: #a93a34;
   --warning: #80590f;
   --success: #38704a;
   --info: #2f6486;
-  --shadow: 0 8px 28px rgba(60, 50, 35, 0.14);
+  --shadow: 0 8px 28px rgba(80, 60, 30, 0.14);
   --diff-add-bg: rgba(75, 140, 90, 0.14);
   --diff-add-fg: #2f6a40;
   --diff-del-bg: rgba(180, 75, 65, 0.12);
@@ -100,19 +105,23 @@
   --cov-partial: rgba(190, 140, 50, 0.16);
   --cov-uncovered: rgba(180, 75, 65, 0.12);
   --selection: rgba(47, 100, 134, 0.2);
+  --same-word: rgba(47, 100, 134, 0.12);
+  --current-line: rgba(70, 55, 30, 0.035);
+  --guide: rgba(60, 50, 35, 0.1);
+  --guide-active: rgba(60, 50, 35, 0.28);
   --syn-keyword: #6b4f8a;
   --syn-string: #3f6f4a;
   --syn-number: #9a5426;
-  --syn-comment: #6c6e69;
+  --syn-comment: #70695e;
   --syn-function: #2f6486;
   --syn-type: #80590f;
   --syn-tag: #a3423c;
   --syn-attr: #80590f;
   --syn-property: #2c7078;
-  --syn-variable: #2a2c2e;
+  --syn-variable: #2f2b26;
   --syn-heading: #2f6486;
   --syn-link: #2c7078;
-  --syn-punctuation: #5d605d;
+  --syn-punctuation: #605a51;
   --accent: #2f6486;
   --accent-fill: #2f6486;
   --accent-soft: rgba(47, 100, 134, 0.13);
@@ -892,7 +901,7 @@ kbd {
 
 .editor-pane .cm-scroller {
   font-family: var(--font-mono);
-  line-height: 1.55;
+  line-height: var(--line-editor);
 }
 
 /* CodeMirror's injected light base theme ties or beats these selectors, so theme colors need
@@ -904,8 +913,74 @@ kbd {
 }
 
 .editor-pane .cm-cursor {
-  border-left-color: var(--accent) !important;
+  margin-left: -1px;
+  border-left: 2px solid var(--accent) !important;
 }
+
+/* Solid for a while, then a short fade. Typing starts it over, so the cursor stays solid. */
+.editor-pane .cm-cursorLayer {
+  animation-timing-function: cubic-bezier(0.9, 0, 0.7, 1) !important;
+}
+
+/* Guides and the current line are drawn as images, so the color of a line stays free for coverage. */
+.editor-pane .cm-line {
+  background-image: var(--guides, none), var(--band, none);
+  background-origin: content-box, border-box;
+  background-repeat: no-repeat;
+}
+
+.editor-pane .cm-editor .cm-activeLine {
+  background-color: transparent;
+  --band: linear-gradient(var(--current-line), var(--current-line));
+}
+
+.editor-pane .cm-editor.has-selection .cm-activeLine {
+  --band: none;
+}
+
+.editor-pane .cm-content {
+  padding-bottom: calc(4px + var(--room-below, 0px));
+}
+
+.editor-pane .cm-selectionMatch {
+  border-radius: 2px;
+  background-color: var(--same-word);
+}
+
+.editor-pane .cm-editor .cm-matchingBracket {
+  border-radius: 2px;
+  background-color: var(--same-word);
+  box-shadow: 0 0 0 1px var(--selection);
+}
+
+.editor-pane .cm-editor .cm-nonmatchingBracket {
+  background-color: transparent;
+  color: var(--danger);
+}
+
+.tok-type { color: var(--syn-type); }
+.tok-meta { color: var(--syn-attr); }
+.tok-punctuation { color: var(--syn-punctuation); }
+
+/* Fold arrows show while the pointer is in the margin; a folded place always shows its own. */
+.fold-marker {
+  display: inline-flex;
+  align-items: center;
+  height: var(--line-editor);
+  color: var(--text-faint);
+  transition: opacity 0.12s;
+}
+
+.fold-marker .icon {
+  width: 12px;
+  height: 12px;
+}
+
+.fold-marker:hover { color: var(--text); }
+.fold-marker.open .icon { transform: rotate(90deg); }
+.fold-marker.open { opacity: 0; }
+.cm-gutters:hover .fold-marker.open { opacity: 1; }
+@media (hover: none) { .fold-marker.open { opacity: 1; } }
 
 .cm-editor.cm-focused {
   outline: none;
@@ -925,7 +1000,7 @@ kbd {
 
 .cm-tooltip-autocomplete > ul {
   font-family: var(--font-mono) !important;
-  max-height: 260px !important;
+  max-height: 264px !important; /* twelve whole rows */
   max-width: min(560px, calc(100vw - 12px)) !important;
 }
 
@@ -934,7 +1009,7 @@ kbd {
   align-items: baseline;
   gap: 8px;
   padding: 2px 8px !important;
-  line-height: 1.5 !important;
+  line-height: 18px !important;
 }
 
 .cm-tooltip-autocomplete .cm-completionLabel {
@@ -976,6 +1051,14 @@ kbd {
   font-size: var(--fs-s);
   color: var(--kind);
 }
+
+/* The badge says it on every row, and the word on the chosen one. */
+.cm-tooltip-autocomplete li:not([aria-selected]) .completion-kind {
+  visibility: hidden;
+}
+
+.cm-tooltip.cm-completionInfo-right { margin-left: 4px; }
+.cm-tooltip.cm-completionInfo-left { margin-right: 4px; }
 
 .kind-call { --kind: var(--syn-keyword); }
 .kind-member { --kind: var(--info); }
@@ -1019,126 +1102,83 @@ kbd {
 }
 
 .cm-panel.cm-search {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px 4px;
-  padding: 7px 36px 7px 10px !important;
+  display: grid;
+  gap: 5px;
+  padding: 6px 8px !important;
   font-family: var(--font-ui);
 }
 
-/* Replacing takes a second row, which stays folded until it is asked for. */
-.cm-panel.cm-search:not(.replacing) :is(br, [name="replace"], [name="replaceAll"]) {
-  display: none;
-}
-
-.cm-panel.cm-search .replace-toggle {
-  display: inline-flex;
+.find-row {
+  display: flex;
   align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 26px;
-  padding: 0;
-  border: none;
-  border-radius: var(--r-m);
-  background: transparent;
-  color: var(--text-muted);
+  gap: 2px;
 }
 
-.cm-panel.cm-search .replace-toggle:hover {
-  background: var(--bg-hover);
-}
+.find-row .spacer { flex: 1; }
 
-.cm-panel.cm-search .replace-toggle[aria-expanded="true"] .icon {
-  transform: rotate(90deg);
-}
-
-.cm-panel.cm-search:has(.replace-toggle) .cm-textfield[name="replace"] {
-  margin-left: 28px !important;
-}
-
-.cm-panel.cm-search br {
-  flex-basis: 100%;
-  height: 0;
-  content: "";
-}
-
-.cm-panel.cm-search > * {
+.cm-panel.cm-search .find-row > button {
+  position: static !important;
   margin: 0 !important;
 }
 
-.cm-panel.cm-search .cm-textfield {
-  width: clamp(140px, 36%, 320px);
+.cm-panel.cm-search .find-field > * { margin: 0; }
+
+.cm-search .icon-btn {
+  flex: none;
+  width: 26px;
   height: 26px;
-  padding: 0 8px;
-  border: 1px solid var(--border) !important;
-  border-radius: var(--r-m);
-  background: var(--bg-input) !important;
-  color: var(--text) !important;
-  font-size: var(--fs-m);
 }
 
-.cm-panel.cm-search .cm-textfield:focus {
-  outline: none;
-  border-color: var(--accent) !important;
+.replace-toggle[aria-expanded="true"] .icon { transform: rotate(90deg); }
+.cm-search:not(.replacing) .replace-row { display: none; }
+.replace-row { padding-left: 28px; }
+
+/* The field holds its own count and options, so all of finding fits on one row. */
+.find-field {
+  display: flex;
+  align-items: center;
+  flex: 0 1 340px;
+  min-width: 0;
+  height: 26px;
+  margin-right: 4px;
+  padding-right: 3px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-m);
+  background: var(--bg-input);
+}
+
+.find-field:focus-within {
+  border-color: var(--accent);
   box-shadow: 0 0 0 2px var(--accent-soft);
 }
 
-.cm-panel.cm-search .cm-button {
-  height: 26px;
-  padding: 0 9px;
-  border: 1px solid var(--border) !important;
-  border-radius: var(--r-m);
-  background: var(--bg-elev) !important;
-  color: var(--text) !important;
-  font-size: var(--fs-m);
-}
-
-.cm-panel.cm-search .cm-button:hover {
-  background: var(--bg-hover) !important;
-}
-
-.cm-panel.cm-search [name="close"] {
-  top: 7px !important;
-  right: 8px !important;
-  width: 26px;
-  height: 26px;
-  border: none !important;
-  border-radius: var(--r-m);
-  background: transparent !important;
-  color: var(--text-muted) !important;
-  font-size: var(--fs-title);
-}
-
-.cm-panel.cm-search [name="close"]:hover {
-  background: var(--bg-hover) !important;
-}
-
-.cm-panel.cm-search label {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 0 4px;
-  color: var(--text-muted);
-  font-size: var(--fs-m);
-}
-
-.cm-panel.cm-search input[type="checkbox"] {
+.cm-search .find-field .cm-textfield {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
   margin: 0;
+  padding: 0 8px;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font-ui);
+  font-size: var(--fs-m);
 }
 
-/* Sits inside the end of the search field. */
-.cm-panel.cm-search .find-count {
-  width: 80px;
-  margin: 0 8px 0 -92px !important;
+.find-count {
+  flex: none;
+  padding: 0 6px;
   color: var(--text-faint);
   font-size: var(--fs-s);
-  text-align: right;
-  pointer-events: none;
+  font-variant-numeric: tabular-nums;
 }
 
-.cm-panel.cm-search [name="search"] {
-  padding-right: 86px;
+.cm-search .find-text {
+  flex: none;
+  height: 26px;
+  padding: 0 9px;
+  font-size: var(--fs-m);
 }
 
 .git-header.commit-head {
@@ -1186,10 +1226,6 @@ kbd {
 
 .cm-gutterElement {
   color: var(--text-faint);
-}
-
-.cm-activeLine {
-  background: transparent !important;
 }
 
 .cm-activeLineGutter {
@@ -2676,9 +2712,9 @@ input[role="switch"]:checked::after {
 }
 .change-marker.removed.end { inset: auto 0 -3px 0; }
 
-.cm-coverage-covered { background: var(--cov-covered); }
-.cm-coverage-partial { background: var(--cov-partial); }
-.cm-coverage-uncovered { background: var(--cov-uncovered); }
+.editor-pane .cm-editor .cm-coverage-covered { background: var(--cov-covered); }
+.editor-pane .cm-editor .cm-coverage-partial { background: var(--cov-partial); }
+.editor-pane .cm-editor .cm-coverage-uncovered { background: var(--cov-uncovered); }
 
 .gutter-marker {
   cursor: help;
@@ -2710,6 +2746,10 @@ input[role="switch"]:checked::after {
   overflow: hidden;
   cursor: pointer;
   position: relative;
+}
+
+.minimap.needless {
+  display: none !important;
 }
 
 .minimap-thumb {

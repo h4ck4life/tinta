@@ -4,6 +4,7 @@ import {
   EditorView,
   keymap,
   lineNumbers,
+  highlightActiveLine,
   highlightActiveLineGutter,
   highlightSpecialChars,
   drawSelection,
@@ -90,7 +91,9 @@ import { protobuf } from '@codemirror/legacy-modes/mode/protobuf';
 import { r } from '@codemirror/legacy-modes/mode/r';
 import { perl } from '@codemirror/legacy-modes/mode/perl';
 import { swift } from '@codemirror/legacy-modes/mode/swift';
+import { findBar } from './find-bar.js';
 import { icon } from './icons.js';
+import { indentGuides, namedTypes, roomBelow, selectionClass } from './surface.js';
 
 export const highlightStyle = HighlightStyle.define([
   { tag: [t.keyword, t.controlKeyword, t.operatorKeyword, t.modifier, t.moduleKeyword], color: 'var(--syn-keyword)' },
@@ -98,6 +101,7 @@ export const highlightStyle = HighlightStyle.define([
   { tag: [t.regexp, t.escape], color: 'var(--syn-number)' },
   { tag: [t.number, t.bool, t.null, t.atom], color: 'var(--syn-number)' },
   { tag: [t.comment, t.lineComment, t.blockComment, t.docComment], color: 'var(--syn-comment)', fontStyle: 'italic' },
+  { tag: [t.function(t.definition(t.variableName)), t.function(t.definition(t.propertyName))], color: 'var(--syn-function)', fontWeight: '600' },
   { tag: [t.function(t.variableName), t.function(t.propertyName), t.macroName], color: 'var(--syn-function)' },
   { tag: [t.typeName, t.className, t.namespace], color: 'var(--syn-type)' },
   { tag: [t.tagName], color: 'var(--syn-tag)' },
@@ -109,9 +113,10 @@ export const highlightStyle = HighlightStyle.define([
   { tag: [t.emphasis], fontStyle: 'italic' },
   { tag: [t.strong], fontWeight: '700' },
   { tag: [t.quote], color: 'var(--syn-comment)' },
-  { tag: [t.meta, t.processingInstruction], color: 'var(--syn-comment)' },
+  { tag: [t.meta], color: 'var(--syn-attr)' },
+  { tag: [t.processingInstruction, t.documentMeta], color: 'var(--syn-comment)' },
   { tag: [t.invalid], color: 'var(--danger)' },
-  { tag: [t.operator, t.punctuation, t.bracket], color: 'var(--syn-punctuation)' },
+  { tag: [t.operator, t.punctuation, t.bracket, t.angleBracket], color: 'var(--syn-punctuation)' },
 ]);
 
 // Files known by their name, and the names Markdown uses for code.
@@ -139,6 +144,14 @@ function languageForFence(info) {
 
 export function languageForRel(rel) {
   return languageForKey(languageKey(rel));
+}
+
+const CAPITALIZED_TYPES = new Set(['py', 'rs', 'js', 'mjs', 'cjs', 'jsx', 'ts', 'tsx']);
+
+function languageExtensions(rel) {
+  const language = languageForRel(rel);
+  const isCode = !Array.isArray(language) && !isMarkdown(rel);
+  return [language, isCode ? indentGuides : [], CAPITALIZED_TYPES.has(languageKey(rel)) ? namedTypes : []];
 }
 
 function languageForKey(ext) {
@@ -356,7 +369,7 @@ export function settingsEffects({ wordWrap, indentWidth, useTabs }) {
 }
 
 export function languageEffects(rel) {
-  return languageComp.reconfigure(languageForRel(rel));
+  return languageComp.reconfigure(languageExtensions(rel));
 }
 
 /** First line (0-based) of every folded range. */
@@ -414,35 +427,6 @@ function kindElement(className, type, badge) {
   return el;
 }
 
-const findPhrases = EditorState.phrases.of({
-  next: 'Next', previous: 'Previous', all: 'Select all', 'match case': 'Match case', regexp: 'Regex', 'by word': 'Whole word', replace: 'Replace', 'replace all': 'Replace all',
-});
-
-/** Shows or hides the second row of the find bar, where text is replaced. */
-export function setReplaceOpen(view, open) {
-  addReplaceToggle(view);
-  const panel = view.dom.querySelector('.cm-search');
-  panel?.classList.toggle('replacing', open);
-  panel?.querySelector('.replace-toggle')?.setAttribute('aria-expanded', open);
-}
-
-function addReplaceToggle(view) {
-  const panel = view.dom.querySelector('.cm-search');
-  if (!panel?.querySelector('[name="replace"]') || panel.querySelector('.replace-toggle')) return;
-  const toggle = document.createElement('button');
-  toggle.type = 'button';
-  toggle.className = 'replace-toggle';
-  toggle.title = 'Replace';
-  toggle.setAttribute('aria-label', 'Replace');
-  toggle.setAttribute('aria-expanded', 'false');
-  toggle.innerHTML = icon('chevron');
-  toggle.onclick = () => {
-    setReplaceOpen(view, !panel.classList.contains('replacing'));
-    if (panel.classList.contains('replacing')) panel.querySelector('[name="replace"]').focus();
-  };
-  panel.prepend(toggle);
-}
-
 const MOST_COUNTED = 1000;
 
 /** Shows "3 of 12" in the find bar. Counts once typing pauses, and stops at `MOST_COUNTED`. */
@@ -472,16 +456,8 @@ const findCount = ViewPlugin.fromClass(
 
     show() {
       const { state } = this.view;
-      const field = this.view.dom.querySelector('.cm-search [name="search"]');
-      if (!field) return;
-      addReplaceToggle(this.view);
-      let el = this.view.dom.querySelector('.find-count');
-      if (!el) {
-        el = document.createElement('span');
-        el.className = 'find-count';
-        el.setAttribute('role', 'status');
-        field.after(el);
-      }
+      const el = this.view.dom.querySelector('.find-count');
+      if (!el) return;
       const query = getSearchQuery(state);
       if (!query.search || !query.valid) {
         el.textContent = query.search ? 'Not valid' : '';
@@ -557,12 +533,20 @@ export function createTabState({ text, rel, wordWrap, indentWidth, useTabs, call
       formatNumber: (n) => String(n),
     }),
     changeMarkers(callbacks.onChangeMarker),
+    highlightActiveLine(),
     highlightActiveLineGutter(),
+    selectionClass,
+    roomBelow,
     highlightSpecialChars(),
     history(),
     foldGutter({
-      openText: '▾',
-      closedText: '▸',
+      markerDOM(open) {
+        const el = document.createElement('span');
+        el.className = `fold-marker ${open ? 'open' : 'closed'}`;
+        el.title = open ? 'Fold line' : 'Unfold line';
+        el.innerHTML = icon('chevron');
+        return el;
+      },
     }),
     codeFolding({
       placeholderDOM(view, unfold) {
@@ -592,8 +576,7 @@ export function createTabState({ text, rel, wordWrap, indentWidth, useTabs, call
     rectangularSelection(),
     crosshairCursor(),
     highlightSelectionMatches(),
-    search({ top: true }),
-    findPhrases,
+    search({ top: true, createPanel: findBar }),
     findCount,
     autocompletion({
       // Separate sources, so a slow language server never holds back the built-in suggestions.
@@ -621,7 +604,7 @@ export function createTabState({ text, rel, wordWrap, indentWidth, useTabs, call
       ...foldKeymap,
       ...completionKeymap,
     ]),
-    languageComp.of(languageForRel(rel)),
+    languageComp.of(languageExtensions(rel)),
     wrapComp.of(wrapExtension(wordWrap)),
     indentComp.of(indentExtension(indentWidth, useTabs)),
     coverageComp.of([]),

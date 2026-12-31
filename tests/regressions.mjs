@@ -281,7 +281,9 @@ const tests = {
         el.scrollTop = el.scrollTop > 1500 ? 500 : 2500;
         await scrolled;
         el.dispatchEvent(new WheelEvent('wheel'));
-        const part = (e) => e.scrollTop / (e.scrollHeight - e.clientHeight);
+        // The room to scroll past the last line has nothing beside it in the preview.
+        const room = (e) => parseFloat(e.style.getPropertyValue('--room-below')) || 0;
+        const part = (e) => e.scrollTop / (e.scrollHeight - e.clientHeight - room(e));
         return Math.abs(other.scrollTop - before) > 100 && Math.abs(part(el) - part(other)) < 0.01;
       }, [from, to]);
       assert.ok(follows, `${to} follows ${from}`);
@@ -570,6 +572,96 @@ const tests = {
     await page.waitForTimeout(150); // CodeMirror ignores Enter just after the list opens
     await page.keyboard.press('Enter');
     await page.waitForFunction(() => window.__tinta.state.groups.left.tabs.at(-1).text.endsWith('for i in all {}'));
+  },
+
+  async 'the text is drawn on whole pixels, with guides, types and definitions marked'(open) {
+    const page = await open(() => {
+      window.__E2E__.files['src/main.rs'] = 'use std::fs::File;\n\nfn start() {\n    if ready {\n        go();\n    }\n}\n';
+    });
+    await page.click('.tree-row[data-rel="src/main.rs"]');
+    await page.waitForSelector('.tok-type');
+    const seen = await page.evaluate(() => {
+      const lines = [...document.querySelectorAll('.cm-line')];
+      const span = (text) => [...document.querySelectorAll('.cm-line span')].find((el) => el.textContent === text && !el.children.length);
+      const probe = document.body.appendChild(document.createElement('i'));
+      const color = (name) => {
+        probe.style.color = `var(--syn-${name})`;
+        return getComputedStyle(probe).color;
+      };
+      return {
+        tops: lines.map((el) => el.getBoundingClientRect().top % 1),
+        guides: lines.map((el) => (el.style.getPropertyValue('--guides').match(/var\(--guide/g) || []).length / 2),
+        file: getComputedStyle(span('File')).color === color('type'),
+        start: getComputedStyle(span('start')).color === color('function'),
+        weight: getComputedStyle(span('start')).fontWeight,
+      };
+    });
+    assert.ok(seen.tops.every((top) => top === seen.tops[0]), `rows are equally high: ${seen.tops}`);
+    assert.deepEqual(seen.guides.slice(0, 7), [0, 0, 0, 1, 2, 1, 0]);
+    assert.ok(seen.file, 'an imported type has the color of types');
+    assert.ok(seen.start, 'a function has its color where it is defined');
+    assert.equal(seen.weight, '600');
+  },
+
+  async 'long files scroll past their end, and short ones have no minimap'(open) {
+    const page = await open(() => {
+      window.__E2E__.files['src/main.rs'] = Array.from({ length: 200 }, (_, i) => `let line_${i} = ${i};`).join('\n');
+      window.__E2E__.files['src/short.rs'] = 'fn main() {}\n';
+    });
+    const map = page.locator('[data-minimap="left"]');
+    await page.click('.tree-row[data-rel="src/main.rs"]');
+    await map.waitFor({ state: 'visible' });
+    await page.waitForFunction(() => {
+      const scroller = document.querySelector('.cm-scroller');
+      scroller.scrollTop = 1e6;
+      const last = [...document.querySelectorAll('.cm-line')].at(-1);
+      const gap = scroller.getBoundingClientRect().bottom - last.getBoundingClientRect().bottom;
+      return last.textContent.includes('line_199') && gap > scroller.clientHeight * 0.3;
+    });
+    await page.click('.tree-row[data-rel="src/short.rs"]');
+    await map.waitFor({ state: 'hidden' });
+    await page.waitForFunction(() => {
+      const scroller = document.querySelector('.cm-scroller');
+      return scroller.scrollHeight === scroller.clientHeight;
+    });
+    await page.click('.tree-row[data-rel="src/main.rs"]');
+    await map.waitFor({ state: 'visible' });
+  },
+
+  async 'the find bar has one row, and its options change what is found'(open) {
+    const page = await open(() => {
+      window.__E2E__.files['note.txt'] = 'word Word words w.rd\n';
+    });
+    await page.setViewportSize({ width: 720, height: 600 });
+    await page.click('.tree-row[data-rel="note.txt"]');
+    await page.click('.cm-content');
+    await page.keyboard.press(`${MOD}+f`);
+    await page.keyboard.type('word');
+    const count = (text) => page.waitForFunction((t) => document.querySelector('.find-count').textContent === t, text);
+    await count('3 found');
+    await page.click('.cm-search [name="case"]');
+    await count('2 found');
+    await page.click('.cm-search [name="word"]');
+    await count('1 found');
+    await page.click('.cm-search [name="case"]');
+    await page.click('.cm-search [name="word"]');
+    await page.click('.cm-search [name="re"]');
+    await page.fill('.cm-search [name="search"]', 'w.rd');
+    await count('4 found');
+    await page.focus('.cm-search [name="search"]');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => /^\d of 4$/.test(document.querySelector('.find-count').textContent));
+    const middles = await page.evaluate(() => [...document.querySelectorAll('.find-row:first-child button')].map((el) => {
+      const box = el.getBoundingClientRect();
+      return Math.round(box.top + box.height / 2);
+    }));
+    assert.ok(Math.max(...middles) - Math.min(...middles) <= 1, `all buttons are on one row: ${middles}`);
+    await page.click('.replace-toggle');
+    await page.fill('.cm-search [name="replace"]', 'x');
+    await page.click('.cm-search [name="replaceAll"]');
+    await page.waitForFunction(() => document.querySelector('.cm-line').textContent === 'x x xs x');
+    await page.click('.cm-search [name="close"]');
+    await page.waitForSelector('.cm-search', { state: 'detached' });
   },
 
   async 'the find bar counts matches'(open) {

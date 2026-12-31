@@ -41,8 +41,9 @@ import {
   showSignature,
   signatureShown,
   closePopovers,
-  setReplaceOpen,
 } from './editor.js';
+import { setReplaceOpen } from './find-bar.js';
+import { scrollRoom, textFits } from './surface.js';
 import { parseUnifiedDiff, buildUnifiedDiff, rowsToHtml, rowsToSplitHtml, escapeHtml } from './diff.js';
 import { renderMarkdownTo, renderMermaidTo, markdownToSafeHtml, scrollToAnchor } from './preview.js';
 import {
@@ -1007,6 +1008,8 @@ function applyDomSettings() {
   document.documentElement.dataset.theme = state.theme;
   document.documentElement.style.setProperty('--sidebar-w', `${state.settings.sidebarW}px`);
   document.documentElement.style.setProperty('--font-size-editor', `${state.settings.fontSize}px`);
+  // Whole pixels keep every row equally high and the text sharp.
+  document.documentElement.style.setProperty('--line-editor', `${Math.round(state.settings.fontSize * 1.6)}px`);
   document.querySelector('.sidebar').style.display = state.settings.sidebarOpen ? 'flex' : 'none';
   document.getElementById('sidebar-grip').style.display = state.settings.sidebarOpen ? 'block' : 'none';
   document.getElementById('split-grip').style.display = state.splitOpen ? 'block' : 'none';
@@ -1996,10 +1999,12 @@ function syncSplitScroll(group) {
   if (!dom?.view || !tab || tab.kind !== 'markdown' || tab.view !== 'split' || !state.settings.scrollSync) return;
   const editor = dom.view.scrollDOM;
   const [from, to] = dom.scrollDriver === 'preview' ? [dom.preview, editor] : [editor, dom.preview];
-  const maxFrom = from.scrollHeight - from.clientHeight;
-  const maxTo = to.scrollHeight - to.clientHeight;
+  // The room below the text has nothing to match in the preview.
+  const range = (el) => el.scrollHeight - el.clientHeight - (el === editor ? scrollRoom(dom.view) : 0);
+  const maxFrom = range(from);
+  const maxTo = range(to);
   // Text that overflows by a few pixels would throw the other side from one end to the other.
-  if (maxFrom > 40 && maxTo > 0) to.scrollTop = (from.scrollTop / maxFrom) * maxTo;
+  if (maxFrom > 40 && maxTo > 0) to.scrollTop = Math.min(1, from.scrollTop / maxFrom) * maxTo;
 }
 
 function onEditorScroll(group) {
@@ -2207,6 +2212,8 @@ function positionMinimapThumb(group) {
 
 function drawMinimapForGroup(group) {
   const dom = groupDom[group];
+  // A map of what is already all on screen says nothing.
+  if (dom?.view) dom.minimap.classList.toggle('needless', textFits(dom.view));
   if (!minimapVisible(dom)) return;
   const { view } = dom;
   const canvas = dom.minimap.querySelector('canvas');
