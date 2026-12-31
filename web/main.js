@@ -1831,7 +1831,12 @@ function wireScrollDriver(group) {
   const dom = groupDom[group];
   const track = (el, name) => {
     for (const type of ['wheel', 'mousedown', 'touchstart', 'keydown', 'focusin']) {
-      el.addEventListener(type, () => (dom.scrollDriver = name), { passive: true, capture: true });
+      el.addEventListener(type, () => {
+        const changed = dom.scrollDriver !== name;
+        dom.scrollDriver = name;
+        // WebKit can scroll before it reports the wheel, so that scroll has not moved the other side yet.
+        if (changed && type === 'wheel') syncSplitScroll(group);
+      }, { passive: true, capture: true });
     }
   };
   track(dom.editorPane, 'editor');
