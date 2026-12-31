@@ -855,7 +855,10 @@ function buildEditorGroups() {
     section.className = 'editor-group';
     section.dataset.group = group;
     section.innerHTML = `
-      <div class="tab-strip" role="tablist" aria-label="Open files" data-tabstrip="${group}"></div>
+      <div class="tab-bar">
+        <div class="tab-strip" role="tablist" aria-label="Open files" data-tabstrip="${group}"></div>
+        <button class="tab-list-button" data-action="open-tab-list" hidden></button>
+      </div>
       <div class="tab-toolbar" data-toolbar="${group}" style="display:none"></div>
       <div class="editor-host">
         <div class="editor-pane" data-editor="${group}" style="display:none"></div>
@@ -869,6 +872,7 @@ function buildEditorGroups() {
     groupDom[group] = {
       section,
       strip: section.querySelector(`[data-tabstrip="${group}"]`),
+      tabList: section.querySelector('.tab-list-button'),
       toolbar: section.querySelector(`[data-toolbar="${group}"]`),
       host: section.querySelector('.editor-host'),
       editorPane: section.querySelector(`[data-editor="${group}"]`),
@@ -882,7 +886,12 @@ function buildEditorGroups() {
       scrollDriver: 'editor',
     };
     wireScrollDriver(group);
+    wireTabDrag(group);
     wireMinimap(group);
+    const { strip } = groupDom[group];
+    strip.addEventListener('scroll', () => markMoreTabs(group), { passive: true });
+    // In the next frame, as showing the button changes the size being watched.
+    new ResizeObserver(() => requestAnimationFrame(() => markMoreTabs(group))).observe(strip);
     section.addEventListener('mousedown', () => {
       if (state.activeGroup === group) return;
       state.activeGroup = group;
@@ -980,6 +989,9 @@ function wireGlobalEvents() {
   document.addEventListener('input', onDocumentInput);
   document.addEventListener('change', onDocumentChange);
   document.addEventListener('keydown', onGlobalKeydown, true);
+  document.addEventListener('keyup', (ev) => {
+    if (ev.key === 'Control' && state.palette?.held) pickPaletteRow(state.palette.selected);
+  }, true);
   document.addEventListener('mousedown', (ev) => {
     // The button that opened the menu closes it itself.
     if (state.contextMenu && !ev.target.closest('.context-menu, [data-menu]')) closeContextMenu();
@@ -996,6 +1008,8 @@ function wireGlobalEvents() {
     else goForward();
   });
   window.addEventListener('blur', closeContextMenu);
+  // The key may be released elsewhere; the list then stays open to pick from.
+  window.addEventListener('blur', () => { if (state.palette) state.palette.held = false; });
   window.addEventListener('resize', () => {
     closeContextMenu();
     placeCoveragePopover();
@@ -1167,6 +1181,8 @@ function onDocumentContextMenu(ev) {
       [
         { label: 'Close', shortcut: modKey('W'), action: () => closeTab(tab.id) },
         { label: 'Close Others', action: () => closeOtherTabs(tab.id) },
+        { label: 'Close to the Right', action: () => closeTabsAfter(tab.id) },
+        { label: 'Close Saved', action: () => closeSavedTabs(group) },
         { label: 'Close All', action: () => closeAllTabs(group) },
         { separator: true },
         { label: 'Save', shortcut: modKey('S'), action: () => saveTab(tab) },
@@ -1681,17 +1697,50 @@ function setHtml(el, html) {
 }
 const shownHtml = new WeakMap();
 
+/** The nearest folders that tell files with the same name apart, by tab id. */
+function tabFolders() {
+  const alike = new Map();
+  for (const tab of allTabs()) alike.set(tab.name, [...(alike.get(tab.name) || []), tab]);
+  const folders = new Map();
+  for (const tabs of alike.values()) {
+    if (new Set(tabs.map((t) => t.rel)).size < 2) continue;
+    for (const tab of tabs) {
+      const parts = dirname(tab.rel).split('/').filter(Boolean);
+      const others = tabs.filter((t) => t.rel !== tab.rel).map((t) => `/${dirname(t.rel)}`);
+      let depth = 1;
+      while (depth < parts.length && others.some((dir) => dir.endsWith(`/${parts.slice(-depth).join('/')}`))) depth++;
+      folders.set(tab.id, parts.slice(-depth).join('/') || './');
+    }
+  }
+  return folders;
+}
+
+/** Shows which way there are more tabs, and offers the list of open files once there are many. */
+function markMoreTabs(group) {
+  const { strip, tabList } = groupDom[group];
+  const count = allTabs().length;
+  const hidden = strip.scrollWidth - strip.clientWidth;
+  strip.classList.toggle('more-before', strip.scrollLeft > 1);
+  strip.classList.toggle('more-after', strip.scrollLeft < hidden - 1);
+  tabList.hidden = !state.groups[group].tabs.length || (hidden <= 1 && state.groups[group].tabs.length < 8);
+  tabList.title = `Open files (${modKey('Shift+A')})`;
+  tabList.setAttribute('aria-label', `Open files, ${count}`);
+  setHtml(tabList, `<span>${count}</span>${icon('chevron')}`);
+}
+
 function renderTabStrip(group) {
   const dom = groupDom[group];
   if (!dom) return;
+  const folders = tabFolders();
   const g = state.groups[group];
   const focusedTab = dom.strip.contains(document.activeElement);
   setHtml(dom.strip, g.tabs
     .map((tab) => {
       const active = tab.id === g.activeId && state.activeGroup === group && state.activeView === 'editor';
-      return `<div class="tab-chip ${active ? 'active' : ''} ${isDirty(tab) ? 'dirty' : ''}" role="tab" aria-selected="${tab.id === g.activeId}" tabindex="${tab.id === g.activeId ? 0 : -1}" title="${escapeHtml(tab.rel)}" data-tab-id="${tab.id}">
+      return `<div class="tab-chip ${active ? 'active' : ''} ${isDirty(tab) ? 'dirty' : ''}" role="tab" aria-selected="${tab.id === g.activeId}" tabindex="${tab.id === g.activeId ? 0 : -1}" title="${escapeHtml(tab.rel)}" draggable="true" data-tab-id="${tab.id}">
         ${fileIcon(tab.rel)}
         <span class="tab-name">${escapeHtml(tab.name)}</span>
+        ${folders.has(tab.id) ? `<span class="tab-folder">${escapeHtml(folders.get(tab.id))}</span>` : ''}
         <button class="tab-close" data-action="close-tab" data-tab-id="${tab.id}" title="Close" aria-label="Close ${escapeHtml(tab.name)}${isDirty(tab) ? ', unsaved changes' : ''}" tabindex="-1"><span class="dirty-dot"></span>${icon('close')}</button>
       </div>`;
     })
@@ -1703,6 +1752,7 @@ function renderTabStrip(group) {
     dom.stripTabId = g.activeId;
     current?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }
+  markMoreTabs(group);
   dom.strip.onkeydown = (ev) => {
     const step = { ArrowLeft: -1, ArrowRight: 1 }[ev.key];
     const id = ev.target.closest('.tab-chip')?.dataset.tabId;
@@ -1750,6 +1800,51 @@ function renderTabStrip(group) {
       ev.preventDefault();
     }
   };
+}
+
+/** Tabs can be dragged to another place, also in the other pane. */
+function wireTabDrag(group) {
+  const { strip } = groupDom[group];
+  const clear = () => document.querySelectorAll('.drop-before, .drop-after').forEach((el) => el.classList.remove('drop-before', 'drop-after'));
+  // The place among the tabs that the pointer is at, and the tab to mark for it.
+  const placeAt = (x) => {
+    const chips = [...strip.querySelectorAll('.tab-chip')];
+    const at = chips.findIndex((chip) => {
+      const box = chip.getBoundingClientRect();
+      return x < box.left + box.width / 2;
+    });
+    return at < 0 ? { index: chips.length, mark: chips.at(-1), side: 'drop-after' } : { index: at, mark: chips[at], side: 'drop-before' };
+  };
+  strip.addEventListener('dragstart', (ev) => {
+    const id = ev.target.closest?.('.tab-chip')?.dataset.tabId;
+    if (!id) return;
+    state.draggingTab = id;
+    ev.dataTransfer.effectAllowed = 'move';
+    ev.dataTransfer.setData('application/x-tinta-tab', id); // not text, so an editor does not take it
+  });
+  strip.addEventListener('dragend', () => {
+    state.draggingTab = null;
+    clear();
+  });
+  strip.addEventListener('dragover', (ev) => {
+    if (!state.draggingTab) return;
+    ev.preventDefault();
+    ev.dataTransfer.dropEffect = 'move';
+    clear();
+    const { mark, side } = placeAt(ev.clientX);
+    mark?.classList.add(side);
+  });
+  strip.addEventListener('dragleave', (ev) => {
+    if (!strip.contains(ev.relatedTarget)) clear();
+  });
+  strip.addEventListener('drop', (ev) => {
+    if (!state.draggingTab) return;
+    ev.preventDefault();
+    const id = state.draggingTab;
+    state.draggingTab = null;
+    clear();
+    placeTab(id, group, placeAt(ev.clientX).index);
+  });
 }
 
 function renderTabToolbar(group, tab) {
@@ -2957,7 +3052,12 @@ function renderWelcome(el) {
   `;
 }
 
+let lastUse = 0;
+
 function renderStatusBar() {
+  // Drawn whenever another file comes up, so this is where its turn is noted.
+  const inUse = activeTab();
+  if (inUse && inUse.usedAt !== lastUse) inUse.usedAt = ++lastUse;
   const bar = document.getElementById('statusbar');
   if (!bar) return;
   const tab = activeTab();
@@ -4441,7 +4541,7 @@ function shortcutGroups() {
       ['Save', m('⌘S')], ['Save as', m('⇧⌘S')], ['Save all', m('⌥⌘S')],
     ]],
     ['Tabs and layout', [
-      ['Close tab', m('⌘W')], ['Reopen closed tab', m('⇧⌘T')], ['Next tab', m('⌃Tab')], ['Tab 1–9', `${m('⌘1')} – ${m('⌘9')}`],
+      ['Close tab', m('⌘W')], ['Reopen closed tab', m('⇧⌘T')], ['Switch to recent file', m('⌃Tab')], ['Search open files', m('⇧⌘A')], ['Next / previous tab', isMac ? '⇧⌘] / ⇧⌘[' : 'Ctrl+PageDown / Ctrl+PageUp'], ['Tab 1–9', `${m('⌘1')} – ${m('⌘9')}`],
       ['Split editor', m('⌘\\')], ['Sidebar', m('⌘B')], ['Files panel', m('⇧⌘E')], ['Problems panel', m('⇧⌘M')],
       ['Zoom in / out', `${m('⌘+')} / ${m('⌘−')}`], ['Fit image / 100%', `${m('⌘0')} / ${m('⌘1')}`],
     ]],
@@ -4680,7 +4780,8 @@ function openPalette(kind, items, placeholder) {
 }
 
 function paletteScore(kind, query, item) {
-  const whole = fuzzyScore(query, item.label || '');
+  const whole = fuzzyScore(query, item.path || item.label || '');
+  if (kind === 'tabs') return Math.max(whole, fuzzyScore(query, item.name) + 100 * (fuzzyScore(query, item.name) >= 0));
   if (kind !== 'files') return Math.max(whole, item.hint ? fuzzyScore(query, `${item.label} ${item.hint}`) - 20 : -1);
   // The file's own name counts for more than its folders, and a file used lately for a little more.
   const name = fuzzyScore(query, item.name);
@@ -4723,8 +4824,9 @@ function updatePaletteList() {
   list.innerHTML = p.rows
     .slice(0, 200)
     .map((row, i) => `<div class="palette-row ${i === p.selected ? 'selected' : ''}" id="palette-option-${i}" role="option" aria-selected="${i === p.selected}" data-action="palette-pick" data-index="${i}">
-      <span class="label">${escapeHtml(row.label)}${row.detail ? ` <span class="detail">${escapeHtml(row.detail)}</span>` : ''}</span>
+      ${row.icon || ''}<span class="label">${escapeHtml(row.label)}${row.detail ? ` <span class="detail">${escapeHtml(row.detail)}</span>` : ''}</span>
       ${row.hint ? `<span class="hint">${escapeHtml(row.hint)}</span>` : ''}
+      ${row.closeId ? `<button class="tab-close" data-action="close-listed-tab" data-tab-id="${row.closeId}" title="Close (${modKey('W')})" aria-label="Close ${escapeHtml(row.label)}" tabindex="-1">${icon('close')}</button>` : ''}
     </div>`)
     .join('');
   const selectedEl = list.querySelector('.palette-row.selected');
@@ -4758,6 +4860,13 @@ function commandItems() {
     { label: 'Reopen Closed Tab', hint: modKey('Shift+T'), action: () => reopenClosedTab() },
     { label: 'Open in New Window', action: () => { const t = activeTab(); if (t) openInNewWindow(t.rel); } },
     { label: 'New Window', hint: modKey('Shift+N'), action: () => openInNewWindow(null) },
+    { label: 'Close Other Tabs', action: () => { const t = activeTab(); if (t) closeOtherTabs(t.id); } },
+    { label: 'Close Saved Tabs', action: () => closeSavedTabs(state.activeGroup) },
+    { label: 'Open Files…', hint: modKey('Shift+A'), action: () => openTabList() },
+    { label: 'Next Tab', hint: state.isMac ? '⇧⌘]' : 'Ctrl+PageDown', action: () => switchTab(1) },
+    { label: 'Previous Tab', hint: state.isMac ? '⇧⌘[' : 'Ctrl+PageUp', action: () => switchTab(-1) },
+    { label: 'Move Tab Left', action: () => moveTabBy(-1) },
+    { label: 'Move Tab Right', action: () => moveTabBy(1) },
     { label: 'Move Tab to Other Pane', action: () => moveTabToOtherGroup() },
     { label: 'Focus Other Pane', action: () => focusOtherGroup() },
     { label: 'Fold All', action: () => editorCommand(foldAll) },
@@ -4892,13 +5001,36 @@ function duplicateFile(rel = activeTab()?.rel) {
 
 function moveTabToOtherGroup() {
   const tab = activeTab();
+  const to = groupOfTab(tab) === 'left' ? 'right' : 'left';
+  if (tab) placeTab(tab.id, to, state.groups[to].tabs.length);
+}
+
+function moveTabBy(step) {
+  const tab = activeTab();
+  const group = groupOfTab(tab);
   if (!tab) return;
+  const at = state.groups[group].tabs.indexOf(tab);
+  if (state.groups[group].tabs[at + step]) placeTab(tab.id, group, at + (step > 0 ? 2 : -1));
+}
+
+/** Puts a tab before the one that is now at `index` in a pane. */
+function placeTab(id, to, index) {
+  const tab = findTab(id);
   const from = groupOfTab(tab);
-  const to = from === 'left' ? 'right' : 'left';
+  if (!from) return;
   const source = state.groups[from];
+  const at = source.tabs.indexOf(tab);
+  if (from === to) {
+    source.tabs.splice(at, 1);
+    source.tabs.splice(index > at ? index - 1 : index, 0, tab);
+    renderTabStrip(to);
+    groupDom[to].strip.querySelector(`[data-tab-id="${id}"]`)?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    scheduleSessionSave();
+    return;
+  }
   source.tabs = source.tabs.filter((t) => t !== tab);
-  source.activeId = source.tabs.at(-1)?.id || null;
-  state.groups[to].tabs.push(tab);
+  if (source.activeId === id) source.activeId = source.tabs.at(-1)?.id || null;
+  state.groups[to].tabs.splice(index, 0, tab);
   state.groups[to].activeId = tab.id;
   state.splitOpen = to === 'right' || source.tabs.length > 0;
   state.activeGroup = to;
@@ -4925,6 +5057,56 @@ function toggleScrollSync() {
 
 function openCommandPalette() {
   openPalette('commands', commandItems(), 'Type a command…');
+}
+
+/** Open tabs, the one in use first and then by when they were last used. */
+function tabsByUse() {
+  const now = activeTab();
+  return allTabs().sort((a, b) => (b === now) - (a === now) || (b.usedAt || 0) - (a.usedAt || 0));
+}
+
+function openTabItems() {
+  return tabsByUse().map((tab) => ({
+    label: tab.name,
+    name: tab.name,
+    path: tab.rel,
+    detail: dirname(tab.rel),
+    icon: fileIcon(tab.rel),
+    hint: [isDirty(tab) && 'unsaved', state.splitOpen && `${groupOfTab(tab)} pane`].filter(Boolean).join(' · '),
+    closeId: isDirty(tab) ? null : tab.id,
+    action: () => {
+      const group = groupOfTab(findTab(tab.id));
+      if (!group) return;
+      activateTab(group, tab.id);
+      focusActiveEditor();
+    },
+  }));
+}
+
+/** Lists the open files with the previous one selected. While `held`, releasing Control opens the selected one. */
+function openTabList(held = false, step = 1) {
+  if (!allTabs().length || (held && allTabs().length < 2)) return;
+  openPalette('tabs', openTabItems(), 'Search open files…');
+  const p = state.palette;
+  p.held = held;
+  p.selected = step < 0 ? p.rows.length - 1 : Math.min(1, p.rows.length - 1);
+  updatePaletteList();
+}
+
+function closeListedTab(id) {
+  const p = state.palette;
+  const tab = findTab(id);
+  if (p?.kind !== 'tabs' || !tab || isDirty(tab)) return;
+  pushClosedTab(tab);
+  closeTabImmediate(id);
+  p.items = openTabItems();
+  if (!p.items.length) {
+    state.palette = null;
+    renderOverlays();
+    return;
+  }
+  updatePaletteRows();
+  document.getElementById('palette-input')?.focus();
 }
 
 /** Files opened lately, newest first, without the one on screen. */
@@ -5214,6 +5396,12 @@ async function handleAction(action, el, ev) {
       break;
     case 'open-folder':
       chooseOpenFolder();
+      break;
+    case 'open-tab-list':
+      openTabList();
+      break;
+    case 'close-listed-tab':
+      closeListedTab(el.dataset.tabId);
       break;
     case 'quick-open':
       openQuickOpen();
@@ -6135,6 +6323,15 @@ async function closeTabs(tabs) {
 function closeOtherTabs(id) {
   const group = groupOfTab(findTab(id));
   if (group) closeTabs(state.groups[group].tabs.filter((t) => t.id !== id));
+}
+
+function closeTabsAfter(id) {
+  const tabs = state.groups[groupOfTab(findTab(id))]?.tabs || [];
+  closeTabs(tabs.slice(tabs.findIndex((t) => t.id === id) + 1));
+}
+
+function closeSavedTabs(group) {
+  closeTabs(state.groups[group].tabs.filter((t) => !isDirty(t)));
 }
 
 function closeAllTabs(group) {
@@ -7098,6 +7295,17 @@ function onGlobalKeydown(ev) {
   }
   if (key === 'Tab' && !ev.metaKey && !ev.ctrlKey && trapTab(ev)) return;
   if (palette) {
+    if (key === 'Tab' && palette.held) {
+      palette.selected = (palette.selected + (ev.shiftKey ? -1 : 1) + palette.rows.length) % Math.max(1, palette.rows.length);
+      updatePaletteList();
+      ev.preventDefault();
+      return;
+    }
+    if (palette.kind === 'tabs' && lower === 'w' && (state.isMac ? ev.metaKey : ev.ctrlKey)) {
+      closeListedTab(palette.rows[palette.selected]?.closeId);
+      ev.preventDefault();
+      return;
+    }
     if (key === 'ArrowDown') {
       palette.selected = Math.min(palette.rows.length - 1, palette.selected + 1);
       updatePaletteList();
@@ -7195,6 +7403,13 @@ function onGlobalKeydown(ev) {
     ev.stopPropagation();
     if (key === 'ArrowLeft') goBack();
     else goForward();
+    return;
+  }
+  // The usual keys for tabs on macOS. On Windows these fold code.
+  if (state.isMac && mod && ev.shiftKey && !ev.altKey && (ev.code === 'BracketLeft' || ev.code === 'BracketRight')) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    switchTab(ev.code === 'BracketLeft' ? -1 : 1);
     return;
   }
   if (!command) return;
@@ -7295,10 +7510,15 @@ const SHORTCUTS = {
     renderStatusBar();
     scheduleSessionSave();
   }),
-  'Ctrl+Tab': () => switchTab(1),
-  'Ctrl+Shift+Tab': () => switchTab(-1),
-  'Mod+Tab': () => switchTab(1),
-  'Mod+Shift+Tab': () => switchTab(-1),
+  'Ctrl+Tab': () => openTabList(true),
+  'Ctrl+Shift+Tab': () => openTabList(true, -1),
+  'Mod+Tab': () => openTabList(true),
+  'Mod+Shift+Tab': () => openTabList(true, -1),
+  'Mod+Shift+a': () => openTabList(),
+  'Ctrl+PageDown': () => switchTab(1),
+  'Ctrl+PageUp': () => switchTab(-1),
+  'Mod+PageDown': () => switchTab(1),
+  'Mod+PageUp': () => switchTab(-1),
 };
 for (let n = 1; n <= 9; n++) {
   const open = () => {

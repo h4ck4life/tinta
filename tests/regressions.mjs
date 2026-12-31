@@ -310,6 +310,116 @@ const tests = {
     assert.deepEqual(await page.evaluate(() => ['.preview-pane', '.cm-scroller'].map((el) => document.querySelector(el).scrollTop)), [0, 0]);
   },
 
+  async 'many open files stay easy to reach'(open) {
+    const page = await open(() => {
+      const { files } = window.__E2E__;
+      for (let i = 0; i < 18; i++) files[`src/part-${String(i).padStart(2, '0')}.rs`] = `// ${i}\n`;
+      files['src/one/index.rs'] = 'one\n';
+      files['src/two/index.rs'] = 'two\n';
+    });
+    const rels = await page.evaluate(async () => {
+      const { files } = window.__E2E__;
+      const wanted = Object.keys(files).filter((f) => /part-|index/.test(f));
+      for (const rel of wanted) await window.__tinta.openFile(rel);
+      return wanted;
+    });
+    const current = () => page.evaluate(() => {
+      const g = window.__tinta.state.groups.left;
+      return g.tabs.find((t) => t.id === g.activeId).rel;
+    });
+    const until = (rel) => page.waitForFunction((r) => {
+      const g = window.__tinta.state.groups.left;
+      return g.tabs.find((t) => t.id === g.activeId)?.rel === r;
+    }, rel);
+    const last = rels.at(-1);
+    const before = rels.at(-2);
+    assert.equal(await current(), last);
+
+    // Files with the same name show their folder, and the strip says there is more.
+    assert.deepEqual(await page.locator('.tab-chip .tab-folder').allTextContents(), ['one', 'two']);
+    assert.ok(await page.evaluate(() => document.querySelector('.tab-strip').classList.contains('more-before')));
+
+    // A quick Ctrl+Tab goes back and forth between two files.
+    await page.click('.cm-content');
+    await page.keyboard.press('Control+Tab');
+    await until(before);
+    await page.keyboard.press('Control+Tab');
+    await until(last);
+    // Holding Control steps through the list; letting go opens the selected one.
+    await page.keyboard.down('Control');
+    for (let i = 0; i < 3; i++) await page.keyboard.press('Tab');
+    assert.equal(await page.locator('.palette-row.selected .label').textContent().then((t) => t.trim().split(' ')[0]), rels.at(-4).split('/').at(-1));
+    assert.equal(await current(), last);
+    await page.keyboard.up('Control');
+    await until(rels.at(-4));
+    assert.equal(await page.locator('.palette-card').count(), 0);
+    assert.ok(await page.evaluate(() => !!document.activeElement.closest('.cm-editor')), 'typing goes to the file');
+
+    // Escape leaves everything as it was.
+    await page.keyboard.down('Control');
+    await page.keyboard.press('Tab');
+    await page.keyboard.press('Escape');
+    await page.keyboard.up('Control');
+    assert.equal(await current(), rels.at(-4));
+
+    // The list can be searched, also by folder, and files closed from it.
+    await page.click('.tab-list-button');
+    await page.keyboard.type('two/ind');
+    await page.keyboard.press('Enter');
+    await until('src/two/index.rs');
+    await page.keyboard.press(`${MOD}+Shift+a`);
+    await page.keyboard.type('part-03');
+    assert.equal(await page.locator('.palette-row').count(), 1);
+    await page.hover('.palette-row');
+    await page.click('.palette-row .tab-close');
+    await page.waitForFunction(() => !window.__tinta.state.groups.left.tabs.some((t) => t.rel === 'src/part-03.rs'));
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'palette-input');
+    await page.keyboard.press('Escape');
+
+    // Next and previous follow the order of the strip.
+    const step = process.platform === 'darwin' ? ['Meta+Shift+BracketLeft', 'Meta+Shift+BracketRight'] : ['Control+PageUp', 'Control+PageDown'];
+    await page.keyboard.press(step[0]);
+    await until('src/one/index.rs');
+    await page.keyboard.press(step[1]);
+    await until('src/two/index.rs');
+  },
+
+  async 'tabs can be dragged, and closed in bulk without losing changes'(open) {
+    const page = await open(() => { for (const n of 'abcd') window.__E2E__.files[`${n}.txt`] = `${n}\n`; });
+    await page.evaluate(async () => {
+      for (const n of 'abcd') await window.__tinta.openFile(`${n}.txt`);
+    });
+    const cutOff = await page.evaluate(async () => {
+      await window.__tinta.openFile('README.md');
+      await window.__tinta.openFile('d.txt');
+      return [...document.querySelectorAll('.tab-name')].filter((el) => {
+        const text = document.createRange();
+        text.selectNodeContents(el);
+        return text.getBoundingClientRect().width > el.getBoundingClientRect().width + 0.05;
+      }).map((el) => el.textContent);
+    });
+    assert.deepEqual(cutOff, [], 'names are whole while there is room');
+    const order = () => page.evaluate(() => window.__tinta.state.groups.left.tabs.map((t) => t.name[0]).join(''));
+    const chip = (name) => page.locator('.tab-chip', { hasText: `${name}.txt` });
+    const drag = async (name, onto, side) => {
+      const box = await chip(onto).boundingBox();
+      await chip(name).dragTo(chip(onto), { targetPosition: { x: side === 'after' ? box.width - 6 : 6, y: 10 } });
+    };
+    assert.ok((await order()).includes('abcd'));
+    await drag('d', 'b', 'before');
+    assert.ok((await order()).includes('adbc'), await order());
+    await drag('a', 'c', 'after');
+    assert.ok((await order()).includes('dbca'), await order());
+    assert.equal(await page.locator('.drop-before, .drop-after').count(), 0);
+
+    await chip('b').click();
+    await typeAtEnd(page, 'x');
+    await chip('d').click({ button: 'right' });
+    await page.locator('.context-menu button', { hasText: 'Close Saved' }).click();
+    await page.waitForFunction(() => window.__tinta.state.groups.left.tabs.length === 1);
+    assert.equal(await order(), 'b');
+  },
+
   async 'completions say what each entry is'(open) {
     const page = await open(() => {
       window.__E2E__.localCompletions = [{ label: 'total', kind: 'word', detail: '×2' }, { label: 'tpl', kind: 'snippet', template: 'x' }];
@@ -668,9 +778,9 @@ const tests = {
     assert.equal(await page.locator('.toast').count(), 4);
     const sizes = await page.evaluate(() => [...document.querySelectorAll('.toast')].map((t) => [t.scrollWidth <= t.clientWidth + 1, t.getBoundingClientRect().left >= 0]).flat());
     assert.ok(sizes.every(Boolean));
-    await page.evaluate(() => window.__tinta.toast('short lived', 'info', 300));
+    await page.evaluate(() => window.__tinta.toast('short lived', 'info', 4000)); // time enough for a slow machine to reach it
     await page.locator('.toast', { hasText: 'short lived' }).hover();
-    await page.waitForTimeout(1200);
+    await page.waitForTimeout(4500);
     assert.equal(await page.locator('.toast', { hasText: 'short lived' }).count(), 1);
     await page.locator('.toast', { hasText: 'short lived' }).locator('.toast-close').click();
     assert.equal(await page.locator('.toast', { hasText: 'short lived' }).count(), 0);
