@@ -1177,6 +1177,15 @@ function wireGlobalEvents() {
       renderOverlays();
     }
   });
+  // Clicking beside a search popup closes it, as Escape does.
+  document.addEventListener('mousedown', (ev) => {
+    const beside = ev.button === 0 && ev.target.dataset?.overlayBackdrop;
+    if (beside === 'palette') state.palette = null;
+    else if (beside === 'shortcuts') state.shortcutsOpen = false;
+    else return;
+    ev.preventDefault(); // the focus goes back to where it was
+    renderOverlays();
+  });
   // The back and forward buttons of a mouse.
   document.addEventListener('mouseup', (ev) => {
     if ((ev.button !== 3 && ev.button !== 4) || topDialog()) return;
@@ -2385,8 +2394,12 @@ function drawMinimapForGroup(group) {
 /** Clicking or dragging scrolls the editor; the cursor and focus stay where they are. */
 function wireMinimap(group) {
   const dom = groupDom[group];
+  // Typing scrolls to the cursor in the next frame, which would undo a jump made before it.
+  // Reading the layout lets that happen now.
+  const settle = () => dom.view.elementAtHeight(0);
   const scrollTo = (ev) => {
     if (!minimapVisible(dom)) return;
+    settle();
     const m = minimapMetrics(dom);
     const y = ev.clientY - dom.minimap.getBoundingClientRect().top;
     dom.scrollDriver = 'editor';
@@ -2407,6 +2420,7 @@ function wireMinimap(group) {
     if (!dom.view) return;
     ev.preventDefault();
     dom.scrollDriver = 'editor';
+    settle();
     dom.view.scrollDOM.scrollTop += ev.deltaY;
   }, { passive: false });
   new ResizeObserver(() => scheduleMinimap()).observe(dom.minimap);
@@ -5014,6 +5028,17 @@ function updatePaletteRows(resetSelection = false) {
   updatePaletteList();
 }
 
+const PALETTE_SHOWN = 200;
+
+/** Moves the selection; past either end it carries on from the other. */
+function stepPalette(by) {
+  const p = state.palette;
+  const count = Math.min(PALETTE_SHOWN, p.rows.length);
+  if (!count) return;
+  p.selected = (p.selected + by + count) % count;
+  updatePaletteList();
+}
+
 function updatePaletteList() {
   const p = state.palette;
   if (!p) return;
@@ -5024,7 +5049,7 @@ function updatePaletteList() {
     return;
   }
   list.innerHTML = p.rows
-    .slice(0, 200)
+    .slice(0, PALETTE_SHOWN)
     .map((row, i) => `<div class="palette-row ${i === p.selected ? 'selected' : ''}" id="palette-option-${i}" role="option" aria-selected="${i === p.selected}" data-action="palette-pick" data-index="${i}">
       ${row.icon || ''}<span class="label">${escapeHtml(row.label)}${row.detail ? ` <span class="detail">${escapeHtml(row.detail)}</span>` : ''}</span>
       ${row.hint ? `<span class="hint">${escapeHtml(row.hint)}</span>` : ''}
@@ -7522,8 +7547,7 @@ function onGlobalKeydown(ev) {
   if (key === 'Tab' && !ev.metaKey && !ev.ctrlKey && trapTab(ev)) return;
   if (palette) {
     if (key === 'Tab' && palette.held) {
-      palette.selected = (palette.selected + (ev.shiftKey ? -1 : 1) + palette.rows.length) % Math.max(1, palette.rows.length);
-      updatePaletteList();
+      stepPalette(ev.shiftKey ? -1 : 1);
       ev.preventDefault();
       return;
     }
@@ -7532,15 +7556,8 @@ function onGlobalKeydown(ev) {
       ev.preventDefault();
       return;
     }
-    if (key === 'ArrowDown') {
-      palette.selected = Math.min(palette.rows.length - 1, palette.selected + 1);
-      updatePaletteList();
-      ev.preventDefault();
-      return;
-    }
-    if (key === 'ArrowUp') {
-      palette.selected = Math.max(0, palette.selected - 1);
-      updatePaletteList();
+    if (key === 'ArrowDown' || key === 'ArrowUp') {
+      stepPalette(key === 'ArrowDown' ? 1 : -1);
       ev.preventDefault();
       return;
     }

@@ -218,6 +218,58 @@ const tests = {
     assert.ok((await gaps()).below <= 0, 'a taller window is filled');
   },
 
+  async 'search popups close with a click beside them, and arrows go round'(open) {
+    const page = await open(() => {
+      for (let i = 0; i < 260; i++) window.__E2E__.files[`many/file_${String(i).padStart(3, '0')}.txt`] = 'x';
+    });
+    await page.click('.cm-content');
+    const at = () => page.evaluate(() => [...document.querySelectorAll('.palette-row')].findIndex((row) => row.classList.contains('selected')));
+    for (const keys of [`${MOD}+p`, 'F1', `${MOD}+Shift+a`, `${MOD}+t`]) {
+      await page.keyboard.press(keys);
+      await page.waitForSelector('.palette-card');
+      const count = await page.locator('.palette-row').count();
+      if (count) {
+        await page.keyboard.press('ArrowUp');
+        assert.equal(await at(), count - 1, `${keys}: up from the first row goes to the last`);
+        await page.keyboard.press('ArrowDown');
+        assert.equal(await at(), 0, `${keys}: down from the last row goes to the first`);
+      } else {
+        await page.keyboard.press('ArrowUp');
+      }
+      await page.click('.palette-input');
+      assert.equal(await page.locator('.palette-card').count(), 1, `${keys}: a click inside keeps it open`);
+      await page.mouse.click(40, 600);
+      assert.equal(await page.locator('.palette-card').count(), 0, `${keys}: a click beside it closes it`);
+      assert.ok(await page.evaluate(() => !!document.activeElement.closest('.cm-editor')), `${keys}: typing goes to the file again`);
+    }
+    await runCommand(page, 'Help: Keyboard Shortcuts');
+    await page.waitForSelector('.shortcuts-card');
+    await page.mouse.click(20, 600);
+    assert.equal(await page.locator('.shortcuts-card').count(), 0);
+  },
+
+  async 'a jump in the minimap right after typing stays where it went'(open) {
+    const page = await open(() => {
+      window.__E2E__.files['note.txt'] = Array.from({ length: 400 }, (_, i) => `line ${i}`).join('\n');
+    });
+    await page.evaluate(() => { const s = document.querySelector('.cm-scroller'); s.scrollTop = s.scrollHeight / 2; });
+    await page.waitForTimeout(200);
+    await page.mouse.click(600, 400);
+    await page.keyboard.type('a');
+    const [now, later] = await page.evaluate(async () => {
+      const scroller = document.querySelector('.cm-scroller');
+      const map = document.querySelector('[data-minimap="left"]');
+      const { left, top } = map.getBoundingClientRect();
+      document.execCommand('insertText', false, 'b');
+      await Promise.resolve(); // the editor takes the text in, and has not drawn a frame yet
+      for (const type of ['mousedown', 'mouseup']) map.dispatchEvent(new MouseEvent(type, { bubbles: true, button: 0, clientX: left + 30, clientY: top + 2 }));
+      const at = scroller.scrollTop;
+      await new Promise((done) => setTimeout(done, 300));
+      return [at, scroller.scrollTop];
+    });
+    assert.deepEqual([now, later], [0, 0]);
+  },
+
   async 'quitting waits for unsaved work'(open) {
     const page = await open();
     await waitCall(page, 'guard_quit');
