@@ -926,11 +926,6 @@ kbd {
   border-left: 2px solid var(--accent) !important;
 }
 
-/* Solid for a while, then a short fade. Typing starts it over, so the cursor stays solid. */
-.editor-pane .cm-cursorLayer {
-  animation-timing-function: cubic-bezier(0.9, 0, 0.7, 1) !important;
-}
-
 /* Guides and the current line are drawn as images, so the color of a line stays free for coverage. */
 .editor-pane .cm-line {
   background-image: var(--guides, none), var(--band, none);
