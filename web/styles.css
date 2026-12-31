@@ -604,7 +604,16 @@ kbd {
   background: var(--accent-soft);
 }
 
+.tab-bar {
+  display: flex;
+  flex-shrink: 0;
+  background: var(--bg-panel);
+}
+
 .tab-strip {
+  flex: 1;
+  min-width: 0;
+  scroll-padding-inline: 28px;
   height: var(--tab-h);
   min-height: var(--tab-h);
   display: flex;
@@ -619,6 +628,43 @@ kbd {
   display: none;
 }
 
+/* Tabs fade out at an edge that has more behind it. */
+.tab-strip.more-before { mask-image: linear-gradient(to right, transparent, #000 28px); }
+.tab-strip.more-after { mask-image: linear-gradient(to left, transparent, #000 28px); }
+.tab-strip.more-before.more-after { mask-image: linear-gradient(to right, transparent, #000 28px calc(100% - 28px), transparent); }
+
+.tab-list-button {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 26px;
+  margin: auto 6px;
+  padding: 0 4px 0 8px;
+  border: none;
+  border-radius: var(--r-m);
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: var(--fs-s);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.tab-list-button[hidden] {
+  display: none;
+}
+
+.tab-list-button:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.tab-list-button .icon {
+  width: 14px;
+  height: 14px;
+  transform: rotate(90deg);
+}
+
 .tab-chip {
   display: flex;
   align-items: center;
@@ -630,9 +676,33 @@ kbd {
   color: var(--text-muted);
   cursor: pointer;
   max-width: 220px;
+  min-width: 96px;
   white-space: nowrap;
+  position: relative;
+}
+
+/* Until it is needed, the close button leaves its room to the name when tabs are short of it. */
+.tab-chip:not(.active, .dirty)::after {
+  content: '';
+  width: 18px;
+  flex: 0 1000 auto;
+}
+
+.tab-chip:not(.active, .dirty) .tab-close {
+  position: absolute;
+  right: 4px;
+}
+
+.tab-chip:not(.active, .dirty):hover .tab-close {
+  background: var(--bg-hover);
+}
+
+.tab-chip .icon {
   flex-shrink: 0;
 }
+
+.tab-chip.drop-before { box-shadow: inset 2px 0 var(--accent); }
+.tab-chip.drop-after { box-shadow: inset -2px 0 var(--accent); }
 
 .tab-chip:hover {
   background: var(--bg-hover);
@@ -641,11 +711,22 @@ kbd {
 .tab-chip.active {
   background: var(--bg);
   color: var(--text);
+  flex-shrink: 0;
 }
 
 .tab-chip .tab-name {
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* The folder, for files that share a name. It gives way before the name does. */
+.tab-chip .tab-folder {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: 0 9 auto;
+  min-width: 24px;
+  font-size: var(--fs-s);
+  color: var(--text-faint);
 }
 
 .tab-chip .dirty-dot {
@@ -667,6 +748,8 @@ kbd {
   align-items: center;
   justify-content: center;
   padding: 0;
+  margin-left: auto;
+  flex-shrink: 0;
   opacity: 0;
 }
 
@@ -695,7 +778,7 @@ kbd {
   display: none;
 }
 
-.tab-chip .tab-close:hover {
+.tab-chip .tab-close.tab-close:hover {
   background: var(--bg-active);
   color: var(--text);
 }
@@ -1909,13 +1992,47 @@ button.status-item:hover {
   font-size: var(--fs-l);
 }
 
-.palette-row:hover,
+.palette-row:hover {
+  background: var(--bg-hover);
+}
+
 .palette-row.selected {
   background: var(--accent-soft);
 }
 
 .palette-row .label {
   min-width: 0;
+  flex: 1;
+}
+
+.palette-row > .icon,
+.palette-row > .file-icon {
+  flex-shrink: 0;
+}
+
+.palette-row .tab-close {
+  margin: -4px -6px -4px -4px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  width: 24px;
+  height: 24px;
+  border-radius: var(--r-s);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  opacity: 0;
+}
+
+.palette-row:hover .tab-close,
+.palette-row.selected .tab-close {
+  opacity: 1;
+}
+
+.palette-row .tab-close:hover {
+  background: var(--bg-active);
+  color: var(--text);
 }
 
 .palette-row .detail {
