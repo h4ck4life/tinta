@@ -998,10 +998,10 @@ pub fn git_file_at_rev(root: String, rev: String, rel: String) -> Result<Option<
 }
 
 #[tauri::command(async)]
-pub fn git_file_history(root: String, rel: String, limit: Option<usize>) -> Vec<GitCommit> {
+pub fn git_file_history(root: String, rel: String, limit: Option<usize>, rev: Option<String>) -> Vec<GitCommit> {
     let root_path = paths::canonicalize(&root);
     let n = format!("-n{}", limit.unwrap_or(100));
-    let out = run_git(&root_path, &["log", LOG_FORMAT, &n, "--", &rel]);
+    let out = run_git(&root_path, &["log", LOG_FORMAT, &n, "--end-of-options", rev.as_deref().unwrap_or("HEAD"), "--", &rel]);
     if !out.status.success() {
         return Vec::new();
     }
@@ -1348,15 +1348,20 @@ pub fn git_rev_parse(root: String, rev: String) -> Option<String> {
 }
 
 /// Diffs two revisions (or a revision against the working tree when `to` is omitted).
+/// `reverse` shows how to get from the second back to the first.
 #[tauri::command(async)]
 pub fn git_diff_range(
     root: String,
     from: String,
     to: Option<String>,
     rel: Option<String>,
+    reverse: Option<bool>,
 ) -> Result<String, GitFailure> {
     let root_path = paths::canonicalize(&root);
     let mut args = DIFF.to_vec();
+    if reverse == Some(true) {
+        args.push("-R");
+    }
     args.push(&from);
     if let Some(to) = to.as_deref() {
         if !to.is_empty() {
@@ -1403,6 +1408,33 @@ mod tests {
             let _ = Command::new("git").arg("-C").arg(&dir).args(["config", k, v]).status();
         }
         dir
+    }
+
+    #[test]
+    fn versions_of_a_file_compare_both_ways() {
+        let repo = temp_repo("versions");
+        let r = repo.to_string_lossy().into_owned();
+        let commit = |name: &str, text: &str| {
+            std::fs::write(repo.join(name), text).unwrap();
+            git_stage(r.clone(), vec![name.into()]).unwrap();
+            git_commit(r.clone(), text.trim().into(), false).unwrap();
+            git_rev_parse(r.clone(), "HEAD".into()).unwrap()
+        };
+        let one = commit("a.txt", "one\n");
+        let other = commit("b.txt", "other\n");
+        commit("a.txt", "two\n");
+        std::fs::write(repo.join("a.txt"), "three\n").unwrap();
+        let changed = |from: &str, to: Option<&str>, reverse| -> Vec<String> {
+            let patch = git_diff_range(r.clone(), from.into(), to.map(Into::into), Some("a.txt".into()), reverse).unwrap();
+            patch.lines().skip_while(|l| !l.starts_with("@@")).skip(1).map(Into::into).collect()
+        };
+        assert_eq!(changed(&one, None, None), ["-one", "+three"]);
+        assert_eq!(changed(&one, None, Some(true)), ["-three", "+one"]);
+        assert_eq!(changed(&one, Some("HEAD"), None), ["-one", "+two"]);
+        let subjects = |rev: Option<String>| -> Vec<String> { git_file_history(r.clone(), "a.txt".into(), None, rev).into_iter().map(|c| c.subject).collect() };
+        assert_eq!(subjects(None), ["two", "one"]);
+        assert_eq!(subjects(Some(other)), ["one"], "as seen from a commit that left the file alone");
+        let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[test]

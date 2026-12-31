@@ -3679,19 +3679,38 @@ function renderBlameView(root) {
   `;
 }
 
+const WORKING_COPY = 'Working copy';
+
+function compareSide(name) {
+  const side = state.compare[name];
+  const about = side.commit ? `${side.commit.subject}\n${side.commit.author} · ${formatDate(side.commit.date)}\n` : '';
+  const what = name === 'from' ? 'Compare from' : 'Compare to';
+  return `<button class="btn compare-side" id="compare-${name}" data-action="compare-pick" data-side="${name}" title="${escapeHtml(`${about}Choose another version`)}" aria-label="${escapeHtml(`${what}: ${side.label}`)}" aria-haspopup="dialog">
+    <span class="${side.commit ? 'commit-id' : ''}">${escapeHtml(side.label)}</span>${side.commit ? `<span class="subject">${escapeHtml(side.commit.subject)}</span>` : ''}${icon('chevron')}
+  </button>`;
+}
+
 function renderCompareView(root) {
-  const cmp = state.compare;
+  const { rel, rows, note, older, newer } = state.compare;
+  const step = (id, commit, label) => `<button class="icon-btn ${id}" id="compare-${id}" data-action="compare-step" data-step="${id}" ${commit ? '' : 'disabled'} title="${escapeHtml(commit ? `${label}: ${commit.subject}` : `${label}: none`)}" aria-label="${label}">${icon('chevron')}</button>`;
   root.innerHTML = `
     <div class="git-workspace">
-      <div class="git-header">
-        <h2>Compare · ${escapeHtml(cmp.rel)}</h2>
-        <span class="note">${escapeHtml(cmp.oldLabel)} → ${escapeHtml(cmp.newLabel)}</span>
+      <div class="git-header compare-head">
+        <h2 title="${escapeHtml(rel)}">${escapeHtml(basename(rel))}</h2>
+        <div class="compare-sides">
+          ${step('older', older, 'Older version')}
+          ${compareSide('from')}
+          ${step('newer', newer, 'Newer version')}
+          <button class="icon-btn" id="compare-swap" data-action="compare-swap" title="Swap the two sides" aria-label="Swap the two sides">${icon('replace')}</button>
+          ${compareSide('to')}
+        </div>
         <span class="grow"></span>
         ${diffModeToggle()}
         <button class="icon-btn" data-action="close-view" title="Close" aria-label="Close">${icon('close')}</button>
       </div>
       <div class="git-detail-scroll">
-        ${cmp.empty ? '<div class="empty-hint">No differences.</div>' : diffHtml(cmp.rows)}
+        ${note ? `<div class="compare-note">${escapeHtml(note)}</div>` : ''}
+        ${rows.length ? diffHtml(rows) : note ? '' : '<div class="empty-hint">No differences.</div>'}
       </div>
     </div>
   `;
@@ -3986,9 +4005,12 @@ const otherBranches = () => (state.git?.branches || []).filter((b) => !b.current
 
 /**
  * A list to find a branch, tag or commit in. `commits` adds those that changed one file, or 'all'.
- * What is typed works too, for the likes of HEAD~3.
+ * What is typed works too, for the likes of HEAD~3. `working` offers the file on disk, and `chosen` is
+ * the ID or name to start on.
  */
-async function pickRevision(title, { commits = null, current = false }, action) {
+const HISTORY_LIMIT = 500;
+
+async function pickRevision(title, { commits = null, current = false, working = false, chosen = null }, action) {
   const { root } = state;
   if (!state.git?.isRepo) {
     toast('This folder has no Git repository');
@@ -3996,7 +4018,7 @@ async function pickRevision(title, { commits = null, current = false }, action) 
   }
   const history = !commits ? []
     : commits === 'all' ? invoke('git_history', { root, query: null, skip: 0, limit: 100 }).then((h) => h.commits)
-      : invoke('git_file_history', { root, rel: commits, limit: 100 });
+      : invoke('git_file_history', { root, rel: commits, limit: HISTORY_LIMIT });
   const [log, remotes, tags] = await Promise.all([
     history,
     invoke('git_remote_branches', { root }),
@@ -4005,9 +4027,10 @@ async function pickRevision(title, { commits = null, current = false }, action) 
   if (root !== state.root) return;
   const early = 6;
   const older = log.length > early ? ' · type to find older ones' : '';
-  const named = (group, hint) => (name) => ({ group, label: name, hint, path: name, action: () => action(name, name) });
+  const named = (group, hint) => (name) => ({ group, label: name, hint, path: name, rev: name, action: () => action(name, name) });
   const branches = (state.git?.branches || []).filter((b) => current || !b.current);
   openPalette('revisions', [
+    ...(working ? [{ label: WORKING_COPY, hint: 'the file as it is saved now', path: WORKING_COPY, action: () => action(null) }] : []),
     ...log.map((c, i) => ({
       group: (commits === 'all' ? 'Latest commits' : 'Commits that changed this file') + older,
       early: i < early,
@@ -4015,13 +4038,19 @@ async function pickRevision(title, { commits = null, current = false }, action) 
       detail: `${c.short} · ${c.author}`,
       hint: formatDate(c.date),
       path: `${c.subject} ${c.hash} ${c.author} ${formatDate(c.date)}`,
-      action: () => action(c.hash, c.short),
+      rev: c.hash,
+      action: () => action(c.hash, c.short, c),
     })),
     ...branches.map((b) => named('Branches', b.current ? 'current branch' : 'branch')(b.name)),
     ...remotes.map(named('Branches', 'on the server')),
     ...tags.map(named('Tags', 'tag')),
   ], title);
   state.palette.typed = (rev) => ({ label: `Use “${rev}”`, hint: 'branch, tag or commit', action: () => action(rev, rev) });
+  const at = chosen ? state.palette.rows.findIndex((row) => row.rev === chosen) : -1;
+  if (at > 0) {
+    state.palette.selected = at;
+    updatePaletteList();
+  }
 }
 
 async function checkoutRemoteBranch() {
@@ -4482,30 +4511,76 @@ async function loadBlame(rel) {
 
 function promptCompareWith(rel) {
   if (!rel) return;
-  pickRevision(`Compare ${basename(rel)} with…`, { commits: rel, current: true }, (rev, label) => compareFileWithHead(rel, rev, label));
+  pickRevision(`Compare ${basename(rel)} with…`, { commits: rel, current: true }, (rev, label, commit) => compareFile(rel, { rev, label, commit }));
 }
 
-async function compareFileWithHead(rel, rev = 'HEAD', label = rev) {
+const compareFileWithHead = (rel) => compareFile(rel, { rev: 'HEAD', label: 'HEAD' });
+
+/** Each side is `{ rev, label, commit }`; without a `rev` it is the file on disk. */
+const workingSide = { rev: null, label: WORKING_COPY };
+let compareRun = 0;
+
+async function compareFile(rel, from, to = workingSide) {
   const { root } = state;
+  const run = ++compareRun;
+  const opening = state.activeView !== 'compare';
   try {
-    const hash = await invoke('git_rev_parse', { root, rev });
-    if (!hash) throw new Error(rev === 'HEAD' ? 'This repository has no commits yet.' : `There is no branch, tag or commit called ${rev}.`);
-    const oldText = await invoke('git_file_at_rev', { root, rev: hash, rel });
-    let rows;
-    if (oldText == null || state.git?.unstaged.some((c) => c.rel === rel && c.status === '??')) {
+    const load = async (side) => {
+      if (!side.rev) return { ...side, text: await invoke('read_text_file', { root, rel }).then((file) => file.text, () => null) };
+      const hash = await invoke('git_rev_parse', { root, rev: side.rev });
+      if (!hash) throw new Error(side.rev === 'HEAD' ? 'This repository has no commits yet.' : `There is no branch, tag or commit called ${side.rev}.`);
+      return { ...side, hash, text: await invoke('git_file_at_rev', { root, rev: hash, rel }) };
+    };
+    const [a, b, log] = await Promise.all([load(from), load(to), invoke('git_file_history', { root, rel, limit: HISTORY_LIMIT })]);
+    const onDisk = !a.hash || !b.hash;
+    let rows = [];
+    if (a.text == null || b.text == null || (onDisk && state.git?.unstaged.some((c) => c.rel === rel && c.status === '??'))) {
       // Git does not compare files it does not follow.
-      const current = await invoke('read_text_file', { root, rel });
-      ({ rows } = buildUnifiedDiff(oldText ?? '', current.text, `${label}:${rel}`, rel));
-    } else {
-      rows = parseUnifiedDiff(await invoke('git_diff_range', { root, from: hash, to: null, rel }));
+      ({ rows } = buildUnifiedDiff(a.text ?? '', b.text ?? '', a.label, b.label));
+    } else if (a.hash !== b.hash) {
+      // Git takes the file on disk as the newer one, so the other way round is asked for in reverse.
+      const reverse = !a.hash;
+      rows = parseUnifiedDiff(await invoke('git_diff_range', { root, from: reverse ? b.hash : a.hash, to: reverse ? null : b.hash || null, rel, reverse }));
     }
-    if (root !== state.root) return;
-    state.compare = { rel, oldLabel: label, newLabel: 'Working', rows, empty: !rows.length };
+    // Where the left side stands among the commits that changed the file.
+    let at = a.hash ? log.findIndex((c) => c.hash === a.hash) : -1;
+    if (a.hash && at < 0) {
+      const [last] = await invoke('git_file_history', { root, rel, limit: 1, rev: a.hash });
+      at = last ? log.findIndex((c) => c.hash === last.hash) : -2;
+      if (at < 0) at = -2; // on another branch, or before the file existed
+    }
+    if (run !== compareRun || root !== state.root || (!opening && state.activeView !== 'compare')) return;
+    const missing = [a, b].filter((side) => side.text == null).map((side) => side.label);
+    const side = ({ rev, label, commit }) => ({ rev, label, commit });
+    state.compare = {
+      rel,
+      from: side(a),
+      to: side(b),
+      rows: rows.filter((row) => row.type !== 'file'), // the heading names it
+      note: missing.length ? `This file does not exist in ${[...new Set(missing)].join(' or ')}.` : '',
+      older: at === -2 ? null : log[at + 1],
+      newer: at > 0 ? log[at - 1] : null,
+    };
     state.activeView = 'compare';
     renderMainView();
   } catch (err) {
     logError('Could not compare', err);
   }
+}
+
+function pickCompareSide(name) {
+  const { rel, from, to } = state.compare;
+  const other = name === 'from' ? to : from;
+  const options = { commits: rel, current: true, working: !!other.rev, chosen: state.compare[name].rev };
+  pickRevision(name === 'from' ? 'Compare from…' : 'Compare to…', options, (rev, label, commit) => {
+    const side = rev ? { rev, label, commit } : workingSide;
+    compareFile(rel, name === 'from' ? side : other, name === 'from' ? other : side);
+  });
+}
+
+function stepCompare(direction) {
+  const { rel, to, [direction]: commit } = state.compare;
+  if (commit) compareFile(rel, { rev: commit.hash, label: commit.short, commit }, to);
 }
 
 async function openFileHistory(rel) {
@@ -5864,6 +5939,15 @@ async function handleAction(action, el, ev) {
     case 'clear-history-compare':
       state.history.compare = null;
       renderMainView();
+      break;
+    case 'compare-pick':
+      pickCompareSide(el.dataset.side);
+      break;
+    case 'compare-step':
+      stepCompare(el.dataset.step);
+      break;
+    case 'compare-swap':
+      compareFile(state.compare.rel, state.compare.to, state.compare.from);
       break;
     case 'compare-history-working':
       compareHistoryCommit('working');

@@ -1515,6 +1515,50 @@ kbd {
   font-weight: 600;
 }
 
+.compare-head h2 {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.compare-sides {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
+.compare-side {
+  min-width: 0;
+  max-width: 260px;
+  padding: 0 6px 0 9px;
+}
+
+.compare-side .subject {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-muted);
+}
+
+.compare-side .commit-id {
+  font-family: var(--font-mono);
+}
+
+.compare-side .icon {
+  flex: none;
+  transform: rotate(90deg);
+}
+
+#compare-older .icon {
+  transform: rotate(180deg);
+}
+
+.compare-note {
+  padding: 8px 12px;
+  color: var(--text-muted);
+}
+
 .git-body {
   flex: 1;
   min-height: 0;

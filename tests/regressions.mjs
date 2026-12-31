@@ -287,7 +287,41 @@ const tests = {
     await page.waitForFunction(() => window.__tinta.state.activeView === 'compare');
     assert.equal((await called(page, 'git_diff_range')).at(-1).from, 'b'.repeat(40));
     assert.equal(await page.locator('#view-root .diff-cell.add').count(), 1, 'only the changed line is marked');
-    assert.equal(await page.evaluate(() => window.__tinta.state.compare.oldLabel), 'bbbbbbb');
+    // Both sides can be changed, stepped through and swapped.
+    const side = (name) => page.locator(`#compare-${name}`).innerText().then((t) => t.trim().replace(/\s+/g, ' '));
+    const last = async () => { const { from, to, reverse } = (await called(page, 'git_diff_range')).at(-1); return [from[0], to?.[0] ?? null, !!reverse]; };
+    const sides = async (from, to) => {
+      await page.waitForFunction(([a, b]) => { const c = window.__tinta.state.compare; return c.from.label === a && c.to.label === b; }, [from, to]);
+      await page.waitForFunction((a) => document.querySelector('#compare-from')?.textContent.includes(a), from);
+    };
+    assert.deepEqual([await side('from'), await side('to')], ['bbbbbbb Second feature', 'Working copy']);
+    assert.equal(await page.locator('#view-root .file-header').count(), 0, 'the file is named once');
+    assert.equal(await page.locator('#compare-older').isDisabled(), true);
+    await page.click('#compare-newer');
+    await sides('aaaaaaa', 'Working copy');
+    assert.equal(await page.locator('#compare-newer').isDisabled(), true);
+    await page.click('#compare-to');
+    assert.equal((await rows())[0], 'Working copy');
+    await page.locator('.palette-row', { hasText: 'Second feature' }).click();
+    await sides('aaaaaaa', 'bbbbbbb');
+    assert.deepEqual(await last(), ['a', 'b', false]);
+    await page.click('#compare-from');
+    assert.match(await page.textContent('.palette-row.selected'), /Initial commit/, 'starts on the version shown');
+    await page.keyboard.press('Escape');
+    await page.click('#compare-to');
+    await page.locator('.palette-row', { hasText: 'Working copy' }).click();
+    await sides('aaaaaaa', 'Working copy');
+    await page.focus('#compare-swap');
+    await page.keyboard.press('Enter');
+    await sides('Working copy', 'aaaaaaa');
+    assert.deepEqual(await last(), ['a', null, true]);
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'compare-swap', 'the keyboard stays on the button');
+    // A version without the file says so.
+    await page.evaluate(() => { window.__E2E__.missingAt = ['b'.repeat(40)]; });
+    await page.click('#compare-older');
+    await sides('aaaaaaa', 'aaaaaaa');
+    await page.click('#compare-older');
+    await page.getByText('This file does not exist in bbbbbbb.').waitFor();
     await page.keyboard.press('Escape');
     // Merging offers every branch but the current one.
     await page.click('[data-action="sidebar-tab"][data-tab="scm"]');

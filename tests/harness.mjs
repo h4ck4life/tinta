@@ -406,9 +406,9 @@ export function mockInitScript(hostPlatform) {
         return { ok: true, output: '' };
       case 'git_file_at_rev':
         if (args.rev === '') return E2E.gitBase?.[args.rel] ?? null;
-        return 'alpha\nold line\n';
+        return E2E.missingAt?.includes(args.rev) ? null : 'alpha\nold line\n';
       case 'git_file_history':
-        return E2E.commits;
+        return E2E.commits.slice(args.rev ? E2E.commits.findIndex((c) => c.hash === args.rev) : 0, args.limit);
       case 'git_rev_parse':
         return (E2E.commits.find((c) => c.hash.startsWith(args.rev)) || E2E.commits[0]).hash;
       case 'git_rebase_todo':
