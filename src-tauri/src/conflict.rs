@@ -41,11 +41,11 @@ pub fn resolve(text: &str, choice: &str) -> Result<Option<String>, String> {
             (At::Ours, '|') => At::Base,
             (At::Ours | At::Base, '=') => At::Theirs,
             (At::Theirs, '>') => At::Outside,
-            _ => return Err(format!("unexpected conflict marker at line {}", index + 1)),
+            _ => return Err(format!("The conflict marker on line {} is out of place. Fix the conflict in the editor instead.", index + 1)),
         };
     }
     if at != At::Outside {
-        return Err("a conflict block is never closed".into());
+        return Err("A conflict in this file has no end marker. Fix it in the editor instead.".into());
     }
     Ok(found.then_some(out))
 }

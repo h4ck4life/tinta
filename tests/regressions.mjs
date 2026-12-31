@@ -146,7 +146,7 @@ const tests = {
     await page.waitForFunction(() => document.querySelector('.preview-pane').scrollTop > 100);
     await page.evaluate(() => { document.querySelector('.preview-pane').scrollTop = 0; });
     await page.locator('.preview-pane a', { hasText: 'Out' }).click();
-    await page.getByText('points outside this workspace').first().waitFor();
+    await page.getByText('points to a file outside the open folder').first().waitFor();
     await page.locator('.preview-pane a', { hasText: 'Main' }).click();
     await page.waitForFunction(() => window.__tinta.state.groups.left.tabs.some((t) => t.rel === 'src/main.rs'));
   },
@@ -440,6 +440,42 @@ const tests = {
     });
   },
 
+  async 'errors say what happened in plain words'(open) {
+    const page = await open();
+    const fail = (cmd, error) => page.evaluate(([c, e]) => { window.__E2E__.errors = { [c]: e }; }, [cmd, error]);
+    const toast = page.locator('.toast.error').last().locator('.toast-text');
+    const openPicker = () => page.keyboard.press(`${MOD}+o`);
+    // The reason follows what did not work, with nothing technical in it.
+    await fail('pick_file', 'The disk is full. Free some space, then try again.');
+    await openPicker();
+    await page.locator('.toast.error').waitFor();
+    assert.equal(await toast.textContent(), 'Could not open the file. The disk is full. Free some space, then try again.');
+    assert.equal(await page.locator('.toast.error .btn').count(), 0);
+    // Technical text is one click away, whether it was marked as such or not.
+    for (const raw of ['The system reported a problem.\nDetails: odd (os error 42)', '15:59: execution error: Something odd (os error 42)']) {
+      await page.locator('.toast-close').last().click();
+      await fail('pick_file', raw);
+      await openPicker();
+      await page.locator('.toast.error').waitFor();
+      assert.doesNotMatch(await toast.textContent(), /odd|os error|Details:/);
+      await page.locator('.toast.error').getByText('Details').click();
+      assert.match(await page.locator('.git-error-card pre').textContent(), /odd \(os error 42\)/);
+      await page.keyboard.press('Escape');
+      await page.locator('.git-error-card').waitFor({ state: 'detached' });
+      await openPicker();
+      await page.locator('.toast.error').waitFor();
+    }
+    // Git's own words stay under the details too.
+    await page.evaluate(() => { window.__E2E__.errors = null; window.__E2E__.gitFails = { git_fetch: { context: 'Fetch failed' } }; });
+    await page.click('[data-action="sidebar-tab"][data-tab="scm"]');
+    await page.click('[data-action="git-fetch"]');
+    const card = page.locator('.git-error-card');
+    await card.waitFor();
+    assert.equal(await card.locator('.panel-header strong').textContent(), 'Could not fetch');
+    assert.equal(await card.locator('p').textContent(), 'What to do.');
+    assert.equal(await card.locator('details').getAttribute('open'), null);
+  },
+
   async 'completions say what each entry is'(open) {
     const page = await open(() => {
       window.__E2E__.localCompletions = [{ label: 'total', kind: 'word', detail: '×2' }, { label: 'tpl', kind: 'snippet', template: 'x' }];
@@ -676,7 +712,8 @@ const tests = {
       window.__E2E__.lspEvents.push({ kind: 'serverUnavailable', language: 'typescript', command: 'x', message: 'initialize failed: no TypeScript here' });
       window.__E2E__.emit('tinta-lsp');
     });
-    await page.locator('.toast', { hasText: 'no TypeScript here' }).waitFor();
+    await page.locator('.toast', { hasText: 'Code help for JavaScript and TypeScript is not available' }).getByText('Details').click();
+    await page.locator('.git-error-card pre', { hasText: 'no TypeScript here' }).waitFor();
   },
 
   async 'hover documentation wraps, stays by its word and closes on time'(open) {

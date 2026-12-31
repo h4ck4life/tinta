@@ -6,6 +6,7 @@ mod conflict;
 mod coverage;
 mod editor_logic;
 mod editorconfig;
+mod explain;
 mod format;
 mod lsp;
 mod offsets;

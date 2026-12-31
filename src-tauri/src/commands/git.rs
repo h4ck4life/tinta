@@ -62,7 +62,7 @@ pub fn classify_git_failure(raw: &str, context: &str) -> (String, Vec<String>) {
         || lower.contains("need to specify how to reconcile")
     {
         return (
-            "The branches diverged. Pull with rebase or merge to reconcile them.".into(),
+            "You and the server both have new commits, so the branches diverged. Rebase puts your commits after theirs; merge joins the two.".into(),
             vec!["pull-rebase".into(), "pull-merge".into()],
         );
     }
@@ -112,7 +112,7 @@ pub fn classify_git_failure(raw: &str, context: &str) -> (String, Vec<String>) {
         || lower.contains("terminal prompts disabled")
     {
         return (
-            "Git could not authenticate. Check your credentials, SSH keys or remote URL.".into(),
+            "The server did not accept your sign-in, so Git could not authenticate. Check your password, token or SSH key, and the address of the remote.".into(),
             vec!["retry".into()],
         );
     }
@@ -122,20 +122,36 @@ pub fn classify_git_failure(raw: &str, context: &str) -> (String, Vec<String>) {
         || lower.contains("cannot pull with rebase")
     {
         return (
-            "Commit or stash your local changes before running this Git operation.".into(),
+            "This would overwrite changes you have not committed. Commit or stash them first.".into(),
             vec!["stash".into(), "commit".into(), "retry".into()],
         );
     }
     if lower.contains("no configured push option validation") || lower.contains("push option") {
         return (
-            "The remote server rejected the push option.".into(),
+            "The server does not support the push options in Settings. Remove them, then try again.".into(),
             vec!["retry".into()],
         );
     }
     if lower.contains("repository not found") || lower.contains("does not appear to be a git repository") {
         return ("There is no repository at the remote's address, or you do not have access to it.".into(), vec!["retry".into()]);
     }
-    (String::new(), Vec::new())
+    let known = [
+        (&["not a valid branch name", "not a valid ref"][..], "This name is not allowed for a branch. Use letters, numbers, dashes and slashes, without spaces."),
+        (&["a branch named"][..], "There is already a branch with this name. Choose another one."),
+        (&["please tell me who you are", "empty ident name", "unable to auto-detect email"][..], "Git does not know who you are yet. In a terminal, set your name and email with git config --global user.name and user.email."),
+        (&["index.lock", "another git process"][..], "Another Git program is using this repository. Wait until it is done, then try again. If none is running, delete the lock file named in the details."),
+        (&["dubious ownership"][..], "This folder belongs to another user, so Git does not trust it. The details say how to allow it."),
+        (&["nothing to commit", "no changes added to commit", "nothing added to commit"][..], "There is nothing to commit. Stage some changes first."),
+        (&["the previous cherry-pick is now empty"][..], "These changes are already on this branch. Skip this commit to go on."),
+        (&["checked out at", "used by worktree"][..], "This branch is in use, here or in another copy of the repository. Switch to another branch there first."),
+        (&["is a merge but no -m option"][..], "This is a merge commit, which Tinta cannot apply or revert on its own."),
+        (&["unknown revision", "bad revision", "did not match any file(s) known to git", "ambiguous argument", "not something we can merge", "invalid upstream"][..], "Git cannot find this branch or commit. It may have been renamed or deleted."),
+        (&["no space left on device"][..], "The disk is full. Free some space, then try again."),
+        (&["could not run git"][..], "Git could not be started. Check that it is installed, then restart Tinta."),
+        (&["gpg failed to sign", "failed to write commit object"][..], "The commit could not be signed. Check your signing key, or turn signing off in Git's settings."),
+    ];
+    let guidance = known.iter().find(|(signs, _)| signs.iter().any(|sign| lower.contains(sign))).map_or("", |(_, text)| text);
+    (guidance.into(), Vec::new())
 }
 
 #[derive(Clone, Debug, Serialize, Default)]
@@ -736,13 +752,13 @@ pub fn git_apply_lines(
     args.extend(["--", &rel]);
     let current = run_git(&root_path, &args);
     let current = String::from_utf8(current.stdout)
-        .map_err(|_| failure("This file is not UTF-8, so its lines cannot be staged one by one", "Stage the whole file."))?;
+        .map_err(|_| failure("The lines of this file cannot be staged one by one, because it is not UTF-8 text.", "Stage the whole file."))?;
     if current != patch {
-        return Err(failure("The file changed since this diff was loaded", "Refresh the diff, then try again."));
+        return Err(failure("The file changed in the meantime.", "Refresh the diff, then try again."));
     }
     let reverse = staged || discard;
     let selected = select_patch_lines(&current, &lines.into_iter().collect(), reverse)
-        .ok_or_else(|| failure("No changed lines are selected", ""))?;
+        .ok_or_else(|| failure("Select at least one changed line first.", ""))?;
     let top = git_stdout(&root_path, &["rev-parse", "--show-toplevel"])
         .map(|t| std::path::PathBuf::from(t.trim_end_matches(['\n', '\r'])))
         .unwrap_or(root_path);
@@ -785,7 +801,7 @@ pub fn git_commit(root: String, message: String, amend: bool) -> Result<GitActio
     } else if amend {
         args.push("--no-edit");
     } else {
-        return Err(failure("Enter a commit message", ""));
+        return Err(failure("Enter a commit message first.", ""));
     }
     action_result(&root, &args, "Commit failed")
 }
@@ -1071,7 +1087,7 @@ pub fn git_create_branch(
 ) -> Result<GitActionResult, GitFailure> {
     let from = from.filter(|f| !f.is_empty());
     if name.starts_with('-') || from.as_deref().is_some_and(|f| f.starts_with('-')) {
-        return Err(failure("Branch names cannot start with a dash".to_string(), ""));
+        return Err(failure("A branch name cannot start with a dash.".to_string(), ""));
     }
     let mut args = if switch.unwrap_or(true) { vec!["checkout"] } else { vec!["branch"] };
     // A branch started from a remote one is still its own branch, so its first push publishes it.
@@ -1129,10 +1145,10 @@ pub fn git_delete_branch(root: String, name: String, force: bool) -> Result<GitA
 pub fn git_rebase_interactive(root: String, onto: String) -> Result<GitActionResult, GitFailure> {
     let root_path = paths::canonicalize(&root);
     if !detect_operation(&git_dir(&root_path)).0.is_empty() {
-        return Err(failure("Finish or abort the current Git operation first", ""));
+        return Err(failure("Another Git operation is not finished yet. Continue or abort it first.", ""));
     }
     if onto.starts_with('-') || git_stdout(&root_path, &["rev-parse", "--verify", "-q", &format!("{onto}^{{commit}}")]).is_none() {
-        return Err(failure(format!("Unknown branch or commit {onto}"), ""));
+        return Err(failure(format!("There is no branch or commit called {onto}."), ""));
     }
     if git_stdout(&root_path, &["rev-list", "--count", &format!("{onto}..HEAD")]).is_none_or(|n| n.trim() == "0") {
         return Err(failure(format!("No commits to rebase onto {onto}"), ""));
@@ -1200,7 +1216,7 @@ fn stash_name(root: &str, hash: &str) -> Result<String, GitFailure> {
         .iter()
         .position(|stash| stash.hash == hash)
         .map(|n| format!("stash@{{{n}}}"))
-        .ok_or_else(|| failure("That stash no longer exists", ""))
+        .ok_or_else(|| failure("This stash no longer exists.", ""))
 }
 
 /// The files a stash holds, new ones included.
@@ -1300,7 +1316,7 @@ pub fn git_write_rebase_todo(root: String, lines: Vec<String>) -> Result<(), Git
     };
     if todo.parent().is_none_or(|p| !p.is_dir()) {
         return Err(GitFailure {
-            message: "No interactive rebase is in progress".into(),
+            message: "No interactive rebase is in progress.".into(),
             stderr: String::new(),
             guidance: "Start an interactive rebase first.".into(),
             recovery: Vec::new(),
@@ -1308,8 +1324,8 @@ pub fn git_write_rebase_todo(root: String, lines: Vec<String>) -> Result<(), Git
         });
     }
     std::fs::write(&todo, lines.join("\n") + "\n").map_err(|e| GitFailure {
-        message: format!("Could not update rebase todo: {e}"),
-        stderr: e.to_string(),
+        message: format!("The list of steps could not be saved. {}", crate::explain::why(&e)),
+        stderr: String::new(),
         guidance: String::new(),
         recovery: Vec::new(),
         cancelled: false,
@@ -1738,6 +1754,16 @@ mod tests {
         assert!(g.contains("intercepting") && r.is_empty());
         let (g, _) = classify_git_failure("Host key verification failed.", "Push failed");
         assert!(g.contains("ssh"));
+        for (raw, says) in [
+            ("fatal: 'a b' is not a valid branch name", "not allowed"),
+            ("fatal: a branch named 'x' already exists", "already a branch"),
+            ("fatal: Unable to create '/r/.git/index.lock': File exists.", "Another Git program"),
+            ("Author identity unknown\n\n*** Please tell me who you are.", "who you are"),
+            ("Could not run git: No such file or directory (os error 2)", "installed"),
+        ] {
+            let (g, _) = classify_git_failure(raw, "Commit failed");
+            assert!(g.contains(says), "{raw}: {g}");
+        }
         let (g, _) = classify_git_failure("fatal: Authentication failed for 'https://example.com'", "Push failed");
         assert!(g.contains("authenticate"));
     }

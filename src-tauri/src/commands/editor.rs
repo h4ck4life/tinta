@@ -111,7 +111,7 @@ pub fn format_document(
     let root_path = paths::canonicalize(&root);
     // Formatters come from the project, or load plugins its settings name.
     if allow_external.unwrap_or(true) && !crate::trust::is_trusted(&root_path) {
-        return Err("This folder is not trusted, so its formatter was not run".into());
+        return Err("This folder is not trusted, so its formatter was not run.".into());
     }
     if allow_external.unwrap_or(true) {
         if let Some(plan) = format::external_format_plan(&root_path, &rel) {
@@ -123,7 +123,7 @@ pub fn format_document(
             });
         }
     }
-    Err("No formatter available for this file".into())
+    Err("There is no formatter for this kind of file.".into())
 }
 
 /// What `.editorconfig` files say about a file of the workspace.
@@ -203,7 +203,7 @@ pub fn coverage_load(root: String, path: Option<String>) -> Result<CoverageData,
     let report_path = match path {
         Some(p) if !p.trim().is_empty() => PathBuf::from(p),
         _ => coverage::auto_detect_report(&root_path)
-            .ok_or_else(|| "No coverage report found in this workspace".to_string())?,
+            .ok_or_else(|| "There is no coverage report in this folder. Run your tests with coverage first, or choose a report.".to_string())?,
     };
     let loaded = coverage::load_report(&root_path, &report_path)?;
     let modified_ms = loaded

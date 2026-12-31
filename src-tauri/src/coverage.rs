@@ -217,8 +217,8 @@ pub fn report_label(root: &Path, path: &Path) -> String {
 
 pub fn load_report(root: &Path, path: &Path) -> Result<LoadedCoverage, String> {
     let root = crate::paths::canonicalize(root);
-    let mut file = File::open(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?;
-    let meta = file.metadata().map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+    let mut file = File::open(path).map_err(|e| format!("The coverage report could not be opened. {}", crate::explain::why(&e)))?;
+    let meta = file.metadata().map_err(|e| format!("The coverage report could not be read. {}", crate::explain::why(&e)))?;
     if meta.len() > MAX_REPORT_BYTES {
         return Err(format!(
             "Coverage report is too large ({:.1} MB; limit 32 MB)",
@@ -229,17 +229,17 @@ pub fn load_report(root: &Path, path: &Path) -> Result<LoadedCoverage, String> {
     file.by_ref()
         .take(MAX_REPORT_BYTES.saturating_add(1))
         .read_to_end(&mut bytes)
-        .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+        .map_err(|e| format!("The coverage report could not be read. {}", crate::explain::why(&e)))?;
     if bytes.len() as u64 > MAX_REPORT_BYTES {
-        return Err("Coverage report is too large (limit 32 MB)".to_string());
+        return Err("The coverage report is too large. The limit is 32 MB.".to_string());
     }
     if bytes.is_empty() {
-        return Err("Coverage report is empty".to_string());
+        return Err("The coverage report is empty.".to_string());
     }
-    let text = String::from_utf8(bytes).map_err(|_| "Coverage report is not UTF-8 text".to_string())?;
+    let text = String::from_utf8(bytes).map_err(|_| "The coverage report is not a text file.".to_string())?;
     let report = parse_report(&root, &text)?;
     if report.files.is_empty() {
-        return Err("Coverage report has no files inside this workspace".to_string());
+        return Err("The coverage report is about files outside this folder.".to_string());
     }
     Ok(LoadedCoverage {
         report,
@@ -251,7 +251,7 @@ pub fn load_report(root: &Path, path: &Path) -> Result<LoadedCoverage, String> {
 fn parse_report(root: &Path, text: &str) -> Result<CoverageReport, String> {
     let trimmed = text.trim_start_matches('\u{feff}').trim_start();
     if trimmed.is_empty() {
-        return Err("Coverage report is empty".to_string());
+        return Err("The coverage report is empty.".to_string());
     }
     if trimmed.starts_with('<') {
         parse_cobertura(root, text)
@@ -333,7 +333,7 @@ fn parse_lcov(root: &Path, text: &str) -> Result<CoverageReport, String> {
             let Some(hits) = parts.next().and_then(|v| v.trim().parse::<u64>().ok()) else { continue };
             records += 1;
             if records > MAX_REPORT_RECORDS {
-                return Err("Coverage report has too many records (limit 2,000,000)".to_string());
+                return Err("The coverage report is too large. The limit is 2,000,000 lines.".to_string());
             }
             section
                 .hits
@@ -355,7 +355,7 @@ fn parse_lcov(root: &Path, text: &str) -> Result<CoverageReport, String> {
             };
             records += 1;
             if records > MAX_REPORT_RECORDS {
-                return Err("Coverage report has too many records (limit 2,000,000)".to_string());
+                return Err("The coverage report is too large. The limit is 2,000,000 lines.".to_string());
             }
             section
                 .branches
@@ -368,7 +368,7 @@ fn parse_lcov(root: &Path, text: &str) -> Result<CoverageReport, String> {
     }
     flush(&mut current, &mut entries);
     if entries.is_empty() {
-        return Err("LCOV report contains no source line records".to_string());
+        return Err("This LCOV report lists no covered lines.".to_string());
     }
     Ok(normalize_entries(root, entries, &[]))
 }
@@ -569,7 +569,7 @@ fn collect_cobertura_classes(
                     let Some((line0, coverage)) = parse_cobertura_line(line_open) else { continue };
                     *records += 1;
                     if *records > MAX_REPORT_RECORDS {
-                        return Err("Coverage report has too many records (limit 2,000,000)".to_string());
+                        return Err("The coverage report is too large. The limit is 2,000,000 lines.".to_string());
                     }
                     lines
                         .entry(line0)
@@ -592,7 +592,7 @@ fn parse_cobertura(root: &Path, text: &str) -> Result<CoverageReport, String> {
     let Some(coverage_node) = nodes.iter().find(|node| {
         matches!(node, XmlNode::Element { open, .. } if tag_name(open) == "coverage")
     }) else {
-        return Err("Coverage XML is not a Cobertura report (missing <coverage>)".to_string());
+        return Err("This XML file is not a Cobertura coverage report.".to_string());
     };
     let identity = std::slice::from_ref(coverage_node);
     let mut sources = Vec::new();
@@ -601,7 +601,7 @@ fn parse_cobertura(root: &Path, text: &str) -> Result<CoverageReport, String> {
     let mut records = 0usize;
     collect_cobertura_classes(identity, &mut entries, &mut records)?;
     if entries.is_empty() {
-        return Err("Cobertura report contains no class line records".to_string());
+        return Err("This Cobertura report lists no covered lines.".to_string());
     }
     Ok(normalize_entries(root, entries, &sources))
 }
@@ -788,13 +788,13 @@ mod tests {
         assert!(load_report(&root, &empty).unwrap_err().contains("empty"));
         let bad = root.join("bad.info");
         fs::write(&bad, "garbage\n").unwrap();
-        assert!(load_report(&root, &bad).unwrap_err().contains("no source line records"));
+        assert!(load_report(&root, &bad).unwrap_err().contains("no covered lines"));
         let xml = root.join("other.xml");
         fs::write(&xml, "<report><x/></report>").unwrap();
         assert!(load_report(&root, &xml).unwrap_err().contains("not a Cobertura"));
         let outside = root.join("outside.info");
         fs::write(&outside, "SF:../outside.js\nDA:1,1\nend_of_record\n").unwrap();
-        assert!(load_report(&root, &outside).unwrap_err().contains("no files inside this workspace"));
+        assert!(load_report(&root, &outside).unwrap_err().contains("outside this folder"));
         let _ = fs::remove_dir_all(&root);
     }
 
