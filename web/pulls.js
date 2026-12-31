@@ -288,7 +288,7 @@ export function conversationHtml(ui, pull, files) {
   const thread = (t) => `<div class="pull-place">${place(relOf(t.path), t.path, t)}</div>${threadHtml(ui, t)}`;
   const mine = ui.draft.comments;
   return `<div class="pull-page">
-    <div class="pull-card">${commentHtml(ui, { author: pull.author, at: pull.at, body: pull.body })}${words(pull.body) ? '' : '<div class="note">No description.</div>'}</div>
+    <div class="pull-text">${commentHtml(ui, { author: pull.author, at: pull.at, body: pull.body })}${words(pull.body) ? '' : '<div class="note">No description.</div>'}</div>
     ${checksHtml(pull.checks)}
     ${pull.started ? '<div class="pull-card note">You started a review on GitHub that is not sent. Finishing the review here sends its comments too.</div>' : ''}
     ${mine.length ? `<h3>Not sent yet</h3>${mine.map((c) => `<div class="pull-place">${place(c.rel, c.rel, c)}</div><div class="pull-thread">${unsentHtml(ui, 'comment', c)}</div>`).join('')}` : ''}
@@ -304,8 +304,7 @@ const DECISIONS = { APPROVED: 'approved', CHANGES_REQUESTED: 'changes requested'
 export function pullAbout(ui, pull) {
   const checks = checksState(pull.checks);
   const from = pull.head.owner === pull.author || pull.mine ? pull.head.name : `${pull.head.owner}:${pull.head.name}`;
-  return `<span class="pull-state state-${pull.draft && pull.state === 'OPEN' ? 'DRAFT' : pull.state}">${pull.draft && pull.state === 'OPEN' ? 'Draft' : STATE_WORDS[pull.state]}</span>
-    <span class="grow about">${escapeHtml(pull.author)} · <span class="commit-id">${escapeHtml(from)}</span> into <span class="commit-id">${escapeHtml(pull.base.name)}</span>${DECISIONS[pull.decision] ? ` · ${DECISIONS[pull.decision]}` : ''}${checks ? ` · <span class="dot dot-${checks}"></span> checks ${CHECK_WORDS[checks]}` : ''}</span>`;
+  return `<span class="pull-state state-${pull.draft && pull.state === 'OPEN' ? 'DRAFT' : pull.state}">${pull.draft && pull.state === 'OPEN' ? 'Draft' : STATE_WORDS[pull.state]}</span> · ${escapeHtml(pull.author)} · ${escapeHtml(from)} into ${escapeHtml(pull.base.name)}${DECISIONS[pull.decision] ? ` · ${DECISIONS[pull.decision]}` : ''}${checks ? ` · <span class="dot dot-${checks}"></span> checks ${CHECK_WORDS[checks]}` : ''}`;
 }
 
 /** One pull request in a list. */

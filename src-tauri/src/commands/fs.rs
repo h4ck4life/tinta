@@ -659,36 +659,71 @@ pub fn reveal_in_file_manager(root: String, rel: String) -> Result<(), String> {
     }
     // Explorer would open another folder without a word.
     std::fs::symlink_metadata(&path).map_err(|e| why(&e))?;
-    let mut child = reveal_command(&path).stdin(std::process::Stdio::null()).spawn().map_err(|e| why(&e))?;
-    std::thread::spawn(move || child.wait());
-    Ok(())
+    reveal(&path)
 }
 
+/// Asks Explorer itself. Its command line opens Documents for paths it does not understand, and
+/// does not always select the item.
 #[cfg(windows)]
-fn reveal_command(path: &Path) -> std::process::Command {
-    use std::os::windows::process::CommandExt;
-    let mut command = crate::proc::command("explorer");
-    command.raw_arg(explorer_select(&path.to_string_lossy()));
-    command
+fn reveal(path: &Path) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ILCreateFromPathW(path: *const u16) -> *mut c_void;
+        fn ILFree(item: *mut c_void);
+        fn SHOpenFolderAndSelectItems(folder: *const c_void, count: u32, items: *const *const c_void, flags: u32) -> i32;
+    }
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(reserved: *const c_void, mode: u32) -> i32;
+        fn CoUninitialize();
+    }
+    const APARTMENT_THREADED: u32 = 2;
+    let wide: Vec<u16> = windows_path(path).encode_wide().chain([0]).collect();
+    // On a thread of its own, as the call needs one that is set up for it.
+    let shown = std::thread::spawn(move || {
+        // SAFETY: `wide` ends in a zero and outlives the calls, and the item is checked and freed once.
+        unsafe {
+            let ready = CoInitializeEx(std::ptr::null(), APARTMENT_THREADED) >= 0;
+            let item = ILCreateFromPathW(wide.as_ptr());
+            let shown = !item.is_null() && SHOpenFolderAndSelectItems(item, 0, std::ptr::null(), 0) >= 0;
+            if !item.is_null() {
+                ILFree(item);
+            }
+            if ready {
+                CoUninitialize();
+            }
+            shown
+        }
+    });
+    if shown.join().unwrap_or(false) {
+        Ok(())
+    } else {
+        Err("File Explorer did not open.".into())
+    }
+}
+
+/// Paths in the workspace are kept with `/`, which Explorer does not take.
+#[cfg(any(windows, test))]
+fn windows_path(path: &Path) -> std::ffi::OsString {
+    path.to_string_lossy().replace('/', "\\").into()
 }
 
 #[cfg(not(windows))]
-fn reveal_command(path: &Path) -> std::process::Command {
+fn reveal(path: &Path) -> Result<(), String> {
+    let mut command;
     if cfg!(target_os = "macos") {
         // Plain `open` would start an app, which is a folder on a Mac.
-        let mut command = crate::proc::command("open");
+        command = crate::proc::command("open");
         command.arg("-R").arg(path);
-        return command;
+    } else {
+        command = crate::proc::command("xdg-open");
+        command.arg(if path.is_dir() { path } else { path.parent().unwrap_or(path) });
     }
-    let mut command = crate::proc::command("xdg-open");
-    command.arg(if path.is_dir() { path } else { path.parent().unwrap_or(path) });
-    command
-}
-
-/// Explorer reads its own command line: only backslashes, and quotes around the path alone.
-#[cfg(any(windows, test))]
-fn explorer_select(path: &str) -> String {
-    format!("/select,\"{}\"", path.replace('/', "\\"))
+    let mut child = command.stdin(std::process::Stdio::null()).spawn().map_err(|e| why(&e))?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
 }
 
 #[tauri::command]
@@ -830,7 +865,7 @@ mod tests {
 
     #[test]
     fn the_open_folder_and_what_is_in_it_can_be_revealed() {
-        assert_eq!(explorer_select("C:\\My Work\\src/main.rs"), "/select,\"C:\\My Work\\src\\main.rs\"");
+        assert_eq!(windows_path(Path::new("C:\\My Work\\src/main.rs")), "C:\\My Work\\src\\main.rs");
         let root = temp_root("reveal");
         let r = root.to_string_lossy().into_owned();
         let missing = reveal_in_file_manager(r.clone(), "gone.txt".into()).unwrap_err();

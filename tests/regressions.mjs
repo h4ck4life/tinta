@@ -1543,12 +1543,17 @@ const tests = {
     assert.equal(await page.getAttribute('.review-file[data-rel="src/moved.js"] .viewed-box', 'aria-checked'), 'true');
     // A file that changes after it was viewed is to be viewed again.
     await page.evaluate(() => { const p = window.__E2E__.patches; p['src/moved.js'] = p['src/moved.js'].replace('last = 1', 'last = 2'); });
-    await page.click('[data-action="review-refresh"]');
+    const choose = async (name) => {
+      await page.click('#review-more');
+      await page.locator('.context-menu button', { hasText: name }).click();
+    };
+    await choose('Refresh');
     await page.click('.review-file[data-rel="src/moved.js"]');
     await shown('src/moved.js');
     await page.waitForFunction(() => /0 viewed/.test(document.querySelector('#view-root .section-title').textContent));
     // Spacing can be left out.
-    await page.click('#review-space');
+    await choose('Ignore Spacing');
+    await page.getByText('Spacing ignored').waitFor();
     await page.waitForFunction(() => window.__E2E__.calls.some((c) => c.cmd === 'git_diff_range' && c.args.ignoreSpace));
     // One commit alone, and back.
     await page.locator('.review-commit', { hasText: 'Second feature' }).click();
@@ -1783,8 +1788,9 @@ const tests = {
 
     // A comment stands below its line, on either layout.
     await page.click('.review-file[data-rel="note.txt"]');
-    for (const mode of ['split', 'unified']) {
-      await page.click(`[data-action="diff-mode"][data-mode="${mode}"]`);
+    for (const name of ['Side by Side', 'Unified']) {
+      await page.click('#review-more');
+      await page.locator('.context-menu button', { hasText: name }).click();
       await page.waitForSelector('.diff-view .pull-thread[data-thread="T1"]');
       assert.match(await page.evaluate(() => document.querySelector('.pull-thread[data-thread="T1"]').closest('.pull-note').previousElementSibling.textContent), /TWO/);
     }

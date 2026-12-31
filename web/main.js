@@ -4050,6 +4050,23 @@ function reviewDetailHtml(r) {
     <div class="git-detail-scroll">${notes?.top || ''}${body}</div>`;
 }
 
+/** How to show the changes, and what is not needed all the time. */
+function reviewMenuItems() {
+  const { review: r } = state;
+  const show = (mode, label) => ({ label, checked: state.diffMode === mode, action: () => { state.diffMode = mode; renderMainView(); } });
+  return [
+    ...(r.rel == null ? [] : [
+      show('split', 'Side by Side'),
+      show('unified', 'Unified'),
+      { separator: true },
+      { label: 'Ignore Spacing', checked: !!r.space, action: () => handleAction('review-space', document.body) },
+      { separator: true },
+    ]),
+    { label: 'Refresh', action: () => (r.number ? reloadPull(r) : reloadReview()) },
+    ...(r.pull ? [{ label: 'Open on GitHub', action: () => openRenderedLink(r.pull.url) }] : []),
+  ];
+}
+
 function renderReviewView(root) {
   const { review: r } = state;
   const sum = (key) => r.files.reduce((n, f) => n + (f[key] || 0), 0);
@@ -4066,7 +4083,8 @@ function renderReviewView(root) {
           ${compareSide('to', r.to, 'review-pick')}
         </div>`
     : `${r.whole ? '<button class="btn" data-action="review-whole">All Changes</button>' : ''}<h2 class="subject" title="${escapeHtml(commit?.subject || '')}">${escapeHtml(commit?.subject || r.to.label)}</h2>`;
-  const about = r.number ? pullBarHtml(r) : commit ? `<div class="review-about">
+  const below = !r.number ? '' : `<div class="pull-about">${r.pull ? pulls.pullAbout(pullUi(r), r.pull) : r.error ? '' : 'Loading from GitHub…'}</div>`;
+  const about = !r.number && commit ? `<div class="review-about">
       <div class="meta">${escapeHtml(commit.author || '')} · ${escapeHtml(formatDate(commit.date))} · ${escapeHtml(commit.short || r.to.label)}</div>
       ${r.body ? `<div class="commit-body">${escapeHtml(r.body)}</div>` : ''}
     </div>` : '';
@@ -4077,12 +4095,11 @@ function renderReviewView(root) {
       ${log.map((c) => oneRow(c.hash, c.subject, `${c.short} · ${c.author} · ${formatDate(c.date)}`, !r.from && c.hash === r.to.rev)).join('')}` : '';
   root.innerHTML = `
     <div class="git-workspace">
-      <div class="git-header compare-head">
-        ${heading}
-        <span class="grow"></span>
-        <button class="btn" id="review-space" data-action="review-space" aria-pressed="${r.space}" title="Leave out changes that are only spaces or empty lines">Ignore Spacing</button>
-        ${diffModeToggle()}
-        <button class="icon-btn" data-action="review-refresh" title="Refresh" aria-label="Refresh">${icon('refresh')}</button>
+      <div class="git-header compare-head review-top">
+        ${r.number ? `<div class="grow pull-head">${heading}${below}</div>` : `${heading}<span class="grow"></span>`}
+        ${r.space ? '<span class="note">Spacing ignored</span>' : ''}
+        ${r.number ? pullButtonsHtml(r) : ''}
+        <button class="icon-btn" id="review-more" data-action="review-more" data-menu aria-haspopup="menu" title="View and more" aria-label="View and more">${icon('more')}</button>
         <button class="icon-btn" data-action="close-view" title="Close" aria-label="Close">${icon('close')}</button>
       </div>
       ${about}
@@ -5271,18 +5288,15 @@ async function settlePullComments(r) {
   savePullDraft(r);
 }
 
-function pullBarHtml(r) {
-  if (!r.pull) return `<div class="review-about pull-bar"><span class="note grow">${r.error ? '' : 'Loading from GitHub…'}</span></div>`;
+/** What can be done with the pull request that is open. */
+function pullButtonsHtml(r) {
+  if (!r.pull) return '';
   const { pull, draft } = r;
   const problem = pulls.mergeProblem(pull);
   const size = pulls.draftSize(draft);
-  return `<div class="review-about pull-bar">
-    ${pulls.pullAbout(pullUi(r), pull)}
-    ${r.busy ? '<span class="spinner"></span>' : ''}
-    <button class="icon-btn" data-action="open-link" data-path="${escapeHtml(pull.url)}" title="Open on GitHub" aria-label="Open on GitHub">${icon('link')}</button>
+  return `${r.busy ? '<span class="spinner"></span>' : ''}
     ${pull.state === 'OPEN' && pull.mayMerge ? `<button class="btn" id="pull-merge" data-action="pull-merge" ${problem || r.sending ? 'disabled' : ''} title="${escapeHtml(problem || `Merge into ${pull.base.name}`)}">Merge…</button>` : ''}
-    <button class="btn primary" id="pull-finish" data-action="pull-finish" ${r.sending ? 'disabled' : ''}>${r.sending ? 'Sending…' : `Finish Review${size ? ` (${size})` : ''}…`}</button>
-  </div>`;
+    <button class="btn primary" id="pull-finish" data-action="pull-finish" ${r.sending ? 'disabled' : ''}>${r.sending ? 'Sending…' : `Finish Review${size ? ` (${size})` : ''}…`}</button>`;
 }
 
 /** How many open comments a file has. */
@@ -7067,9 +7081,8 @@ async function handleAction(action, el, ev) {
     case 'review-pick':
       pickReviewSide(el.dataset.side);
       break;
-    case 'review-refresh':
-      if (state.review.number) reloadPull(state.review);
-      else reloadReview();
+    case 'review-more':
+      toggleMenu(el, reviewMenuItems);
       break;
     case 'pulls-fold':
       state.pulls.folded = !state.pulls.folded;

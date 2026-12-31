@@ -1801,50 +1801,27 @@ kbd {
   flex-wrap: wrap;
 }
 
-.pull-bar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
+.review-top {
+  padding: 8px 8px 8px 14px;
 }
 
-.pull-bar .about {
-  min-width: 0;
+.pull-head {
+  min-width: 200px;
+}
+
+.pull-about {
+  margin-top: 2px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: var(--fs-m);
-  color: var(--text-muted);
-}
-
-.pull-bar .commit-id {
-  font-family: var(--font-mono);
-  color: var(--text);
-}
-
-.pull-state {
-  flex: none;
-  padding: 1px 8px;
-  border-radius: 99px;
   font-size: var(--fs-s);
-  font-weight: 600;
   color: var(--text-muted);
-  background: var(--bg-active);
 }
 
-.pull-state.state-OPEN {
-  color: var(--diff-add-fg);
-  background: var(--diff-add-bg);
-}
-
-.pull-state.state-MERGED {
-  color: var(--accent);
-  background: var(--accent-soft);
-}
-
-.pull-state.state-CLOSED {
-  color: var(--diff-del-fg);
-  background: var(--diff-del-bg);
-}
+.pull-state { font-weight: 600; }
+.pull-state.state-OPEN { color: var(--success); }
+.pull-state.state-MERGED { color: var(--accent); }
+.pull-state.state-CLOSED { color: var(--danger); }
 
 .dot {
   display: inline-block;
@@ -2079,6 +2056,11 @@ kbd {
 
 .pull-place {
   margin-top: 12px;
+}
+
+/* The description is the page itself, not a card on it. */
+.pull-text {
+  padding: 4px 0 10px;
 }
 
 .pull-card summary {
