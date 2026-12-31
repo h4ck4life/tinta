@@ -722,7 +722,8 @@ const tests = {
     // Git's own words stay under the details too.
     await page.evaluate(() => { window.__E2E__.errors = null; window.__E2E__.gitFails = { git_fetch: { context: 'Fetch failed' } }; });
     await page.click('[data-action="sidebar-tab"][data-tab="scm"]');
-    await page.click('[data-action="git-fetch"]');
+    await page.click('[data-action="git-more"]');
+    await page.getByRole('menuitem', { name: 'Fetch', exact: true }).click();
     const card = page.locator('.git-error-card');
     await card.waitFor();
     assert.equal(await card.locator('.panel-header strong').textContent(), 'Could not fetch');
@@ -1260,6 +1261,7 @@ const tests = {
     await page.click('[data-action="sidebar-tab"][data-tab="search"]');
     await page.fill('#search-query', 'needle');
     await page.waitForSelector('.search-hit');
+    await page.click('[data-action="search-more"]');
     await page.fill('#search-replace', 'pin');
     const hit = page.locator('.search-hit[data-rel="src/main.rs"]');
     await hit.hover();
@@ -1271,7 +1273,13 @@ const tests = {
   async 'a new branch can start anywhere'(open) {
     const page = await open();
     await page.click('[data-action="sidebar-tab"][data-tab="scm"]');
-    await page.click('[data-action="new-branch"]');
+    await page.click('#branch-button');
+    await page.fill('#palette-input', 'my idea');
+    await page.locator('.palette-row', { hasText: 'New branch “my-idea”' }).click();
+    assert.equal(await page.inputValue('#prompt-input'), 'my idea');
+    await page.keyboard.press('Escape');
+    await page.click('#branch-button');
+    await page.locator('.palette-row', { hasText: 'New Branch…' }).click();
     const create = button(page, 'Create Branch');
     const note = page.locator('#prompt-note');
     assert.equal(await create.isDisabled(), true);
@@ -1306,7 +1314,8 @@ const tests = {
       await page.click('[data-action="git-more"]');
       await page.locator('.context-menu button', { hasText: name }).click();
     };
-    await choose('Check Out Remote Branch');
+    await page.click('#branch-button');
+    await page.locator('.palette-row', { hasText: 'Check Out Remote Branch' }).click();
     await page.locator('.palette-row', { hasText: 'origin/topic' }).click();
     await waitCall(page, 'git_checkout_remote');
     await page.waitForFunction(() => !window.__tinta.state.gitBusy);
@@ -1316,7 +1325,7 @@ const tests = {
     await page.waitForSelector('#rebase-todo-input');
     assert.equal((await called(page, 'git_rebase_interactive'))[0].onto, 'HEAD~2');
     await page.keyboard.press('Escape');
-    await choose('Push with Options');
+    await runCommand(page, 'Push with Options…');
     await page.fill('#prompt-input', 'ci.skip  x=1');
     await page.keyboard.press('Enter');
     await waitCall(page, 'git_push');
@@ -1347,7 +1356,7 @@ const tests = {
     await page.locator('#sidebar-panel').getByText('not trusted').waitFor();
     await page.click('[data-action="trust-folder"]');
     await button(page, 'Trust Folder').click();
-    await page.waitForSelector('#branch-select');
+    await page.waitForSelector('#branch-button');
     assert.equal((await called(page, 'trust_folder'))[0].root, '/ws');
   },
 
@@ -1483,7 +1492,7 @@ const tests = {
       };
     });
     await page.click('.side-tab[data-tab="scm"]');
-    await page.waitForSelector('#branch-select');
+    await page.waitForSelector('#branch-button');
     assert.ok(await page.evaluate(() => {
       const right = document.getElementById('sidebar').getBoundingClientRect().right;
       return [...document.querySelectorAll('#sidebar-panel button, #sidebar-panel select')].every((el) => el.getBoundingClientRect().right <= right);
@@ -1645,7 +1654,8 @@ const tests = {
     // Opening a file from elsewhere shows where it is.
     await page.evaluate(() => window.__tinta.openFile('docs/deep/one.md'));
     await page.waitForSelector('.tree-row.selected[data-rel="docs/deep/one.md"]');
-    await page.click('[data-action="collapse-tree"]');
+    await page.click('[data-action="files-more"]');
+    await page.getByRole('menuitem', { name: 'Collapse All Folders' }).click();
     await page.waitForFunction(() => ![...document.querySelectorAll('.tree-row')].some((r) => r.dataset.rel.includes('/')));
     assert.equal(await page.getAttribute('#open-folder-name', 'title'), '/ws');
     // A long path loses its middle, never its end.
@@ -1698,6 +1708,7 @@ const tests = {
     await page.keyboard.press(`${MOD}+Shift+f`);
     await page.fill('#search-query', 'needle');
     await page.waitForSelector('.search-hit');
+    await page.click('[data-action="search-more"]');
     await page.fill('#search-replace', 'pin');
     await page.click('[data-action="replace-all"]');
     await page.waitForSelector('.replace-files');
@@ -2158,13 +2169,13 @@ const tests = {
     const page = await open();
     await page.click('[data-action="sidebar-tab"][data-tab="scm"]');
     const sync = page.locator('.scm-sync').first();
-    assert.match(await sync.textContent(), /origin\/main · fetched just now/);
+    assert.match(await sync.textContent(), /^checked just now$/);
     await page.evaluate(() => { window.__E2E__.gitHangs = 'git_push'; });
     await page.click('[data-action="git-push"]');
     await page.waitForSelector('[data-action="git-push"] .spinner');
     assert.match(await page.textContent('#statusbar'), /Pushing… \(cancel\)/);
     assert.doesNotMatch(await page.textContent('#statusbar'), /failed/);
-    assert.equal(await page.isDisabled('#branch-select'), true);
+    assert.equal(await page.isDisabled('#branch-button'), true);
     await sync.locator('[data-action="git-cancel"]').click();
     await page.waitForFunction(() => !window.__tinta.state.gitBusy);
     assert.match(await page.textContent('#statusbar'), /Push cancelled/);
@@ -2233,7 +2244,9 @@ const tests = {
     await page.getByText('origin/main was deleted on the server').waitFor();
     await show({ upstream: '', upstreamGone: false, hasRemote: false });
     await page.getByText('No remote yet').waitFor();
-    await push.click();
+    assert.equal(await push.count(), 0, 'there is nowhere to push to');
+    await page.click('[data-action="git-more"]');
+    await page.getByRole('menuitem', { name: 'Publish', exact: true }).click();
     await page.fill('#prompt-input', 'git@example.com:me/x.git');
     await show({ hasRemote: true });
     await page.waitForFunction(() => window.__tinta.state.git.hasRemote);
@@ -2242,16 +2255,81 @@ const tests = {
     assert.equal((await called(page, 'git_add_remote'))[0].url, 'git@example.com:me/x.git');
   },
 
+  async 'the Git panel offers only what makes sense now'(open) {
+    const page = await open();
+    await page.click('[data-action="sidebar-tab"][data-tab="scm"]');
+    const show = (change) => page.evaluate((c) => {
+      window.__E2E__.status = { ...window.__tinta.state.git, ...c };
+      window.dispatchEvent(new Event('focus'));
+    }, change);
+    const button = async (text, action) => {
+      await page.waitForFunction(([t, a]) => {
+        const el = document.getElementById('git-sync');
+        return el?.textContent.trim() === t && el.dataset.action === a;
+      }, [text, action]);
+    };
+    await button('Push 1', 'git-push');
+    await show({ ahead: 3, behind: 2 });
+    await button('Pull 2', 'git-pull');
+    await page.getByText('Also 3 to push').waitFor();
+    await show({ ahead: 0, behind: 0, upstream: 'origin/main' });
+    await button('', 'git-fetch');
+    await page.getByText('Up to date').waitFor();
+    await show({ upstream: 'origin/other' });
+    await page.getByText('Follows origin/other').waitFor();
+    // Without changes there is no commit box, until the last commit is to be amended.
+    await page.waitForSelector('#commit-message');
+    await show({ staged: [], unstaged: [], conflicts: [], changes: [], upstream: 'origin/main' });
+    await page.getByText('No changes', { exact: true }).waitFor();
+    assert.equal(await page.locator('#commit-message').count(), 0);
+    await page.click('[data-action="git-more"]');
+    await page.locator('.context-menu button', { hasText: 'Amend Last Commit' }).click();
+    await page.waitForFunction(() => document.getElementById('commit-message')?.value === 'Previous message' && document.activeElement.id === 'commit-message');
+    await page.click('#commit-amend');
+    await page.locator('#commit-message').waitFor({ state: 'detached' });
+    for (const [action, view] of [['show-review', 'review'], ['show-history', 'history']]) {
+      await page.click(`.nav-row[data-action="${action}"]`);
+      await page.waitForFunction((v) => window.__tinta.state.activeView === v, view);
+    }
+  },
+
+  async 'the text in every sidebar panel starts at the same edge'(open) {
+    const page = await open(() => { window.__E2E__.pulls = {}; });
+    const starts = (selector) => page.evaluate((sel) => [...document.querySelectorAll(sel)].map((el) => {
+      const range = document.createRange();
+      const text = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, { acceptNode: (n) => (n.data.trim() ? 1 : 2) }).nextNode();
+      if (el.matches('input, textarea')) return Math.round(el.getBoundingClientRect().left + parseFloat(getComputedStyle(el).paddingLeft) + parseFloat(getComputedStyle(el).borderLeftWidth));
+      range.setStart(text, text.data.search(/\S/));
+      range.setEnd(text, text.data.length);
+      return Math.round(range.getBoundingClientRect().left);
+    }), selector);
+    const check = async (selector, least) => {
+      const at = await starts(selector);
+      assert.ok(at.length >= least, `${selector}: ${at}`);
+      assert.deepEqual([...new Set(at)], [14], `${selector}: ${at}`);
+    };
+    await page.waitForSelector('#tree-filter');
+    await check('#open-folder-name, #tree-filter', 2);
+    await page.click('.side-tab[data-tab="search"]');
+    await page.click('[data-action="search-more"]');
+    await check('.sidebar .input, .sidebar .empty-hint', 5);
+    await page.click('.side-tab[data-tab="scm"]');
+    await page.getByText('No open pull requests').waitFor();
+    await check('#branch-button, .scm-sync, .section-title, .change-row .status, .nav-row, .sidebar .empty-hint, #commit-message', 11);
+    await page.evaluate(() => window.__tinta.state.diagnostics.clear());
+    await page.click('.side-tab[data-tab="problems"]');
+    await check('.sidebar .empty-hint', 1);
+  },
+
   async 'automatic fetch is off until it is turned on'(open) {
     const page = await open();
     await page.click('[data-action="sidebar-tab"][data-tab="scm"]');
     await page.evaluate(() => { window.__E2E__.status = { ...window.__tinta.state.git, lastFetch: Date.now() - 3600e3 }; window.dispatchEvent(new Event('focus')); });
-    await page.getByText('fetched 1 h ago').waitFor();
+    await page.getByText('checked 1 h ago').waitFor();
     await page.waitForTimeout(5000);
     assert.equal((await called(page, 'git_fetch')).length, 0);
     await page.evaluate(() => { window.__E2E__.gitHangs = 'git_fetch'; });
-    await page.click('[data-action="git-more"]');
-    await page.locator('.context-menu button', { hasText: 'Fetch Automatically' }).click();
+    await runCommand(page, 'Toggle Automatic Fetch');
     await waitCall(page, 'git_fetch');
     assert.equal(await page.isDisabled('[data-action="git-push"]'), false, 'it stays out of the way');
     // What the user asks for goes first.

@@ -153,6 +153,7 @@ const state = {
   lspWaiters: new Map(),
   search: {
     query: '',
+    more: false, // whether the fields for replacing and choosing files are shown
     replace: '',
     include: '',
     exclude: '',
@@ -1154,7 +1155,7 @@ function applyDomSettings() {
   const toggleBtn = document.querySelector('[data-action="toggle-sidebar"]');
   toggleBtn?.classList.toggle('active', state.settings.sidebarOpen);
   document.getElementById('project-title').title = state.root || '';
-  document.getElementById('project-title').textContent = state.projectName ? `${state.projectName}${state.git?.isRepo && state.git.branch ? ' — ' + state.git.branch : ''}` : '';
+  document.getElementById('project-title').textContent = state.projectName || '';
 }
 
 function wireGlobalEvents() {
@@ -1491,8 +1492,6 @@ function onDocumentChange(ev) {
     scheduleSessionSave();
   } else if (t.dataset?.promptField && state.prompt) {
     state.prompt.fields[t.dataset.promptField] = t.type === 'checkbox' ? t.checked : t.value;
-  } else if (t.id === 'branch-select') {
-    checkoutBranch(t.value);
   } else if (t.id === 'commit-amend') {
     setAmend(t.checked);
   }
@@ -2853,27 +2852,34 @@ function folderMenuItems() {
   ];
 }
 
+function filesMenuItems() {
+  return [
+    { label: 'New File…', action: () => promptNewFile(currentDirContext()) },
+    { label: 'New Folder…', action: () => promptNewFolder(currentDirContext()) },
+    { separator: true },
+    { label: 'Collapse All Folders', action: collapseTree },
+    { label: 'Refresh Files', action: () => refreshTree() },
+  ];
+}
+
+/** Shows that a name opens a menu or a list. */
+const MENU_ARROW = `<span class="menu-arrow">${icon('chevron')}</span>`;
+
 function renderFilesPanel(panel) {
-  const fileCount = state.tree.filter((e) => !e.isDir).length;
-  const folderCount = state.tree.length - fileCount;
   const filtering = !!state.treeFilter.trim();
   state.treeEntries = visibleTreeEntries();
   panel.innerHTML = `
     <div class="folder-row">
-      <button class="folder-name" id="open-folder-name" data-action="folder-menu" data-menu aria-haspopup="menu" title="${escapeHtml(state.root)}" aria-label="${escapeHtml(`Open folder: ${state.root}`)}"><strong>${escapeHtml(state.projectName || state.root)}</strong><span class="dir"></span></button>
-      <button class="icon-btn" data-action="collapse-tree" title="Collapse all folders" aria-label="Collapse all folders">${icon('collapse')}</button>
+      <button class="folder-name" id="open-folder-name" data-action="folder-menu" data-menu aria-haspopup="menu" title="${escapeHtml(state.root)}" aria-label="${escapeHtml(`Open folder: ${state.root}`)}"><strong>${escapeHtml(state.projectName || state.root)}</strong>${MENU_ARROW}<span class="dir"></span></button>
+      <button class="icon-btn" data-action="new-file" title="New file" aria-label="New file">${icon('plus')}</button>
+      <button class="icon-btn" data-action="files-more" data-menu aria-haspopup="menu" title="More file actions" aria-label="More file actions">${icon('more')}</button>
     </div>
     <div class="panel-header">
       <input id="tree-filter" class="input grow" aria-label="Filter files" placeholder="Filter files" value="${escapeHtml(state.treeFilter)}" spellcheck="false" />
-      <button class="icon-btn" data-action="new-file" title="New file" aria-label="New file">${icon('file-plus')}</button>
-      <button class="icon-btn" data-action="new-folder" title="New folder" aria-label="New folder">${icon('folder-plus')}</button>
-      <button class="icon-btn" data-action="refresh-tree" title="Refresh files" aria-label="Refresh files">${icon('refresh')}</button>
     </div>
     <div class="panel-scroll" id="tree-list" role="tree" aria-label="Files" tabindex="0"></div>
     <div class="panel-footer">
-      ${state.treeTruncated
-        ? `<span class="tree-truncated" title="Files past this limit are not in the file list, Go to File or search. Open a smaller folder to reach them.">First ${fileCount} files only</span>`
-        : `<span>${counted(fileCount, 'file')} · ${counted(folderCount, 'folder')}</span>`}
+      ${state.treeTruncated ? `<span class="tree-truncated" title="Files past this limit are not in the file list, Go to File or search. Open a smaller folder to reach them.">First ${state.tree.filter((e) => !e.isDir).length} files only</span>` : ''}
       <span id="tree-shown">${filtering ? `${state.treeEntries.length} shown` : ''}</span>
     </div>
   `;
@@ -3167,6 +3173,8 @@ async function runWorkspaceSearch(quiet = false) {
   renderStatusBar();
 }
 
+const narrowed = (s) => !!(s.include.trim() || s.exclude.trim());
+
 function renderSearchPanel(panel) {
   const s = state.search;
   panel.innerHTML = `
@@ -3179,14 +3187,11 @@ function renderSearchPanel(panel) {
           <button class="toggle ${s.regex ? 'active' : ''}" aria-pressed="${s.regex}" data-action="search-option" data-option="regex" title="Regular expression">.*</button>
         </span>
       </div>
-      <button class="icon-btn" data-action="run-search" title="Search again" aria-label="Search again">${icon('refresh')}</button>
-      <input id="search-replace" class="input" aria-label="Replace with" placeholder="Replace with" value="${escapeHtml(s.replace)}" spellcheck="false" />
+      <button class="icon-btn ${s.more || narrowed(s) || s.replace ? 'active' : ''}" data-action="search-more" aria-expanded="${s.more}" title="Replace, and choose files" aria-label="Replace, and choose files">${icon('config')}</button>
+      ${s.more ? `<input id="search-replace" class="input" aria-label="Replace with" placeholder="Replace with" value="${escapeHtml(s.replace)}" spellcheck="false" />
       <button class="icon-btn" data-action="replace-all" title="Replace all" aria-label="Replace all" ${!s.query ? 'disabled' : ''}>${icon('replace')}</button>
-      <div class="field-pair">
-        <input id="search-include" class="input" aria-label="Files to include" placeholder="Include *.rs" title="Files to include, for example *.rs, src/**" value="${escapeHtml(s.include)}" spellcheck="false" />
-        <input id="search-exclude" class="input" aria-label="Files to exclude" placeholder="Exclude" title="Files to leave out" value="${escapeHtml(s.exclude)}" spellcheck="false" />
-      </div>
-      <button class="icon-btn" data-action="search-limits" title="Search limits" aria-label="Search limits">${icon('config')}</button>
+      <input id="search-include" class="input wide" aria-label="Files to include" placeholder="Only in, such as *.rs, src/**" value="${escapeHtml(s.include)}" spellcheck="false" />
+      <input id="search-exclude" class="input wide" aria-label="Files to exclude" placeholder="Not in" value="${escapeHtml(s.exclude)}" spellcheck="false" />` : ''}
     </div>
     <div id="search-results" class="panel-scroll"></div>
   `;
@@ -3211,7 +3216,8 @@ function renderSearchResults() {
   const results = document.getElementById('search-results');
   if (!results) return;
   const s = state.search;
-  document.querySelector('[data-action="replace-all"]').disabled = !s.query;
+  const replaceAll = document.querySelector('[data-action="replace-all"]');
+  if (replaceAll) replaceAll.disabled = !s.query;
   if (s.error) {
     results.innerHTML = `<div class="empty-hint" style="color:var(--danger)">${escapeHtml(s.error)}</div>`;
     return;
@@ -3221,7 +3227,7 @@ function renderSearchResults() {
     return;
   }
   if (!s.query) {
-    results.innerHTML = `<div class="empty-hint">Search across workspace files. Includes and excludes accept comma-separated globs.</div>`;
+    results.innerHTML = `<div class="empty-hint">Finds text in every file of this folder.</div>`;
     return;
   }
   if (!s.summary) return;
@@ -3229,7 +3235,11 @@ function renderSearchResults() {
   const matched = new Set(s.hits.map((hit) => hit.rel)).size;
   // A search that ran to its end has looked at every file with text; the others have none.
   const skipped = summary.hitsTruncated || summary.cancelled ? 0 : summary.filesTotal - summary.filesScanned;
-  const summaryLine = `${summary.hitsTruncated ? `First ${s.hits.length} results` : counted(s.hits.length, 'result')} in ${counted(matched, 'file')} · ${skipped ? `${summary.filesScanned.toLocaleString()} searched, ${skipped.toLocaleString()} skipped` : summary.filesScanned === summary.filesTotal ? `${summary.filesTotal} searched` : `${summary.filesScanned} of ${summary.filesTotal} searched`}${summary.filesTruncated ? ' (file limit reached)' : ''}${summary.cancelled ? ' · cancelled (partial results)' : ''}`;
+  const looked = skipped ? `${summary.filesScanned.toLocaleString()} files searched. ${skipped.toLocaleString()} skipped: images, fonts and other files without text, and files over 8 MB.`
+    : `${summary.filesScanned.toLocaleString()} of ${summary.filesTotal.toLocaleString()} files searched`;
+  const count = summary.hitsTruncated ? `First ${s.hits.length} results` : s.hits.length ? counted(s.hits.length, 'result') : 'No results';
+  const limited = summary.hitsTruncated || summary.filesTruncated;
+  const summaryLine = `${count}${matched ? ` in ${counted(matched, 'file')}` : ''}${narrowed(s) ? ' · only some files' : ''}${summary.filesTruncated ? ' (file limit reached)' : ''}${summary.cancelled ? ' · cancelled (partial results)' : ''}`;
   const groups = new Map();
   const indexes = new Map(s.hits.map((hit, i) => [hit, i]));
   for (const hit of s.hits) {
@@ -3237,10 +3247,7 @@ function renderSearchResults() {
     groups.get(hit.rel).push(hit);
   }
   const room = Math.floor((results.clientWidth - 78) / (hitCharWidth ??= monoCharWidth(results)));
-  let html = `<div class="search-summary"><span ${skipped ? 'title="Images, fonts and other files without text, and files over 8 MB"' : ''}>${escapeHtml(summaryLine)}</span></div>`;
-  if (!s.hits.length) {
-    html += `<div class="empty-hint">No matches found</div>`;
-  }
+  let html = `<div class="search-summary"><span class="grow" title="${escapeHtml(looked)}">${escapeHtml(summaryLine)}</span>${limited ? '<button class="link-btn" data-action="search-limits">Limits…</button>' : ''}<button class="icon-btn" data-action="run-search" title="Search again" aria-label="Search again">${icon('refresh')}</button></div>`;
   for (const [rel, hits] of groups) {
     const open = !s.collapsed.has(rel);
     html += `<div class="search-file" role="button" tabindex="0" aria-expanded="${open}" data-click="search-file" data-rel="${escapeHtml(rel)}"><span class="tree-chevron ${open ? 'open' : ''}">${icon('chevron')}</span>${fileIcon(rel)}<span class="path">${pathHtml(rel)}</span><span class="badge">${hits.length}</span></div>`;
@@ -3335,9 +3342,29 @@ function syncLineHtml(g) {
   if (g.detached) return '<span class="grow">Not on a branch</span>';
   if (g.upstreamGone) return `<span class="grow">${escapeHtml(g.upstream)} was deleted on the server</span>`;
   if (!g.upstream) return '<span class="grow">This branch is only on this computer</span>';
-  const fetched = g.lastFetch ? ` · fetched <span id="fetched-ago">${timeAgo(g.lastFetch)}</span>` : '';
-  return `<span class="grow" title="Counts are as of the last fetch">${escapeHtml(g.upstream)}${fetched}</span>`;
+  const { ahead = 0, behind = 0 } = g;
+  // Only worth a word when the names differ.
+  const follows = g.upstream.slice(g.upstream.indexOf('/') + 1) === g.branch ? '' : `Follows ${g.upstream}`;
+  const standing = ahead && behind ? `Also ${ahead} to push` : ahead || behind || !g.lastFetch ? '' : 'Up to date';
+  const checked = g.lastFetch ? `checked <span id="fetched-ago">${timeAgo(g.lastFetch)}</span>` : 'not checked yet';
+  const line = [escapeHtml(follows), standing, checked].filter(Boolean).join(' · ');
+  return `<span class="grow sync-line" title="${escapeHtml(`Compared with ${g.upstream} when it was last checked`)}">${line}</span>`;
 }
+
+const unpublished = (g) => !!g.hasRemote && !g.detached && (!g.upstream || !!g.upstreamGone);
+
+/** The one button for the server: what makes sense now. The menu has all of them. */
+function syncButtonHtml(g) {
+  if (g.hasRemote === false && !state.gitRemote) return ''; // the line below offers to add one
+  const [action, label, title, count] = unpublished(g) ? ['push', 'Publish', 'Put this branch on the server']
+    : g.behind ? ['pull', 'Pull', `Pull (${PULL_MODES[state.settings.pullMode] || 'fast-forward only'})`, g.behind]
+      : g.ahead ? ['push', 'Push', 'Send your commits to the server', g.ahead]
+        : ['fetch', '', 'Check the server for news'];
+  const busy = state.gitRemote ? '<span class="spinner"></span>' : '';
+  return `<button id="git-sync" class="${label ? 'btn' : 'icon-btn'}" data-action="git-${action}" title="${title}" ${label ? '' : `aria-label="${title}"`} ${state.gitBusy ? 'disabled' : ''}>${busy || (label ? '' : icon('refresh'))}${label}${count ? ` <span class="count">${count}</span>` : ''}</button>`;
+}
+
+const navRowHtml = (action, label) => `<button class="nav-row" data-action="${action}"><span class="grow">${label}</span><span class="nav-arrow">${icon('chevron')}</span></button>`;
 
 function changeRowHtml(entry, staged) {
   const shown = state.activeView === 'changes' && state.diff?.rel === entry.rel && state.diffStaged === staged;
@@ -3364,9 +3391,6 @@ function renderScmPanel(panel) {
     return;
   }
   const g = index;
-  const branchOptions = (g.branches || [])
-    .map((b) => `<option value="${escapeHtml(b.name)}" ${b.name === g.branch ? 'selected' : ''}>${escapeHtml(b.name)}</option>`)
-    .join('');
   const op = g.operation ? g.operation : '';
   let opBanner = '';
   if (op) {
@@ -3388,43 +3412,34 @@ function renderScmPanel(panel) {
     ? `<div class="section-title">Changes <span class="badge">${g.unstaged.length}</span><span class="grow"></span><button class="icon-btn" data-action="discard-all" title="Discard all" aria-label="Discard all">${icon('discard')}</button><button class="icon-btn" data-action="stage-all" title="Stage all" aria-label="Stage all">${icon('plus')}</button></div>${g.unstaged.map((e) => changeRowHtml(e, false)).join('')}`
     : '';
   const clean = !g.staged.length && !g.unstaged.length && !g.conflicts.length;
-  const unpublished = g.hasRemote && !g.detached && (!g.upstream || g.upstreamGone);
-  const remoteButton = (action, label, title, count = '') =>
-    `<button class="btn" data-action="git-${action}" title="${title}" ${state.gitBusy ? 'disabled' : ''}>${state.gitRemote === action ? '<span class="spinner"></span>' : ''}${label}${count ? ` <span class="count">${count}</span>` : ''}</button>`;
+  // Nothing to commit, no box for it; words already written stay in sight.
+  const committing = !clean || op || state.commitAmend || state.commitMessage.trim();
   panel.innerHTML = `
-    <div class="panel-header scm-header">
-      <div class="scm-row">
-        <select id="branch-select" class="input grow" title="Current branch" aria-label="Current branch" ${state.gitBusy ? 'disabled' : ''}>${g.branch && (g.branches || []).some((b) => b.name === g.branch) ? '' : `<option value="" selected>${escapeHtml(g.branch || 'detached HEAD')}</option>`}${branchOptions}</select>
-        <button class="icon-btn" data-action="new-branch" title="New branch" aria-label="New branch" ${state.gitBusy ? 'disabled' : ''}>${icon('plus')}</button>
-        <button class="icon-btn" data-action="git-more" data-menu title="More Git actions" aria-label="More Git actions">${icon('more')}</button>
-      </div>
-      <div class="scm-row">
-        <span class="button-group">
-          ${remoteButton('fetch', 'Fetch', 'See what is new on the server without changing your files')}
-          ${remoteButton('pull', 'Pull', `Pull (${PULL_MODES[state.settings.pullMode] || 'fast-forward only'})`, g.behind ? `↓${g.behind}` : '')}
-          ${unpublished ? remoteButton('push', 'Publish', 'Put this branch on the server') : remoteButton('push', 'Push', 'Push', g.ahead ? `↑${g.ahead}` : '')}
-        </span>
-        <button class="icon-btn" data-action="show-review" title="Review this branch" aria-label="Review this branch">${icon('review')}</button>
-        <button class="icon-btn" data-action="show-history" title="History" aria-label="History">${icon('history')}</button>
-        <button class="icon-btn" data-action="show-blame" title="Blame the open file" aria-label="Blame the open file">${icon('blame')}</button>
-      </div>
-      <div class="scm-sync">${syncLineHtml(g)}</div>
-      ${state.settings.pushOptions ? `<div class="scm-sync"><button class="link-btn grow" data-action="push-options" title="Used for every push. Click to change.">Push options: ${escapeHtml(state.settings.pushOptions)}</button><button class="link-btn" data-action="clear-push-options">Clear</button></div>` : ''}
+    <div class="folder-row">
+      <button class="folder-name" id="branch-button" data-action="pick-branch" title="Switch branch" aria-label="${escapeHtml(`Current branch: ${g.branch || 'none'}. Switch branch`)}" ${state.gitBusy ? 'disabled' : ''}><strong>${escapeHtml(g.branch || 'No branch')}</strong>${MENU_ARROW}</button>
+      ${syncButtonHtml(g)}
+      <button class="icon-btn" data-action="git-more" data-menu aria-haspopup="menu" title="More Git actions" aria-label="More Git actions">${icon('more')}</button>
     </div>
+    <div class="scm-sync">${syncLineHtml(g)}</div>
+    ${state.settings.pushOptions ? `<div class="scm-sync"><button class="link-btn grow" data-action="push-options" title="Used for every push. Click to change.">Push options: ${escapeHtml(state.settings.pushOptions)}</button><button class="link-btn" data-action="clear-push-options">Clear</button></div>` : ''}
     ${opBanner}
-    <div class="panel-scroll">
+    <div class="panel-scroll scm-list">
       ${conflicts}${staged}${unstaged}
-      ${clean ? `<div class="empty-hint">Working tree clean${g.branch ? ` on ${escapeHtml(g.branch)}` : ''}.</div>` : ''}
-      ${pullsHtml()}
+      ${clean ? '<div class="empty-hint">No changes</div>' : ''}
+      <div class="nav-rows">
+        ${navRowHtml('show-review', 'Review this branch')}
+        ${navRowHtml('show-history', 'History')}
+        ${pullsHtml()}
+      </div>
     </div>
-    <div class="commit-box">
+    ${committing ? `<div class="commit-box">
       <textarea id="commit-message" class="input" rows="3" aria-label="Commit message" placeholder="Commit message (${modKey('Enter')} to commit)">${escapeHtml(state.commitMessage)}</textarea>
       <div class="scm-row">
         <label class="check"><input type="checkbox" id="commit-amend" ${state.commitAmend ? 'checked' : ''}/> Amend</label>
         <span class="grow"></span>
         <button class="btn primary" data-action="git-commit" ${state.gitBusy || (!g.staged.length && !state.commitAmend) ? 'disabled' : ''}>Commit${g.staged.length ? ` ${counted(g.staged.length, 'file')}` : ''}</button>
       </div>
-    </div>
+    </div>` : ''}
   `;
   loadPulls();
 }
@@ -3453,7 +3468,7 @@ function renderProblemsPanel(panel) {
       <button class="icon-btn" data-action="clear-diagnostics" title="Clear list" aria-label="Clear list">${icon('close')}</button>
     </div>` : ''}
     <div class="panel-scroll">
-      ${groups.length ? '' : '<div class="empty-hint">No problems found.</div>'}
+      ${groups.length ? '' : '<div class="empty-hint">No problems</div>'}
       ${[...files].map(([rel, list]) => {
         const open = !state.problemsClosed.has(rel);
         return `<div class="search-file" role="button" tabindex="0" aria-expanded="${open}" data-click="problem-file" data-rel="${escapeHtml(rel)}"><span class="tree-chevron ${open ? 'open' : ''}">${icon('chevron')}</span>${fileIcon(rel)}<span class="path">${pathHtml(rel)}</span><span class="badge">${list.length}</span></div>${open ? list.map(row).join('') : ''}`;
@@ -3690,7 +3705,7 @@ function changesListHtml(g) {
   if (g.conflicts.length) html += `<div class="section-title">Conflicts</div>${g.conflicts.map(conflictRowHtml).join('')}`;
   if (g.staged.length) html += `<div class="section-title">Staged <button class="icon-btn" data-action="unstage-all">Unstage all</button></div>${g.staged.map((e) => changeRowHtml(e, true)).join('')}`;
   if (g.unstaged.length) html += `<div class="section-title">Changes <button class="icon-btn" data-action="stage-all">Stage all</button></div>${g.unstaged.map((e) => changeRowHtml(e, false)).join('')}`;
-  if (!g.staged.length && !g.unstaged.length && !g.conflicts.length) html = '<div class="empty-hint">Working tree clean.</div>';
+  if (!g.staged.length && !g.unstaged.length && !g.conflicts.length) html = '<div class="empty-hint">No changes</div>';
   return html;
 }
 
@@ -4485,13 +4500,19 @@ function promptPushOptions() {
   });
 }
 
-function gitMenuItems() {
+/** The menu of the Git panel. Starting and fetching branches is in the list of branches, and how to pull and push in Settings. */
+function gitMoreItems() {
+  const { git } = state;
   return [
-    { label: 'New Branch…', action: () => createBranch() },
-    { label: 'Check Out Remote Branch…', action: checkoutRemoteBranch },
+    { label: 'Fetch', action: () => fetchGit() },
+    { label: 'Pull', action: () => pullGit() },
+    { label: git.upstream && !git.upstreamGone ? 'Push' : 'Publish', action: () => pushGit() },
+    { separator: true },
+    { label: 'Who Changed Each Line', action: () => loadBlame() },
+    { label: 'Amend Last Commit…', action: amendLast },
+    { separator: true },
     { label: 'Rename Branch…', action: renameBranch },
     { label: 'Delete Branch…', action: deleteBranch },
-    { separator: true },
     { label: 'Merge Branch…', action: promptMergeBranch },
     { label: 'Rebase onto Branch…', action: promptRebaseBranch },
     { label: 'Interactive Rebase…', action: promptInteractiveRebase },
@@ -4499,6 +4520,42 @@ function gitMenuItems() {
     { label: 'Stash Changes…', action: promptStash },
     { label: 'Stashes…', action: showStashes },
     { separator: true },
+    { label: 'Force Push…', action: forcePush },
+    { label: 'Discard All Changes…', danger: true, action: discardAll },
+  ];
+}
+
+async function amendLast() {
+  if (!state.git?.isRepo) return;
+  showSidebarTab('scm');
+  await setAmend(true);
+  document.getElementById('commit-message')?.focus();
+}
+
+/** Switches to another branch, or starts one with the name that was typed. */
+function pickCurrentBranch() {
+  const names = otherBranches();
+  openPalette('branches', [
+    ...names.map((name) => ({ label: name, action: () => checkoutBranch(name) })),
+    { group: 'More', label: 'New Branch…', action: () => createBranch() },
+    { group: 'More', label: 'Check Out Remote Branch…', action: checkoutRemoteBranch },
+  ], 'Switch to a branch, or type a new name…');
+  state.palette.typed = (text) => (names.includes(text) || text === state.git?.branch ? null
+    : { label: `New branch “${branchName(text)}”…`, action: () => createBranch('', text) });
+}
+
+/** The other Git commands of the command list. */
+function gitCommandItems() {
+  return [
+    { label: 'New Branch…', action: () => createBranch() },
+    { label: 'Check Out Remote Branch…', action: checkoutRemoteBranch },
+    { label: 'Rename Branch…', action: renameBranch },
+    { label: 'Delete Branch…', action: deleteBranch },
+    { label: 'Merge Branch…', action: promptMergeBranch },
+    { label: 'Rebase onto Branch…', action: promptRebaseBranch },
+    { label: 'Interactive Rebase…', action: promptInteractiveRebase },
+    { label: 'Stash Changes…', action: promptStash },
+    { label: 'Stashes…', action: showStashes },
     ...Object.entries(PULL_MODES).map(([mode, name]) => ({
       label: `Pull: ${name}`,
       checked: state.settings.pullMode === mode,
@@ -4508,9 +4565,6 @@ function gitMenuItems() {
         scheduleSessionSave();
       },
     })),
-    { separator: true },
-    { label: 'Fetch Automatically', checked: state.settings.autoFetch, action: toggleAutoFetch },
-    { separator: true },
     { label: 'Push with Options…', action: promptPushOptions },
     { label: 'Force Push…', action: forcePush },
     { label: 'Discard All Changes…', danger: true, action: discardAll },
@@ -4522,7 +4576,7 @@ async function checkoutBranch(branch) {
   await runGitAction('Checkout failed', () => invoke('git_checkout', { root: state.root, branch }));
 }
 /** Asks for a new branch, starting from `from` (the current commit unless given). */
-async function createBranch(from = '') {
+async function createBranch(from = '', name = '') {
   if (!state.git?.isRepo) {
     toast('This folder is not a Git repository');
     return;
@@ -4537,6 +4591,7 @@ async function createBranch(from = '') {
   const group = (label, names) => (names.length ? `<optgroup label="${label}">${names.map((n) => option(n, n)).join('')}</optgroup>` : '');
   openPrompt({
     title: 'New branch',
+    value: name,
     placeholder: 'feature/my-change',
     okLabel: 'Create Branch',
     fields: { from, switch: true },
@@ -5081,8 +5136,8 @@ async function loadPulls(force = false) {
 function pullsHtml() {
   const { place, groups, problem, loading, folded, total } = state.pulls;
   if (!place && !problem) return ''; // not from GitHub, or not known yet
-  const head = `<div class="section-title pulls-title"><button class="link-btn" data-action="pulls-fold" aria-expanded="${!folded}"><span class="tree-chevron ${folded ? '' : 'open'}">${icon('chevron')}</span>Pull Requests</button>${total ? `<span class="badge">${total}</span>` : ''}<span class="grow"></span>
-    ${loading ? '<span class="spinner"></span>' : `<button class="icon-btn" data-action="pulls-refresh" title="Refresh" aria-label="Refresh pull requests">${icon('refresh')}</button>`}</div>`;
+  const again = loading ? '<span class="spinner"></span>' : `<button class="icon-btn" data-action="pulls-refresh" title="Refresh" aria-label="Refresh pull requests">${icon('refresh')}</button>`;
+  const head = `<div class="pulls-title"><button class="nav-row" data-action="pulls-fold" aria-expanded="${!folded}"><span>Pull requests</span>${total ? `<span class="badge">${total}</span>` : ''}<span class="grow"></span><span class="nav-arrow">${icon('chevron')}</span></button>${folded ? '' : `<span class="pulls-again">${again}</span>`}</div>`;
   if (folded) return head;
   if (problem) {
     const { why } = explain(problem);
@@ -5095,7 +5150,7 @@ function pullsHtml() {
   if (!groups) return head;
   const most = 10;
   const shown = state.activeView === 'review' ? state.review?.number : null;
-  return `${head}${groups.length ? '' : '<div class="empty-hint">No open pull requests.</div>'}${groups.map(([name, rows]) => `
+  return `${head}${groups.length ? '' : '<div class="empty-hint">No open pull requests</div>'}${groups.map(([name, rows]) => `
     ${groups.length > 1 || name !== 'Others' ? `<div class="pulls-group">${name}</div>` : ''}${rows.slice(0, most).map((row) => pulls.pullRowHtml(row, row.number === shown, pullAgo)).join('')}
     ${rows.length > most || (name === 'Others' && total > 50) ? '<button class="link-btn pulls-more" data-action="pulls-all">Show all…</button>' : ''}`).join('')}`;
 }
@@ -5715,6 +5770,16 @@ function openContextMenu(items, x, y) {
   renderContextMenu();
 }
 
+/** Opens a menu under its button; pressing the button again closes it. */
+function toggleMenu(button, items) {
+  if (state.contextMenu) {
+    closeContextMenu();
+    return;
+  }
+  const box = button.getBoundingClientRect();
+  openContextMenu(items(), box.left, box.bottom + 4);
+}
+
 function renderContextMenu() {
   const root = document.getElementById('context-menu-root');
   if (!root) return;
@@ -6245,6 +6310,7 @@ function commandItems() {
     { label: 'Find in File', hint: modKey('F'), action: () => findInActive() },
     { label: 'Replace in File', hint: modKey('Alt+F'), action: () => findInActive(true) },
     { label: 'Search in All Files…', path: 'Search in All Files (Workspace Search)', hint: modKey('Shift+F'), action: () => searchEverywhere() },
+    { label: 'Replace in All Files…', action: () => { state.search.more = true; showSidebarTab('search', 'search-replace'); } },
     { label: 'Next Search Result', hint: 'F4', action: () => stepSearchHit(1) },
     { label: 'Previous Search Result', hint: state.isMac ? '⇧F4' : 'Shift+F4', action: () => stepSearchHit(-1) },
     { label: 'Collapse All Folders', action: () => collapseTree() },
@@ -6269,13 +6335,12 @@ function commandItems() {
     { label: 'Stage All Changes', action: () => stageAll() },
     { label: 'Unstage All Changes', action: () => unstageAll() },
     { label: 'Commit Staged Changes', hint: modKey('Enter'), action: () => commitChanges() },
+    { label: 'Amend Last Commit…', action: amendLast },
     { label: 'Fetch', action: () => fetchGit() },
     { label: 'Pull', action: () => pullGit() },
     { label: 'Push', action: () => pushGit() },
-    { label: 'Force Push…', action: forcePush },
     { label: 'Toggle Automatic Fetch', action: toggleAutoFetch },
-    { label: 'New Branch…', action: () => createBranch() },
-    ...gitMenuItems().filter((item) => !item.separator),
+    ...gitCommandItems(),
     { label: 'Compare Active File with Previous (HEAD)', action: () => { const t = activeFile(); if (t) compareFileWithHead(t.rel); } },
     { label: 'Compare Active File with Branch, Tag or Commit…', action: () => { const t = activeFile(); if (t) promptCompareWith(t.rel); } },
     { label: 'Search Commits for Active File…', action: () => { const t = activeFile(); if (t) openFileHistory(t.rel); } },
@@ -6785,20 +6850,11 @@ async function handleAction(action, el, ev) {
       showTreeSelection();
       scheduleSessionSave();
       break;
-    case 'collapse-tree':
-      collapseTree();
+    case 'folder-menu':
+      toggleMenu(el, folderMenuItems);
       break;
-    case 'folder-menu': {
-      if (state.contextMenu) {
-        closeContextMenu();
-        break;
-      }
-      const box = el.getBoundingClientRect();
-      openContextMenu(folderMenuItems(), box.left, box.bottom + 4);
-      break;
-    }
-    case 'refresh-tree':
-      refreshTree();
+    case 'files-more':
+      toggleMenu(el, filesMenuItems);
       break;
     case 'new-note':
       newNote(el.closest('.editor-group')?.dataset.group);
@@ -6806,8 +6862,10 @@ async function handleAction(action, el, ev) {
     case 'new-file':
       promptNewFile(currentDirContext());
       break;
-    case 'new-folder':
-      promptNewFolder(currentDirContext());
+    case 'search-more':
+      state.search.more = !state.search.more;
+      renderSidebar();
+      if (state.search.more) document.getElementById('search-replace')?.focus();
       break;
     case 'search-option':
       state.search[el.dataset.option] = !state.search[el.dataset.option];
@@ -6905,15 +6963,12 @@ async function handleAction(action, el, ev) {
       if (commit) openContextMenu(commitMenuItems(commit), box.left, box.bottom + 4);
       break;
     }
-    case 'git-more': {
-      if (state.contextMenu) {
-        closeContextMenu();
-        break;
-      }
-      const box = el.getBoundingClientRect();
-      openContextMenu(gitMenuItems(), box.left, box.bottom + 4);
+    case 'git-more':
+      toggleMenu(el, gitMoreItems);
       break;
-    }
+    case 'pick-branch':
+      pickCurrentBranch();
+      break;
     case 'git-skip':
       closeGitError();
       runGitAction('Skip failed', () => invoke('git_skip', { root: state.root }));
@@ -8921,6 +8976,11 @@ function onGlobalKeydown(ev) {
       ev.preventDefault();
       state.modal.buttons.at(-1).action();
     }
+    return;
+  }
+  if (key === 'Enter' && ['search-query', 'search-include', 'search-exclude'].includes(ev.target.id) && !ev.isComposing) {
+    ev.preventDefault();
+    runWorkspaceSearch();
     return;
   }
   if (state.contextMenu && ['ArrowDown', 'ArrowUp'].includes(key)) {
