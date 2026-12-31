@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EditorState } from '@codemirror/state';
 import { snippet } from '@codemirror/autocomplete';
-import {
+import { fullPaths,
   applyChanges, branchName, branchNameProblem, detectEol, editsToChanges, hasConflictMarkers, hasMixedEol, lineChanges, minimalChange, rebaseChanges, resolveRel, slugify, tidyChanges, toCodeMirrorSnippet, toDiskText, toEditorText,
 } from '../web/text.js';
 
@@ -131,4 +131,18 @@ test('line changes name what was added, changed and removed', () => {
   }
   const big = Array.from({ length: 20000 }, (_, i) => `a${i}`).join('\n');
   assert.equal(lineChanges(big, big.replaceAll('a', 'b')).length, 1);
+});
+
+test('full paths work with the separators and drives of Windows', () => {
+  const win = fullPaths(true);
+  assert.equal(win.name('C:\\Users\\a\\ledger\\'), 'ledger');
+  assert.equal(win.inside('C:\\Users\\a', 'c:\\users\\a\\src\\Main.rs'), 'src/Main.rs');
+  assert.equal(win.inside('C:\\Users\\a', 'C:\\Users\\ab\\x'), null);
+  assert.equal(win.inside('C:\\', 'C:\\x.txt'), 'x.txt');
+  assert.equal(win.parent('C:\\x.txt'), 'C:\\');
+  assert.equal(win.parent('C:\\a\\x.txt'), 'C:\\a');
+  assert.equal(win.join('C:\\a', 'src/x.rs'), 'C:\\a\\src\\x.rs');
+  const unix = fullPaths(false);
+  assert.deepEqual([unix.name('/a/b\\c'), unix.parent('/x'), unix.parent('/a/x'), unix.inside('/a', '/a/b/c'), unix.inside('/a', '/A/b')], ['b\\c', '/', '/a', 'b/c', null]);
+  assert.equal(unix.join('/', 'x'), '/x');
 });
