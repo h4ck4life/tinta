@@ -843,7 +843,9 @@ mod tests {
 
     #[test]
     fn cancelling_a_file_dialog_is_not_an_error() {
-        assert_eq!(picked(true, "/a/b.txt\n", ""), Ok(Some(PathBuf::from("/a/b.txt").to_string_lossy().into_owned())));
+        // Compared as paths, as Windows joins them with its own slash.
+        let chosen = picked(true, "/no such place/b.txt\n", "").unwrap().unwrap();
+        assert_eq!(Path::new(&chosen), Path::new("/no such place/b.txt"));
         #[cfg(target_os = "macos")]
         assert_eq!(real_path(Path::new("/tmp/new file.txt")), "/private/tmp/new file.txt");
         assert_eq!(picked(false, "", ""), Ok(None));
