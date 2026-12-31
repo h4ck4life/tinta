@@ -53,6 +53,26 @@ if (navigator.userAgent.includes('Windows')) {
   window.addEventListener('resize', noteSize);
   window.addEventListener('focus', () => bar.classList.remove('inactive'));
   window.addEventListener('blur', () => bar.classList.add('inactive'));
+  // Tauri starts a drag at the press. A quick tap is over by then, which leaves the window believing
+  // it is still being dragged, and no later drag works. So here a drag starts once the pointer moves.
+  let pressed = null;
+  window.addEventListener('mousedown', (ev) => {
+    pressed = null;
+    if (ev.button !== 0 || !ev.target.hasAttribute?.('data-tauri-drag-region')) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (ev.detail === 2) call('toggle_maximize')?.catch(() => {});
+    else pressed = { x: ev.screenX, y: ev.screenY };
+  }, true);
+  window.addEventListener('mousemove', (ev) => {
+    if (!pressed) return;
+    if (!(ev.buttons & 1)) pressed = null;
+    else if (Math.hypot(ev.screenX - pressed.x, ev.screenY - pressed.y) > 3) {
+      pressed = null;
+      call('start_dragging')?.catch(() => {});
+    }
+  }, true);
+  window.addEventListener('mouseup', () => { pressed = null; }, true);
   document.documentElement.classList.add('own-window-buttons');
   document.body.append(bar);
 }

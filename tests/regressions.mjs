@@ -503,6 +503,22 @@ const tests = {
     assert.equal(await buttons.nth(1).getAttribute('aria-label'), 'Maximize');
     await page.evaluate(() => { window.__E2E__.maximized = true; window.dispatchEvent(new Event('resize')); });
     await page.locator('#window-buttons [aria-label="Restore"]').waitFor();
+    // A tap on the bar is not a drag; moving while pressed is, and a double-click maximizes.
+    await page.keyboard.press('Escape');
+    await page.locator('#settings-page, .settings-page, .overlay-backdrop').first().waitFor({ state: 'detached' });
+    const title = await page.locator('#project-title').boundingBox();
+    const [x, y] = [title.x + 5, title.y + title.height / 2];
+    const drags = async () => (await called(page, 'plugin:window|start_dragging')).length;
+    await page.mouse.click(x, y);
+    await page.mouse.move(x + 40, y);
+    assert.equal(await drags(), 0);
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x + 30, y + 10, { steps: 5 });
+    await page.mouse.up();
+    assert.equal(await drags(), 1);
+    await page.mouse.dblclick(x, y);
+    assert.equal((await called(page, 'plugin:window|toggle_maximize')).length, 2);
   },
 
   async 'completions say what each entry is'(open) {
