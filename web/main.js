@@ -244,20 +244,64 @@ function setStatus(message, kind = 'info') {
   if (message && kind !== 'error') statusTimer = setTimeout(() => setStatus(''), 5000);
 }
 
+/** What Git operations are called when they do not work; their names also say which one it was. */
+const GIT_TITLES = {
+  'Checkout failed': 'Could not switch branch', 'Create branch failed': 'Could not create the branch',
+  'Rename branch failed': 'Could not rename the branch', 'Delete branch failed': 'Could not delete the branch',
+  'Stage failed': 'Could not stage', 'Unstage failed': 'Could not unstage', 'Resolve failed': 'Could not resolve the conflict',
+  'Discard failed': 'Could not discard the changes', 'Commit failed': 'Could not commit', 'Merge failed': 'Could not merge',
+  'Rebase failed': 'Could not rebase', 'Interactive rebase failed': 'Could not start the rebase', 'Stash failed': 'Could not stash the changes',
+  'Fetch failed': 'Could not fetch', 'Pull failed': 'Could not pull', 'Push failed': 'Could not push', 'Force push failed': 'Could not replace the version on the server',
+  'Add remote failed': 'Could not add the remote', 'Cherry-pick failed': 'Could not apply the commit', 'Revert failed': 'Could not revert the commit',
+  'Skip failed': 'Could not skip this step', 'Continue failed': 'Could not continue', 'Abort failed': 'Could not abort',
+};
+
+/** Splits an error into a sentence that says why and the technical text behind it, if there is any. */
+function explain(err) {
+  const [text, ...rest] = errMessage(err).trim().split('\nDetails: ');
+  const details = rest.join('\n');
+  // A mistake in Tinta, or text no one meant for reading.
+  const internal = (err instanceof Error && err.name !== 'Error') || /\(os error -?\d+\)|execution error|^[{[]|invalid args|not allowed by|^command .* not found$/i.test(text);
+  if (internal || !text) return { why: 'Something unexpected went wrong. Try again.', details: details || text };
+  const why = text[0].toUpperCase() + text.slice(1);
+  return { why: /[.!?…]$/.test(why) ? why : `${why}.`, details };
+}
+
+/** For a message inside a panel, which has no room for details. */
+function whyText(err) {
+  const { why, details } = explain(err);
+  if (details) console.error(details);
+  return why;
+}
+
+function showError(message, details, timeout = 5000) {
+  toast(message, 'error', timeout, details ? {
+    label: 'Details',
+    fn: () => {
+      state.gitError = { context: 'Details', title: 'What went wrong', message: '', stderr: details, guidance: message, recovery: [], open: true };
+      renderOverlays();
+    },
+  } : null);
+}
+
+/** Tells what did not work, as in "Could not open the file", and why. */
 function logError(context, err) {
   console.error(context, err);
+  const title = GIT_TITLES[context] || context;
   if (err && typeof err === 'object' && err.stderr !== undefined && (err.recovery || err.guidance)) {
     state.gitError = {
       context,
-      message: err.message || context,
+      title,
+      message: err.message || '',
       stderr: err.stderr || '',
       guidance: err.guidance || '',
       recovery: err.recovery || [],
     };
     renderOverlays();
   } else {
-    toast(`${context}: ${errMessage(err)}`, 'error', 5000);
-    setStatus(`${context}: ${errMessage(err)}`, 'error');
+    const { why, details } = explain(err);
+    showError(`${title}. ${why}`, details);
+    setStatus(title, 'error');
   }
 }
 
@@ -278,16 +322,16 @@ function joinRel(dir, name) {
 
 function normalizeRelInput(input) {
   let s = String(input || '').trim().replaceAll('\\', '/');
-  if (!s) throw new Error('Enter a name');
-  if (s.startsWith('/')) throw new Error('Use a path relative to the workspace');
+  if (!s) throw new Error('Enter a name first.');
+  if (s.startsWith('/')) throw new Error('Use a path inside the open folder, such as notes/todo.md.');
   const parts = [];
   for (const part of s.split('/')) {
     if (!part || part === '.') continue;
-    if (part === '..') throw new Error('Path cannot contain ..');
-    if (part.trimEnd().replace(/[. ]+$/, '').toLowerCase() === '.git') throw new Error('Cannot modify .git');
+    if (part === '..') throw new Error('The path must stay inside the open folder, so it cannot contain "..".');
+    if (part.trimEnd().replace(/[. ]+$/, '').toLowerCase() === '.git') throw new Error('The .git folder belongs to Git, so Tinta does not change it.');
     parts.push(part);
   }
-  if (!parts.length) throw new Error('Enter a name');
+  if (!parts.length) throw new Error('Enter a name first.');
   return parts.join('/');
 }
 
@@ -1029,13 +1073,13 @@ function wireGlobalEvents() {
 /** Follows a link in rendered Markdown. The window itself never navigates. */
 async function openRenderedLink(href, container, fromRel) {
   if (/^(https?:|mailto:)/i.test(href)) {
-    invoke('open_external', { url: href }).catch((e) => logError('Could not open link', e));
+    invoke('open_external', { url: href }).catch((e) => logError('Could not open the link', e));
   } else if (href.startsWith('#')) {
     scrollToAnchor(container, href.slice(1));
   } else if (fromRel != null && !/^[a-z][a-z\d+.-]*:/i.test(href)) {
     const rel = resolveRel(dirname(fromRel), href);
     if (!rel) {
-      toast('That link points outside this workspace', 'error');
+      toast('This link points to a file outside the open folder', 'error');
       return;
     }
     if (state.tree.some((e) => e.isDir && e.rel === rel)) {
@@ -1155,7 +1199,7 @@ function onDocumentContextMenu(ev) {
       { separator: true },
       { label: 'Copy Path', action: () => copyText(`${state.root}/${rel}`) },
       { label: 'Copy Relative Path', action: () => copyText(rel) },
-      { label: state.isMac ? 'Reveal in Finder' : 'Reveal in File Manager', action: () => invoke('reveal_in_file_manager', { root: state.root, rel }).catch((e) => logError('Reveal failed', e)) },
+      { label: state.isMac ? 'Reveal in Finder' : 'Reveal in File Manager', action: () => invoke('reveal_in_file_manager', { root: state.root, rel }).catch((e) => logError(`Could not show it in ${state.isMac ? 'Finder' : 'the file manager'}`, e)) },
       { label: 'Open in New Window', action: () => openInNewWindow(rel) },
     ];
     if (!isDir) {
@@ -1193,7 +1237,7 @@ function onDocumentContextMenu(ev) {
         { label: 'Copy Path', action: () => copyText(`${state.root}/${tab.rel}`) },
         { label: 'Copy Relative Path', action: () => copyText(tab.rel) },
         { label: 'Show in Files', action: () => showInFiles(tab.rel) },
-        { label: state.isMac ? 'Reveal in Finder' : 'Reveal in File Manager', action: () => invoke('reveal_in_file_manager', { root: state.root, rel: tab.rel }).catch((e) => logError('Reveal failed', e)) },
+        { label: state.isMac ? 'Reveal in Finder' : 'Reveal in File Manager', action: () => invoke('reveal_in_file_manager', { root: state.root, rel: tab.rel }).catch((e) => logError(`Could not show it in ${state.isMac ? 'Finder' : 'the file manager'}`, e)) },
         { label: 'Open in New Window', action: () => openInNewWindow(tab.rel) },
       ],
       ev.clientX,
@@ -1341,7 +1385,7 @@ async function refreshTree() {
     state.tree = entries;
     state.treeTruncated = truncated;
   } catch (err) {
-    logError('Could not list workspace', err);
+    logError('Could not read the folder', err);
   }
   renderSidebar();
 }
@@ -1481,7 +1525,7 @@ async function loadImageTab(tab) {
     }
   } catch (err) {
     tab.image.loading = false;
-    tab.image.error = errMessage(err);
+    tab.image.error = whyText(err);
     const group = groupOfTab(tab);
     if (group) renderGroup(group);
   }
@@ -2025,7 +2069,7 @@ function renderImageView(group, tab) {
       renderStatusBar();
     };
     img.onerror = () => {
-      tab.image.error = 'Could not decode image';
+      tab.image.error = 'This image is damaged or in a format that cannot be shown.';
       renderGroup(group);
     };
     el.onwheel = (ev) => {
@@ -2670,7 +2714,7 @@ async function moveOrCopyRel(from, targetDir, copy) {
     await refreshTree();
     await refreshGit();
   } catch (err) {
-    logError(copy ? 'Copy failed' : 'Move failed', err);
+    logError(copy ? 'Could not copy it' : 'Could not move it', err);
   }
 }
 
@@ -2736,13 +2780,13 @@ async function runWorkspaceSearch() {
     state.search.pending = false;
     state.search.cancelling = false;
     state.search.activeId = null;
-    state.search.error = result.error;
+    state.search.error = result.error && whyText(result.error);
   } catch (err) {
     if (gen !== state.search.gen) return;
     state.search.pending = false;
     state.search.cancelling = false;
     state.search.activeId = null;
-    state.search.error = errMessage(err);
+    state.search.error = whyText(err);
   }
   renderSearchResults();
   renderStatusBar();
@@ -3319,8 +3363,8 @@ async function openChangeDiff(rel, staged, silent = false) {
     if (state.diff?.rel !== rel || state.diffStaged !== staged) return;
     state.diff = { rel, staged, patch, loading: false, error: null };
   } catch (err) {
-    state.diff = { rel, staged, patch: '', loading: false, error: errMessage(err) };
-    if (err && err.stderr !== undefined) logError('Diff failed', err);
+    state.diff = { rel, staged, patch: '', loading: false, error: 'Could not load this.' };
+    logError('Could not load the changes', err);
   }
   renderMainView();
   const pane = document.querySelector('.git-detail .git-detail-scroll');
@@ -3573,7 +3617,7 @@ const GIT_PROGRESS = {
 
 function runGitAction(context, fn, options = {}) {
   if (state.gitBusy) {
-    toast('Another Git operation is running', 'error');
+    toast('Git is still working. Try again when it is done.', 'error');
     return Promise.resolve(null);
   }
   state.gitBusy = GIT_PROGRESS[context] || 'Working';
@@ -3587,7 +3631,7 @@ function runGitAction(context, fn, options = {}) {
     try {
       if (options.remote) await stopAutoFetch();
       const result = await fn();
-      setStatus(result?.output ? result.output.split('\n')[0].slice(0, 160) : `${context.replace(/ failed$/i, '')} complete`);
+      setStatus(result?.output ? result.output.split('\n')[0].slice(0, 160) : `${context.replace(/ failed$/i, '')} done`);
       return result;
     } catch (err) {
       if (err?.cancelled) {
@@ -3742,7 +3786,7 @@ async function discardFile(rel) {
 async function commitChanges() {
   const message = state.commitMessage.trim();
   if (!message && !state.commitAmend) {
-    toast('Enter a commit message', 'error');
+    toast('Enter a commit message first', 'error');
     return;
   }
   const result = await runGitAction('Commit failed', () => invoke('git_commit', { root: state.root, message, amend: state.commitAmend }), { keepTree: true });
@@ -4162,7 +4206,7 @@ async function loadHistory(debounce = false) {
       await loadCommitDetail(result.commits[0].hash);
     }
   } catch (err) {
-    logError('Could not load history', err);
+    logError('Could not load the history', err);
   }
   state.history.loading = false;
   if (state.activeView === 'history') renderMainView();
@@ -4204,7 +4248,7 @@ async function loadCommitDetail(hash) {
     if (state.history.selectedHash !== hash) return;
     state.history.detail = detail;
   } catch (err) {
-    logError('Could not load commit', err);
+    logError('Could not load the commit', err);
   }
 }
 
@@ -4215,7 +4259,7 @@ async function selectHistoryFile(rel) {
   try {
     state.history.filePatch = await invoke('git_commit_file_diff', { root: state.root, hash, rel });
   } catch (err) {
-    logError('Could not load file diff', err);
+    logError('Could not load the changes', err);
   }
   renderMainView();
 }
@@ -4231,7 +4275,7 @@ async function compareHistoryCommit(mode) {
     if (state.history.compare?.label !== label) return;
     state.history.compare = { mode, label, patch, loading: false };
   } catch (err) {
-    logError('Compare failed', err);
+    logError('Could not compare', err);
     state.history.compare = null;
   }
   renderMainView();
@@ -4240,7 +4284,7 @@ async function compareHistoryCommit(mode) {
 async function loadBlame(rel) {
   const target = rel || activeTab()?.rel;
   if (!target) {
-    toast('Open a file to run blame', 'error');
+    toast('Open a file first to see who changed each line', 'error');
     return;
   }
   state.activeView = 'blame';
@@ -4251,8 +4295,8 @@ async function loadBlame(rel) {
     if (state.blame?.rel !== target) return;
     state.blame = { rel: target, lines, loading: false, error: null };
   } catch (err) {
-    state.blame = { rel: target, lines: [], loading: false, error: errMessage(err) };
-    if (err && err.stderr !== undefined) logError('Blame failed', err);
+    state.blame = { rel: target, lines: [], loading: false, error: 'Could not load this.' };
+    logError('Could not load who changed each line', err);
   }
   renderMainView();
 }
@@ -4271,7 +4315,7 @@ function promptCompareWith(rel) {
 
 async function compareFileWithHead(rel, rev = 'HEAD') {
   try {
-    if (rev !== 'HEAD' && !(await invoke('git_rev_parse', { root: state.root, rev }))) throw new Error(`Unknown revision ${rev}`);
+    if (rev !== 'HEAD' && !(await invoke('git_rev_parse', { root: state.root, rev }))) throw new Error(`There is no branch or commit called ${rev}.`);
     const oldText = await invoke('git_file_at_rev', { root: state.root, rev, rel });
     const current = await invoke('read_text_file', { root: state.root, rel });
     const diff = buildUnifiedDiff(oldText ?? '', current.text, `${rev}:${rel}`, rel);
@@ -4279,7 +4323,7 @@ async function compareFileWithHead(rel, rev = 'HEAD') {
     state.activeView = 'compare';
     renderMainView();
   } catch (err) {
-    logError('Compare failed', err);
+    logError('Could not compare', err);
   }
 }
 
@@ -4300,7 +4344,7 @@ async function openFileHistory(rel) {
       await selectHistoryFile(rel);
     }
   } catch (err) {
-    logError('File history failed', err);
+    logError('Could not load the file history', err);
   }
 }
 
@@ -4382,7 +4426,7 @@ async function submitPrompt() {
   try {
     await p.onOk?.(value, p.fields);
   } catch (err) {
-    logError('Action failed', err);
+    logError('That did not work', err);
   }
 }
 
@@ -4697,9 +4741,11 @@ const RECOVERY_LABELS = {
 
 function renderGitErrorOverlay() {
   const e = state.gitError;
-  const title = e.context || 'Git error';
-  const message = e.message.startsWith(`${title}: `) ? e.message.slice(title.length + 2) : e.message;
-  const details = e.stderr || (e.guidance && message !== title ? message : '');
+  const { title } = e;
+  // Tinta's own reason is told as it is; what Git printed goes under the details.
+  const own = !e.message.startsWith(`${e.context}:`) && ![title, e.context].includes(e.message) && [e.message, ''].includes(e.stderr) ? e.message : '';
+  const details = own ? '' : e.stderr;
+  const text = [own, e.guidance].filter(Boolean).join(' ') || 'Git could not do this. The details say why.';
   // The first way out is the usual one; it goes last, where the main button of a dialog is.
   const recovery = (e.recovery || []).map((r, i) =>
     `<button class="btn ${i === 0 ? 'primary' : r === 'abort' ? 'danger' : ''}" data-action="git-recovery" data-recovery="${escapeHtml(r)}">${escapeHtml(RECOVERY_LABELS[r] || r)}</button>`);
@@ -4710,8 +4756,8 @@ function renderGitErrorOverlay() {
         <button class="icon-btn" data-action="close-git-error" title="Close" aria-label="Close">${icon('close')}</button>
       </div>
       <div class="git-error-body">
-        <p>${escapeHtml(e.guidance || message)}</p>
-        ${details ? `<details ${e.guidance ? '' : 'open'}><summary>Details from Git</summary><pre>${escapeHtml(details)}</pre></details>` : ''}
+        <p>${escapeHtml(text)}</p>
+        ${details ? `<details ${e.open || !e.guidance ? 'open' : ''}><summary>${e.open ? 'Technical details' : 'Details from Git'}</summary><pre>${escapeHtml(details)}</pre></details>` : ''}
         <div class="modal-actions">
           ${details ? '<button class="btn" data-action="copy-git-error">Copy Details</button>' : ''}
           <span class="grow"></span>
@@ -5145,7 +5191,7 @@ async function openWorkspaceSymbols() {
       }));
       updatePaletteRows(true);
     } catch (err) {
-      logError('Workspace symbols failed', err);
+      logError('Could not search for symbols', err);
     }
   };
   let timer = null;
@@ -5272,7 +5318,7 @@ async function changeWorkspace(root, openRel) {
     tree = await invoke('list_tree', { root });
     trusted = await invoke('folder_trusted', { root });
   } catch (err) {
-    logError('Could not open folder', err);
+    logError('Could not open the folder', err);
     return false;
   }
   const safe = await confirmDirty();
@@ -5805,14 +5851,14 @@ async function showRebaseTodo() {
             closeModal();
             toast('Rebase todo updated');
           } catch (err) {
-            logError('Rebase todo failed', err);
+            logError('Could not save the list of steps', err);
           }
         } },
       ],
     };
     renderOverlays();
   } catch (err) {
-    logError('Could not read rebase todo', err);
+    logError('Could not read the list of steps', err);
   }
 }
 
@@ -5850,7 +5896,7 @@ async function chooseOpenFile() {
     }
     invoke('record_recent_file', { path }).then((r) => { if (r) state.recents = r; }).catch(() => {});
   } catch (err) {
-    logError('Open file failed', err);
+    logError('Could not open the file', err);
   }
 }
 
@@ -5861,7 +5907,7 @@ async function chooseOpenFolder() {
     if (!(await changeWorkspace(path, null))) return;
     invoke('record_recent_folder', { path }).then((r) => { if (r) state.recents = r; }).catch(() => {});
   } catch (err) {
-    logError('Open folder failed', err);
+    logError('Could not open the folder', err);
   }
 }
 
@@ -5879,7 +5925,7 @@ function promptNewFile(dir) {
         rel = normalizeRelInput(raw);
         await invoke('create_file', { root: state.root, rel });
       } catch (err) {
-        logError('New file failed', err);
+        logError('Could not create the file', err);
         return;
       }
       await refreshTree();
@@ -5903,7 +5949,7 @@ function promptNewFolder(dir) {
         await invoke('create_folder', { root: state.root, rel });
         await refreshTree();
       } catch (err) {
-        logError('New folder failed', err);
+        logError('Could not create the folder', err);
       }
     },
   });
@@ -5926,7 +5972,7 @@ function promptRename(rel) {
         await refreshGit();
         renderGroup(state.activeGroup);
       } catch (err) {
-        logError('Rename failed', err);
+        logError('Could not rename it', err);
       }
     },
   });
@@ -5952,7 +5998,7 @@ function confirmDelete(rel) {
           await refreshTree();
           await refreshGit();
         } catch (err) {
-          logError('Delete failed', err);
+          logError('Could not delete it', err);
         }
       } },
     ],
@@ -5963,7 +6009,7 @@ async function openInNewWindow(rel) {
   try {
     await invoke('open_editor_window', { root: state.root, openRel: rel || null, secondary: true });
   } catch (err) {
-    logError('Open window failed', err);
+    logError('Could not open a new window', err);
   }
 }
 
@@ -5986,7 +6032,7 @@ function showInFiles(rel) {
 async function saveTab(tab, options = {}) {
   if (!tab) return false;
   if (tab.kind === 'image') {
-    toast('Image tabs are read-only', 'error');
+    toast('Images cannot be edited in Tinta', 'error');
     return false;
   }
   // One save at a time per file, so an older version can never land on top of a newer one.
@@ -6080,7 +6126,7 @@ async function writeTab(tab, options) {
       toast(`${rel} links outside this folder, so it was not saved automatically`, 'error', 9000, { label: 'Save', fn: () => saveTab(tab) });
       return false;
     }
-    logError(`Save failed for ${rel}`, err);
+    logError(`Could not save ${rel}`, err);
     return false;
   }
 }
@@ -6134,7 +6180,7 @@ function saveTabAs(tab) {
         stat = await write(true);
       } catch (err) {
         if (errMessage(err) !== 'already-exists') {
-          logError('Save As failed', err);
+          logError('Could not save the file', err);
           return;
         }
         const answer = await ask({
@@ -6146,7 +6192,7 @@ function saveTabAs(tab) {
         try {
           stat = await write(false);
         } catch (e) {
-          logError('Save As failed', e);
+          logError('Could not save the file', e);
           return;
         }
       }
@@ -6191,7 +6237,7 @@ async function reloadTabFromDisk(tab) {
     renderStatusBar();
     scheduleDraftSave();
   } catch (err) {
-    logError('Reload failed', err);
+    logError('Could not reload the file', err);
   }
 }
 
@@ -6543,7 +6589,7 @@ async function startCoverage() {
     applyCoverageData(data);
   } catch (err) {
     state.coverage.loading = false;
-    state.coverage.error = errMessage(err);
+    state.coverage.error = whyText(err);
   }
   renderStatusBar();
   if (state.coverage.popover) renderOverlays();
@@ -6574,8 +6620,8 @@ async function loadCoverageReport(pick) {
     applyCoverageData(data);
     toast(`Loaded coverage · ${data.label}`);
   } catch (err) {
-    state.coverage.error = errMessage(err);
-    if (pick) logError('Coverage load failed', err);
+    state.coverage.error = whyText(err);
+    if (pick) logError('Could not load the coverage report', err);
     renderOverlays();
   }
 }
@@ -6619,7 +6665,7 @@ async function replaceHit(index) {
     const text = tab ? tab.text : toEditorText(file.text);
     const lineStart = positionToOffset(text, { line: hit.line - 1, character: 0 });
     const from = lineStart + hit.column - 1;
-    if (!text.startsWith(hit.lineText, from - hit.start)) throw new Error(`${rel} changed since the search; search again`);
+    if (!text.startsWith(hit.lineText, from - hit.start)) throw new Error(`${rel} changed since the search. Search again.`);
     const change = { from, to: from + hit.end - hit.start, insert };
     if (tab) {
       const wasDirty = isDirty(tab);
@@ -6632,7 +6678,7 @@ async function replaceHit(index) {
     refreshGit();
     await runWorkspaceSearch();
   } catch (err) {
-    logError('Replace failed', err);
+    logError('Could not replace', err);
   }
 }
 
@@ -6643,7 +6689,7 @@ function promptSearchLimits() {
     value: `${state.settings.searchMaxFiles}, ${state.settings.searchMaxHits}`,
     onOk: async (value) => {
       const [files, hits] = value.split(/[,\s]+/).map(Number);
-      if (!(files >= 1) || !(hits >= 1)) throw new Error('Enter two whole numbers');
+      if (!(files >= 1) || !(hits >= 1)) throw new Error('Enter two whole numbers above 0.');
       state.settings.searchMaxFiles = Math.min(100000, Math.round(files));
       state.settings.searchMaxHits = Math.min(5000, Math.round(hits));
       scheduleSessionSave();
@@ -6668,17 +6714,17 @@ async function replaceAllWorkspace() {
         setStatus('Replacing…');
         try {
           const result = await invoke('workspace_replace', { root: state.root, query: s.query, replacement: s.replace, options: opts });
-          if (result.error) logError('Replace failed', result.error);
+          if (result.error) logError('Could not replace', result.error);
           state.lastReplace = { undoId: result.undoId || null, redoId: null };
           const msg = `Replaced ${result.replacements} occurrence${result.replacements === 1 ? '' : 's'} in ${result.filesChanged} file${result.filesChanged === 1 ? '' : 's'}${result.filesTruncated ? ` · stopped at the ${opts.maxFiles}-file limit` : ''}`;
-          if (result.failed?.length) toast(`Could not write ${result.failed.slice(0, 5).join(', ')}${result.failed.length > 5 ? ` and ${result.failed.length - 5} more` : ''}`, 'error', 9000);
+          if (result.failed?.length) toast(`Could not save ${result.failed.slice(0, 5).join(', ')}${result.failed.length > 5 ? ` and ${result.failed.length - 5} more` : ''}`, 'error', 9000);
           toast(msg, 'info', 7000, result.undoId ? { label: 'Undo', fn: undoWorkspaceReplace } : null);
           renderStatusBar();
           await checkDisk();
           await refreshGit();
           runWorkspaceSearch();
         } catch (err) {
-          logError('Replace failed', err);
+          logError('Could not replace', err);
         }
       } },
     ],
@@ -6703,13 +6749,13 @@ function skippedNote(result) {
 async function undoWorkspaceReplace() {
   const id = state.lastReplace.undoId;
   if (!id) {
-    toast('No workspace Replace All to undo');
+    toast('There is no Replace All to undo');
     return;
   }
   try {
     const result = await invoke('workspace_replace_undo', { root: state.root, undoId: id });
     if (result.error) {
-      logError('Undo Replace failed', result.error);
+      logError('Could not undo Replace All', result.error);
       return;
     }
     state.lastReplace = { undoId: null, redoId: result.redoId || null };
@@ -6719,20 +6765,20 @@ async function undoWorkspaceReplace() {
     runWorkspaceSearch();
     renderStatusBar();
   } catch (err) {
-    logError('Undo Replace failed', err);
+    logError('Could not undo Replace All', err);
   }
 }
 
 async function redoWorkspaceReplace() {
   const id = state.lastReplace.redoId;
   if (!id) {
-    toast('No workspace Replace All to redo');
+    toast('There is no Replace All to redo');
     return;
   }
   try {
     const result = await invoke('workspace_replace_redo', { root: state.root, redoId: id });
     if (result.error) {
-      logError('Redo Replace failed', result.error);
+      logError('Could not redo Replace All', result.error);
       return;
     }
     state.lastReplace = { undoId: result.undoId || null, redoId: null };
@@ -6742,7 +6788,7 @@ async function redoWorkspaceReplace() {
     runWorkspaceSearch();
     renderStatusBar();
   } catch (err) {
-    logError('Redo Replace failed', err);
+    logError('Could not redo Replace All', err);
   }
 }
 
@@ -6755,7 +6801,7 @@ async function formatTab(tab, onSave = false) {
   const run = (allowExternal) => invoke('format_document', { root: state.root, rel, text, indentWidth, useTabs, allowExternal });
   const apply = (changes, by) => {
     if (late) return;
-    if (tab.text !== text) throw new Error('the file changed in the meantime; try again');
+    if (tab.text !== text) throw new Error('The file changed in the meantime. Try again.');
     if (changes.length) updateTab(tab, { changes });
     setStatus(`Formatted ${by}`);
   };
@@ -6773,7 +6819,7 @@ async function formatTab(tab, onSave = false) {
     return applyText(await run(true));
   };
   if (!onSave) {
-    await format().catch((err) => toast(`Format unavailable: ${errMessage(err)}`, 'error'));
+    await format().catch((err) => logError('Could not format the file', err));
     return;
   }
   // Saving matters more than formatting, so it only waits a moment and never fails for it.
@@ -6781,10 +6827,10 @@ async function formatTab(tab, onSave = false) {
   try {
     if ((await Promise.race([format(), waited])) !== 'timeout') return;
     late = true;
-    toast(`Saved ${rel} without formatting: the formatter took too long`, 'error');
+    toast(`Saved ${rel} without formatting, because the formatter took too long`, 'error');
   } catch (err) {
-    const why = errMessage(err);
-    if (!/no formatter|not trusted/i.test(why)) toast(`Saved ${rel} without formatting: ${why}`, 'error', 6000);
+    const { why, details } = explain(err);
+    if (!/no formatter|not trusted/i.test(why)) showError(`Saved ${rel} without formatting. ${why}`, details, 6000);
   }
 }
 
@@ -6794,7 +6840,7 @@ async function exportDiagramSvg() {
   const el = groupDom[groupOfTab(tab)]?.preview;
   const svg = el?.querySelector('svg');
   if (!svg) {
-    toast('No rendered diagram to export', 'error');
+    toast('Open a diagram in the preview first, then export it', 'error');
     return;
   }
   const source = svg.outerHTML;
@@ -6804,7 +6850,7 @@ async function exportDiagramSvg() {
     await refreshTree();
     toast(`Exported ${target}`);
   } catch (err) {
-    logError('Export SVG failed', err);
+    logError('Could not export the diagram', err);
   }
 }
 
@@ -6817,6 +6863,8 @@ const LSP_LANGUAGES = {
   c: 'cpp', h: 'cpp', cc: 'cpp', cpp: 'cpp', cxx: 'cpp', hpp: 'cpp', hh: 'cpp',
   js: 'typescript', mjs: 'typescript', cjs: 'typescript', jsx: 'typescript', ts: 'typescript', tsx: 'typescript',
 };
+
+const languageName = (id) => ({ cpp: 'C and C++', typescript: 'JavaScript and TypeScript' })[id] || id[0].toUpperCase() + id.slice(1);
 
 function lspLanguage(rel) {
   return LSP_LANGUAGES[extensionOf(rel)] || null;
@@ -6838,7 +6886,7 @@ function lspRequest(command, args, timeout = 15000) {
     const settle = (error, value) => {
       if (!state.lspWaiters.delete(token)) return;
       clearTimeout(timer);
-      if (error) reject(new Error(error));
+      if (error) reject(new Error(`The language server could not do this.\nDetails: ${error}`));
       else resolve(value ?? null);
     };
     const timer = setTimeout(() => settle(null, null), timeout);
@@ -6944,23 +6992,23 @@ function onLspServerGone(ev) {
   if (!String(ev.message).startsWith('server exited')) {
     if (!first) return;
     const reason = /^initialize failed: (.+)/s.exec(ev.message)?.[1];
-    if (reason) toast(`The ${ev.language} language server could not start: ${reason}`, 'error', 9000);
-    else setStatus(`No ${ev.language} language server; using built-in heuristics`);
+    if (reason) showError(`Code help for ${languageName(ev.language)} is not available, because its language server could not start.`, reason, 9000);
+    else setStatus(`No language server for ${languageName(ev.language)}, so suggestions are basic`);
     return;
   }
   const count = (lspRestarts.get(ev.language) || 0) + 1;
   lspRestarts.set(ev.language, count);
   if (count > 3) {
-    toast(`The ${ev.language} language server keeps stopping`, 'error', 9000, { label: 'Restart', fn: () => restartLsp(ev.language) });
+    toast(`Code help for ${languageName(ev.language)} is off, because its language server keeps stopping`, 'error', 9000, { label: 'Restart', fn: () => restartLsp(ev.language) });
     return;
   }
-  setStatus(`The ${ev.language} language server stopped; restarting…`);
+  setStatus(`The ${languageName(ev.language)} language server stopped. Starting it again…`);
   setTimeout(() => restartLsp(ev.language, false), 1500 * count);
 }
 
 async function restartLsp(language, manual = true) {
   if (!language) {
-    toast('No language server for this file');
+    toast('There is no code help for this kind of file');
     return;
   }
   if (manual) lspRestarts.delete(language);
@@ -6968,7 +7016,7 @@ async function restartLsp(language, manual = true) {
   await lspSend('lsp_restart', { root: state.root, language }).catch(() => {});
   state.lspUnavailable.delete(language);
   await Promise.all(allTabs().filter((t) => lspLanguage(t.rel) === language).map(openLspDocument));
-  if (allTabs().some((t) => state.lspOpen.has(t.rel) && lspLanguage(t.rel) === language)) setStatus(`Started the ${language} language server`);
+  if (allTabs().some((t) => state.lspOpen.has(t.rel) && lspLanguage(t.rel) === language)) setStatus(`Started the ${languageName(language)} language server`);
 }
 
 function kindLabelFromLsp(kind) {
@@ -6992,7 +7040,7 @@ async function applyLspFileEdits(fileEdits, basis) {
     for (const { rel, edits } of fileEdits || []) {
       const tab = allTabs().find((t) => t.rel === rel);
       if (tab) {
-        if (basis && basis.get(rel) !== tab.text) throw new Error(`${rel} changed in the meantime; try again`);
+        if (basis && basis.get(rel) !== tab.text) throw new Error(`${rel} changed in the meantime. Try again.`);
         open.push({ tab, text: tab.text, changes: editsToChanges(tab.text, edits) });
       } else {
         const file = await invoke('read_text_file', { root: state.root, rel });
@@ -7002,7 +7050,7 @@ async function applyLspFileEdits(fileEdits, basis) {
       }
     }
     const moved = open.find(({ tab, text }) => tab.text !== text);
-    if (moved) throw new Error(`${moved.tab.rel} changed in the meantime; try again`);
+    if (moved) throw new Error(`${moved.tab.rel} changed in the meantime. Try again.`);
   } catch (err) {
     logError('No files were changed', err);
     return false;
@@ -7026,7 +7074,7 @@ async function applyLspFileEdits(fileEdits, basis) {
         if (tab.text === after) setTabText(tab, text);
         else stuck.push(tab.rel);
       }
-      logError(stuck.length ? `Edit failed for ${file.rel}; ${stuck.join(', ')} could not be put back` : `Edit failed for ${file.rel}; no files were changed`, err);
+      logError(stuck.length ? `Could not change ${file.rel}, and ${stuck.join(', ')} could not be put back` : `Could not change ${file.rel}, so no files were changed`, err);
       return false;
     }
   }
@@ -7060,7 +7108,7 @@ async function goToDefinition(kind = 'definition') {
     // Fallback: search workspace symbols for the identifier under the cursor.
     const ident = await invoke('heuristic_identifier_at', { text: tab.text, caret: byte });
     if (!ident) {
-      toast('No identifier at cursor');
+      toast('Put the cursor on a name first');
       return;
     }
     const hits = await invoke('workspace_symbols', { root: state.root, query: ident.name });
@@ -7068,7 +7116,7 @@ async function goToDefinition(kind = 'definition') {
     if (match) await goTo(match.rel, match.line, match.col, match.name.length);
     else toast(`No definition found for ${ident.name}`);
   } catch (err) {
-    logError('Go to definition failed', err);
+    logError('Could not go to the definition', err);
   }
 }
 
@@ -7089,7 +7137,7 @@ async function findReferences() {
     const ident = await invoke('heuristic_identifier_at', { text, caret: byte });
     const occurrences = ident ? await invoke('heuristic_rename_occurrences', { text, rel: tab.rel, name: ident.name }) : [];
     if (!occurrences.length) {
-      toast(ident ? 'No references found' : 'No identifier at cursor');
+      toast(ident ? 'No references found' : 'Put the cursor on a name first');
       return;
     }
     openLocationsPalette(occurrences.map((o) => {
@@ -7099,7 +7147,7 @@ async function findReferences() {
       return { rel: tab.rel, range: { start: { line, character }, end: { line, character: character + ident.name.length } } };
     }), 'References in this file');
   } catch (err) {
-    logError('Find references failed', err);
+    logError('Could not find where it is used', err);
   }
 }
 
@@ -7128,7 +7176,7 @@ async function renameSymbol() {
             const newName = value.trim();
             if (!newName || newName === old) return;
             const edits = await lspRequest('lsp_rename', { rel, text, byte, newName });
-            if (!edits?.length) toast('The language server did not rename anything', 'error');
+            if (!edits?.length) toast('Nothing was renamed', 'error');
             else if (await applyLspFileEdits(edits, basis)) setStatus(`Renamed in ${edits.length} file${edits.length === 1 ? '' : 's'}`);
           },
         });
@@ -7136,11 +7184,11 @@ async function renameSymbol() {
       }
     }
   } catch (err) {
-    logError('Rename failed', err);
+    logError('Could not rename it', err);
     return;
   }
   if (!ident) {
-    toast('No identifier at cursor');
+    toast('Put the cursor on a name first');
     return;
   }
   openPrompt({
@@ -7152,7 +7200,7 @@ async function renameSymbol() {
       if (!next || next === ident.name) return;
       const found = await invoke('heuristic_rename_occurrences', { text, rel, name: ident.name });
       if (!findTab(tab.id) || tab.text !== text) {
-        toast('The file changed in the meantime; try again', 'error');
+        toast('The file changed in the meantime. Try again.', 'error');
         return;
       }
       if (!found.length) return;
@@ -7168,7 +7216,7 @@ async function requestCodeActions(command = 'lsp_code_actions', sourceOnly = fal
   const view = activeEditorView();
   if (!tab || !view) return;
   if (!state.lspOpen.has(tab.rel)) {
-    toast('No language server for this file');
+    toast('There is no code help for this kind of file');
     return;
   }
   const { from, to } = view.state.selection.main;
@@ -7182,7 +7230,7 @@ async function requestCodeActions(command = 'lsp_code_actions', sourceOnly = fal
     const args = organize ? { rel: tab.rel, text } : { rel: tab.rel, text, start: from, end: to, diagnostics, sourceOnly };
     const actions = ((await lspRequest(command, args)) || []).filter((a) => a.edits?.length);
     if (!actions.length) {
-      toast(organize ? 'Imports are already organized' : 'No code actions available');
+      toast(organize ? 'Imports are already organized' : 'No suggested fixes here');
     } else if (organize) {
       await applyLspFileEdits(actions[0].edits, basis);
     } else {
@@ -7193,7 +7241,7 @@ async function requestCodeActions(command = 'lsp_code_actions', sourceOnly = fal
       })), 'Code actions…');
     }
   } catch (err) {
-    logError('Code actions failed', err);
+    logError('Could not load the suggested fixes', err);
   }
 }
 
@@ -7202,7 +7250,7 @@ async function requestHoverAtCursor() {
   const view = activeEditorView();
   if (!tab || !view) return;
   if (!state.lspOpen.has(tab.rel)) {
-    toast('No language server for this file');
+    toast('There is no code help for this kind of file');
     return;
   }
   const { state: before } = view;
@@ -7701,7 +7749,7 @@ async function boot() {
     console.error('Boot failed', err);
     invoke('frontend_log', { message: 'boot failed: ' + errMessage(err) }).catch(() => {});
     const app = document.getElementById('app');
-    app.innerHTML = `<div style="padding:32px;color:var(--danger);font-family:var(--font-ui)"><h2>Tinta failed to start</h2><pre>${escapeHtml(errMessage(err))}</pre></div>`;
+    app.innerHTML = `<div style="padding:32px;color:var(--danger);font-family:var(--font-ui)"><h2>Tinta could not start</h2><p>Close Tinta and open it again. If this keeps happening, the text below helps to find out why.</p><pre>${escapeHtml(errMessage(err))}</pre></div>`;
   }
 }
 

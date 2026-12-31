@@ -780,7 +780,7 @@ pub fn register_open_window(
 ) -> Result<WindowRecord, String> {
     let path = windows_path(state_path);
     let Some(_lock) = acquire_file_lock(&path.with_extension("lock")) else {
-        return Err("Could not lock the window registry; try again".to_string());
+        return Err("Another Tinta window is busy. Try again.".to_string());
     };
     let mut registry = WindowRegistry::load(&path);
     let Some(id) = registry.allocate_id() else {
@@ -796,7 +796,7 @@ pub fn register_open_window(
     registry.windows.push(record.clone());
     registry
         .save(&path)
-        .map_err(|e| format!("Could not save window registry: {e}"))?;
+        .map_err(|e| crate::explain::why(&e))?;
     Ok(record)
 }
 
