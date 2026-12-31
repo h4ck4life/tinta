@@ -13,7 +13,7 @@ macOS shortcuts shown. Windows uses `Ctrl` instead of `⌘`.
 | `⇧⌘A` | Search the open files, and close them from the list (`⌘W`) |
 | `⇧⌘]` / `⇧⌘[` | Next / previous tab (`Ctrl+PageDown` / `Ctrl+PageUp` on Windows) |
 | `⌘F` / `⌥⌘F` / `⇧⌘F` | Find / replace / workspace search |
-| `⌘O` / `⌘N` / `⇧⌘N` | Open file / new file / new window |
+| `⌘O` / `⌘N` / `⌥⌘N` / `⇧⌘N` | Open file / new note / new file / new window |
 | `⌘S` / `⇧⌘S` / `⌥⌘S` | Save / save as / save all |
 | `⌘T` / `⇧⌘O` | Symbols in workspace / in file |
 | `F12` / `⇧F12` / `F2` | Go to definition / find references / rename |
@@ -33,6 +33,7 @@ macOS shortcuts shown. Windows uses `Ctrl` instead of `⌘`.
 ## Features in detail
 
 - **Editor**: tabs you can drag, search and switch by last use, split groups, multi-cursor, undo/redo, folds, word wrap, minimap, auto-save, indentation and LF/CRLF conversion, session restore. Unsaved text is kept as drafts and comes back after a crash. Files changed by other programs reload on their own, and saving never overwrites such a change without asking.
+- **Notes**: `⌘N`, the plus beside the tabs, or a double-click on the empty part of the tab bar opens a blank tab that needs no file. Notes keep themselves and come back whenever Tinta opens, in any folder, until you close their tab. Saving one makes it a file. Notes of a closed extra window move to the main one the next time Tinta starts.
 - **Markdown**: GFM tables and task lists, Mermaid, local images, LaTeX math, split preview with two-way scroll sync. External links in previews, hover cards, and completion documentation open in the default browser.
 - **Images & SVG**: Native read-only viewer for PNG, JPEG, GIF, WebP, BMP and ICO (first frame), plus SVG preview with editable source and XML formatting. Zoom 10%–1600% with fit/100% shortcuts, Cmd/Ctrl + wheel, trackpad pinch, scroll/drag pan, and status-bar dimensions, format and zoom; per-tab zoom restores with the session.
 - **Code intelligence**: LSP diagnostics, completion, quick fixes, formatting, definitions, references, hover, rename, organize imports, code actions, and symbols. Picking a completion from another file adds its import when the server offers one. Built-in JSON, YAML, XML and SVG-source formatting works offline; programming languages use LSP formatting or auto-detected external formatters (`prettier`, `rustfmt`, `gofmt`, `ruff`/`black`, `clang-format`, `stylua`, `shfmt`). Heuristic fallback covers diagnostics, completion, symbols and rename.

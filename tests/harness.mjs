@@ -124,6 +124,7 @@ export function mockInitScript(hostPlatform) {
     conflicts: [],
     recent: { files: [], folders: [] },
     drafts: [],
+    notes: {},
     session: {}, // extra saved settings returned by load_state
     status: null, // replaces the default Git status
     lspOpenRels: ['src/main.rs'],
@@ -266,6 +267,15 @@ export function mockInitScript(hostPlatform) {
       case 'load_drafts':
         if (E2E.draftDelay) await new Promise((done) => setTimeout(done, E2E.draftDelay));
         return E2E.drafts;
+      case 'save_note':
+        if (E2E.notesFail) throw new Error('disk full');
+        E2E.notes[args.note.id] = args.note;
+        return null;
+      case 'delete_note':
+        delete E2E.notes[args.id];
+        return null;
+      case 'load_notes':
+        return Object.values(E2E.notes).sort((a, b) => a.number - b.number);
       case 'files_stat':
         return args.rels.map(mtimeOf);
       case 'save_state':
@@ -500,7 +510,7 @@ export function mockInitScript(hostPlatform) {
       case 'pick_file':
         return E2E.picked || null;
       case 'pick_folder':
-        return null;
+        return E2E.pickedFolder || null;
       case 'open_editor_window':
         return 'secondary-1';
       case 'frontend_log':

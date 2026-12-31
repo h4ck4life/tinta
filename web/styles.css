@@ -224,7 +224,7 @@ select.input {
   height: var(--topbar-h);
   min-height: var(--topbar-h);
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) minmax(0, 320px) minmax(0, 1fr);
+  grid-template-columns: auto minmax(0, 1fr) minmax(0, 240px) auto;
   align-items: center;
   gap: 8px;
   padding: 0 8px;
@@ -670,7 +670,7 @@ kbd {
 }
 
 .tab-strip {
-  flex: 1;
+  flex: 0 1 auto;
   min-width: 0;
   scroll-padding-inline: 28px;
   height: var(--tab-h);
@@ -685,6 +685,15 @@ kbd {
 
 .tab-strip::-webkit-scrollbar {
   display: none;
+}
+
+.tab-bar .new-note {
+  margin: 6px 4px 2px; /* level with the tab names */
+}
+
+/* Double-clicking here opens a note, as the button does. */
+.tab-bar-space {
+  flex: 1;
 }
 
 /* Tabs fade out at an edge that has more behind it. */

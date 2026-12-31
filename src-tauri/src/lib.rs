@@ -47,7 +47,7 @@ use commands::search::{
     workspace_search, SearchState,
 };
 use commands::settings_cmds::{
-    clear_recents, load_drafts, load_state, save_drafts, record_recent_file, record_recent_folder,
+    clear_recents, delete_note, load_drafts, load_notes, load_state, save_drafts, save_note, record_recent_file, record_recent_folder,
     save_state,
 };
 use commands::window_cmds::{
@@ -208,6 +208,9 @@ pub fn run() {
             load_state,
             save_state,
             save_drafts,
+            save_note,
+            delete_note,
+            load_notes,
             load_drafts,
             record_recent_file,
             record_recent_folder,
