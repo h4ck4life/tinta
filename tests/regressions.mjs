@@ -476,6 +476,25 @@ const tests = {
     assert.equal(await card.locator('details').getAttribute('open'), null);
   },
 
+  async 'Windows gets its window buttons in the top bar'(open) {
+    const page = await open(() => { Object.defineProperty(navigator, 'userAgent', { value: 'Windows NT 10.0' }); });
+    const buttons = page.locator('#window-buttons button');
+    assert.equal(await buttons.count(), 3);
+    const [bar, last] = await Promise.all([page.locator('#window-buttons').boundingBox(), page.locator('.topbar-actions .icon-btn').last().boundingBox()]);
+    assert.ok(last.x + last.width <= bar.x && bar.x + bar.width === 1180, 'they cover nothing');
+    // They work under a dialog too, and leave the focus where it was.
+    await page.click('.cm-content');
+    await page.click('.window-minimize');
+    assert.ok(await page.evaluate(() => document.activeElement.classList.contains('cm-content')));
+    await page.keyboard.press(`${MOD}+,`);
+    await page.click('.window-toggle_maximize');
+    await page.click('.window-close');
+    for (const cmd of ['minimize', 'toggle_maximize', 'close']) assert.equal((await called(page, `plugin:window|${cmd}`)).length, 1, cmd);
+    assert.equal(await buttons.nth(1).getAttribute('aria-label'), 'Maximize');
+    await page.evaluate(() => { window.__E2E__.maximized = true; window.dispatchEvent(new Event('resize')); });
+    await page.locator('#window-buttons [aria-label="Restore"]').waitFor();
+  },
+
   async 'completions say what each entry is'(open) {
     const page = await open(() => {
       window.__E2E__.localCompletions = [{ label: 'total', kind: 'word', detail: '×2' }, { label: 'tpl', kind: 'snippet', template: 'x' }];

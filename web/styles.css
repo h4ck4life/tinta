@@ -227,6 +227,51 @@ select.input {
   padding-left: 80px;
 }
 
+/* On Windows the page draws them, above everything but menus. */
+.own-window-buttons .topbar {
+  padding-right: 142px;
+}
+
+#window-buttons {
+  position: fixed;
+  top: 0;
+  right: 0;
+  z-index: 90;
+  display: flex;
+  height: var(--topbar-h);
+}
+
+#window-buttons button {
+  display: grid;
+  place-items: center;
+  width: 46px;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+}
+
+#window-buttons.inactive button:not(:hover) {
+  color: var(--text-faint);
+}
+
+#window-buttons button:hover {
+  background: var(--bg-hover);
+}
+
+#window-buttons .window-close:hover {
+  background: #c42b1c;
+  color: #fff;
+}
+
+#window-buttons svg {
+  width: 10px;
+  height: 10px;
+  fill: none;
+  stroke: currentColor;
+}
+
 .topbar-search {
   display: flex;
   align-items: center;

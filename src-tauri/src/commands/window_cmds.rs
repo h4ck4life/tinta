@@ -39,6 +39,10 @@ fn build_secondary(
         .title_bar_style(tauri::TitleBarStyle::Overlay)
         .hidden_title(true)
         .traffic_light_position(tauri::LogicalPosition::new(14.0, 20.0));
+    // As in tauri.windows.conf.json: the page draws the window's buttons. The shadow also gives
+    // the rounded corners of Windows 11.
+    #[cfg(windows)]
+    let builder = builder.decorations(false).shadow(true);
     builder
         .title("Tinta")
         .inner_size(1180.0, 760.0)

@@ -670,6 +670,7 @@ export function mockInitScript(hostPlatform) {
           return args.handler;
         }
         if (cmd.startsWith('plugin:event|')) return 1;
+        if (cmd === 'plugin:window|is_maximized') return !!E2E.maximized;
         if (cmd.startsWith('plugin:window|')) return null;
         E2E.frontendLogs.push(`unknown command ${cmd}`);
         throw new Error(`unknown command ${cmd}`);
@@ -712,7 +713,11 @@ export function mockInitScript(hostPlatform) {
 
 /** Opens the app in a fresh page. `setup` runs in the page before the app starts. */
 export async function openApp(browser, url, errors, setup = null, arg = null) {
-  const context = await browser.newContext({ viewport: { width: 1180, height: 760 } });
+  const context = await browser.newContext({
+    viewport: { width: 1180, height: 760 },
+    // TINTA_E2E_WINDOWS=1 shows the window buttons that only Windows has.
+    ...(process.env.TINTA_E2E_WINDOWS && { userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }),
+  });
   const page = await context.newPage();
   // TINTA_E2E_SLOW=6 makes Chromium six times slower, to find tests that depend on a fast machine.
   const slow = Number(process.env.TINTA_E2E_SLOW) || 1;
