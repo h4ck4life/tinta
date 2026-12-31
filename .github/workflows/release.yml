@@ -127,7 +127,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist/pkg | Out-Null
           Copy-Item target/x86_64-pc-windows-msvc/release/tinta.exe dist/pkg/tinta.exe
-          Copy-Item README.md, LICENSE dist/pkg/
+          Copy-Item README.md, LICENSE, licenses/Geist-OFL.txt dist/pkg/
           Compress-Archive -Path dist/pkg/* -DestinationPath dist/tinta-windows-x64.zip -Force
           Get-Item dist/tinta-windows-x64.zip | Format-List Name, Length
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -157,7 +157,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist/pkg | Out-Null
           Copy-Item target/aarch64-pc-windows-msvc/release/tinta.exe dist/pkg/tinta.exe
-          Copy-Item README.md, LICENSE dist/pkg/
+          Copy-Item README.md, LICENSE, licenses/Geist-OFL.txt dist/pkg/
           Compress-Archive -Path dist/pkg/* -DestinationPath dist/tinta-windows-arm64.zip -Force
           Get-Item dist/tinta-windows-arm64.zip | Format-List Name, Length
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

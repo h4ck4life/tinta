@@ -420,6 +420,26 @@ const tests = {
     assert.equal(await order(), 'b');
   },
 
+  async 'the app comes with its own fonts, ready when it starts'(open) {
+    const page = await open(() => { window.__E2E__.files['note.txt'] = '// a\n'; });
+    const fonts = await page.evaluate(() => {
+      const loaded = [...document.fonts].filter((f) => f.status === 'loaded').map((f) => `${f.family.replaceAll('"', '')} ${f.style}`);
+      const family = (el) => getComputedStyle(document.querySelector(el)).fontFamily.split(',')[0].replaceAll('"', '');
+      return { loaded, ui: family('.tab-chip'), code: family('.cm-content') };
+    });
+    assert.deepEqual([fonts.ui, fonts.code], ['Geist Variable', 'Geist Mono Variable']);
+    assert.ok(fonts.loaded.includes('Geist Variable normal') && fonts.loaded.includes('Geist Mono Variable normal'), fonts.loaded.join());
+    // The caret goes by the width the editor measured, so it has to have measured this font.
+    await page.click('.cm-content');
+    await page.keyboard.press(DOC_START);
+    await page.keyboard.press('End');
+    await page.waitForFunction(() => {
+      const text = document.createRange();
+      text.selectNodeContents(document.querySelector('.cm-line'));
+      return Math.abs(document.querySelector('.cm-cursor-primary').getBoundingClientRect().left - text.getBoundingClientRect().right) < 2;
+    });
+  },
+
   async 'completions say what each entry is'(open) {
     const page = await open(() => {
       window.__E2E__.localCompletions = [{ label: 'total', kind: 'word', detail: '×2' }, { label: 'tpl', kind: 'snippet', template: 'x' }];
