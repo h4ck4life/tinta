@@ -47,7 +47,7 @@ fn build_secondary(
         .disable_drag_drop_handler()
         .initialization_script(&script)
         .build()
-        .map_err(|e| format!("Could not open window: {e}"))?;
+        .map_err(|e| crate::explain::detailed("The system did not open a new window.", e))?;
     Ok(())
 }
 
@@ -62,7 +62,7 @@ pub fn open_editor_window(
     let root_canon = crate::paths::canonicalize(&root);
     let root_str = root_canon.to_string_lossy().into_owned();
     if !root_canon.is_dir() {
-        return Err(format!("Workspace not found: {root}"));
+        return Err(format!("The folder {root} no longer exists. It may have been moved, renamed or deleted."));
     }
     let secondary = secondary.unwrap_or(true);
     if !secondary {

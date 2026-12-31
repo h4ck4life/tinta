@@ -82,15 +82,15 @@ pub fn save_state(window_id: String, root: String, mut state: Settings) -> Resul
     }
     // Global preferences are shared across windows and workspaces.
     let prefs = state.global_prefs();
-    prefs.save(&settings::prefs_path(&state_path)).map_err(|e| e.to_string())?;
+    prefs.save(&settings::prefs_path(&state_path)).map_err(|e| crate::explain::why(&e))?;
     if window_id == "main" {
         state.session_saved = Some(true);
-        state.save(&state_path).map_err(|e| e.to_string())?;
+        state.save(&state_path).map_err(|e| crate::explain::why(&e))?;
     } else {
         settings::move_window(&state_path, &window_id, &root);
     }
     // Every window also keeps one session per workspace, which `load_state` prefers.
-    state.save(&settings::session_path(&state_path, &window_id, &root)).map_err(|e| e.to_string())?;
+    state.save(&settings::session_path(&state_path, &window_id, &root)).map_err(|e| crate::explain::why(&e))?;
     Ok(())
 }
 
@@ -104,15 +104,15 @@ pub fn save_drafts(window_id: String, root: String, drafts: Vec<serde_json::Valu
     let Some(path) = drafts_path(&window_id, &root) else { return Ok(()) };
     if drafts.is_empty() {
         return match std::fs::remove_file(&path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(crate::explain::why(&e)),
             _ => Ok(()),
         };
     }
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(parent).map_err(|e| crate::explain::why(&e))?;
     }
     let json = serde_json::to_vec(&drafts).map_err(|e| e.to_string())?;
-    crate::commands::fs::write_atomic(&path, &json).map_err(|e| e.to_string())
+    crate::commands::fs::write_atomic(&path, &json).map_err(|e| crate::explain::why(&e))
 }
 
 #[tauri::command(async)]

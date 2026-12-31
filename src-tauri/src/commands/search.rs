@@ -212,7 +212,7 @@ fn build_regex(query: &str, opts: &SearchOptions) -> Result<Regex, String> {
         .case_insensitive(!opts.match_case)
         .multi_line(true)
         .build()
-        .map_err(|e| format!("Invalid search pattern: {e}"))
+        .map_err(|e| crate::explain::detailed("This is not a valid regular expression. Turn off Regex to search for the text as it is.", e))
 }
 
 fn workspace_files(root: &std::path::Path) -> Vec<String> {
@@ -371,7 +371,7 @@ pub async fn workspace_search(
         files_truncated: false,
         hits_truncated: false,
         cancelled: true,
-        error: Some(format!("Search worker failed: {err}")),
+        error: Some(crate::explain::detailed("The search stopped unexpectedly. Try again.", err)),
     }))
 }
 
@@ -550,7 +550,7 @@ fn swap_impl(state: &SearchState, id: &str, action: &str) -> (ReplaceResult, Opt
                 files_changed: 0,
                 replacements: 0,
                 rels: Vec::new(),
-                error: Some(format!("Replace {action} history is no longer available")),
+                error: Some(format!("There is nothing left to {action}.")),
                 undo_id: None,
                 redo_id: None,
                 skipped: 0,
@@ -645,7 +645,7 @@ pub fn search_expand_replacement(
     let caps = re
         .captures_iter(&line)
         .find(|c| c.get(0).is_some_and(|m| m.start() == at))
-        .ok_or("The match changed; search again")?;
+        .ok_or("The text changed since the search. Search again.")?;
     let mut out = String::new();
     caps.expand(&replacement, &mut out);
     Ok(out)
