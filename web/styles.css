@@ -45,6 +45,8 @@
   --shadow: 0 12px 32px rgba(12, 8, 4, 0.42);
   --diff-add-bg: rgba(125, 175, 125, 0.15);
   --diff-add-fg: #aacfa6;
+  --diff-add-word: rgba(125, 175, 125, 0.34);
+  --diff-del-word: rgba(205, 115, 105, 0.36);
   --diff-del-bg: rgba(205, 115, 105, 0.15);
   --diff-del-fg: #e2aaa3;
   --diff-hunk: rgba(141, 184, 210, 0.1);
@@ -98,6 +100,8 @@
   --shadow: 0 8px 28px rgba(80, 60, 30, 0.14);
   --diff-add-bg: rgba(75, 140, 90, 0.14);
   --diff-add-fg: #2f6a40;
+  --diff-add-word: rgba(75, 140, 90, 0.32);
+  --diff-del-word: rgba(180, 75, 65, 0.26);
   --diff-del-bg: rgba(180, 75, 65, 0.12);
   --diff-del-fg: #9c352f;
   --diff-hunk: rgba(47, 100, 134, 0.08);
@@ -1554,6 +1558,169 @@ kbd {
   transform: rotate(180deg);
 }
 
+/* ---------------- Review ---------------- */
+/* Takes the keyboard as a whole; a frame around it would say nothing. */
+#view-root:focus {
+  outline: none;
+}
+
+.compare-head h2.subject {
+  min-width: 0;
+}
+
+.git-header .btn[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.review-about {
+  padding: 0 12px 10px;
+}
+
+.review-about .meta {
+  font-size: var(--fs-s);
+  color: var(--text-muted);
+}
+
+.commit-body {
+  max-height: 22vh;
+  margin-top: 6px;
+  overflow: auto;
+  font-size: var(--fs-l);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.commit-head .commit-body {
+  margin-top: 0;
+}
+
+.commit-files {
+  max-height: 88px;
+  overflow: auto;
+}
+
+.review-head {
+  flex-wrap: nowrap;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.review-head h2 {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.review-head h2 .dir {
+  font-weight: 400;
+  color: var(--text-muted);
+}
+
+.counts {
+  display: inline-flex;
+  flex: none;
+  gap: 5px;
+  font-size: var(--fs-s);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+.counts .added { color: var(--success); }
+.counts .removed { color: var(--danger); }
+
+.review-file.viewed .rel,
+.review-file.viewed .counts {
+  opacity: 0.55;
+}
+
+.viewed-box {
+  position: relative;
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin: 0 4px;
+  padding: 0;
+  border: 1px solid var(--text-faint);
+  border-radius: 4px;
+  background: none;
+  cursor: pointer;
+}
+
+.viewed-box::before {
+  position: absolute;
+  inset: -6px;
+  content: '';
+}
+
+.viewed-box[aria-checked="true"] {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.viewed-box[aria-checked="true"]::after {
+  position: absolute;
+  top: 1px;
+  left: 4px;
+  width: 3px;
+  height: 7px;
+  border: solid var(--bg);
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+  content: '';
+}
+
+.review-commit .subject {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.review-commit .meta {
+  font-size: var(--fs-s);
+  color: var(--text-muted);
+}
+
+/* ---------------- Blame ---------------- */
+.blame-row .blame-meta {
+  position: sticky;
+  left: 0;
+  display: flex;
+  flex: none;
+  gap: 8px;
+  width: 330px;
+  padding: 0 10px 0 12px;
+  border: 0;
+  background: var(--bg);
+  color: var(--text-muted);
+  font-family: var(--font-ui);
+  font-size: var(--fs-s);
+  line-height: 19px;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.blame-row button.blame-meta {
+  cursor: pointer;
+}
+
+.blame-row button.blame-meta:hover {
+  color: var(--text);
+}
+
+.blame-meta .subject {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.blame-row.first:not(:first-child) {
+  box-shadow: inset 0 1px 0 var(--border-soft);
+}
+
 .compare-note {
   padding: 8px 12px;
   color: var(--text-muted);
@@ -1833,12 +2000,54 @@ kbd {
 
 .diff-line.add {
   background: var(--diff-add-bg);
-  color: var(--diff-add-fg);
 }
 
 .diff-line.del {
   background: var(--diff-del-bg);
+}
+
+.diff-line.add .marker {
+  color: var(--diff-add-fg);
+}
+
+.diff-line.del .marker {
   color: var(--diff-del-fg);
+}
+
+/* The words that changed inside a line. */
+.diff-line .word {
+  border-radius: 2px;
+}
+
+.diff-line.add .word {
+  background: var(--diff-add-word);
+}
+
+.diff-line.del .word {
+  background: var(--diff-del-word);
+}
+
+.diff-line .ln[data-click] {
+  cursor: pointer;
+}
+
+.diff-line .ln[data-click]:hover {
+  color: var(--text);
+}
+
+/* What is left out of a very long line. */
+.long-line {
+  color: var(--text-muted);
+  font-family: var(--font-ui);
+}
+
+/* Where "next change" went. */
+.at-change {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.diff-rest {
+  padding: 12px;
 }
 
 .diff-line.hunk {

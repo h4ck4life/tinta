@@ -25,6 +25,7 @@ const ICONS = {
   'folder-plus': '<path d="M14 7.5V6.4c0-.7-.5-1.2-1.2-1.2H7.6L6.1 3.5H3.2c-.7 0-1.2.5-1.2 1.2v6.9c0 .7.5 1.2 1.2 1.2h4.3M11.7 9.3v4.4M9.5 11.5h4.4"/>',
   refresh: '<path d="M13 8a5 5 0 1 1-1.5-3.6L13 5.8"/><path d="M13 2.7v3.1H9.9"/>',
   history: '<path d="M2.8 8a5.2 5.2 0 1 0 1.6-3.8L2.8 5.7"/><path d="M2.8 2.7v3h3M8 5.2V8l2 1.3"/>',
+  review: '<path d="M1.8 8S4 3.8 8 3.8 14.2 8 14.2 8 12 12.2 8 12.2 1.8 8 1.8 8z"/><circle cx="8" cy="8" r="1.9"/>',
   blame: '<circle cx="8" cy="5.2" r="2.6"/><path d="M3 13.5c.3-2.6 2.3-4 5-4s4.7 1.4 5 4"/>',
   theme: '<circle cx="8" cy="8" r="5.5"/><path d="M8 2.5a5.5 5.5 0 0 1 0 11z" fill="currentColor"/>',
   commands: '<path d="m3 4.5 3.5 3.5L3 11.5M8 12h5"/>',

@@ -38,7 +38,8 @@
     "dompurify": "^3.2.6",
     "katex": "^0.19.5",
     "marked": "^15.0.12",
-    "mermaid": "^11.6.0"
+    "mermaid": "^11.6.0",
+    "style-mod": "^4.1.5"
   },
   "devDependencies": {
     "esbuild": "^0.25.5",

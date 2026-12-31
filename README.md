@@ -33,6 +33,7 @@ Or download it from the [releases page](https://github.com/h4ck4life/tinta/relea
 - **Find**: any file, symbol or text in the folder, and replace with undo.
 - **Understand code**: completion, errors, go to definition and rename, through language servers.
 - **Use Git**: stage by line, commit, branch, pull, push, and resolve conflicts.
+- **Review**: a whole branch, file by file, with the words that changed marked.
 - **Write Markdown**: live preview with diagrams and math, scrolling together.
 - **Stay fast**: opens in about half a second, even in a folder of 30,000 files.
 

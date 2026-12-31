@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { pairRows, buildUnifiedDiff, parseUnifiedDiff } from '../web/diff.js';
+import { pairRows, buildUnifiedDiff, parseUnifiedDiff, rowsToHtml, wordChanges } from '../web/diff.js';
 
 test('unified diff detects additions and deletions', () => {
   const diff = buildUnifiedDiff('one\ntwo\nthree\n', 'one\nTWO\nthree\nfour\n', 'old', 'new');
@@ -56,4 +56,37 @@ test('changed lines that look like file headers stay changes', () => {
 test('binary patches have no changed lines', () => {
   const rows = parseUnifiedDiff('diff --git a/x.png b/x.png\nindex 1..2 100644\nBinary files a/x.png and b/x.png differ\n');
   assert.ok(!rows.some((r) => r.type === 'add' || r.type === 'del'));
+});
+
+test('the words that changed in a line are marked, unless it is another line altogether', () => {
+  const words = (a, b) => {
+    const found = wordChanges(a, b);
+    return found && [found[0].map(([x, y]) => a.slice(x, y)), found[1].map(([x, y]) => b.slice(x, y))];
+  };
+  assert.deepEqual(words("return text.trim().replace(/x/, '-');", "return text.trim().toLowerCase().replace(/x/, '-');"), [[], ['toLowerCase().']]);
+  assert.deepEqual(words('const MAX = 1000; // enough', 'const MAX = 2000; // enough'), [['1000'], ['2000']]);
+  assert.deepEqual(words('let a = one(b);', 'let a = two(c);'), [['one', 'b'], ['two', 'c']]);
+  assert.equal(words('import a from "b";', 'while (x) y();'), null);
+  assert.equal(words('same', 'same'), null);
+});
+
+test('notes about files are in plain words', () => {
+  const notes = (patch) => parseUnifiedDiff(`diff --git a/old name.txt b/dir/new name.txt\n${patch}`).filter((r) => r.type === 'meta').map((r) => r.text);
+  assert.deepEqual(notes('similarity index 90%\nrename from old name.txt\nrename to dir/new name.txt\n'), ['Moved from old name.txt']);
+  assert.deepEqual(notes('new file mode 100644\nindex 000..123\nBinary files /dev/null and b/x differ\n'), ['New file', 'Not a text file, so there are no lines to show']);
+  assert.deepEqual(notes('old mode 100644\nnew mode 100755\n'), ['Can now be run as a program']);
+  assert.equal(parseUnifiedDiff('diff --git a/old name.txt b/dir/new name.txt\n')[0].rel, 'dir/new name.txt');
+});
+
+test('marks are drawn over escaped text without losing any of it', () => {
+  const rows = [{ type: 'add', text: 'if (a < b) & c', newNo: 3, marks: [[0, 2, 'k'], [6, 7, 'o']], words: [[4, 10]] }];
+  const html = rowsToHtml(rows);
+  assert.equal(html.match(/<span class="code">(.*)<\/span><\/div>/)[1], '<span class="k">if</span> (<span class="word">a </span><span class="o word">&lt;</span><span class="word"> b)</span> &amp; c');
+  assert.match(html, /data-line="3"/);
+});
+
+test('a line of a generated file is cut short', () => {
+  const html = rowsToHtml([{ type: 'add', text: 'x'.repeat(5000), newNo: 1 }]);
+  assert.match(html, /3,000 more characters/);
+  assert.ok(html.length < 3000);
 });
