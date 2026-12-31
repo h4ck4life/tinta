@@ -37,6 +37,20 @@ Or download it from the [releases page](https://github.com/h4ck4life/tinta/relea
 
 No AI, no telemetry, no terminal.
 
+**Completion** shows what each suggestion is, with its description.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/completion-dark.png">
+  <img src="assets/screenshots/completion-light.png" alt="Completion for a Rust value, listing its methods and fields beside a short description">
+</picture>
+
+**Git changes** side by side, ready to stage piece by piece.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/git-dark.png">
+  <img src="assets/screenshots/git-light.png" alt="A changed file, before and after, beside the lists of staged and unstaged files">
+</picture>
+
 ## Shortcuts
 
 | macOS | Windows | |
