@@ -433,9 +433,13 @@ async function testWorkflows(browser, url, errors) {
   await page.locator('.commit-row').first().click();
   await page.waitForSelector('.diff-split .diff-pair');
   assert.equal(await page.textContent('.diff-pair .diff-cell.del + .diff-cell.add .code'), 'new');
-  await page.click('[data-action="diff-mode"][data-mode="unified"]');
+  const chooseLayout = async (name) => {
+    await page.click('[data-action="commit-more"]');
+    await page.locator('.context-menu button', { hasText: name }).click();
+  };
+  await chooseLayout('Unified');
   await page.waitForFunction(() => !document.querySelector('.diff-split') && document.querySelector('.diff-view .diff-line.add'));
-  await page.click('[data-action="diff-mode"][data-mode="split"]');
+  await chooseLayout('Side by Side');
   await page.waitForSelector('.diff-split');
   await page.click('[data-action="close-view"]');
   await page.locator('.tab-chip .tab-name', { hasText: 'note.txt' }).click();

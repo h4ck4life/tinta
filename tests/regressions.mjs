@@ -2177,11 +2177,19 @@ const tests = {
   async 'fetch, pull and push show progress and can be cancelled'(open) {
     const page = await open();
     await page.click('[data-action="sidebar-tab"][data-tab="scm"]');
-    const sync = page.locator('.scm-sync').first();
-    assert.match(await sync.textContent(), /^checked just now$/);
+    const sync = page.locator('.sync-row');
+    assert.match(await sync.locator('.sync-line').textContent(), /^checked just now$/);
     await page.evaluate(() => { window.__E2E__.gitHangs = 'git_push'; });
     await page.click('[data-action="git-push"]');
-    await page.waitForSelector('[data-action="git-push"] .spinner');
+    await sync.locator('.spinner').waitFor();
+    // Drawn again meanwhile, the spinner is still the same one, so it turns without a jerk.
+    assert.ok(await page.evaluate(() => {
+      const spinner = document.querySelector('.sync-row .spinner');
+      const height = document.querySelector('.sync-row').offsetHeight;
+      window.__tinta.state.commitMessage = 'other';
+      window.__tinta.handleAction('sidebar-tab', { dataset: { tab: 'scm' } });
+      return document.getElementById('commit-message').value === 'other' && spinner.isConnected && spinner === document.querySelector('.sync-row .spinner') && height === 28;
+    }));
     assert.match(await page.textContent('#statusbar'), /Pushing… \(cancel\)/);
     assert.doesNotMatch(await page.textContent('#statusbar'), /failed/);
     assert.equal(await page.isDisabled('#branch-button'), true);
@@ -2247,7 +2255,7 @@ const tests = {
     }, change);
     const push = page.locator('[data-action="git-push"]');
     await show({ upstream: '', ahead: 0 });
-    await page.getByText('This branch is only on this computer').waitFor();
+    await page.getByText('Only on this computer').waitFor();
     assert.equal((await push.textContent()).trim(), 'Publish');
     await show({ upstream: 'origin/main', upstreamGone: true });
     await page.getByText('origin/main was deleted on the server').waitFor();
@@ -2262,6 +2270,59 @@ const tests = {
     await page.press('#prompt-input', 'Enter');
     await waitCall(page, 'git_push');
     assert.equal((await called(page, 'git_add_remote'))[0].url, 'git@example.com:me/x.git');
+  },
+
+  async 'a push goes from start to result in one step'(open) {
+    const page = await open(() => { window.__E2E__.pulls = {}; });
+    await page.click('[data-action="sidebar-tab"][data-tab="scm"]');
+    await page.waitForSelector('#git-sync');
+    // Every state the line goes through, from pressing Push to the end.
+    const seen = await page.evaluate(async () => {
+      const lines = [];
+      const note = () => {
+        const line = document.querySelector('.sync-row').textContent.replace(/\s+/g, ' ').trim();
+        if (lines.at(-1) !== line) lines.push(line);
+      };
+      const watch = new MutationObserver(note);
+      watch.observe(document.getElementById('sidebar-panel'), { subtree: true, childList: true, characterData: true, attributes: true });
+      window.__E2E__.status = { ...window.__tinta.state.git, ahead: 0 };
+      note();
+      document.getElementById('git-sync').click();
+      while (window.__tinta.state.gitBusy) await new Promise((done) => setTimeout(done, 10));
+      await new Promise((done) => setTimeout(done, 300));
+      watch.disconnect();
+      return lines;
+    });
+    assert.deepEqual(seen, ['checked just nowPush 1', 'Pushing… Cancel', 'Up to date · checked just now']);
+    // Two files staged one right after the other both get their turn.
+    await page.evaluate(() => {
+      const press = (rel) => window.__tinta.handleAction('stage-file', { dataset: { rel } }, new Event('click'));
+      press('README.md');
+      press('note.txt');
+    });
+    await page.waitForFunction(() => window.__E2E__.calls.filter((c) => c.cmd === 'git_stage').length === 2);
+    assert.equal(await page.locator('.toast.error').count(), 0);
+  },
+
+  async 'a long commit message is readable, and the next commit replaces it without a gap'(open) {
+    const subject = 'A first line that is far too long for one row beside the buttons, and therefore needs to continue on the next one instead of being cut off';
+    const page = await open((text) => { window.__E2E__.commits[0].subject = text; }, subject);
+    await page.click('[data-action="show-history"]');
+    const title = page.locator('.commit-subject');
+    await title.waitFor();
+    assert.equal(await title.textContent(), subject);
+    assert.ok(await title.evaluate((el) => el.scrollWidth <= el.clientWidth && el.offsetHeight > 30 && getComputedStyle(el).userSelect !== 'none'));
+    const blank = await page.evaluate(async () => {
+      let gaps = 0;
+      const watch = new MutationObserver(() => { if (!document.querySelector('.commit-subject')) gaps += 1; });
+      watch.observe(document.getElementById('view-root'), { subtree: true, childList: true });
+      document.querySelectorAll('.commit-row')[1].click();
+      const before = document.querySelector('.commit-subject').textContent;
+      while (document.querySelector('.commit-subject')?.textContent === before) await new Promise((done) => setTimeout(done, 5));
+      watch.disconnect();
+      return gaps;
+    });
+    assert.equal(blank, 0);
   },
 
   async 'the Git panel offers only what makes sense now'(open) {
@@ -2324,7 +2385,8 @@ const tests = {
     await check('.sidebar .input, .sidebar .empty-hint', 5);
     await page.click('.side-tab[data-tab="scm"]');
     await page.getByText('No open pull requests').waitFor();
-    await check('#branch-button, .scm-sync, .section-title, .change-row .status, .nav-row, .sidebar .empty-hint, #commit-message', 11);
+    await check('#branch-button, .sync-line, .section-title, .change-row .status, .sidebar .empty-hint:not(.pulls-none), #commit-message', 7);
+    assert.deepEqual(await page.locator('.nav-row > .icon:first-child').evaluateAll((all) => [...new Set(all.map((el) => el.getBoundingClientRect().left))]), [14]);
     await page.evaluate(() => window.__tinta.state.diagnostics.clear());
     await page.click('.side-tab[data-tab="problems"]');
     await check('.sidebar .empty-hint', 1);
