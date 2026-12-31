@@ -54,7 +54,8 @@ async function testScrollStability(browser, url, errors) {
   const map = await page.locator('[data-minimap="left"]').boundingBox();
   await page.mouse.click(map.x + 30, map.y + 2);
   await page.waitForFunction(() => document.querySelector('.cm-scroller').scrollTop === 0);
-  await page.waitForFunction(() => new DOMMatrix(getComputedStyle(document.querySelector('.minimap-thumb')).transform).f === 0);
+  await page.waitForFunction(() => new DOMMatrix(getComputedStyle(document.querySelector('.minimap-thumb')).transform).f === 0)
+    .catch(async () => assert.fail(`the minimap thumb goes to the top: thumb at ${await thumbTop()}, editor at ${await editorTop()}`));
   await page.evaluate((top) => (document.querySelector('.cm-scroller').scrollTop = top), rustTop);
   await scrolledTo(rustTop, 'the editor scrolls back');
 

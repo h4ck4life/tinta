@@ -196,10 +196,14 @@ const tests = {
       const rows = [...document.querySelectorAll('#tree-list .tree-row')].map((el) => el.getBoundingClientRect());
       return { above: rows[0].top - list.top, below: list.bottom - rows.at(-1).bottom };
     });
-    const scrollTo = async (row) => {
-      await page.evaluate((top) => { document.getElementById('tree-list').scrollTop = top; }, row * 24);
-      await page.waitForTimeout(60);
-    };
+    // The rows follow in the scroll event, two frames later at most.
+    const scrollTo = (row) => page.evaluate((top) => new Promise((done) => {
+      const list = document.getElementById('tree-list');
+      const drawn = () => requestAnimationFrame(() => requestAnimationFrame(done));
+      if (list.scrollTop === top) return drawn();
+      list.addEventListener('scroll', drawn, { once: true });
+      list.scrollTop = top;
+    }), row * 24);
     for (const from of [13, 16, 19, 25, 60]) {
       for (const row of [150, from + 8, from]) await scrollTo(row); // each of these draws the rows again
       for (const to of [from - 5, 3, 0]) {
