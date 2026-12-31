@@ -61,7 +61,7 @@ struct JsonParser<'a> {
 impl<'a> JsonParser<'a> {
     fn error(&self, message: impl AsRef<str>) -> String {
         let (line, col) = line_col(self.text, self.pos);
-        format!("Invalid JSON at line {line}, column {col}: {}", message.as_ref())
+        format!("There is a mistake in the JSON at line {line}, column {col}: {}.", message.as_ref())
     }
 
     fn skip_ws(&mut self) {
@@ -89,7 +89,7 @@ impl<'a> JsonParser<'a> {
                 b'\\' => {
                     self.pos += 1;
                     let Some(esc) = self.peek() else {
-                        return Err(self.error("unterminated escape sequence"));
+                        return Err(self.error("escape sequence is never closed"));
                     };
                     match esc {
                         b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => self.pos += 1,
@@ -109,7 +109,7 @@ impl<'a> JsonParser<'a> {
                 _ => self.pos += 1,
             }
         }
-        Err(self.error("unterminated string"))
+        Err(self.error("string is never closed"))
     }
 
     fn parse_number(&mut self, out: &mut String) -> Result<(), String> {
@@ -267,7 +267,7 @@ impl<'a> JsonParser<'a> {
                 }
             }
             Some(_) => Err(self.error("expected a JSON value")),
-            None => Err(self.error("unexpected end of input")),
+            None => Err(self.error("the file ends too early")),
         }
     }
 }
@@ -322,7 +322,7 @@ struct XmlParser<'a> {
 impl<'a> XmlParser<'a> {
     fn error_at(&self, pos: usize, message: impl AsRef<str>) -> String {
         let (line, col) = line_col(self.text, pos);
-        format!("Invalid XML at line {line}, column {col}: {}", message.as_ref())
+        format!("There is a mistake in the XML at line {line}, column {col}: {}.", message.as_ref())
     }
 
     fn error(&self, message: impl AsRef<str>) -> String {
@@ -363,7 +363,7 @@ impl<'a> XmlParser<'a> {
                 }
             }
         }
-        Err(self.error_at(start, "unterminated tag"))
+        Err(self.error_at(start, "tag is never closed"))
     }
 
     fn parse_doctype_raw(&mut self) -> Result<String, String> {
@@ -400,7 +400,7 @@ impl<'a> XmlParser<'a> {
                 }
             }
         }
-        Err(self.error_at(start, "unterminated declaration"))
+        Err(self.error_at(start, "declaration is never closed"))
     }
 
     fn parse_nodes(&mut self, stop_tag: Option<&str>, depth: usize) -> Result<Vec<XmlNode>, String> {
@@ -420,21 +420,21 @@ impl<'a> XmlParser<'a> {
             if self.starts("<!--") {
                 let start = self.pos;
                 let Some(end) = self.find("-->", self.pos + 4) else {
-                    return Err(self.error_at(start, "unterminated comment"));
+                    return Err(self.error_at(start, "comment is never closed"));
                 };
                 self.pos = end + 3;
                 nodes.push(XmlNode::Raw(self.text[start..self.pos].to_string()));
             } else if self.starts("<![CDATA[") {
                 let start = self.pos;
                 let Some(end) = self.find("]]>", self.pos + 9) else {
-                    return Err(self.error_at(start, "unterminated CDATA section"));
+                    return Err(self.error_at(start, "CDATA section is never closed"));
                 };
                 self.pos = end + 3;
                 nodes.push(XmlNode::Raw(self.text[start..self.pos].to_string()));
             } else if self.starts("<?") {
                 let start = self.pos;
                 let Some(end) = self.find("?>", self.pos + 2) else {
-                    return Err(self.error_at(start, "unterminated processing instruction"));
+                    return Err(self.error_at(start, "processing instruction is never closed"));
                 };
                 self.pos = end + 2;
                 nodes.push(XmlNode::Raw(self.text[start..self.pos].to_string()));
@@ -444,7 +444,7 @@ impl<'a> XmlParser<'a> {
             } else if self.starts("</") {
                 let start = self.pos;
                 let Some(end) = self.find(">", self.pos + 2) else {
-                    return Err(self.error_at(start, "unterminated closing tag"));
+                    return Err(self.error_at(start, "closing tag is never closed"));
                 };
                 let name = self.text[self.pos + 2..end].trim().to_string();
                 self.pos = end + 1;
@@ -619,7 +619,7 @@ fn format_xml(input: &str, indent: &str, eol: &str) -> Result<String, String> {
         })
         .collect();
     if meaningful.is_empty() {
-        return Err("Invalid XML: document has no elements or declarations".to_string());
+        return Err("The file has no XML in it.".to_string());
     }
     let mut out = String::new();
     out.push_str(bom);
@@ -728,7 +728,7 @@ fn format_yaml(
         }
         if rest.starts_with('\t') {
             return Err(format!(
-                "Invalid YAML at line {}: indentation uses a tab instead of spaces",
+                "There is a mistake in the YAML at line {}: it is indented with a tab, and YAML only allows spaces.",
                 idx + 1
             ));
         }
@@ -849,7 +849,7 @@ mod tests {
     fn json_rejects_invalid_and_deeply_nested_input_without_panicking() {
         for bad in ["", "{", "{\"a\":}", "[1,]", "{\"a\": 01}", "{\"a\": \"\\q\"}", "true false", "{\"a\":1} x"] {
             let err = format_builtin("bad.json", bad, 2, false).unwrap().unwrap_err();
-            assert!(err.starts_with("Invalid JSON at line "), "error for {bad:?}: {err}");
+            assert!(err.starts_with("There is a mistake in the JSON at line "), "error for {bad:?}: {err}");
         }
         let deep = format!("{}0{}", "[".repeat(600), "]".repeat(600));
         let err = format_builtin("deep.json", &deep, 2, false).unwrap().unwrap_err();
@@ -877,7 +877,7 @@ mod tests {
     fn xml_reports_mismatched_unclosed_and_empty_documents() {
         for bad in ["<a><b></a>", "<a>", "</a>", "<a", "<!-- open", "<a><b/></a><"] {
             let err = format_builtin("bad.xml", bad, 2, false).unwrap().unwrap_err();
-            assert!(err.starts_with("Invalid XML at line "), "error for {bad:?}: {err}");
+            assert!(err.starts_with("There is a mistake in the XML at line "), "error for {bad:?}: {err}");
         }
         assert!(format_builtin("empty.xml", "   \n", 2, false).unwrap().is_err());
     }
@@ -1179,10 +1179,10 @@ fn format_stdin_with_plan(
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("could not start {}: {e}", plan.name))?;
+        .map_err(|e| crate::explain::detailed(&format!("The formatter {} could not be started.", plan.name), e))?;
     let Some(mut stdin) = child.stdin.take() else {
         let _ = child.kill();
-        return Err(format!("{} has no stdin pipe", plan.name));
+        return Err(format!("The formatter {} could not be started.", plan.name));
     };
     let input = text.as_bytes().to_vec();
     let writer = std::thread::spawn(move || {
@@ -1222,7 +1222,7 @@ fn format_stdin_with_plan(
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("{} could not be waited on: {e}", plan.name));
+                return Err(crate::explain::detailed(&format!("The formatter {} stopped unexpectedly.", plan.name), e));
             }
         }
     };
@@ -1230,25 +1230,19 @@ fn format_stdin_with_plan(
     let stdout = rx_out.recv_timeout(Duration::from_secs(1)).unwrap_or_default();
     let stderr = rx_err.recv_timeout(Duration::from_secs(1)).unwrap_or_default();
     let Some(status) = status else {
-        return Err(format!("{} timed out after {} seconds", plan.name, timeout.as_secs()));
+        return Err(format!("The formatter {} took longer than {} seconds.", plan.name, timeout.as_secs()));
+    };
+    let refused = |said: String, otherwise: String| {
+        let plain = format!("The formatter {} could not read the file. There may be a mistake in the code.", plan.name);
+        crate::explain::detailed(&plain, if said.is_empty() { otherwise } else { said })
     };
     if !status.success() {
-        let detail = first_nonempty_line(&stderr);
-        return Err(if detail.is_empty() {
-            format!("{} exited with {status}", plan.name)
-        } else {
-            format!("{detail}")
-        });
+        return Err(refused(first_nonempty_line(&stderr), format!("{} exited with {status}", plan.name)));
     }
     if stdout.is_empty() && !text.is_empty() {
-        let detail = first_nonempty_line(&stderr);
-        return Err(if detail.is_empty() {
-            format!("{} produced no output", plan.name)
-        } else {
-            detail
-        });
+        return Err(refused(first_nonempty_line(&stderr), format!("{} produced no output", plan.name)));
     }
-    let mut out = String::from_utf8(stdout).map_err(|_| format!("{} output is not UTF-8", plan.name))?;
+    let mut out = String::from_utf8(stdout).map_err(|_| format!("The formatter {} returned something that is not text.", plan.name))?;
     let had_bom = text.starts_with('\u{feff}');
     if had_bom && !out.starts_with('\u{feff}') {
         out.insert(0, '\u{feff}');

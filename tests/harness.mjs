@@ -243,6 +243,7 @@ export function mockInitScript(hostPlatform) {
 
   const invokeMock = async (cmd, args = {}) => {
     E2E.calls.push({ cmd, args: JSON.parse(JSON.stringify(args ?? {})) });
+    if (E2E.errors?.[cmd]) throw E2E.errors[cmd];
     switch (cmd) {
       case 'app_version':
         return '0.1.0';

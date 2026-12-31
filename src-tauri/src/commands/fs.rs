@@ -1,5 +1,6 @@
 //! Workspace filesystem commands for Tauri.
 
+use crate::explain::{detailed, why};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -70,30 +71,30 @@ pub fn mtime_ms(meta: &std::fs::Metadata) -> Option<u64> {
 pub fn normalize_rel(input: &str, allow_dir: bool) -> Result<String, String> {
     let trimmed = input.trim().replace('\\', "/");
     if trimmed.is_empty() {
-        return Err("Enter a name".into());
+        return Err("Enter a name first.".into());
     }
     if trimmed.starts_with('/') || trimmed.as_bytes().get(1) == Some(&b':') {
-        return Err("Use a path relative to the workspace".into());
+        return Err("Use a path inside the open folder, such as notes/todo.md.".into());
     }
     let mut parts: Vec<&str> = Vec::new();
     for part in trimmed.split('/') {
         match part {
             "" | "." => {}
-            ".." => return Err("Path cannot contain ..".into()),
+            ".." => return Err("The path must stay inside the open folder, so it cannot contain \"..\".".into()),
             p => {
                 if p.contains('\0') {
-                    return Err("Invalid character in path".into());
+                    return Err("This name has a character that is not allowed.".into());
                 }
                 let stem = p.trim_end_matches([' ', '.']);
                 if stem.eq_ignore_ascii_case(".git") {
-                    return Err("Cannot modify .git".into());
+                    return Err("The .git folder belongs to Git, so Tinta does not change it.".into());
                 }
                 parts.push(p);
             }
         }
     }
     if parts.is_empty() {
-        return Err("Enter a name".into());
+        return Err("Enter a name first.".into());
     }
     if !allow_dir && parts.len() > 1 {
         // Files may still live in subfolders.
@@ -115,11 +116,11 @@ pub fn ensure_no_symlink_path(root: &Path, rel: &str) -> Result<(), String> {
                     ));
                 }
                 if i + 1 < parts.len() && !meta.is_dir() {
-                    return Err(format!("Cannot create {rel}: {part} is not a directory"));
+                    return Err(format!("{part} is a file, so nothing can be put inside it."));
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-            Err(e) => return Err(format!("Could not check {rel}: {e}")),
+            Err(e) => return Err(why(&e)),
         }
     }
     Ok(())
@@ -148,9 +149,9 @@ fn save_path(root: &str, rel: &str, allow_outside: bool) -> Result<(PathBuf, Str
     }
     let target = std::fs::canonicalize(root_path.join(&rel))
         .map(paths::canonicalize)
-        .map_err(|e| format!("Could not follow the link {rel}: {e}"))?;
+        .map_err(|e| why(&e))?;
     if target.components().any(|part| part.as_os_str().eq_ignore_ascii_case(".git")) {
-        return Err("Cannot modify .git".into());
+        return Err("The .git folder belongs to Git, so Tinta does not change it.".into());
     }
     if !target.starts_with(&root_path) && !allow_outside {
         return Err(format!("outside-link:{}", target.display()));
@@ -427,7 +428,7 @@ pub fn launch_info() -> LaunchInfo {
 pub fn list_tree(root: String) -> Result<TreeListing, String> {
     let root_path = PathBuf::from(&root);
     if !root_path.is_dir() {
-        return Err(format!("Workspace not found: {root}"));
+        return Err(format!("The folder {root} no longer exists. It may have been moved, renamed or deleted."));
     }
     Ok(list_workspace(&paths::canonicalize(&root_path)))
 }
@@ -435,9 +436,9 @@ pub fn list_tree(root: String) -> Result<TreeListing, String> {
 #[tauri::command(async)]
 pub fn read_text_file(root: String, rel: String) -> Result<FileText, String> {
     let (abs, rel) = readable_path(&root, &rel)?;
-    let meta = std::fs::metadata(&abs).map_err(|e| format!("Could not open {rel}: {e}"))?;
+    let meta = std::fs::metadata(&abs).map_err(|e| why(&e))?;
     if meta.is_dir() {
-        return Err(format!("{rel} is a folder"));
+        return Err("It is a folder, not a file.".to_string());
     }
     if meta.len() > MAX_OPEN_BYTES {
         return Err(format!(
@@ -445,8 +446,8 @@ pub fn read_text_file(root: String, rel: String) -> Result<FileText, String> {
             meta.len() as f64 / (1024.0 * 1024.0)
         ));
     }
-    let bytes = std::fs::read(&abs).map_err(|e| format!("Could not open {rel}: {e}"))?;
-    let text = String::from_utf8(bytes).map_err(|_| format!("{rel} is not UTF-8 text"))?;
+    let bytes = std::fs::read(&abs).map_err(|e| why(&e))?;
+    let text = String::from_utf8(bytes).map_err(|_| "It is not a text file, or it uses an old text encoding. Tinta opens UTF-8 text.".to_string())?;
     Ok(FileText {
         rel,
         text,
@@ -458,7 +459,7 @@ pub fn read_text_file(root: String, rel: String) -> Result<FileText, String> {
 #[tauri::command(async)]
 pub fn read_media(root: String, rel: String) -> Result<MediaData, String> {
     let (abs, rel) = readable_path(&root, &rel)?;
-    let meta = std::fs::metadata(&abs).map_err(|e| format!("Could not open {rel}: {e}"))?;
+    let meta = std::fs::metadata(&abs).map_err(|e| why(&e))?;
     if meta.len() > MAX_IMAGE_BYTES {
         return Err(format!(
             "{rel} is too large ({:.1} MB; limit 64 MB)",
@@ -480,7 +481,7 @@ pub fn read_media(root: String, rel: String) -> Result<MediaData, String> {
         "svg" => "image/svg+xml",
         _ => "application/octet-stream",
     };
-    let bytes = std::fs::read(&abs).map_err(|e| format!("Could not open {rel}: {e}"))?;
+    let bytes = std::fs::read(&abs).map_err(|e| why(&e))?;
     Ok(MediaData {
         rel,
         mime: mime.to_string(),
@@ -509,7 +510,7 @@ pub fn write_text_file(
     create_new: Option<bool>,
     allow_outside: Option<bool>,
 ) -> Result<FileStat, String> {
-    let (abs, rel) = save_path(&root, &rel, allow_outside.unwrap_or(false))?;
+    let (abs, _) = save_path(&root, &rel, allow_outside.unwrap_or(false))?;
     if create_new.unwrap_or(false) && abs.exists() {
         return Err("already-exists".into());
     }
@@ -523,15 +524,15 @@ pub fn write_text_file(
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err("disk-missing".into()),
-            Err(e) => return Err(format!("Could not check {rel}: {e}")),
+            Err(e) => return Err(why(&e)),
         }
     }
     if let Some(parent) = abs.parent() {
         std::fs::create_dir_all(parent)
-            .map_err(|e| format!("Could not create folder for {rel}: {e}"))?;
+            .map_err(|e| why(&e))?;
     }
-    write_atomic(&abs, text.as_bytes()).map_err(|e| format!("Save failed for {rel}: {e}"))?;
-    let meta = std::fs::metadata(&abs).map_err(|e| format!("Could not stat {rel}: {e}"))?;
+    write_atomic(&abs, text.as_bytes()).map_err(|e| why(&e))?;
+    let meta = std::fs::metadata(&abs).map_err(|e| why(&e))?;
     Ok(FileStat {
         exists: true,
         is_dir: meta.is_dir(),
@@ -545,12 +546,12 @@ pub fn write_text_file(
 pub fn create_file(root: String, rel: String) -> Result<String, String> {
     let (abs, rel) = workspace_path(&root, &rel)?;
     if abs.exists() {
-        return Err(format!("{rel} already exists"));
+        return Err(format!("{rel} already exists. Choose another name."));
     }
     if let Some(parent) = abs.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("Could not create folder: {e}"))?;
+        std::fs::create_dir_all(parent).map_err(|e| why(&e))?;
     }
-    std::fs::write(&abs, b"").map_err(|e| format!("Could not create {rel}: {e}"))?;
+    std::fs::write(&abs, b"").map_err(|e| why(&e))?;
     Ok(rel)
 }
 
@@ -558,9 +559,9 @@ pub fn create_file(root: String, rel: String) -> Result<String, String> {
 pub fn create_folder(root: String, rel: String) -> Result<String, String> {
     let (abs, rel) = workspace_path(&root, &rel)?;
     if abs.exists() {
-        return Err(format!("{rel} already exists"));
+        return Err(format!("{rel} already exists. Choose another name."));
     }
-    std::fs::create_dir_all(&abs).map_err(|e| format!("Could not create folder {rel}: {e}"))?;
+    std::fs::create_dir_all(&abs).map_err(|e| why(&e))?;
     Ok(rel)
 }
 
@@ -569,16 +570,16 @@ pub fn rename_path(root: String, from: String, to: String) -> Result<String, Str
     let (abs_from, from) = workspace_path(&root, &from)?;
     let (abs_to, to) = workspace_path(&root, &to)?;
     if !abs_from.exists() {
-        return Err(format!("{from} does not exist"));
+        return Err(format!("{from} no longer exists. It may have been moved, renamed or deleted."));
     }
     // A case-only rename finds the same file on case-insensitive disks.
     if abs_to.exists() && !same_file(&abs_from, &abs_to) {
-        return Err(format!("{to} already exists"));
+        return Err(format!("{to} already exists. Choose another name."));
     }
     if let Some(parent) = abs_to.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("Could not create folder: {e}"))?;
+        std::fs::create_dir_all(parent).map_err(|e| why(&e))?;
     }
-    std::fs::rename(&abs_from, &abs_to).map_err(|e| format!("Could not rename {from}: {e}"))?;
+    std::fs::rename(&abs_from, &abs_to).map_err(|e| why(&e))?;
     Ok(to)
 }
 
@@ -587,19 +588,19 @@ pub fn move_path(root: String, from: String, to: String) -> Result<String, Strin
     let (abs_from, from) = workspace_path(&root, &from)?;
     let (abs_to, to) = workspace_path(&root, &to)?;
     if !abs_from.exists() {
-        return Err(format!("{from} does not exist"));
+        return Err(format!("{from} no longer exists. It may have been moved, renamed or deleted."));
     }
     if abs_to.exists() {
-        return Err(format!("{to} already exists"));
+        return Err(format!("{to} already exists. Choose another name."));
     }
     if let Some(parent) = abs_to.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("Could not create folder: {e}"))?;
+        std::fs::create_dir_all(parent).map_err(|e| why(&e))?;
     }
     if abs_from.is_dir() {
-        std::fs::rename(&abs_from, &abs_to).map_err(|e| format!("Could not move {from}: {e}"))?;
+        std::fs::rename(&abs_from, &abs_to).map_err(|e| why(&e))?;
     } else if std::fs::rename(&abs_from, &abs_to).is_err() {
-        std::fs::copy(&abs_from, &abs_to).map_err(|e| format!("Could not copy {from}: {e}"))?;
-        std::fs::remove_file(&abs_from).map_err(|e| format!("Could not remove {from}: {e}"))?;
+        std::fs::copy(&abs_from, &abs_to).map_err(|e| why(&e))?;
+        std::fs::remove_file(&abs_from).map_err(|e| why(&e))?;
     }
     Ok(to)
 }
@@ -609,18 +610,18 @@ pub fn copy_path(root: String, from: String, to: String) -> Result<String, Strin
     let (abs_from, from) = workspace_path(&root, &from)?;
     let (abs_to, to) = workspace_path(&root, &to)?;
     if !abs_from.exists() {
-        return Err(format!("{from} does not exist"));
+        return Err(format!("{from} no longer exists. It may have been moved, renamed or deleted."));
     }
     if abs_to.exists() {
-        return Err(format!("{to} already exists"));
+        return Err(format!("{to} already exists. Choose another name."));
     }
     if let Some(parent) = abs_to.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("Could not create folder: {e}"))?;
+        std::fs::create_dir_all(parent).map_err(|e| why(&e))?;
     }
     if abs_from.is_dir() {
-        copy_dir_recursive(&abs_from, &abs_to).map_err(|e| format!("Could not copy {from}: {e}"))?;
+        copy_dir_recursive(&abs_from, &abs_to).map_err(|e| why(&e))?;
     } else {
-        std::fs::copy(&abs_from, &abs_to).map_err(|e| format!("Could not copy {from}: {e}"))?;
+        std::fs::copy(&abs_from, &abs_to).map_err(|e| why(&e))?;
     }
     Ok(to)
 }
@@ -643,9 +644,9 @@ fn copy_dir_recursive(from: &Path, to: &Path) -> std::io::Result<()> {
 pub fn delete_path(root: String, rel: String) -> Result<String, String> {
     let (abs, rel) = workspace_path(&root, &rel)?;
     if !abs.exists() {
-        return Err(format!("{rel} does not exist"));
+        return Err(format!("{rel} no longer exists. It may have been moved, renamed or deleted."));
     }
-    trash::move_to_trash(&abs)?;
+    trash::move_to_trash(&abs).map_err(|e| detailed("It could not be moved to the Trash.", e))?;
     Ok(rel)
 }
 
@@ -658,7 +659,7 @@ pub fn reveal_in_file_manager(root: String, rel: String) -> Result<(), String> {
         .args(&args)
         .stdin(std::process::Stdio::null())
         .spawn()
-        .map_err(|e| format!("Could not open file manager: {e}"))?;
+        .map_err(|e| why(&e))?;
     Ok(())
 }
 
@@ -725,19 +726,21 @@ fn run_picker(kind: &str) -> Result<Option<String>, String> {
         .args(&args)
         .stdin(std::process::Stdio::null())
         .output()
-        .map_err(|e| format!("could not run {program}: {e}"))?;
-    if out.status.success() {
-        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        Ok((!path.is_empty()).then_some(path))
-    } else {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        if stderr.is_empty() {
-            // Cancelled dialogs also exit non-zero; treat as no selection.
-            Ok(None)
-        } else {
-            Err(stderr)
-        }
+        .map_err(|e| detailed("The window to choose a file could not be shown.", format!("{program}: {e}")))?;
+    picked(out.status.success(), &String::from_utf8_lossy(&out.stdout), &String::from_utf8_lossy(&out.stderr))
+}
+
+/// The chosen path, or `None` when the dialog was cancelled.
+fn picked(ok: bool, stdout: &str, stderr: &str) -> Result<Option<String>, String> {
+    let (path, problem) = (stdout.trim(), stderr.trim());
+    if ok {
+        return Ok((!path.is_empty()).then(|| path.to_string()));
     }
+    // Cancelling fails too: silently, or on a Mac with error -128 in the language of the system.
+    if problem.is_empty() || problem.ends_with("(-128)") {
+        return Ok(None);
+    }
+    Err(detailed("The window to choose a file could not be shown.", problem))
 }
 
 /// Opens an http(s)/mailto URL in the user's default browser.
@@ -745,10 +748,10 @@ fn run_picker(kind: &str) -> Result<Option<String>, String> {
 pub fn open_external(url: String) -> Result<(), String> {
     let lower = url.to_lowercase();
     if !(lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")) {
-        return Err("Only http, https and mailto links can be opened externally".into());
+        return Err("Tinta only opens web and email links.".into());
     }
     if url.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '<' | '>' | '\\')) {
-        return Err("This link contains characters that are not allowed in an address".into());
+        return Err("The address has characters that are not allowed in a link.".into());
     }
     let (program, args): (String, Vec<String>) = if cfg!(target_os = "macos") {
         ("open".into(), vec![url])
@@ -762,7 +765,7 @@ pub fn open_external(url: String) -> Result<(), String> {
         .args(&args)
         .stdin(std::process::Stdio::null())
         .spawn()
-        .map_err(|e| format!("Could not open browser: {e}"))?;
+        .map_err(|e| why(&e))?;
     Ok(())
 }
 
@@ -789,6 +792,15 @@ mod tests {
         rename_path(r.clone(), "a.txt".into(), "A.txt".into()).unwrap();
         assert!(files_stat(r, vec!["A.txt".into(), "nope".into()])[1].is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cancelling_a_file_dialog_is_not_an_error() {
+        assert_eq!(picked(true, "/a/b.txt\n", ""), Ok(Some("/a/b.txt".into())));
+        assert_eq!(picked(false, "", ""), Ok(None));
+        assert_eq!(picked(false, "", "15:59: execution error: User canceled. (-128)\n"), Ok(None));
+        assert_eq!(picked(false, "", "15:59: execution error: Von der Person abgebrochen. (-128)"), Ok(None));
+        assert!(picked(false, "", "no display").unwrap_err().ends_with("\nDetails: no display"));
     }
 
     #[cfg(unix)]
