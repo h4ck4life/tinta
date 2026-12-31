@@ -662,68 +662,38 @@ pub fn reveal_in_file_manager(root: String, rel: String) -> Result<(), String> {
     reveal(&path)
 }
 
-/// Asks Explorer itself. Its command line opens Documents for paths it does not understand, and
-/// does not always select the item.
-#[cfg(windows)]
 fn reveal(path: &Path) -> Result<(), String> {
-    use std::ffi::c_void;
-    use std::os::windows::ffi::OsStrExt;
-    #[link(name = "shell32")]
-    extern "system" {
-        fn ILCreateFromPathW(path: *const u16) -> *mut c_void;
-        fn ILFree(item: *mut c_void);
-        fn SHOpenFolderAndSelectItems(folder: *const c_void, count: u32, items: *const *const c_void, flags: u32) -> i32;
-    }
-    #[link(name = "ole32")]
-    extern "system" {
-        fn CoInitializeEx(reserved: *const c_void, mode: u32) -> i32;
-        fn CoUninitialize();
-    }
-    const APARTMENT_THREADED: u32 = 2;
-    let wide: Vec<u16> = windows_path(path).encode_wide().chain([0]).collect();
-    // On a thread of its own, as the call needs one that is set up for it.
-    let shown = std::thread::spawn(move || {
-        // SAFETY: `wide` ends in a zero and outlives the calls, and the item is checked and freed once.
-        unsafe {
-            let ready = CoInitializeEx(std::ptr::null(), APARTMENT_THREADED) >= 0;
-            let item = ILCreateFromPathW(wide.as_ptr());
-            let shown = !item.is_null() && SHOpenFolderAndSelectItems(item, 0, std::ptr::null(), 0) >= 0;
-            if !item.is_null() {
-                ILFree(item);
-            }
-            if ready {
-                CoUninitialize();
-            }
-            shown
-        }
-    });
-    if shown.join().unwrap_or(false) {
-        Ok(())
-    } else {
-        Err("File Explorer did not open.".into())
-    }
+    let mut child = reveal_command(path).stdin(std::process::Stdio::null()).spawn().map_err(|e| why(&e))?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
 }
 
-/// Paths in the workspace are kept with `/`, which Explorer does not take.
-#[cfg(any(windows, test))]
-fn windows_path(path: &Path) -> std::ffi::OsString {
-    path.to_string_lossy().replace('/', "\\").into()
+#[cfg(windows)]
+fn reveal_command(path: &Path) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    let mut command = crate::proc::command("explorer");
+    command.raw_arg(explorer_select(&path.to_string_lossy()));
+    command
 }
 
 #[cfg(not(windows))]
-fn reveal(path: &Path) -> Result<(), String> {
-    let mut command;
+fn reveal_command(path: &Path) -> std::process::Command {
     if cfg!(target_os = "macos") {
         // Plain `open` would start an app, which is a folder on a Mac.
-        command = crate::proc::command("open");
+        let mut command = crate::proc::command("open");
         command.arg("-R").arg(path);
-    } else {
-        command = crate::proc::command("xdg-open");
-        command.arg(if path.is_dir() { path } else { path.parent().unwrap_or(path) });
+        return command;
     }
-    let mut child = command.stdin(std::process::Stdio::null()).spawn().map_err(|e| why(&e))?;
-    std::thread::spawn(move || child.wait());
-    Ok(())
+    let mut command = crate::proc::command("xdg-open");
+    command.arg(if path.is_dir() { path } else { path.parent().unwrap_or(path) });
+    command
+}
+
+/// Explorer reads its own command line: only backslashes, and quotes around the path alone.
+/// Anything else makes it open Documents instead.
+#[cfg(any(windows, test))]
+fn explorer_select(path: &str) -> String {
+    format!("/select,\"{}\"", path.replace('/', "\\"))
 }
 
 #[tauri::command]
@@ -865,7 +835,7 @@ mod tests {
 
     #[test]
     fn the_open_folder_and_what_is_in_it_can_be_revealed() {
-        assert_eq!(windows_path(Path::new("C:\\My Work\\src/main.rs")), "C:\\My Work\\src\\main.rs");
+        assert_eq!(explorer_select("C:\\My Work\\src/main.rs"), "/select,\"C:\\My Work\\src\\main.rs\"");
         let root = temp_root("reveal");
         let r = root.to_string_lossy().into_owned();
         let missing = reveal_in_file_manager(r.clone(), "gone.txt".into()).unwrap_err();
@@ -874,7 +844,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Opens real Explorer windows and asks them what is selected. Run on Windows by hand:
+    /// Opens real Explorer windows and asks them for the current item, which Explorer does not
+    /// always colour the first time it shows a folder. Run on Windows by hand:
     /// `cargo test explorer_selects -- --ignored`
     #[cfg(windows)]
     #[test]
@@ -890,10 +861,10 @@ mod tests {
             for _ in 0..20 {
                 std::thread::sleep(std::time::Duration::from_secs(1));
                 let out = std::process::Command::new("powershell")
-                    .args(["-NoProfile", "-Command", "(New-Object -ComObject Shell.Application).Windows() | % { $_.Document.SelectedItems() | % { $_.Path } }"])
+                    .args(["-NoProfile", "-Command", "$shell = New-Object -ComObject Shell.Application; foreach ($w in @($shell.Windows())) { $w.Document.FocusedItem.Path }"])
                     .output()
                     .unwrap();
-                seen = String::from_utf8_lossy(&out.stdout).into_owned();
+                seen = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
                 if seen.lines().any(|line| line.trim().eq_ignore_ascii_case(&wanted)) {
                     break;
                 }
