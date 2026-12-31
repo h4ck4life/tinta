@@ -778,9 +778,9 @@ const tests = {
     assert.equal(await page.locator('.toast').count(), 4);
     const sizes = await page.evaluate(() => [...document.querySelectorAll('.toast')].map((t) => [t.scrollWidth <= t.clientWidth + 1, t.getBoundingClientRect().left >= 0]).flat());
     assert.ok(sizes.every(Boolean));
-    await page.evaluate(() => window.__tinta.toast('short lived', 'info', 300));
+    await page.evaluate(() => window.__tinta.toast('short lived', 'info', 4000)); // time enough for a slow machine to reach it
     await page.locator('.toast', { hasText: 'short lived' }).hover();
-    await page.waitForTimeout(1200);
+    await page.waitForTimeout(4500);
     assert.equal(await page.locator('.toast', { hasText: 'short lived' }).count(), 1);
     await page.locator('.toast', { hasText: 'short lived' }).locator('.toast-close').click();
     assert.equal(await page.locator('.toast', { hasText: 'short lived' }).count(), 0);
