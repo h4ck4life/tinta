@@ -650,37 +650,50 @@ pub fn delete_path(root: String, rel: String) -> Result<String, String> {
     Ok(rel)
 }
 
+/// Shows a file or folder in Finder or File Explorer. An empty `rel` is the open folder itself.
 #[tauri::command(async)]
 pub fn reveal_in_file_manager(root: String, rel: String) -> Result<(), String> {
-    let (abs, _) = workspace_path(&root, &rel)?;
-    let is_dir = abs.is_dir();
-    let (program, args, _) = reveal_command(&abs, is_dir);
-    crate::proc::command(&program)
-        .args(&args)
-        .stdin(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| why(&e))?;
+    let mut path = paths::canonicalize(&root);
+    if !rel.is_empty() {
+        path.push(normalize_rel(&rel, true)?);
+    }
+    // Explorer would open another folder without a word.
+    std::fs::symlink_metadata(&path).map_err(|e| why(&e))?;
+    reveal(&path)
+}
+
+fn reveal(path: &Path) -> Result<(), String> {
+    let mut child = reveal_command(path).stdin(std::process::Stdio::null()).spawn().map_err(|e| why(&e))?;
+    std::thread::spawn(move || child.wait());
     Ok(())
 }
 
-fn reveal_command(abs: &Path, is_dir: bool) -> (String, Vec<String>, String) {
-    let path = paths::strip_verbatim_prefix(abs);
-    let p = path.to_string_lossy().into_owned();
+#[cfg(windows)]
+fn reveal_command(path: &Path) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    let mut command = crate::proc::command("explorer");
+    command.raw_arg(explorer_select(&path.to_string_lossy()));
+    command
+}
+
+#[cfg(not(windows))]
+fn reveal_command(path: &Path) -> std::process::Command {
     if cfg!(target_os = "macos") {
         // Plain `open` would start an app, which is a folder on a Mac.
-        ("open".into(), vec!["-R".into(), p.clone()], p)
-    } else if cfg!(target_os = "windows") {
-        ("explorer".into(), vec![format!("/select,{p}")], p)
-    } else {
-        let target = if is_dir {
-            p.clone()
-        } else {
-            path.parent()
-                .map(|parent| parent.to_string_lossy().into_owned())
-                .unwrap_or_else(|| p.clone())
-        };
-        ("xdg-open".into(), vec![target.clone()], target)
+        let mut command = crate::proc::command("open");
+        command.arg("-R").arg(path);
+        return command;
     }
+    let mut command = crate::proc::command("xdg-open");
+    command.arg(if path.is_dir() { path } else { path.parent().unwrap_or(path) });
+    command
+}
+
+/// Explorer reads its own command line: only backslashes, and quotes around the path alone.
+/// Anything else makes it open Documents instead.
+#[cfg(any(windows, test))]
+fn explorer_select(path: &str) -> String {
+    format!("/select,\"{}\"", path.replace('/', "\\"))
 }
 
 #[tauri::command]
@@ -819,6 +832,47 @@ pub fn open_external(url: String) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_open_folder_and_what_is_in_it_can_be_revealed() {
+        assert_eq!(explorer_select("C:\\My Work\\src/main.rs"), "/select,\"C:\\My Work\\src\\main.rs\"");
+        let root = temp_root("reveal");
+        let r = root.to_string_lossy().into_owned();
+        let missing = reveal_in_file_manager(r.clone(), "gone.txt".into()).unwrap_err();
+        assert!(!missing.contains("name first"), "{missing}");
+        assert!(reveal_in_file_manager(r, "../x".into()).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Opens real Explorer windows and asks them for the current item, which Explorer does not
+    /// always colour the first time it shows a folder. Run on Windows by hand:
+    /// `cargo test explorer_selects -- --ignored`
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn explorer_selects_what_was_asked_for() {
+        let root = temp_root("reveal real").join("My Work, 2");
+        std::fs::create_dir_all(root.join("src dir")).unwrap();
+        std::fs::write(root.join("src dir/a file.txt"), "a").unwrap();
+        let r = paths::canonicalize(&root).to_string_lossy().into_owned();
+        for (rel, wanted) in [("", r.clone()), ("src dir/a file.txt", format!("{r}\\src dir\\a file.txt"))] {
+            reveal_in_file_manager(r.clone(), rel.into()).unwrap();
+            let mut seen = String::new();
+            for _ in 0..20 {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                let out = std::process::Command::new("powershell")
+                    .args(["-NoProfile", "-Command", "$shell = New-Object -ComObject Shell.Application; foreach ($w in @($shell.Windows())) { $w.Document.FocusedItem.Path }"])
+                    .output()
+                    .unwrap();
+                seen = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+                if seen.lines().any(|line| line.trim().eq_ignore_ascii_case(&wanted)) {
+                    break;
+                }
+            }
+            println!("wanted {wanted}\nselected {seen}");
+            assert!(seen.lines().any(|line| line.trim().eq_ignore_ascii_case(&wanted)), "wanted {wanted}, got {seen}");
+        }
+    }
 
     #[test]
     fn writes_guard_existing_missing_and_moved_targets() {

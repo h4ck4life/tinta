@@ -186,6 +186,7 @@ async function testWorkflows(browser, url, errors) {
   // 5. Replace All with undo and redo.
   await page.fill('#search-query', 'alpha');
   await page.waitForSelector('.search-hit');
+  await page.click('[data-action="search-more"]');
   await page.fill('#search-replace', 'beta');
   await page.click('[data-action="replace-all"]');
   await page.waitForSelector('.modal-card .btn.primary');
@@ -354,21 +355,26 @@ async function testWorkflows(browser, url, errors) {
 
   // 9. Git panel: status, staging, commit.
   await page.click('[data-action="sidebar-tab"][data-tab="scm"]');
-  await page.waitForSelector('#branch-select');
-  assert.equal(await page.inputValue('#branch-select'), 'main');
+  await page.waitForSelector('#branch-button');
+  assert.equal((await page.textContent('#branch-button')).trim(), 'main');
   await page.fill('#commit-message', 'Test commit');
   await page.click('[data-action="git-commit"]');
   await page.waitForFunction(() => window.__E2E__.calls.some((c) => c.cmd === 'git_commit' && c.args.message === 'Test commit'));
   await page.waitForFunction(() => !window.__tinta.state.gitBusy);
 
   // 9b. Branch switch, fetch, pull, push actions.
-  await page.selectOption('#branch-select', 'feature');
+  const fromMenu = async (name) => {
+    await page.click('[data-action="git-more"]');
+    await page.getByRole('menuitem', { name, exact: true }).click();
+  };
+  await page.click('#branch-button');
+  await page.locator('.palette-row', { hasText: 'feature' }).click();
   await page.waitForFunction(() => window.__E2E__.calls.some((c) => c.cmd === 'git_checkout' && c.args.branch === 'feature'));
   await page.waitForFunction(() => !window.__tinta.state.gitBusy);
-  await page.click('[data-action="git-fetch"]');
+  await fromMenu('Fetch');
   await page.waitForFunction(() => window.__E2E__.calls.some((c) => c.cmd === 'git_fetch'));
   await page.waitForFunction(() => !window.__tinta.state.gitBusy);
-  await page.click('[data-action="git-pull"]');
+  await fromMenu('Pull');
   await page.waitForFunction(() => window.__E2E__.calls.some((c) => c.cmd === 'git_pull'));
   await page.waitForFunction(() => !window.__tinta.state.gitBusy);
   await page.click('[data-action="git-push"]');

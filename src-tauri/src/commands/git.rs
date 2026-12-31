@@ -311,7 +311,7 @@ fn failure(message: impl Into<String>, guidance: &str) -> GitFailure {
 }
 
 /// The open folder's path inside its repository, `""` at the top or `"sub/dir/"` below it.
-fn repo_prefix(root: &Path) -> String {
+pub(super) fn repo_prefix(root: &Path) -> String {
     git_stdout(root, &["rev-parse", "--show-prefix"]).unwrap_or_default().trim_end_matches(['\n', '\r']).to_string()
 }
 

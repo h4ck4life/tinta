@@ -191,6 +191,19 @@ export async function renderMermaidTo(container, code, theme = 'dark', stylePres
   if (latestRender.get(container) === mine) container.replaceChildren(card);
 }
 
-export function markdownToSafeHtml(text) {
-  return sanitize(marked.parse(text || '', { gfm: true, breaks: false }));
+export function markdownToSafeHtml(text, breaks = false) {
+  return sanitize(marked.parse(text || '', { gfm: true, breaks }));
+}
+
+/** A comment from a server. Tinta fetches nothing by itself, so its pictures become links. */
+export function commentToSafeHtml(text) {
+  const page = document.createElement('template');
+  page.innerHTML = markdownToSafeHtml(text, true);
+  for (const img of page.content.querySelectorAll('img')) {
+    const link = document.createElement('a');
+    link.href = img.getAttribute('src') || '';
+    link.textContent = `Picture${img.alt ? `: ${img.alt}` : ''}`;
+    img.replaceWith(link);
+  }
+  return page.innerHTML;
 }
