@@ -33,7 +33,7 @@ Or download it from the [releases page](https://github.com/h4ck4life/tinta/relea
 - **Find**: any file, symbol or text in the folder, and replace with undo.
 - **Understand code**: completion, errors, go to definition and rename, through language servers.
 - **Use Git**: stage by line, commit, branch, pull, push, and resolve conflicts.
-- **Review**: a whole branch, file by file, with the words that changed marked.
+- **Review**: a whole branch or a GitHub pull request, file by file. Comment, approve and merge without leaving the editor.
 - **Write Markdown**: live preview with diagrams and math, scrolling together.
 - **Stay fast**: opens in about half a second, even in a folder of 30,000 files.
 
@@ -46,6 +46,12 @@ No AI, no telemetry, no terminal.
 **Git changes** side by side, ready to stage piece by piece.
 
 <img src="assets/screenshots/git-light.png" alt="A changed file, before and after, beside the lists of staged and unstaged files, in light mode">
+
+**Pull requests** open beside your own work, which stays as it is. Comments are sent together when you finish the review.
+
+<img src="assets/screenshots/review-dark.png" alt="A pull request with its changed files, a side by side comparison and a comment on a line, in dark mode">
+
+Pull requests need GitHub's [`gh`](https://cli.github.com) tool, signed in with `gh auth login`.
 
 ## Shortcuts
 
