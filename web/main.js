@@ -46,7 +46,7 @@ import { setReplaceOpen } from './find-bar.js';
 import { scrollRoom, textFits } from './surface.js';
 import { parseUnifiedDiff, buildUnifiedDiff, codeHtml, rowsToHtml, rowsToSplitHtml, escapeHtml } from './diff.js';
 import { colorLines, colorRows } from './diff-color.js';
-import { commentToSafeHtml, renderMarkdownTo, renderMermaidTo, markdownToSafeHtml, scrollToAnchor } from './preview.js';
+import { commentToSafeHtml, drawDiagram, renderMarkdownTo, renderMermaidTo, markdownToSafeHtml, scrollToAnchor } from './preview.js';
 import * as pulls from './pulls.js';
 import { commitBodyHtml } from './commit.js';
 import { morph } from './morph.js';
@@ -207,6 +207,15 @@ function errMessage(err) {
 }
 
 const MAX_TOASTS = 4;
+const toastTimers = new WeakMap();
+
+// A dialog owns the window. Give messages their full reading time when it closes.
+function deferToasts(hidden) {
+  const stack = document.getElementById('toast-stack');
+  if (!stack || stack.hidden === hidden) return;
+  stack.hidden = hidden;
+  for (const node of stack.children) toastTimers.get(node)?.();
+}
 
 function toast(message, kind = 'info', timeout = 2600, action = null) {
   const stack = document.getElementById('toast-stack');
@@ -239,12 +248,17 @@ function toast(message, kind = 'info', timeout = 2600, action = null) {
   if (timeout <= 0) return;
   // Long messages stay longer, and none disappears while the pointer is on it.
   const shownFor = Math.max(timeout, Math.min(12000, String(message).length * 60));
-  let timer = setTimeout(() => node.remove(), shownFor);
-  node.addEventListener('mouseenter', () => clearTimeout(timer));
-  node.addEventListener('mouseleave', () => {
+  let timer;
+  const schedule = (delay = shownFor) => {
     clearTimeout(timer);
-    timer = setTimeout(() => node.remove(), 1500);
-  });
+    if (!stack.hidden && !node.matches(':hover, :focus-within')) timer = setTimeout(() => node.remove(), delay);
+  };
+  toastTimers.set(node, schedule);
+  schedule();
+  node.addEventListener('mouseenter', () => clearTimeout(timer));
+  node.addEventListener('focusin', () => clearTimeout(timer));
+  node.addEventListener('mouseleave', () => schedule(1500));
+  node.addEventListener('focusout', () => queueMicrotask(() => schedule(1500)));
 }
 
 let statusTimer = 0;
@@ -530,7 +544,12 @@ function noteSummary(tab) {
   return /\S.*/.exec(tab.text.slice(0, 2000))?.[0].trim().slice(0, 80) || 'Empty note';
 }
 
-function newNote(group = state.activeGroup, from = {}) {
+// A fresh split takes the next file, while shortcuts still belong to the focused editor.
+function openingGroup() {
+  return state.splitOpen && state.groups.right.awaitingFile ? 'right' : state.activeGroup;
+}
+
+function newNote(group = openingGroup(), from = {}) {
   const used = new Set(allNotes().map((tab) => tab.note.number));
   let number = 1;
   while (used.has(number)) number++;
@@ -913,6 +932,10 @@ function scheduleMinimap(delay = 0) {
   });
 }
 
+function cursorLabel({ line, col, selected }) {
+  return `Ln ${line}, Col ${col}${selected ? ` (${selected} selected)` : ''}`;
+}
+
 function updateCursorStatus(docState) {
   const sel = docState.selection.main;
   const line = docState.doc.lineAt(sel.head);
@@ -922,7 +945,7 @@ function updateCursorStatus(docState) {
     selected: Math.abs(sel.to - sel.from),
   };
   const el = document.getElementById('status-cursor');
-  if (el) el.textContent = `Ln ${state.lastCursor.line}, Col ${state.lastCursor.col}`;
+  if (el) el.textContent = cursorLabel(state.lastCursor);
   shownHtml.delete(document.getElementById('statusbar'));
 }
 
@@ -1078,8 +1101,18 @@ function buildEditorGroups() {
     const { strip } = groupDom[group];
     strip.addEventListener('scroll', () => markMoreTabs(group), { passive: true });
     // In the next frame, as showing the button changes the size being watched.
-    new ResizeObserver(() => requestAnimationFrame(() => markMoreTabs(group))).observe(strip);
+    new ResizeObserver(() => requestAnimationFrame(() => {
+      markMoreTabs(group);
+      strip.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    })).observe(strip);
+    new ResizeObserver(() => {
+      const tab = activeTab(group);
+      if (tab?.kind !== 'image' || !groupDom[group].image.clientWidth) return;
+      applyImageTransform(group, tab);
+      if (state.activeGroup === group) renderStatusBar();
+    }).observe(groupDom[group].image);
     section.addEventListener('mousedown', () => {
+      state.groups.right.awaitingFile = false;
       if (state.activeGroup === group) return;
       state.activeGroup = group;
       renderTabStrips();
@@ -1179,6 +1212,12 @@ function wireGlobalEvents() {
   document.addEventListener('contextmenu', onDocumentContextMenu);
   document.addEventListener('input', onDocumentInput);
   document.addEventListener('change', onDocumentChange);
+  document.addEventListener('focusout', (ev) => {
+    const el = ev.target;
+    if (!el.matches?.('input[type="number"][data-setting]')) return;
+    el.value = el.defaultValue = String(settingValue(el.dataset.setting));
+    el.removeAttribute('aria-invalid');
+  });
   document.addEventListener('keydown', onGlobalKeydown, true);
   document.addEventListener('keyup', (ev) => {
     if (ev.key === 'Control' && state.palette?.held) pickPaletteRow(state.palette.selected);
@@ -1214,7 +1253,6 @@ function wireGlobalEvents() {
   window.addEventListener('resize', () => {
     closeContextMenu();
     placeCoveragePopover();
-    renderImageViewForActive();
     applySplitRatio();
     drawMinimapForGroup('left');
     drawMinimapForGroup('right');
@@ -1686,7 +1724,7 @@ async function openFile(rel, options = {}) {
     }
     return existing;
   }
-  let group = options.group || (state.activeGroup === 'right' && state.splitOpen ? 'right' : 'left');
+  let group = options.group || openingGroup();
   if (group === 'right' && !state.splitOpen) group = 'left';
   if (isNoteRel(rel)) return placeNote(rel, group, options);
   const kind = tabKindFor(rel);
@@ -1867,6 +1905,7 @@ const goBack = () => returnTo(places.back, places.forward);
 const goForward = () => returnTo(places.forward, places.back);
 
 function activateTab(group, id) {
+  state.groups.right.awaitingFile = false;
   if (activeTab()?.id !== id) rememberPlace();
   const g = state.groups[group];
   const fromView = state.activeView !== 'editor';
@@ -1982,7 +2021,7 @@ function renderGroup(group) {
       dom.view.dispatch({ selection: { anchor: line.from }, scrollIntoView: true });
       tab.pendingLine = null;
     }
-    updateCursorStatus(dom.view.state);
+    if (group === state.activeGroup) updateCursorStatus(dom.view.state);
     applyDiagnosticsForTab(tab, dom.view);
   }
   dom.minimap.style.display = state.settings.minimap && showSource ? 'block' : 'none';
@@ -2167,8 +2206,7 @@ function renderTabToolbar(group, tab) {
       <div class="segmented">
         ${modes.map((m) => `<button data-action="tab-view" data-view="${m}" class="${tab.view === m ? 'active' : ''}">${m[0].toUpperCase() + m.slice(1)}</button>`).join('')}
       </div>
-      <span>${escapeHtml(tab.rel)}</span>
-      <span class="grow"></span>
+      <span class="toolbar-path" title="${escapeHtml(tab.rel)}">${escapeHtml(tab.rel)}</span>
       ${tab.kind === 'markdown' ? `<button class="icon-btn" data-action="refresh-preview" title="Refresh preview" aria-label="Refresh preview">${icon('refresh')}</button>` : ''}
     `;
   } else if (tab.kind === 'diagram') {
@@ -2182,8 +2220,7 @@ function renderTabToolbar(group, tab) {
         ${presets.map((p, i) => `<button data-action="diagram-style" data-style="${i}" class="${tab.diagramStyle === i ? 'active' : ''}">${p}</button>`).join('')}
       </div>
       <button class="icon-btn" data-action="export-diagram" title="Export rendered diagram as SVG">Export SVG</button>
-      <span class="grow"></span>
-      <span>${escapeHtml(tab.rel)}</span>
+      <span class="toolbar-path" title="${escapeHtml(tab.rel)}">${escapeHtml(tab.rel)}</span>
     `;
   }
 }
@@ -2288,16 +2325,16 @@ function resolveImageView(tab, viewport) {
   const availW = Math.max(1, viewport[0] - pad * 2);
   const availH = Math.max(1, viewport[1] - pad * 2);
   const fit = Math.min(availW / natural[0], availH / natural[1], 1);
-  const fitClamped = Math.min(16, Math.max(0.1, fit));
+  const minZoom = Math.min(0.1, fit);
   const manual = tab.image.zoom;
-  const scale = Math.min(16, Math.max(0.1, manual ?? fitClamped));
+  const scale = Math.min(16, Math.max(minZoom, manual ?? fit));
   const size = [natural[0] * scale, natural[1] * scale];
   const limitX = Math.max(0, (size[0] - viewport[0]) / 2);
   const limitY = Math.max(0, (size[1] - viewport[1]) / 2);
   let panX = Math.min(limitX, Math.max(-limitX, tab.image.pan[0] || 0));
   let panY = Math.min(limitY, Math.max(-limitY, tab.image.pan[1] || 0));
   tab.image.pan = [panX, panY];
-  return { scale, fit: fitClamped, size, pan: [panX, panY], zoomed: scale > fitClamped + 0.0001 };
+  return { scale, minZoom, size, pan: [panX, panY], zoomed: scale > fit + 0.0001 };
 }
 
 function imageZoomPercent(tab) {
@@ -2348,7 +2385,7 @@ function renderImageView(group, tab) {
       const resolved = resolveImageView(tab, [rect.width, rect.height]);
       if (ev.ctrlKey || ev.metaKey) {
         const factor = Math.exp(-ev.deltaY * 0.0025);
-        tab.image.zoom = Math.min(16, Math.max(0.1, resolved.scale * factor));
+        tab.image.zoom = Math.min(16, Math.max(resolved.minZoom, resolved.scale * factor));
         applyImageTransform(group, tab);
         renderStatusBar();
         scheduleSessionSave();
@@ -2407,14 +2444,6 @@ function applyImageTransform(group, tab) {
   img.style.position = 'absolute';
 }
 
-function renderImageViewForActive() {
-  const tab = activeTab();
-  if (tab && tab.kind === 'image') {
-    const group = groupOfTab(tab);
-    if (group) applyImageTransform(group, tab);
-  }
-}
-
 function zoomImageActive(kind) {
   const tab = activeTab();
   if (!tab || tab.kind !== 'image') return false;
@@ -2432,7 +2461,7 @@ function zoomImageActive(kind) {
   } else if (kind === 'in') {
     tab.image.zoom = Math.min(16, current.scale * Math.SQRT2);
   } else if (kind === 'out') {
-    tab.image.zoom = Math.max(0.1, current.scale / Math.SQRT2);
+    tab.image.zoom = Math.max(current.minZoom, current.scale / Math.SQRT2);
   }
   applyImageTransform(group, tab);
   renderStatusBar();
@@ -2748,15 +2777,19 @@ function restoreFocus(info) {
 function totalDiagnostics() {
   let errors = 0;
   let warnings = 0;
+  let hints = 0;
+  let info = 0;
   let total = 0;
   for (const list of state.diagnostics.values()) {
     for (const d of list) {
       total++;
       if (d.severity === 'error') errors++;
       else if (d.severity === 'warning') warnings++;
+      else if (d.severity === 'hint') hints++;
+      else info++;
     }
   }
-  return { total, errors, warnings };
+  return { total, errors, warnings, hints, info };
 }
 
 const countBadge = (count) => (count ? `<span class="badge">${count > 99 ? '99+' : count}</span>` : '');
@@ -2930,6 +2963,14 @@ function refreshTreeRows() {
 let treeFirst = 0;
 const firstTreeRow = (list) => Math.max(0, Math.floor(list.scrollTop / TREE_ROW_HEIGHT) - 12);
 
+// Keep the distinguishing suffix and extension visible when the row runs out of room.
+function treeNameHtml(name) {
+  const chars = Array.from(name);
+  if (chars.length <= 10) return escapeHtml(name);
+  const tail = chars.slice(-8).join('');
+  return `<span>${escapeHtml(name.slice(0, -tail.length))}</span><span>${escapeHtml(tail)}</span>`;
+}
+
 function renderTreeRows() {
   const list = document.getElementById('tree-list');
   if (!list) return;
@@ -2949,7 +2990,7 @@ function renderTreeRows() {
       ? `<span class="tree-chevron ${open ? 'open' : ''}">${icon('chevron')}</span>${icon(open ? 'folder-open' : 'folder', 'tint-folder')}`
       : `<span class="tree-chevron"></span>${fileIcon(entry.rel)}`;
     const git = entry.isDir ? '' : changed.get(entry.rel);
-    return `<div class="tree-row ${selected ? 'selected' : ''} ${git ? `status-${git}` : ''}" ${selected ? 'id="tree-selected"' : ''} role="treeitem" aria-level="${entry.depth + 1}" aria-selected="${selected}" ${entry.isDir ? `aria-expanded="${open}"` : ''} data-click="tree-row" data-rel="${escapeHtml(entry.rel)}" data-dir="${entry.isDir ? '1' : '0'}" draggable="true" style="padding-left:${4 + entry.depth * 12}px">${glyph}<span class="tree-name">${escapeHtml(filtering ? entry.rel : entry.name)}</span>${git ? `<span class="tree-status">${git}</span>` : ''}</div>`;
+    return `<div class="tree-row ${selected ? 'selected' : ''} ${git ? `status-${git}` : ''}" ${selected ? 'id="tree-selected"' : ''} role="treeitem" aria-level="${entry.depth + 1}" aria-selected="${selected}" ${entry.isDir ? `aria-expanded="${open}"` : ''} data-click="tree-row" aria-label="${escapeHtml(entry.rel)}" title="${escapeHtml(entry.rel)}" data-rel="${escapeHtml(entry.rel)}" data-dir="${entry.isDir ? '1' : '0'}" draggable="true" style="padding-left:${4 + entry.depth * 12}px">${glyph}<span class="tree-name">${treeNameHtml(filtering ? entry.rel : entry.name)}</span>${git ? `<span class="tree-status">${git}</span>` : ''}</div>`;
   });
   setHtml(list, `<div style="height:${first * TREE_ROW_HEIGHT}px"></div>${rows.join('')}<div style="height:${(entries.length - last) * TREE_ROW_HEIGHT}px"></div>`);
   list.setAttribute('aria-activedescendant', 'tree-selected');
@@ -2999,7 +3040,10 @@ function onTreeKeydown(ev) {
     ArrowRight: () => entry?.isDir && (collapsed ? toggle() : select(at + 1)),
     ArrowLeft: () => {
       if (entry?.isDir && !collapsed) toggle();
-      else if (entry) select(entries.findIndex((e) => e.rel === dirname(entry.rel)));
+      else if (entry) {
+        const parent = entries.findIndex((e) => e.rel === dirname(entry.rel));
+        if (parent >= 0) select(parent);
+      }
     },
     Enter: () => entry && (entry.isDir ? toggle() : openFile(entry.rel)),
     ' ': () => entry && (entry.isDir ? toggle() : openFile(entry.rel, { preview: true })),
@@ -3084,6 +3128,13 @@ function updateOpenTabsAfterMove(from, to) {
 }
 
 function scheduleWorkspaceSearch() {
+  // Only the scan is delayed. Old matches must stop accepting clicks immediately.
+  const s = state.search;
+  if (s.activeId != null) invoke('search_cancel', { id: s.activeId }).catch(() => {});
+  s.gen++;
+  Object.assign(s, { activeId: null, hits: [], selected: null, summary: null, pending: false, stale: false, error: null });
+  renderSearchResults();
+  renderStatusBar();
   clearTimeout(scheduleWorkspaceSearch.timer);
   scheduleWorkspaceSearch.timer = setTimeout(() => runWorkspaceSearch(), 280);
 }
@@ -3134,6 +3185,7 @@ function refreshSearchResults() {
 
 /** `quiet` keeps the present results on screen until the new ones are there. */
 async function runWorkspaceSearch(quiet = false) {
+  clearTimeout(scheduleWorkspaceSearch.timer);
   const q = state.search.query;
   if (!q) {
     if (state.search.activeId != null) {
@@ -3218,19 +3270,6 @@ function renderSearchPanel(panel) {
   if (s.stale) refreshSearchResults();
 }
 
-let hitCharWidth = null;
-
-/** How wide a letter is in the results, which all have the same width there. */
-function monoCharWidth(results) {
-  const probe = document.createElement('span');
-  probe.className = 'search-hit-probe';
-  probe.textContent = '0'.repeat(40);
-  results.append(probe);
-  const width = probe.getBoundingClientRect().width / 40;
-  probe.remove();
-  return width || 7;
-}
-
 function renderSearchResults() {
   const results = document.getElementById('search-results');
   if (!results) return;
@@ -3249,7 +3288,10 @@ function renderSearchResults() {
     results.innerHTML = `<div class="empty-hint">Finds text in every file of this folder.</div>`;
     return;
   }
-  if (!s.summary) return;
+  if (!s.summary) {
+    results.replaceChildren();
+    return;
+  }
   const summary = s.summary;
   const matched = new Set(s.hits.map((hit) => hit.rel)).size;
   // A search that ran to its end has looked at every file with text; the others have none.
@@ -3265,7 +3307,6 @@ function renderSearchResults() {
     if (!groups.has(hit.rel)) groups.set(hit.rel, []);
     groups.get(hit.rel).push(hit);
   }
-  const room = Math.floor((results.clientWidth - 78) / (hitCharWidth ??= monoCharWidth(results)));
   let html = `<div class="search-summary"><span class="grow" title="${escapeHtml(looked)}">${escapeHtml(summaryLine)}</span>${limited ? '<button class="link-btn" data-action="search-limits">Limits…</button>' : ''}<button class="icon-btn" data-action="run-search" title="Search again" aria-label="Search again">${icon('refresh')}</button></div>`;
   for (const [rel, hits] of groups) {
     const open = !s.collapsed.has(rel);
@@ -3273,23 +3314,21 @@ function renderSearchResults() {
     if (!open) continue;
     for (const hit of hits) {
       html += `<div class="search-hit ${hit === s.selected ? 'selected' : ''}" role="button" tabindex="0" data-click="search-hit" data-index="${indexes.get(hit)}" data-rel="${escapeHtml(rel)}" title="${escapeHtml(rel)}:${hit.line}:${hit.column}">
-        <div class="line-text"><span class="line-no">${hit.line}</span>${hitPreview(hit, room)}</div>
-        ${s.replace ? `<button class="hit-replace" data-action="replace-hit" data-index="${indexes.get(hit)}" title="Replace this match">Replace</button>` : ''}
+        <div class="line-text"><span class="line-no">${hit.line}</span>${hitPreview(hit)}</div>
+        ${s.replace ? `<button class="icon-btn hit-replace" data-action="replace-hit" data-index="${indexes.get(hit)}" title="Replace this match" aria-label="Replace this match">${icon('replace')}</button>` : ''}
       </div>`;
     }
   }
   results.innerHTML = html;
 }
 
-/** The matched line with the match marked, cut so that the match is always in view. */
-/** The line of a result in `room` characters, starting late enough for the match itself to fit. */
-function hitPreview({ lineText, start, end }, room) {
+/** Keep the match visible as the sidebar shrinks by clipping the context on either side. */
+function hitPreview({ lineText, start, end }) {
   let from = Math.min(start, lineText.search(/\S|$/));
-  const lead = Math.min(28, Math.max(2, room - (end - start) - 2));
-  const cut = start - from > lead;
-  if (cut) from = start - lead + 1;
+  const cut = start - from > 28;
+  if (cut) from = start - 27;
   if (/[\uDC00-\uDFFF]/.test(lineText[from] || '')) from++;
-  return `${cut ? '…' : ''}${escapeHtml(lineText.slice(from, start))}<mark>${escapeHtml(lineText.slice(start, end))}</mark>${escapeHtml(lineText.slice(end, end + 200))}`;
+  return `<span class="hit-before">${cut ? '…' : ''}${escapeHtml(lineText.slice(from, start))}</span><mark>${escapeHtml(lineText.slice(start, end))}</mark><span class="hit-after">${escapeHtml(lineText.slice(end, end + 200))}</span>`;
 }
 
 /** Whether a line still reads as it did in the search. Very long lines come back cut to the match. */
@@ -3471,14 +3510,15 @@ function renderProblemsPanel(panel) {
     for (const d of diags) groups.push({ rel, ...d });
   }
   groups.sort((a, b) => a.rel.localeCompare(b.rel) || (a.range?.start?.line ?? 0) - (b.range?.start?.line ?? 0));
-  const kinds = groups.reduce((n, d) => { n[d.severity === 'error' ? 0 : 1]++; return n; }, [0, 0]);
+  const { errors, warnings, hints, info } = totalDiagnostics();
   const files = Map.groupBy ? Map.groupBy(groups, (d) => d.rel) : groups.reduce((all, d) => all.set(d.rel, [...(all.get(d.rel) || []), d]), new Map());
-  const about = [kinds[0] && counted(kinds[0], 'error'), kinds[1] && counted(kinds[1], 'warning')].filter(Boolean).join(', ');
+  const about = [errors && counted(errors, 'error'), warnings && counted(warnings, 'warning'),
+    info && counted(info, 'info message'), hints && counted(hints, 'hint')].filter(Boolean).join(', ');
   const row = (d) => {
     const line = (d.range?.start?.line ?? 0) + 1;
     const col = (d.range?.start?.character ?? 0) + 1;
     return `<div class="problem-row" role="button" tabindex="0" data-click="problem-row" data-rel="${escapeHtml(d.rel)}" data-line="${line}" data-col="${col}">
-      <span class="sev-${escapeHtml(d.severity)}">${icon(d.severity === 'error' ? 'error' : 'problems')}</span>
+      <span class="sev-${escapeHtml(d.severity)}" title="${escapeHtml(d.severity)}">${icon(d.severity === 'error' ? 'error' : d.severity === 'warning' ? 'problems' : 'info')}</span>
       <div class="grow"><div class="problem-msg">${escapeHtml(d.message)}</div>
       <div class="problem-loc">Line ${line}${d.source ? ` · ${escapeHtml(d.source)}` : ''}</div></div>
     </div>`;
@@ -3488,7 +3528,7 @@ function renderProblemsPanel(panel) {
       <span>${about} in ${counted(files.size, 'file')}</span>
       <button class="icon-btn" data-action="clear-diagnostics" title="Clear list" aria-label="Clear list">${icon('close')}</button>
     </div>` : ''}
-    <div class="panel-scroll">
+    <div class="panel-scroll" id="problem-list" tabindex="-1">
       ${groups.length ? '' : '<div class="empty-hint">No problems</div>'}
       ${[...files].map(([rel, list]) => {
         const open = !state.problemsClosed.has(rel);
@@ -3551,7 +3591,8 @@ function renderStatusBar() {
   const statusClass = state.status.kind === 'error' ? 'error' : '';
   let left = '';
   if (git?.isRepo) {
-    left += `<button class="status-item" data-action="show-changes" title="Changes">${icon('git')}${escapeHtml(git.branch || 'detached')}${git.ahead ? ` ↑${git.ahead}` : ''}${git.behind ? ` ↓${git.behind}` : ''}</button>`;
+    const branch = escapeHtml(git.branch || 'detached');
+    left += `<button class="status-item status-branch" data-action="show-changes" title="Changes on ${branch}">${icon('git')}<span>${branch}</span>${git.ahead ? ` ↑${git.ahead}` : ''}${git.behind ? ` ↓${git.behind}` : ''}</button>`;
   }
   if (state.gitRemote) {
     left += `<button class="status-item" data-action="git-cancel" title="Cancel"><span class="spinner"></span>${state.gitCancelling ? 'Cancelling…' : `${escapeHtml(state.gitBusy)}… (cancel)`}</button>`;
@@ -3573,7 +3614,9 @@ function renderStatusBar() {
     left += `<button class="status-item" data-action="toggle-coverage-popover" title="Coverage summary">${escapeHtml(cov.label)}</button>`;
   }
   if (diag.total) {
-    left += `<button class="status-item ${diag.errors ? 'error' : 'warn'}" data-action="show-problems" title="Show problems">${icon('error')}${diag.errors} ${icon('problems')}${diag.warnings}</button>`;
+    const notes = diag.hints + diag.info;
+    const counts = diag.errors || diag.warnings ? `${icon('error')}${diag.errors} ${icon('problems')}${diag.warnings}` : '';
+    left += `<button class="status-item ${diag.errors ? 'error' : diag.warnings ? 'warn' : ''}" data-action="show-problems" title="Show problems">${counts}${notes ? `${icon('info')}${notes}` : ''}</button>`;
   }
   if (state.search.pending) {
     left += `<button class="status-item" data-action="cancel-search">${state.search.cancelling ? 'Cancelling search…' : 'Searching… (cancel)'}</button>`;
@@ -3589,7 +3632,7 @@ function renderStatusBar() {
       right += `<button class="status-item" data-action="zoom-in" title="Zoom in">+</button>`;
       right += `<button class="status-item" data-action="zoom-actual" title="Actual size">1:1</button>`;
     } else {
-      right += `<button class="status-item" id="status-cursor" data-action="goto-line" title="Go to line">Ln ${state.lastCursor.line}, Col ${state.lastCursor.col}${state.lastCursor.selected ? ` (${state.lastCursor.selected} selected)` : ''}</button>`;
+      right += `<button class="status-item" id="status-cursor" data-action="goto-line" title="Go to line">${cursorLabel(state.lastCursor)}</button>`;
       right += `<button class="status-item" data-action="change-indent" title="Indentation${!tab.indent && (tab.style?.indentWidth ?? tab.style?.useTabs) != null ? ', set by .editorconfig' : ''}">${indentOf(tab).useTabs ? 'Tabs' : 'Spaces'}: ${indentOf(tab).indentWidth}</button>`;
       right += `<button class="status-item" data-action="toggle-eol" title="Line endings">${tab.eol === '\r\n' ? 'CRLF' : 'LF'}</button>`;
       right += `<span class="status-item">${escapeHtml(languageLabel(tab.rel))}</span>`;
@@ -4123,7 +4166,7 @@ function renderReviewView(root) {
       ${r.whole ? oneRow('', 'All changes together', '', false) : ''}
       ${log.map((c) => oneRow(c.hash, c.subject, `${c.short} · ${c.author} · ${formatDate(c.date)}`, !r.from && c.hash === r.to.rev)).join('')}` : '';
   morph(root, `
-    <div class="git-workspace">
+    <div class="git-workspace review-workspace">
       <div class="git-header compare-head review-top">
         ${r.number ? `<div class="grow pull-head">${heading}${below}</div>` : `${heading}<span class="grow"></span>`}
         ${r.space ? '<span class="note">Spacing ignored</span>' : ''}
@@ -5381,13 +5424,18 @@ function writePullComment(writing) {
   const { review: r } = state;
   if (!r?.pull) return;
   const now = r.draft.writing;
-  if (now?.text.trim() && now.id !== writing.id) {
+  // New comments and replies have no id. Only moving a new line selection in
+  // the same file carries the draft text over to the new location.
+  const moving = now?.rel && now.rel === writing.rel && !now.id && !writing.id && !now.thread && !writing.thread;
+  if (now?.text.trim() && !moving) {
     toast('Finish the comment you are writing first');
-    if (!document.getElementById('pull-writing') && now.rel) showReviewFile(now.rel).then(focusPullComment);
+    if (!document.getElementById('pull-writing')) showReviewFile(now.rel ?? null).then(focusPullComment);
     else focusPullComment();
     return;
   }
+  if (moving) writing.text = now.text;
   r.draft.writing = writing;
+  savePullDraft(r);
   renderMainView();
   focusPullComment();
 }
@@ -5406,7 +5454,7 @@ const rowOfNumber = (el) => pulls.findRow(pullRows(), el.dataset.side, Number(el
 function commentOnRows(one, other) {
   const { review: r } = state;
   if (one < 0 || other < 0) return;
-  writePullComment({ rel: r.rel, head: r.pull.head.oid, text: r.draft.writing?.rel === r.rel && !r.draft.writing.id ? r.draft.writing.text : '', ...pulls.rangeOf(pullRows(), one, other) });
+  writePullComment({ rel: r.rel, head: r.pull.head.oid, text: '', ...pulls.rangeOf(pullRows(), one, other) });
 }
 
 const startPullComment = (el) => commentOnRows(rowOfNumber(el), rowOfNumber(el));
@@ -5417,12 +5465,7 @@ function extendPullComment(el) {
   const place = writing.rel === state.review.rel && !writing.thread && !writing.id && pulls.rowsOfPlace(pullRows(), writing);
   if (!place) return startPullComment(el);
   const to = rowOfNumber(el);
-  const { text } = writing;
-  state.review.draft.writing = null;
   commentOnRows(to < place[0] ? place[1] : place[0], to);
-  if (state.review.draft.writing) state.review.draft.writing.text = text;
-  renderMainView();
-  focusPullComment();
 }
 
 /** Dragging over line numbers comments on all of them. */
@@ -5543,7 +5586,7 @@ function finishPull() {
   const { draft, pull } = r;
   if (draft.writing?.text.trim()) {
     toast('Add or cancel the comment you are writing first');
-    if (!document.getElementById('pull-writing') && draft.writing.rel) showReviewFile(draft.writing.rel).then(focusPullComment);
+    if (!document.getElementById('pull-writing')) showReviewFile(draft.writing.rel ?? null).then(focusPullComment);
     else focusPullComment();
     return;
   }
@@ -5574,13 +5617,21 @@ function finishPull() {
 async function sendPullReview(r, event, anyway = false) {
   if (r.sending) return;
   const { pull, draft } = r;
+  // Replies and comments can still be written while GitHub is answering.
+  const sent = new Map([...draft.comments, ...draft.replies].map((c) => [c.id, c.body]));
   const draw = () => state.review === r && state.activeView === 'review' && renderMainView();
   r.sending = true;
   draw();
   let problem = null;
   try {
     await invoke('pull_send_review', { host: r.place.repo.host, id: pull.id, head: pull.head.oid, event, anyway, ...pulls.reviewToSend(draft, pull.prefix) });
-    r.draft = pulls.emptyDraft();
+    const keep = (c) => !sent.has(c.id) || sent.get(c.id) !== c.body;
+    // An edit still being typed now belongs to the next review.
+    if (draft.writing?.id && sent.has(draft.writing.id)) delete draft.writing.id;
+    draft.comments = draft.comments.filter(keep);
+    draft.replies = draft.replies.filter(keep);
+    draft.note = '';
+    draft.event = 'COMMENT';
     savePullDraft(r, false);
     toast({ COMMENT: 'Review sent', APPROVE: 'Approved', REQUEST_CHANGES: 'Changes requested' }[event]);
   } catch (err) {
@@ -5967,6 +6018,7 @@ function renderOverlays() {
   }
   restoreFocus(focus);
   const dialog = topDialog();
+  deferToasts(!!dialog);
   if (dialog && !dialog.contains(document.activeElement)) {
     const target = dialog.querySelector('[data-first]') || dialog.querySelector('input, textarea') || dialog.querySelector('.btn.primary') || dialog.querySelector('button');
     target?.focus();
@@ -5989,9 +6041,10 @@ function topDialog() {
 function trapTab(ev) {
   const dialog = topDialog();
   if (!dialog) return false;
-  const stops = [...dialog.querySelectorAll('button, input, textarea, select')].filter((el) => !el.disabled);
+  const stops = [...dialog.querySelectorAll('button, input, textarea, select, a[href], [tabindex]')]
+    .filter((el) => el.tabIndex >= 0 && !el.matches(':disabled') && el.getClientRects().length && getComputedStyle(el).visibility === 'visible');
   const at = stops.indexOf(document.activeElement);
-  const next = stops[(at + (ev.shiftKey ? -1 : 1) + stops.length) % stops.length];
+  const next = at < 0 ? stops.at(ev.shiftKey ? -1 : 0) : stops[(at + (ev.shiftKey ? -1 : 1) + stops.length) % stops.length];
   ev.preventDefault();
   next?.focus();
   return true;
@@ -5999,7 +6052,10 @@ function trapTab(ev) {
 
 function shortcutGroups() {
   const { isMac } = state;
-  const m = (k) => (isMac ? k : k.replaceAll('⌃', 'Ctrl+').replaceAll('⌘', 'Ctrl+').replaceAll('⌥', 'Alt+').replaceAll('⇧', 'Shift+'));
+  const m = (k) => isMac ? k : [
+    /[⌃⌘]/.test(k) && 'Ctrl', k.includes('⌥') && 'Alt', k.includes('⇧') && 'Shift',
+    k.replace(/[⌃⌘⌥⇧]/g, ''),
+  ].filter(Boolean).join('+');
   return [
     ['Files', [
       ['Go to file', m('⌘P')], ['Open file', m('⌘O')], ['New note', m('⌘N')], ['New file', m('⌥⌘N')], ['New window', m('⇧⌘N')],
@@ -6050,15 +6106,32 @@ function renderShortcutsOverlay() {
   </div>`;
 }
 
+function shortcutWords(text) {
+  return text.toLowerCase()
+    .replace(/\+(?=\s|$)/g, ' plus ').replaceAll('−', ' minus ')
+    .replaceAll('⌘', ' cmd ').replaceAll('⌃', ' ctrl ').replaceAll('⇧', ' shift ').replaceAll('⌥', ' alt ')
+    .replaceAll('⏎', ' enter ').replace(/\b(command|meta)\b/g, 'cmd').replace(/\bcontrol\b/g, 'ctrl')
+    .replace(/\b(option|opt)\b/g, 'alt').replace(/\breturn\b/g, 'enter')
+    .split(/[+\s]+/).filter(Boolean);
+}
+
 function filterShortcuts(query) {
-  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  const words = shortcutWords(query);
+  const chord = words.some((word) => ['cmd', 'ctrl', 'alt', 'shift'].includes(word));
   const card = document.querySelector('.shortcuts-scroll');
   let any = false;
   for (const section of card.querySelectorAll('section')) {
     const group = section.querySelector('h4').textContent;
     let shown = false;
     for (const row of section.querySelectorAll('.shortcut-row')) {
-      row.hidden = !words.every((word) => `${group} ${row.textContent}`.toLowerCase().includes(word));
+      const keys = row.querySelector('kbd').textContent;
+      const terms = shortcutWords(keys);
+      const label = `${group} ${row.firstElementChild.textContent}`.toLowerCase();
+      row.hidden = !words.every((word) => {
+        if (terms.includes(word)) return true;
+        if (chord && (word.length === 1 || word === 'space')) return false;
+        return label.includes(word);
+      });
       shown ||= !row.hidden;
     }
     section.hidden = !shown;
@@ -6096,8 +6169,11 @@ function changeSetting(el) {
   let value = el.type === 'checkbox' ? el.checked : el.value;
   if (min != null) {
     value = Number(value);
-    // Half-typed numbers wait until they make sense.
-    if (!Number.isInteger(value) || value < min || value > max) return;
+    // Invalid input must not leave a valid prefix (such as 10 in 100) applied.
+    const invalid = !Number.isInteger(value) || value < min || value > max;
+    el.setAttribute('aria-invalid', String(invalid));
+    if (invalid) value = Number(el.defaultValue);
+    if (value === settingValue(key)) return;
   }
   if (set) set(value);
   else state.settings[key] = value;
@@ -6109,7 +6185,10 @@ function changeSetting(el) {
 function renderSettingsOverlay() {
   const row = (label, note, control) => `<label class="setting-row"><span class="grow">${label}${note ? `<small>${note}</small>` : ''}</span>${control}</label>`;
   const check = (key, label, note = '') => row(label, note, `<input type="checkbox" role="switch" data-setting="${key}" ${settingValue(key) ? 'checked' : ''} />`);
-  const number = (key, label, note = '') => row(label, note, `<input class="input" type="number" min="${SETTINGS[key].min}" max="${SETTINGS[key].max}" data-setting="${key}" value="${settingValue(key)}" />`);
+  const number = (key, label) => {
+    const { min, max } = SETTINGS[key];
+    return row(label, `Whole numbers from ${min} to ${max}`, `<input class="input" type="number" min="${min}" max="${max}" data-setting="${key}" value="${settingValue(key)}" />`);
+  };
   const choice = (key, label, options, note = '') => {
     const value = settingValue(key);
     const known = options.some(([v]) => v === value) ? options : [...options, [value, value.replace('-', ', ')]];
@@ -6423,7 +6502,7 @@ function commandItems() {
     { label: 'Compare Active File with Branch, Tag or Commit…', action: () => { const t = activeFile(); if (t) promptCompareWith(t.rel); } },
     { label: 'Search Commits for Active File…', action: () => { const t = activeFile(); if (t) openFileHistory(t.rel); } },
     { label: 'Format Document', hint: state.isMac ? '⇧⌥F' : 'Shift+Alt+F', action: () => formatTab(activeTab()) },
-    { label: 'Trigger Completion', hint: 'Ctrl+Space', action: () => { const dom = groupDom[state.activeGroup]; if (dom?.view) startCompletion(dom.view); } },
+    { label: 'Trigger Completion', hint: 'Ctrl+Space', action: () => editorCommand(startCompletion) },
     { label: 'Show Hover', hint: modKey('I'), action: () => requestHoverAtCursor() },
     { label: 'Go to Definition', hint: 'F12', action: () => goToDefinition() },
     { label: 'Go to Type Definition', action: () => goToDefinition('type') },
@@ -7257,10 +7336,7 @@ async function handleAction(action, el, ev) {
       renderOverlays();
       break;
     case 'show-problems':
-      state.settings.sidebarTab = 'problems';
-      if (!state.settings.sidebarOpen) state.settings.sidebarOpen = true;
-      applyDomSettings();
-      renderSidebar();
+      showSidebarTab('problems');
       break;
     case 'clear-diagnostics':
       state.diagnostics.clear();
@@ -7692,9 +7768,10 @@ async function confirmDirty({ title = 'Save unsaved changes?', only = null } = {
   if (answer === 'discard') return 'discard';
   if (answer !== 'save') return false;
   for (const tab of dirty) {
-    if (!(await saveTab(tab, { quiet: true })) || isDirty(tab)) return false;
+    if (!(await saveTab(tab, { quiet: true })) || hasUnkeptText(tab)) return false;
   }
-  return true;
+  // An earlier tab can change while the next one is being saved.
+  return only ? !only.some(hasUnkeptText) : !allTabs().some(isDirty);
 }
 
 /** Resolves true once the tab is saved under the name that is asked for. */
@@ -7778,7 +7855,15 @@ async function saveAs(tab, value, replace = false) {
   if (rel === tab.rel) {
     return saveTab(tab);
   }
+  const destination = () => allTabs().find((t) => t !== tab && t.rel === rel);
+  const blocked = () => {
+    if (!isDirty(destination())) return false;
+    toast(`${rel} has unsaved changes. Save or close that tab first.`, 'error', 9000);
+    return true;
+  };
+  if (blocked()) return false;
   await prepareToSave(tab, await loadStyle(state.root, rel));
+  if (blocked()) return false;
   const { text, eol } = tab;
   const write = (createNew) => invoke('write_text_file', { root: state.root, rel, text: toDiskText(text, eol), expectedMtime: null, createNew });
   let stat;
@@ -7789,7 +7874,7 @@ async function saveAs(tab, value, replace = false) {
       logError('Could not save the file', err);
       return false;
     }
-    if (!(await confirmReplace(rel))) return false;
+    if (!(await confirmReplace(rel)) || blocked()) return false;
     try {
       stat = await write(false);
     } catch (e) {
@@ -7798,7 +7883,13 @@ async function saveAs(tab, value, replace = false) {
     }
   }
   // The replaced file may be open too; this tab now stands for it.
-  const other = allTabs().find((t) => t !== tab && t.rel === rel);
+  const other = destination();
+  // Someone may have edited the destination while the write was in flight.
+  if (isDirty(other)) {
+    other.conflict = true;
+    toast(`Wrote a copy to ${rel}. Its open tab has newer edits and was kept open.`, 'error', 9000);
+    return false;
+  }
   if (other) closeTabImmediate(other.id);
   if (tab.note) forgetNote(tab.note);
   tab.note = null;
@@ -8038,25 +8129,19 @@ function toggleSplit() {
   if (state.splitOpen) {
     if (state.groups.right.tabs.length) {
       state.groups.left.tabs.push(...state.groups.right.tabs);
-      if (!state.groups.left.activeId && state.groups.right.activeId) state.groups.left.activeId = state.groups.right.activeId;
+      if ((!state.groups.left.activeId || state.activeGroup === 'right') && state.groups.right.activeId) state.groups.left.activeId = state.groups.right.activeId;
       state.groups.right = { tabs: [], activeId: null };
     }
     state.splitOpen = false;
     state.activeGroup = 'left';
   } else {
-    const tab = activeTab('left');
-    if (!tab) {
-      state.splitOpen = true;
-      state.groups.right = { tabs: [], activeId: null };
-    } else {
-      state.splitOpen = true;
-      state.groups.right = { tabs: [], activeId: null };
-      state.activeGroup = 'right';
-    }
+    state.splitOpen = true;
+    state.groups.right = { tabs: [], activeId: null, awaitingFile: !!activeTab('left') };
   }
   applyDomSettings();
   renderEditorGroups();
   renderStatusBar();
+  focusActiveEditor();
   scheduleSessionSave();
 }
 
@@ -8103,9 +8188,12 @@ function applyEditorSettings() {
 }
 
 function activeEditorView() {
+  if (state.activeView !== 'editor') return null;
   const tab = activeTab();
-  if (!tab || tab.kind === 'image') return null;
-  return groupDom[groupOfTab(tab) || state.activeGroup]?.view || null;
+  const dom = groupDom[state.activeGroup];
+  // A preview can leave the previous document mounted but hidden.
+  if (!tab || dom?.viewTabId !== tab.id || dom.editorPane.style.display === 'none') return null;
+  return dom.view;
 }
 
 function editorCommand(fn) {
@@ -8117,13 +8205,11 @@ function editorCommand(fn) {
 }
 
 function focusActiveEditor() {
-  const tab = activeTab();
-  if (!tab || tab.kind === 'image') return;
-  const view = groupDom[groupOfTab(tab) || state.activeGroup]?.view;
-  if (view) view.focus();
+  activeEditorView()?.focus();
 }
 
 function findInActive(replace = false) {
+  if (state.activeView === 'editor' && activeTab()?.view === 'preview') setTabView('source');
   const view = activeEditorView();
   if (!view) return;
   openSearchPanel(view);
@@ -8276,27 +8362,37 @@ function searchOptions() {
 
 /** Replaces one search result, in the editor when the file is open. */
 async function replaceHit(index) {
-  const hit = state.search.hits[index];
-  if (!hit) return;
+  const s = state.search;
+  const hit = s.hits[index];
+  if (!hit || s.pending || s.error || !s.query) return;
+  const { root } = state;
+  const { query, replace: replacement, gen } = s;
+  const options = searchOptions();
   const { rel } = hit;
   try {
-    const insert = await invoke('search_expand_replacement', {
-      line: hit.lineText, start: hit.start, query: state.search.query, replacement: state.search.replace, options: searchOptions(),
-    });
     const tab = allTabs().find((t) => t.rel === rel);
-    const file = tab ? null : await invoke('read_text_file', { root: state.root, rel });
+    const file = tab ? null : await invoke('read_text_file', { root, rel });
     const text = tab ? tab.text : toEditorText(file.text);
     const lineStart = positionToOffset(text, { line: hit.line - 1, character: 0 });
-    const from = lineStart + hit.column - 1;
-    if (!text.startsWith(hit.lineText, from - hit.start)) throw new Error(`${rel} changed since the search. Search again.`);
-    const change = { from, to: from + hit.end - hit.start, insert };
+    const lineEnd = text.indexOf('\n', lineStart);
+    const line = text.slice(lineStart, lineEnd < 0 ? text.length : lineEnd);
+    if (!isHitLine(line, hit)) throw new Error(`${rel} changed since the search. Search again.`);
+    // Validate against the current whole line, even if the result was a shortened excerpt.
+    const start = hit.column - 1;
+    const end = start + hit.end - hit.start;
+    const insert = await invoke('search_expand_replacement', { line, start, end, query, replacement, options });
+    if (root !== state.root || gen !== s.gen || replacement !== s.replace) return;
+    if (tab !== allTabs().find((t) => t.rel === rel) || (tab && tab.text !== text)) {
+      throw new Error(`${rel} changed since the search. Search again.`);
+    }
+    const change = { from: lineStart + start, to: lineStart + end, insert };
     if (tab) {
       const wasDirty = isDirty(tab);
       updateTab(tab, { changes: change });
       if (!wasDirty) await saveTab(tab, { quiet: true });
     } else {
       const next = toDiskText(applyChanges(text, [change]), detectEol(file.text));
-      await invoke('write_text_file', { root: state.root, rel, text: next, expectedMtime: file.mtime, createNew: false });
+      await invoke('write_text_file', { root, rel, text: next, expectedMtime: file.mtime, createNew: false });
     }
     refreshGit();
     await runWorkspaceSearch();
@@ -8322,17 +8418,19 @@ function promptSearchLimits() {
 }
 
 async function replaceAllWorkspace() {
-  const s = state.search;
-  if (!s.query) return;
-  // Replacing works on the files on disk, so unsaved text has to get there first.
-  if (!(await confirmDirtyForReplace())) return;
+  const { root, search: s } = state;
+  const { query, replace: replacement } = s;
+  if (!query) return;
   const opts = searchOptions();
-  const { root } = state;
+  const current = () => root === state.root && query === s.query && replacement === s.replace
+    && Object.entries(searchOptions()).every(([key, value]) => opts[key] === value);
+  // Replacing works on the files on disk, so unsaved text has to get there first.
+  if (!(await confirmDirtyForReplace()) || !current()) return;
   // Looked up now, so what is shown is what will change.
   setStatus('Counting matches…');
   let found;
   try {
-    found = await invoke('workspace_search', { id: Date.now(), root, query: s.query, options: { ...opts, maxHits: 5000 } });
+    found = await invoke('workspace_search', { id: Date.now(), root, query, options: { ...opts, maxHits: 5000 } });
     if (found.error) throw found.error;
   } catch (err) {
     logError('Could not look for matches', err);
@@ -8340,6 +8438,7 @@ async function replaceAllWorkspace() {
   }
   if (root !== state.root) return;
   setStatus('');
+  if (!current()) return;
   const counts = new Map();
   for (const hit of found.hits) counts.set(hit.rel, (counts.get(hit.rel) || 0) + 1);
   if (!counts.size) {
@@ -8351,7 +8450,7 @@ async function replaceAllWorkspace() {
     const files = [...counts].filter(([rel]) => !skip.has(rel));
     const matches = files.reduce((n, [, count]) => n + count, 0);
     const more = found.hitsTruncated ? 'more than ' : '';
-    return files.length ? `Replace ${more}${counted(matches, 'match').replace('matchs', 'matches')} of “${s.query}” in ${more}${counted(files.length, 'file')} with ${s.replace ? `“${s.replace}”` : 'nothing'}?` : 'No files are chosen.';
+    return files.length ? `Replace ${more}${counted(matches, 'match').replace('matchs', 'matches')} of “${query}” in ${more}${counted(files.length, 'file')} with ${replacement ? `“${replacement}”` : 'nothing'}?` : 'No files are chosen.';
   };
   showModal({
     title: 'Replace in all files?',
@@ -8361,10 +8460,10 @@ async function replaceAllWorkspace() {
       { label: 'Cancel', kind: 'secondary', action: () => closeModal() },
       { label: 'Replace All', kind: 'primary', action: async () => {
         closeModal();
-        opts.skip = [...skip];
+        if (!current()) return;
         setStatus('Replacing…');
         try {
-          const result = await invoke('workspace_replace', { root: state.root, query: s.query, replacement: s.replace, options: opts });
+          const result = await invoke('workspace_replace', { root, query, replacement, options: { ...opts, skip: [...skip] } });
           if (result.error) logError('Could not replace', result.error);
           state.lastReplace = { undoId: result.undoId || null, redoId: null };
           const msg = `Replaced ${result.replacements} occurrence${result.replacements === 1 ? '' : 's'} in ${result.filesChanged} file${result.filesChanged === 1 ? '' : 's'}${result.filesTruncated ? ` · stopped at the ${opts.maxFiles}-file limit` : ''}`;
@@ -8454,6 +8553,7 @@ async function redoWorkspaceReplace() {
 /** Formats with the built-in formatter, the language server or a formatter of the project. */
 async function formatTab(tab, onSave = false) {
   if (!tab || tab.kind === 'image') return;
+  if (!onSave && !activeEditorView()) return;
   const { rel, text } = tab;
   const { indentWidth, useTabs } = indentOf(tab);
   let late = false;
@@ -8496,17 +8596,39 @@ async function formatTab(tab, onSave = false) {
 async function exportDiagramSvg() {
   const tab = activeTab();
   if (!tab || tab.kind !== 'diagram') return;
-  const el = groupDom[groupOfTab(tab)]?.preview;
-  const svg = el?.querySelector('svg');
-  if (!svg) {
-    toast('Open a diagram in the preview first, then export it', 'error');
-    return;
-  }
-  const source = svg.outerHTML;
-  const target = tab.rel.replace(/\.(mmd|mermaid)$/i, '') + '.svg';
+  const { root } = state;
+  const { rel, text } = tab;
+  const target = rel.replace(/\.(mmd|mermaid)$/i, '') + '.svg';
+  const ready = () => {
+    if (state.root !== root || !findTab(tab.id)) return false;
+    if (tab.rel !== rel || tab.text !== text) {
+      toast('The diagram changed. Export it again.', 'error');
+      return false;
+    }
+    if (isDirty(allTabs().find((t) => t.rel === target))) {
+      toast(`${target} has unsaved changes. Save or close that tab first.`, 'error');
+      return false;
+    }
+    return true;
+  };
   try {
-    await invoke('write_text_file', { root: state.root, rel: target, text: source, expectedMtime: null });
+    // In Source mode the preview may still contain an older version or another diagram.
+    const source = await drawDiagram(text, state.theme);
+    if (!ready()) return;
+    const write = (expectedMtime) => invoke('write_text_file', {
+      root, rel: target, text: source, expectedMtime, createNew: expectedMtime == null,
+    });
+    try {
+      await write(null);
+    } catch (err) {
+      if (errMessage(err) !== 'already-exists') throw err;
+      const [mtime] = await invoke('files_stat', { root, rels: [target] });
+      if (mtime == null) throw new Error(`Could not check ${target}`);
+      if (!ready() || !(await confirmReplace(target)) || !ready()) return;
+      await write(mtime);
+    }
     await refreshTree();
+    await checkDisk();
     toast(`Exported ${target}`);
   } catch (err) {
     logError('Could not export the diagram', err);
@@ -8992,6 +9114,8 @@ function closeTopOverlay() {
 }
 
 function onGlobalKeydown(ev) {
+  // Enter and Escape can confirm or dismiss a candidate in an input method.
+  if (ev.isComposing || ev.keyCode === 229) return;
   const key = ev.key;
   const lower = key.length === 1 ? key.toLowerCase() : key;
   const palette = state.palette;
@@ -9017,7 +9141,7 @@ function onGlobalKeydown(ev) {
       ev.preventDefault();
       return;
     }
-    if (key === 'Enter') {
+    if (key === 'Enter' && !ev.target.closest?.('button')) {
       if (!ev.repeat) pickPaletteRow(palette.selected); // held down, it would run on into the next list
       ev.preventDefault();
       return;
@@ -9168,6 +9292,10 @@ function showSidebarTab(tab, focusId = null) {
   applyDomSettings();
   renderSidebar();
   if (focusId) document.getElementById(focusId)?.focus();
+  else if (tab === 'problems') {
+    const list = document.getElementById('problem-list');
+    (list.querySelector('.problem-row') || list.querySelector('.search-file') || list).focus();
+  }
 }
 
 /** Chords use Mod for ⌘ on macOS and Ctrl elsewhere. `[fn, true]` only applies outside text fields. */

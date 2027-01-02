@@ -632,24 +632,28 @@ pub fn workspace_replace_redo(state: tauri::State<'_, SearchState>, root: String
     result
 }
 
-/// Expands the replacement for the single match starting at UTF-16 offset `start` of `line`.
+/// Rechecks the selected UTF-16 range in the current line before expanding the replacement.
 #[tauri::command(async)]
 pub fn search_expand_replacement(
     line: String,
     start: usize,
+    end: usize,
     query: String,
     replacement: String,
     options: SearchOptions,
 ) -> Result<String, String> {
-    if !options.regex {
-        return Ok(replacement);
-    }
     let re = build_regex(&query, &options)?;
     let at = crate::offsets::to_byte(&line, start);
     let caps = re
-        .captures_iter(&line)
-        .find(|c| c.get(0).is_some_and(|m| m.start() == at))
+        .captures_at(&line, at)
+        .filter(|c| c.get(0).is_some_and(|m| {
+            !m.is_empty() && m.start() == at && crate::offsets::to_utf16(&line, at) == start
+                && start + m.as_str().encode_utf16().count() == end
+        }))
         .ok_or("The text changed since the search. Search again.")?;
+    if !options.regex {
+        return Ok(replacement);
+    }
     let mut out = String::new();
     caps.expand(&replacement, &mut out);
     Ok(out)
@@ -659,6 +663,19 @@ pub fn search_expand_replacement(
 mod tests {
     use super::*;
     use std::time::UNIX_EPOCH;
+
+    #[test]
+    fn single_replacement_checks_the_exact_utf16_match_before_expanding() {
+        let expand = |query: &str, end, regex| search_expand_replacement(
+            "😀Needle".into(), 2, end, query.into(), "found $1".into(),
+            SearchOptions { regex, ..Default::default() },
+        );
+        assert_eq!(expand("needle", 8, false).unwrap(), "found $1");
+        assert_eq!(expand("(needle)", 8, true).unwrap(), "found Needle");
+        assert!(expand("prefix", 8, false).is_err());
+        assert!(expand("need", 8, false).is_err());
+        assert!(expand("(needle)", 7, true).is_err());
+    }
 
     fn temp_root(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

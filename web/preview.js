@@ -47,7 +47,7 @@ let mermaidSeq = 0;
 let mermaidTheme = null;
 const diagrams = new Map(); // finished drawings, so typing elsewhere in a file does not draw them again
 
-async function drawDiagram(code, theme) {
+export async function drawDiagram(code, theme) {
   const key = `${theme}\n${code}`;
   if (diagrams.has(key)) return diagrams.get(key);
   const mermaid = await loadMermaid();

@@ -305,6 +305,7 @@ export function mockInitScript(hostPlatform) {
         if (args.expectedMtime != null && current == null) throw 'disk-missing';
         if (args.expectedMtime != null && current !== args.expectedMtime) throw `disk-conflict:${current}`;
         if (E2E.writeDelay) await new Promise((done) => setTimeout(done, E2E.writeDelay));
+        if (E2E.writeGate) await E2E.writeGate;
         E2E.files[args.rel] = args.text;
         return { exists: true, isDir: false, isFile: true, mtime: mtimeOf(args.rel), size: args.text.length };
       }

@@ -51,6 +51,98 @@ async function openPull(page) {
 }
 
 const tests = {
+  async 'Save As protects an open destination with unsaved edits'(open) {
+    const page = await open((mac) => {
+      if (!mac) window.__E2E__.platform = 'linux';
+      window.__E2E__.saveTo = '/ws/note.txt';
+    }, process.platform === 'darwin');
+    const before = await disk(page, 'note.txt');
+    await typeAtEnd(page, 'keep this');
+    await page.click('.tree-row[data-rel="README.md"]');
+    await page.waitForFunction(() => window.__tinta.state.groups.left.tabs.length === 2);
+    await page.keyboard.press(`${MOD}+Shift+s`);
+    await page.getByText('Save or close that tab first.', { exact: false }).waitFor();
+    assert.equal(await tabText(page, 'note.txt'), before + 'keep this');
+    assert.equal(await disk(page, 'note.txt'), before);
+    assert.equal((await called(page, 'write_text_file')).length, 0);
+    await page.waitForFunction(() => window.__E2E__.drafts.some((d) => d.text.endsWith('keep this')));
+  },
+
+  async 'Save As keeps destination edits made during the write'(open) {
+    const page = await open((mac) => {
+      const mock = window.__E2E__;
+      if (!mac) mock.platform = 'linux';
+      mock.saveTo = '/ws/note.txt';
+      mock.writeGate = new Promise((resolve) => { mock.finishWrite = resolve; });
+    }, process.platform === 'darwin');
+    const before = await disk(page, 'note.txt');
+    await page.click('.tree-row[data-rel="README.md"]');
+    await page.waitForFunction(() => window.__tinta.state.groups.left.tabs.length === 2);
+    await page.keyboard.press(`${MOD}+Shift+s`);
+    await waitCall(page, 'write_text_file');
+    await page.click('.tree-row[data-rel="note.txt"]');
+    await typeAtEnd(page, 'later');
+    await page.evaluate(() => window.__E2E__.finishWrite());
+    await page.getByText('Its open tab has newer edits', { exact: false }).waitFor();
+    assert.equal(await tabText(page, 'note.txt'), before + 'later');
+    assert.equal(await tabText(page, 'README.md'), await disk(page, 'note.txt'));
+    assert.equal(await page.evaluate(() => window.__tinta.state.groups.left.tabs.find((t) => t.rel === 'note.txt').conflict), true);
+  },
+
+  async 'a note stays open if edited while saving a copy on close'(open) {
+    const page = await open((mac) => {
+      const mock = window.__E2E__;
+      if (!mac) mock.platform = 'linux';
+      mock.saveTo = '/other/copy.txt';
+      mock.writeGate = new Promise((resolve) => { mock.finishWrite = resolve; });
+    }, process.platform === 'darwin');
+    await page.keyboard.press(`${MOD}+n`);
+    await typeAtEnd(page, 'first');
+    await page.keyboard.press(`${MOD}+w`);
+    await button(page, 'Save').click();
+    await waitCall(page, 'write_text_file');
+    await typeAtEnd(page, ' later');
+    await page.evaluate(() => window.__E2E__.finishWrite());
+    await waitDisk(page, 'copy.txt', 'first');
+    await page.waitForFunction(() => Object.values(window.__E2E__.notes).some((n) => n.text === 'first later'));
+    assert.equal(await page.evaluate(() => window.__tinta.state.groups.left.tabs.find((t) => t.note)?.text), 'first later');
+  },
+
+  async 'opening a split keeps Find and Save on the focused editor'(open) {
+    const page = await open();
+    const before = await disk(page, 'note.txt');
+    await typeAtEnd(page, 'edit');
+    await page.keyboard.press(`${MOD}+Backslash`);
+    await page.keyboard.press(`${MOD}+f`);
+    await page.waitForSelector('.cm-search input[name="search"]:focus');
+    await page.keyboard.type('needle');
+    await page.keyboard.press('Escape');
+    await page.keyboard.press(`${MOD}+s`);
+    await waitDisk(page, 'note.txt', before + 'edit');
+  },
+
+  async 'Find and Replace controls fit in a narrow split'(open) {
+    const page = await open();
+    await page.setViewportSize({ width: 900, height: 560 });
+    await page.click('.cm-content');
+    await page.keyboard.press(`${MOD}+Backslash`);
+    await page.keyboard.press(`${MOD}+f`);
+    await page.fill('.cm-search input[name="search"]', 'needle');
+    await page.click('.replace-toggle');
+    await page.fill('.cm-search input[name="replace"]', 'thread');
+    const clipped = await page.locator('.cm-search').evaluate((bar) => {
+      const pane = bar.closest('.editor-pane').getBoundingClientRect();
+      return [...bar.querySelectorAll('button,input')].filter((control) => {
+        const rect = control.getBoundingClientRect();
+        return !rect.width || rect.left < pane.left || rect.right > pane.right || rect.bottom > pane.bottom;
+      }).map((control) => control.name);
+    });
+    assert.deepEqual(clipped, []);
+    await page.click('.cm-search button[name="replaceAll"]');
+    await page.click('.cm-search button[name="close"]');
+    assert.match(await tabText(page, 'note.txt'), /thread here/);
+  },
+
   async 'CRLF files keep their line endings'(open) {
     const page = await open(() => { window.__E2E__.files['note.txt'] = 'a\r\nb\r\n'; });
     assert.equal(await page.evaluate(() => window.__tinta.state.groups.left.tabs[0].dirty), false);
@@ -1058,6 +1150,102 @@ const tests = {
     await waitCall(page, 'format_document');
   },
 
+  async 'hidden documents are safe in Preview and History, and Find reveals the current source'(open) {
+    const page = await open();
+    const before = await tabText(page, 'note.txt');
+    await page.click('.tree-row[data-rel="icon.svg"]');
+    await page.waitForSelector('.preview-pane img');
+    await page.keyboard.press(`${MOD}+Shift+k`);
+    await runCommand(page, 'Delete Line');
+    assert.equal(await tabText(page, 'note.txt'), before);
+    await page.keyboard.press(`${MOD}+f`);
+    await page.waitForSelector('.cm-search input[name="search"]:focus');
+    assert.match(await page.textContent('.cm-content'), /<svg/);
+    await page.keyboard.press('Escape');
+    const source = await tabText(page, 'icon.svg');
+    await page.click('[data-action="sidebar-tab"][data-tab="scm"]');
+    await page.click('[data-action="show-history"]');
+    await page.waitForSelector('.commit-row');
+    await runCommand(page, 'Delete Line');
+    assert.equal(await tabText(page, 'icon.svg'), source);
+  },
+
+  async 'diagram export draws the edited source and asks before overwriting'(open) {
+    const page = await open(() => {
+      window.__E2E__.files['flow.mmd'] = 'graph TD\nA[Apple] --> B[Banana]';
+      window.__E2E__.files['flow.svg'] = 'original';
+    });
+    await page.click('.tree-row[data-rel="flow.mmd"]');
+    await page.waitForSelector('.preview-pane svg');
+    await page.click('[data-view="source"]');
+    await page.click('.cm-content');
+    await page.keyboard.press(`${MOD}+a`);
+    await page.keyboard.insertText('graph TD\nC[Cat] --> D[Dog]');
+    await page.click('[data-action="export-diagram"]');
+    await button(page, 'Cancel').click();
+    assert.equal(await disk(page, 'flow.svg'), 'original');
+    await page.click('[data-action="export-diagram"]');
+    await button(page, 'Replace').click();
+    await page.waitForFunction(() => window.__E2E__.files['flow.svg'].includes('Cat'));
+    assert.doesNotMatch(await disk(page, 'flow.svg'), /Apple/);
+  },
+
+  async 'narrow Markdown splits retain space for source, preview and controls'(open) {
+    const page = await open(() => {
+      window.__E2E__.files['long_documentation_filename_for_release_notes.md'] = '# Heading\n'.repeat(350);
+    });
+    await page.setViewportSize({ width: 900, height: 560 });
+    await page.click('.tree-row[data-rel^="long_documentation"]');
+    await page.click('[data-action="tab-view"][data-view="split"]');
+    await page.keyboard.press(`${MOD}+Backslash`);
+    await page.waitForSelector('.preview-pane h1');
+    assert.ok(await page.locator('[data-editor="left"]').evaluate((el) => el.clientWidth > 250 && el.clientHeight > 100));
+    assert.ok(await page.locator('[data-preview="left"]').evaluate((el) => el.clientWidth > 250 && el.clientHeight > 100));
+    assert.ok(await page.locator('[data-toolbar="left"]').evaluate((el) => el.scrollWidth <= el.clientWidth));
+  },
+
+  async 'a large image fits below ten percent and reports zoom after resizing'(open) {
+    const page = await open();
+    await page.evaluate(() => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 4000;
+      canvas.height = 3000;
+      window.__E2E__.media['img.png'].base64 = canvas.toDataURL().split(',')[1];
+    });
+    await page.setViewportSize({ width: 900, height: 560 });
+    await page.click('.tree-row[data-rel="img.png"]');
+    await page.waitForFunction(() => document.querySelector('.image-viewer img')?.naturalWidth === 4000);
+    await page.keyboard.press(`${MOD}+Backslash`);
+    const checkFit = (small) => page.waitForFunction((belowTen) => {
+      const img = document.querySelector('.image-viewer img');
+      const width = img.getBoundingClientRect().width;
+      const percent = Math.round(width / img.naturalWidth * 100);
+      return width > 0 && width <= img.parentElement.clientWidth && (percent < 10) === belowTen
+        && document.querySelector('[data-action="zoom-fit"]').textContent === percent + '%';
+    }, small);
+    await checkFit(true);
+    await page.setViewportSize({ width: 1600, height: 1000 });
+    await checkFit(false);
+  },
+
+  async 'the selected tab survives a narrower strip and selection counts update immediately'(open) {
+    const page = await open(() => {
+      for (let i = 0; i < 8; i++) window.__E2E__.files['page' + i + '.txt'] = 'sample';
+    });
+    await page.setViewportSize({ width: 1600, height: 1000 });
+    await page.evaluate(async () => {
+      for (let i = 0; i < 8; i++) await window.__tinta.openFile('page' + i + '.txt');
+    });
+    await page.setViewportSize({ width: 900, height: 560 });
+    await page.waitForFunction(() => {
+      const active = document.querySelector('.tab-chip.active');
+      return active.getBoundingClientRect().right <= active.parentElement.getBoundingClientRect().right + 1;
+    });
+    await page.click('.cm-content');
+    await page.keyboard.press(`${MOD}+a`);
+    await page.waitForFunction(() => document.querySelector('#status-cursor').textContent.includes('6 selected'));
+  },
+
   async 'an empty split pane can be chosen, and closing the split keeps unsaved tabs'(open) {
     const page = await open();
     await page.keyboard.press(`${MOD}+Backslash`);
@@ -1730,6 +1918,95 @@ const tests = {
     assert.deepEqual((await called(page, 'workspace_replace'))[0].options.skip, ['z.txt']);
   },
 
+  async 'sidebar discards a Replace All count when the query changes'(open) {
+    const page = await open();
+    await page.keyboard.press(`${MOD}+Shift+f`);
+    await page.fill('#search-query', 'alpha');
+    await page.waitForSelector('.search-hit');
+    await page.click('[data-action="search-more"]');
+    await page.fill('#search-replace', 'beta');
+    await page.evaluate(() => { window.__E2E__.heldSearch = true; });
+    await page.click('[data-action="replace-all"]');
+    await page.waitForFunction(() => !!window.__E2E__.finishSearch);
+    await page.fill('#search-query', 'needle');
+    await page.evaluate(() => window.__E2E__.finishSearch({ hits: [{ rel: 'note.txt' }] }));
+    await page.waitForFunction(() => document.querySelector('.search-hit mark')?.textContent === 'needle');
+    assert.equal(await page.locator('.replace-files').count(), 0);
+    assert.equal((await called(page, 'workspace_replace')).length, 0);
+  },
+
+  async 'sidebar retires single replacements immediately when editing search fields'(open) {
+    const page = await open();
+    await page.keyboard.press(`${MOD}+Shift+f`);
+    await page.fill('#search-query', 'alpha');
+    await page.waitForSelector('.search-hit');
+    await page.click('[data-action="search-more"]');
+    await page.fill('#search-replace', 'beta');
+    await page.waitForSelector('.hit-replace', { state: 'attached' });
+    const stale = await page.evaluate(() => {
+      const input = document.querySelector('#search-query');
+      input.value = 'needle';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      return !!document.querySelector('.hit-replace');
+    });
+    assert.equal(stale, false);
+    await page.waitForFunction(() => document.querySelector('.search-hit mark')?.textContent === 'needle');
+    assert.equal((await called(page, 'write_text_file')).length, 0);
+  },
+
+  async 'sidebar keeps the match clear of the replace button after resizing'(open) {
+    const page = await open(() => { window.__E2E__.files['note.txt'] = 'prefix '.repeat(12) + 'wordhere suffix'; });
+    await page.setViewportSize({ width: 900, height: 560 });
+    await page.keyboard.press(`${MOD}+Shift+f`);
+    await page.fill('#search-query', 'wordhere');
+    await page.waitForSelector('.search-hit');
+    await page.click('[data-action="search-more"]');
+    await page.fill('#search-replace', 'beta');
+    const grip = await page.locator('#sidebar-grip').boundingBox();
+    await page.mouse.move(grip.x + grip.width / 2, 160);
+    await page.mouse.down();
+    await page.mouse.move(180, 160);
+    await page.mouse.up();
+    await page.hover('.search-hit');
+    await page.waitForSelector('.hit-replace');
+    assert.ok(await page.locator('.search-hit').evaluate((row) => {
+      const mark = row.querySelector('mark').getBoundingClientRect();
+      const replace = row.querySelector('.hit-replace').getBoundingClientRect();
+      return mark.left >= row.getBoundingClientRect().left && mark.right <= replace.left;
+    }));
+  },
+
+  async 'sidebar Problems shortcut focuses diagnostics and counts each severity'(open) {
+    const page = await open(() => {
+      const event = window.__E2E__.lspEvents[0];
+      event.diagnostics = ['hint', 'info'].map((severity) => ({ ...event.diagnostics[0], severity }));
+    });
+    await page.waitForFunction(() => window.__tinta.state.diagnostics.get('note.txt')?.length === 2);
+    await page.click('.cm-content');
+    await page.keyboard.press(`${MOD}+Shift+m`);
+    await page.waitForSelector('.problem-row:focus');
+    assert.match(await page.innerText('.search-summary'), /1 info message, 1 hint in 1 file/);
+    await page.keyboard.press('ArrowDown');
+    assert.ok(await page.locator('.problem-row').last().evaluate((row) => row === document.activeElement));
+  },
+
+  async 'sidebar tree exposes full paths and Left on a root file stays put'(open) {
+    const name = 'long-file-name-'.repeat(4) + 'example.rs';
+    const page = await open((rel) => { window.__E2E__.files[rel] = 'fn main() {}'; }, name);
+    await page.keyboard.press(`${MOD}+Shift+e`);
+    await page.keyboard.press('End');
+    assert.equal(await page.getAttribute('#tree-selected', 'title'), name);
+    const label = page.locator('#tree-selected .tree-name');
+    assert.equal(await label.textContent(), name);
+    assert.ok(await label.evaluate((el) => {
+      const tail = el.lastElementChild;
+      return el.firstElementChild.scrollWidth > el.firstElementChild.clientWidth &&
+        tail.textContent.endsWith('.rs') && tail.getBoundingClientRect().right <= el.getBoundingClientRect().right + 1;
+    }));
+    await page.keyboard.press('ArrowLeft');
+    assert.equal(await page.getAttribute('#tree-selected', 'data-rel'), name);
+  },
+
   async 'saving asks for a place, starting in the current folder'(open) {
     const page = await open((mac) => {
       if (!mac) window.__E2E__.platform = 'linux'; // for the paths; Windows has its own test
@@ -1771,6 +2048,95 @@ const tests = {
     await page.keyboard.press(`${MOD}+s`);
     await button(page, 'Replace').click();
     await waitDisk(page, 'src/kept.txt', 'other');
+  },
+
+  async 'Git UI keeps unfinished line comments when Reply is pressed'(open) {
+    const page = await open(withPull);
+    await openPull(page);
+    await page.click('.review-file[data-rel="note.txt"]');
+    await page.click('.comment-ln[data-side="LEFT"][data-line="2"]');
+    await page.fill('#pull-writing', 'Keep this comment');
+    await page.click('[data-action="pull-reply"][data-id="T1"]');
+    await page.waitForSelector('#pull-writing:focus');
+    assert.equal(await page.inputValue('#pull-writing'), 'Keep this comment');
+    await page.waitForFunction(() => window.__E2E__.pullDrafts?.[7]?.writing?.text === 'Keep this comment');
+    await page.click('[data-action="pull-add"]');
+    await page.click('[data-action="pull-reply"][data-id="T1"]');
+    await page.fill('#pull-writing', 'Keep this reply');
+    await page.click('.comment-ln[data-side="RIGHT"][data-line="3"]');
+    assert.equal(await page.inputValue('.pull-thread #pull-writing'), 'Keep this reply');
+  },
+
+  async 'Git UI keeps a reply added while a review is being sent'(open) {
+    const page = await open(withPull);
+    await openPull(page);
+    await page.click('.review-file[data-rel="note.txt"]');
+    await page.evaluate(() => {
+      const api = window.__TAURI_INTERNALS__;
+      const invoke = api.invoke;
+      api.invoke = async (cmd, args) => {
+        const result = await invoke(cmd, args);
+        if (cmd === 'pull_send_review') await new Promise((done) => { window.finishSend = done; });
+        return result;
+      };
+    });
+    await page.click('#pull-finish');
+    await page.fill('#pull-note', 'Ready to send');
+    await button(page, 'Send Review').click();
+    await page.waitForFunction(() => !!window.finishSend);
+    await page.click('[data-action="pull-reply"][data-id="T1"]');
+    await page.fill('#pull-writing', 'For the next review');
+    await page.click('[data-action="pull-add"]');
+    await page.evaluate(() => window.finishSend());
+    await page.waitForFunction(() => !window.__tinta.state.review.sending && window.__E2E__.pullDrafts?.[7]?.note === '');
+    assert.deepEqual((await called(page, 'pull_send_review'))[0].replies, []);
+    assert.equal(await page.evaluate(() => window.__E2E__.pullDrafts[7].replies[0].body), 'For the next review');
+    await page.locator('.unsent', { hasText: 'For the next review' }).waitFor();
+  },
+
+  async 'Git UI shows conflict paths and the cursor on a long branch'(open) {
+    const page = await open(() => {
+      window.__E2E__.session = { sidebarW: 180 };
+      window.__E2E__.operation = 'merge';
+      window.__E2E__.conflicts = ['a', 'b', 'c'].map((dir) => ({ rel: `src/${dir}/index.ts`, status: 'UU', conflicted: true }));
+    });
+    await page.setViewportSize({ width: 900, height: 560 });
+    await page.click('.side-tab[data-tab="scm"]');
+    await page.evaluate(async () => {
+      window.__E2E__.status = { ...window.__tinta.state.git, branch: 'feature/' + 'really-long-'.repeat(14) };
+      await window.__tinta.refreshGit();
+    });
+    await page.waitForSelector('.change-row.conflict');
+    assert.equal(await page.locator('.change-row.conflict').count(), 3);
+    assert.ok(await page.locator('.change-row.conflict').evaluateAll((rows) => rows.every((row) => {
+      const path = row.querySelector('.rel').getBoundingClientRect();
+      const actions = row.querySelector('.row-actions').getBoundingClientRect();
+      return path.width > 100 && path.bottom <= actions.top && actions.right <= row.getBoundingClientRect().right;
+    })));
+    await page.waitForSelector('.status-branch:has-text("really-long")');
+    assert.ok(await page.locator('#statusbar').evaluate((el) => el.scrollWidth <= el.clientWidth));
+  },
+
+  async 'Git UI reserves space for the diff below long commit details'(open) {
+    const page = await open(() => { window.__E2E__.commits[0].subject = 'A long commit title '.repeat(50); });
+    await page.setViewportSize({ width: 900, height: 560 });
+    await page.click('[data-action="show-history"]');
+    await page.waitForSelector('.diff-pair');
+    assert.ok((await page.locator('.git-detail-scroll').boundingBox()).height > 140);
+    assert.ok(await page.locator('.commit-head').evaluate((el) => el.scrollHeight > el.clientHeight && getComputedStyle(el).overflowY === 'auto'));
+  },
+
+  async 'Git UI makes room for review controls with a wide sidebar'(open) {
+    const page = await open(withPull);
+    await page.setViewportSize({ width: 900, height: 560 });
+    await openPull(page);
+    await page.evaluate(() => document.documentElement.style.setProperty('--sidebar-w', '520px'));
+    await page.click('.review-file[data-rel="note.txt"]');
+    await page.waitForSelector('.diff-pair');
+    assert.ok((await page.locator('.git-detail-scroll').boundingBox()).width >= 370);
+    assert.ok(await page.locator('.review-head').evaluate((el) => el.scrollWidth <= el.clientWidth && el.querySelector('h2').clientWidth > 40));
+    await page.click('#review-viewed');
+    await page.waitForSelector('.review-file[data-rel="note.txt"] [aria-checked="true"]');
   },
 
   async 'a pull request is read, commented on and reviewed'(open) {
@@ -2423,6 +2789,95 @@ const tests = {
     assert.equal(await page.locator('.editor-pane:visible').count(), 1);
     assert.equal(await page.locator('#view-root:visible').count(), 0);
     assert.equal(await page.locator('#sidebar .change-row.selected').count(), 0);
+  },
+
+  async 'long notifications keep actions visible and wait for dialogs'(open) {
+    const page = await open();
+    await page.setViewportSize({ width: 900, height: 560 });
+    await page.evaluate(() => {
+      for (let i = 0; i < 4; i++) window.__tinta.toast(i + ' detail\n'.repeat(40), 'error', 0, { label: 'Resolve' });
+    });
+    const messages = page.locator('.toast');
+    assert.equal(await messages.count(), 4);
+    assert.ok(await messages.evaluateAll((nodes) => nodes.every((node) => {
+      const text = node.querySelector('.toast-text');
+      const rect = node.getBoundingClientRect();
+      return rect.top >= 0 && rect.bottom <= innerHeight && text.scrollHeight > text.clientHeight &&
+        [...node.querySelectorAll('button')].every((button) => {
+          const { x, y, width, height } = button.getBoundingClientRect();
+          return document.elementFromPoint(x + width / 2, y + height / 2) === button;
+        });
+    })));
+    await page.keyboard.press(`${MOD}+,`);
+    await page.locator('.settings-card').waitFor();
+    assert.equal(await messages.first().isVisible(), false);
+    await page.click('[data-action="close-settings"]');
+    await messages.last().waitFor();
+    await messages.last().locator('.toast-close').click();
+    assert.equal(await messages.count(), 3);
+  },
+
+  async 'composition keys do not run palette commands or submit prompts'(open) {
+    const page = await open();
+    const compose = (field, key) => page.dispatchEvent(field, 'keydown', { key, code: key, isComposing: true, bubbles: true, cancelable: true });
+    await page.keyboard.press('F1');
+    await page.fill('#palette-input', 'Settings');
+    await compose('#palette-input', 'Enter');
+    assert.ok(await page.isVisible('#palette-input'));
+    await page.keyboard.press('Escape');
+    await page.keyboard.press(`${MOD}+Alt+n`);
+    await page.fill('#prompt-input', 'new-name');
+    await compose('#prompt-input', 'Escape');
+    await compose('#prompt-input', 'Enter');
+    assert.ok(await page.isVisible('#prompt-input'));
+    assert.equal((await called(page, 'create_file')).length, 0);
+    await page.keyboard.press('Enter');
+    await waitCall(page, 'create_file');
+  },
+
+  async 'open file list tab order skips mouse-only close buttons'(open) {
+    const page = await open();
+    await page.click('.tree-row[data-rel="src/main.rs"]');
+    await page.waitForFunction(() => window.__tinta.state.groups.left.tabs.length === 2);
+    await page.keyboard.press(`${MOD}+Shift+a`);
+    await page.waitForSelector('#palette-input:focus');
+    for (const key of ['Tab', 'Shift+Tab']) {
+      await page.keyboard.press(key);
+      assert.equal(await page.evaluate(() => document.activeElement.id), 'palette-input');
+    }
+    await page.locator('.palette-row.selected .tab-close').focus();
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => window.__tinta.state.groups.left.tabs.length === 1);
+    assert.ok(await page.isVisible('#palette-input'));
+  },
+
+  async 'invalid numbers restore the previous setting including after partial input'(open) {
+    const page = await open();
+    await page.keyboard.press(`${MOD}+,`);
+    for (const [key, valid, invalid] of [['fontSize', '16', '100'], ['searchMaxFiles', '350', '100001'], ['searchMaxHits', '70', '1.5']]) {
+      const field = page.locator(`[data-setting="${key}"]`);
+      await field.fill(valid);
+      await page.keyboard.press('Tab');
+      await field.fill('');
+      await field.pressSequentially(invalid);
+      assert.equal(await field.getAttribute('aria-invalid'), 'true');
+      await page.keyboard.press('Tab');
+      assert.equal(await field.inputValue(), valid);
+      assert.equal(await page.evaluate((name) => window.__tinta.state.settings[name], key), Number(valid));
+    }
+  },
+
+  async 'keyboard shortcut search accepts modifier names and key combinations'(open) {
+    const page = await open();
+    await runCommand(page, 'Help: Keyboard Shortcuts');
+    const mac = await page.evaluate(() => window.__tinta.state.isMac);
+    for (const query of mac ? ['cmd+shift+p', 'shift command p', '⇧⌘P'] : ['ctrl+shift+p', 'control shift p']) {
+      await page.fill('#shortcut-filter', query);
+      const matches = await page.locator('.shortcut-row:visible span').allTextContents();
+      assert.deepEqual(matches, ['All commands']);
+    }
+    await page.fill('#shortcut-filter', 'option save all');
+    assert.equal(await page.locator('.shortcut-row:visible span').textContent(), 'Save all');
   },
 
   async 'settings are on one page and apply at once'(open) {

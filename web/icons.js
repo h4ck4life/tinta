@@ -7,6 +7,7 @@ const ICONS = {
   search: '<circle cx="7" cy="7" r="4.3"/><path d="m10.3 10.3 3.2 3.2"/>',
   git: '<circle cx="4.5" cy="3.6" r="1.6"/><circle cx="4.5" cy="12.4" r="1.6"/><circle cx="11.5" cy="5.2" r="1.6"/><path d="M4.5 5.2v5.6M11.5 6.8c0 2.4-4.6 1.6-6.6 4"/>',
   problems: '<path d="M8 2.6 14 13H2z" stroke-linejoin="round"/><path d="M8 6.6v3M8 11.3v.1"/>',
+  info: '<circle cx="8" cy="8" r="5.6"/><path d="M8 7.5v3.4M8 5.2v.1"/>',
   error: '<circle cx="8" cy="8" r="5.6"/><path d="m6 6 4 4M10 6l-4 4"/>',
   file: '<path d="M9.2 2H4.7c-.7 0-1.2.5-1.2 1.2v9.6c0 .7.5 1.2 1.2 1.2h6.6c.7 0 1.2-.5 1.2-1.2V5.3z"/><path d="M9.2 2v3.3h3.3"/>',
   text: '<path d="M9.2 2H4.7c-.7 0-1.2.5-1.2 1.2v9.6c0 .7.5 1.2 1.2 1.2h6.6c.7 0 1.2-.5 1.2-1.2V5.3z"/><path d="M9.2 2v3.3h3.3M5.8 8.2h4.4M5.8 10.8h3"/>',
